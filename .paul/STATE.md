@@ -5,8 +5,8 @@
 Milestone: v0.1 — MVP (kills pain #1: blocked-state blindness)
 Phase: 02 — Supervisor + Queue — BUILD COMPLETE, pending live verify (goal D12)
 Plan: 02-01 ✅ PTY supervisor · 02-02 ✅ Tauri shell + xterm · 02-03 ✅ queue rail + modal + ⌘⇧J
-Status: MVP built. Rust core 10 tests ✓; Tauri binary launches; frontend RENDERS (browser smoke: xterm + rail + modal, ESM imports resolve, graceful degrade). Unverified: live Tauri invoke-bridge + real-agent loop → needs user launch.
-Last activity: 2026-06-02 — frontend verified via Playwright; screenshot captured
+Status: MVP COMPLETE + packaged. Rust core 10 tests ✓; frontend renders (Playwright); OS-global ⌘⇧J added; release "Agent Teams.app" bundled. Committed (b55acd7, a2c7d37, + conf). Unverified (user-gated): live Tauri invoke-bridge + real-agent loop → launch the app.
+Last activity: 2026-06-02 — release .app built; global hotkey wired; committed on feat/agent-teams-mvp
 
 Progress:
 - Milestone v0.1: [█████████░] ~95% (Spike ✅, Spine ✅, Supervisor ✅, Tauri MVP ✅; final live verify pending)
