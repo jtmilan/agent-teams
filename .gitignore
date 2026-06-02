@@ -1,0 +1,13 @@
+# Rust build artifacts (workspace + tauri app)
+target/
+
+# JS deps / build output
+node_modules/
+app/dist/
+
+# runtime: per-workspace git worktrees + agent state
+.agent-teams-worktrees/
+
+# scratch / generated
+agent-teams-mvp-ui.png
+.playwright-mcp/

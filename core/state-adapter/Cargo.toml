@@ -1,0 +1,13 @@
+[package]
+name = "state-adapter"
+version = "0.1.0"
+edition = "2021"
+description = "Agent Teams — cross-harness state adapter core (normalize hook events → {state, waiting_reason, needs_human})"
+
+[lib]
+name = "state_adapter"
+path = "src/lib.rs"
+
+# Task 2 (lib + normalize tests) is intentionally dependency-free so `cargo test`
+# runs offline. Task 4 (watcher + CLI) adds serde_json + notify for the bin target.
+[dependencies]

@@ -1,0 +1,145 @@
+//! Agent Teams — Tauri backend (Plan 02-02).
+//!
+//! Holds a registry of PTY [`Supervisor`]s and exposes commands the frontend
+//! calls: spawn a workspace, send input, read output, and read the ranked
+//! "who needs you" queue (from the Phase-01 state adapter).
+
+use serde::Serialize;
+use state_adapter::watch::{current_states, discover};
+use state_adapter::Harness as AdapterHarness;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use supervisor::{add_worktree, Harness, Supervisor, WorkspaceSpec};
+
+struct AppState {
+    sups: Mutex<HashMap<String, Supervisor>>,
+    hooks_dir: PathBuf,
+    state_root: PathBuf,
+}
+
+#[derive(Serialize)]
+struct QueueRow {
+    id: String,
+    harness: String,
+    state: String,
+    reason: String,
+    needs_human: bool,
+}
+
+fn parse_harness(s: &str) -> Option<Harness> {
+    match s {
+        "claude" => Some(Harness::Claude),
+        "cursor" => Some(Harness::Cursor),
+        "bash" => Some(Harness::Bash),
+        _ => None,
+    }
+}
+
+/// Create a worktree (best-effort) and spawn the harness in a PTY session.
+#[tauri::command]
+fn spawn_workspace(
+    state: tauri::State<AppState>,
+    id: String,
+    harness: String,
+    repo: String,
+) -> Result<(), String> {
+    let h = parse_harness(&harness).ok_or("unknown harness")?;
+    let repo_path = PathBuf::from(&repo);
+    // isolate in a worktree; fall back to the repo dir if it's not a git repo
+    let worktree = match add_worktree(&repo_path, &id) {
+        Ok((p, _branch)) => p,
+        Err(_) => repo_path.clone(),
+    };
+    let spec = WorkspaceSpec {
+        id: id.clone(),
+        harness: h,
+        worktree,
+    };
+    let sup = Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root)
+        .map_err(|e| e.to_string())?;
+    state.sups.lock().unwrap().insert(id, sup);
+    Ok(())
+}
+
+/// Send input bytes to a session's PTY (what the user types).
+#[tauri::command]
+fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result<(), String> {
+    let mut m = state.sups.lock().unwrap();
+    let sup = m.get_mut(&id).ok_or("no such workspace")?;
+    sup.write(data.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Full output captured for a session so far (the frontend diffs against its
+/// last length to append into xterm).
+#[tauri::command]
+fn read_output(state: tauri::State<AppState>, id: String) -> Result<String, String> {
+    let m = state.sups.lock().unwrap();
+    let sup = m.get(&id).ok_or("no such workspace")?;
+    Ok(sup.snapshot())
+}
+
+#[tauri::command]
+fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
+    state.sups.lock().unwrap().keys().cloned().collect()
+}
+
+/// The ranked "who needs you" queue, read from the adapter's event files.
+#[tauri::command]
+fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
+    current_states(&discover(&state.state_root))
+        .into_iter()
+        .map(|(id, h, st)| QueueRow {
+            id,
+            harness: match h {
+                AdapterHarness::Claude => "claude",
+                AdapterHarness::Cursor => "cursor",
+            }
+            .to_string(),
+            state: format!("{:?}", st.state).to_lowercase(),
+            reason: st
+                .waiting_reason
+                .map(|r| format!("{:?}", r).to_lowercase())
+                .unwrap_or_else(|| "-".to_string()),
+            needs_human: st.needs_human,
+        })
+        .collect()
+}
+
+fn default_state_root() -> PathBuf {
+    if let Ok(d) = std::env::var("AGENT_TEAMS_STATE_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    PathBuf::from(home).join("Library/Application Support/agent-teams")
+}
+
+fn default_hooks_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("AGENT_TEAMS_HOOKS_DIR") {
+        return PathBuf::from(d);
+    }
+    // compile-time fallback: app/src-tauri → ../../core/hooks
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../core/hooks")
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app_state = AppState {
+        sups: Mutex::new(HashMap::new()),
+        hooks_dir: default_hooks_dir(),
+        state_root: default_state_root(),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            spawn_workspace,
+            send_input,
+            read_output,
+            list_workspaces,
+            list_queue
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

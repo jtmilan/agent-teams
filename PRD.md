@@ -1,0 +1,184 @@
+---
+title: "Agent Teams — PRD (MVP)"
+type: prd
+context: personal
+status: spike-gated (red-team RETHINK 2026-06-02)
+created: 2026-06-02
+related: [[bridgespace-orchestrator]]
+tags: [agent-teams, macos, multi-harness, tauri, prd, agentic-engineering, bridgemind, voice, mcp]
+source: "problem-first interview + 11-agent ideate→develop→multi-judge-panel synthesis (2026-06-02); feature parity scan vs BridgeMind (docs.bridgemind.ai)"
+---
+
+# Agent Teams — Product Requirements (MVP)
+
+## 0. One-liner
+
+A local macOS app that runs a **team of interactive coding agents** — each workspace pinned to a harness (Claude Code / Cursor / Codex) and model — and surfaces **one ranked queue of which agent needs you right now**, so you stop alt-tab hunting for the session that stalled on an approval.
+
+## ⚠ Red-Team Verdict (2026-06-02) — RETHINK, spike-gated
+
+Adversarial 4-lens red-team (`wf_1ab85ab1-4e8`, 33 findings / 24 critical-high). **Do not build as written.** Five blockers:
+
+- **B1 — net-new value collapses to *live Cursor* blocked-state detection**, the one component §10 itself calls fragile. §9 "zero missed blocks" directly contradicts §10 "accept per-release breakage." **FR-3 (interactive PTY you type into) ⊥ FR-4 (machine-readable state):** structured output exists *only* in headless `-p`/`exec` mode — interactive = TUI with no event channel.
+- **B2 — "reuse bridgespace" is FALSE for the hard 80%.** Its adapters run one-shot with approvals *bypassed* (`--dangerously-skip-permissions` / `--force` / `--bypass`), so they never pause → nothing to detect. The interactive PTY supervisor is net-new (~10% reuse: harness names + worktree naming).
+- **B3 (rethink driver) — you already run Vibeyard** (hooks blocked-state for claude/codex, reattach, kanban — MIT, installed on this machine). A ~20-line Stop/Notification notifier covers pain #1 for claude/codex *today*. Greenfield rebuilds the copyable parity; **build-vs-fork was never decided.**
+- **B4 — state enum self-contradictory:** `question` is ranked (FR-5) but not emitted (§4); 429/rate-limit shouldn't rank as "blocked" (needs the scheduler, not you); claude `Stop` = turn-done, NOT blocked (use `Notification`/`PermissionRequest`). Needs a struct: `state + waiting_reason + needs_human`.
+- **B5 — reattach as scoped dies on app quit** (SIGHUP kills all agents); real durability needs a detached daemon — which is exactly what pain #3 (context loss) demands and §10 defers.
+
+**THE ONE GATE:** *Can blocked-state be reliably detected in a **live, interactive Cursor TUI**?* If no → there's no wedge over the Vibeyard you already run → **don't build.** Full report: task `wdsetmdca`.
+
+**▶ Spike recon UPDATE (2026-06-02) — B1 largely OVERTURNED.** Empirically, `cursor-agent` is **not** hookless: it ships a full hook lifecycle (`~/.cursor/hooks.json`) incl. **`stop`** (agent loop ends → awaiting you) and **`beforeShellExecution` / `beforeMCPExecution` / `preToolUse`** approval gates (return allow/deny/ask). So interactive blocked-state is **hook-driven, not PTY-scrape-driven**, for cursor *and* claude — the "fragile, perishable scraper" premise is false. Headless confirmation: clean state exists only headless (claude is bidirectional `stream-json` in+out; cursor/codex structured output is `--print`/`exec`-only) — but the **interactive** path doesn't need it because hooks cover it. **Remaining (smaller) gate:** confirm cursor's hooks fire in **CLI-interactive** mode (docs describe IDE Cmd+K/Agent-Chat; the global `hooks.json` + the user's RTK `preToolUse` hook strongly imply the CLI honors them). codex is the weak one (only `notify` = turn-end + approval policy; no rich hook set). **B3 (build-vs-fork) is now STRONGER, not weaker:** since cursor = a hooks-wiring job (not a scraper), adding a Cursor provider to the already-installed Vibeyard is very feasible — greenfield must justify itself on grounds other than "cursor is hard."
+
+**✅ SPIKE RESULT (2026-06-02) — core architecture PROVEN.** Ran `cursor-agent --print --trust` against a project-local `.cursor/hooks.json`. Hooks fired *in the CLI* with structured JSON: **`sessionStart`** (conversation_id/model), **`beforeShellExecution`** ×2 (carrying the `command` = the approval gate / "needs-you" signal), **`afterShellExecution`**. The hook returned `{"permission":"allow"}` and the agent proceeded → **hook-as-approver works** (detect *and* respond). ⇒ the cross-harness state adapter is **hook-driven and real for cursor — zero scraping. B1 fully overturned.** Caveats (both minor): the run then hit cursor `resource_exhausted` (a real rate limit → **pain #4 is real**), so `stop` didn't fire (run *errored* vs completed) — re-confirm `stop` on a clean finish + in true interactive (PTY) mode. **Verdict flips: spike-gate PASSED → architecture is build-ready (hook-driven). Remaining decisions are spec (state struct B4, reattach/daemon B5, worktree cleanup) + strategy (build-vs-fork B3), not existential.** Spike artifacts: `/tmp/at-spike/`.
+
+Sections below are the pre-red-team draft, kept for reference — not yet revised.
+
+## 1. Problem
+
+Running N agent CLIs in N terminal tabs makes **you** the scheduler. Terminals and multiplexers (tmux, Warp) move bytes; they have **zero model of agent state**. So when five agents are working, you manually alt-tab hunting for which one stalled waiting on an approval, a question, or finished. Attention is the bottleneck, and it's unmanaged.
+
+Four real pains (ranked; **MVP kills #1**, the rest are the roadmap):
+1. **Blocked-state blindness** — you don't know *which* agent is waiting on you without looking at each. ← **MVP**
+2. **Model/harness control** — no clean way to pick & pin which harness+model each session runs.
+3. **Context loss** — sessions die / scatter; no durable reattach.
+4. **Cost / rate limits** — firing N sessions eats 429s with no admission control.
+
+## 2. Users & job-to-be-done
+
+- **Primary (v1):** the author — a power-user running multiple coding agents daily. Built for one operator first.
+- **Architected to distribute** to other multi-agent devs later (clean harness-adapter boundary, no personal hardcoding). *(assumption — flagged; not an MVP goal.)*
+- **JTBD:** "When I have several agents working at once, help me instantly know which one needs me and jump straight to it, without babysitting each tab."
+
+## 3. The wedge & differentiation
+
+**Wedge: cross-harness *blocked-state* detection — know which agent needs you without looking.**
+
+- vs **tmux / Warp / iTerm:** structurally impossible — they have no concept of "blocked." (panel: the one thing terminals can't do.)
+- vs **Cursor / single-agent IDEs:** single agent, resold inference; not a *team* manager.
+- vs **Vibeyard** (the *real* incumbent — already on this machine): it ships PTY-wrapping, hooks-driven state, swarm, kanban, reattach, worktree-awareness. **Un-owned ground:**
+  - **(a) Cursor support** — Vibeyard backs Claude/Codex/Gemini, *not* Cursor.
+  - **(b) one aggregated, prioritized cross-session queue** — Vibeyard shows per-tab dots, never a single ranked inbox.
+- **Greenfield, standalone** — does not extend Vibeyard.
+
+## 4. Solution overview — build the spine once
+
+The architecture key (panel's non-obvious combination): the top three directions are **three views of one signal**. Build the **cross-harness state-normalization adapter** once; everything rides it.
+
+```
+            ┌─────────────────────────────────────────────┐
+            │  Cross-harness STATE ADAPTER (the spine)      │
+            │  normalizes every session to one enum:        │
+            │  idle │ working │ blocked(approval/question)  │
+            │       │ done │ error                          │
+            └───▲────────────▲───────────────▲──────────────┘
+       claude hooks    codex hooks      cursor PTY-scrape
+       (Stop/Notif)    (events)         (no hooks → scrape prompt)
+                 │            │               │
+        ┌────────┴────────────┴───────────────┴───────┐
+   MVP  │  QUEUE  — ranks `blocked` items → one inbox   │
+   v1   │  HUD    — surfaces same signal in menubar     │
+   v1   │  SCHED  — reacts to throttle/429 strings      │
+            (Queue ships first; HUD + Scheduler reuse the adapter)
+```
+
+The adapter is the **only durable asset** and the thing no competitor has generalized across Claude + Cursor + Codex.
+
+## 5. MVP scope
+
+**In (v0 / MVP):**
+- **Workspaces:** create a workspace → pick **harness** (claude / cursor / codex) + **model** (per-harness list; reuse [[bridgespace-orchestrator]]'s registry + model-pinning), pick a repo, give an initial task/prompt.
+- **Isolation:** each workspace runs in its **own git worktree** (reuse bridgespace's worktree pattern) so the team can't stomp itself.
+- **Interactive sessions:** each workspace is a live PTY session of the harness CLI (not one-shot) — you can type into it.
+- **The state adapter:** normalize each session → `idle│working│blocked│done│error`.
+  - claude: wire Stop/Notification **hooks** → state file.
+  - codex: **events/hooks** → state file.
+  - cursor: **PTY-scrape** the approval-waiting prompt (no hook surface) — the moat *and* the maintenance liability.
+- **The Queue:** one prioritized inbox of workspaces needing attention — rank `blocked > question > idle`, tie-broken by wait time. Click-to-focus; **global hotkey → jump to top-of-queue**.
+- **Reattach-in-place:** durable sessions survive navigation within the app (cross-app-restart persistence = stretch; see Risks).
+
+**Out (later):**
+- HUD menubar + OS notifications → **v1**.
+- BYO Scheduler / 429 admission control → **v1** (pain #4).
+- Context Router (broadcast / handoff / relay) → **v2** (rejects the interactive premise; keep warm).
+- Session-resume registry, worktree-as-headline → **dropped as headlines**, demoted to invisible primitives.
+- Multi-user / cloud / distribution polish.
+
+## 6. Functional requirements (MVP)
+
+- **FR-1 Workspace create:** modal to select harness + model + repo + initial prompt; spawns a worktree + PTY session.
+- **FR-2 Harness/model pinning:** model list per harness; pinned model recorded & shown (reuse bridgespace `*`=confirmed / `?`=unpinned provenance).
+- **FR-3 Live session:** render the PTY (xterm.js); user can type; output streams.
+- **FR-4 State detection:** per-harness detector emits `idle│working│blocked│done│error` to a per-workspace status file the app watches.
+- **FR-5 Queue view:** a ranked list of non-idle workspaces; `blocked` first, then `question`, tie-break by wait time; live-updates.
+- **FR-6 Focus actions:** click a queue item → focus its session; **global hotkey** → focus current top-of-queue.
+- **FR-7 Worktree isolation:** each workspace = `git worktree add` on a per-workspace branch.
+- **FR-8 Reattach:** re-selecting a workspace returns to its live session without restarting the agent.
+
+## 7. UX (MVP)
+
+- **Left rail:** the **Queue** (ranked, with state dots) on top; full workspace list below.
+- **Main pane:** the selected workspace's live terminal session.
+- **New-workspace modal:** harness picker → model picker → repo/worktree → initial prompt.
+- **Global hotkey** (e.g. ⌘⇧J): jump to the agent at the top of the queue — the "who needs me" reflex.
+
+## 8. Tech stack — recommend **Tauri**
+
+| Option | Pros | Cons | Verdict |
+|---|---|---|---|
+| **Tauri (Rust core + web UI)** | small binary; Rust ideal for PTY/process supervision + file-watching; native menubar later (HUD v1); xterm.js for terminals | two-language | **Recommended** |
+| Electron | fast web UI, xterm.js | heavy, weaker process/PTY story, big binary | no |
+| SwiftUI native | most native macOS feel | reinvent terminal UI; harder cross-harness glue; no web reuse | no (consider for HUD polish later) |
+
+Rust core: PTY spawn/supervise (`portable-pty`), git worktrees, per-harness state detectors, file-watch. Web frontend: workspace list, Queue, xterm.js sessions. **Reuse the bridgespace harness registry** (one CLI line per harness, model pinning, worktree isolation) as the launch layer.
+
+## 9. Success metrics (MVP)
+
+- Run **≥3 concurrent** agent sessions, each pinned harness+model, isolated worktrees.
+- **Time-to-notice a blocked agent:** from "alt-tab hunting" → **<2s** (Queue surfaces it; hotkey jumps).
+- **Zero missed blocks:** every approval-wait across all three harnesses appears in the queue (measured against a golden-transcript fixture set).
+- Cursor blocked-state detected as reliably as claude/codex (the differentiator).
+
+## 10. Risks & mitigations
+
+| Risk | Mitigation |
+|---|---|
+| **Cursor blocked-state = PTY-scrape, no hooks → fragile across CLI versions** | pin detectors per CLI version; **golden-transcript CI fixtures**; accept per-release upkeep as the cost of the wedge |
+| claude/codex hook injection into spawned sessions | inject a generated hooks config per workspace pointing at the app's state-writer |
+| Reattach across **app restart** (PTY death) | MVP: persist within-session only; cross-restart needs a detached session daemon (tmux-style) — **stretch**, flag explicitly, don't promise |
+| Vibeyard overlap (does most of this already) | differentiate hard on **Cursor + one ranked queue**; don't out-feature, out-focus |
+| Scope creep into HUD/Scheduler | hard MVP line: Queue-on-adapter only; HUD/Scheduler are v1 |
+
+## 11. Roadmap (pains → phases)
+
+- **Spine (wk0):** the cross-harness state adapter (the hard 80%).
+- **MVP:** Queue on the adapter + worktree + reattach + **Cursor support** (kills pain #1).
+- **v1:** HUD (menubar/notifications) + BYO Scheduler (pain #4) + **multi-pane view** + **BridgeVoice-style voice** (speak the answer to the top-of-queue agent) — all reuse the adapter.
+- **v2:** **BridgeMCP-style MCP layer** = Context Router (broadcast/handoff/relay, exposes team state) + **kanban board view** + in-window code editor (pains #2/#3 context).
+
+## 12. BridgeMind-inspired features (parity & roadmap — NOT MVP)
+
+[BridgeMind](https://docs.bridgemind.ai/docs) ships the broad workspace this PRD deliberately narrows. Fold its surface in **by phase** — but hold the line: **the ranked Queue + state adapter is the wedge; most of these are parity (Vibeyard / Vibe Kanban already do them), not the pitch.**
+
+| BridgeMind feature | Maps to in Agent Teams | Phase | Moat note |
+|---|---|---|---|
+| **BridgeSpace** — multi-pane terminals | split view of ≥2 live sessions side by side | v1 | parity (tmux/Vibeyard do panes) — useful, not differentiating |
+| **BridgeSpace** — task board (kanban) | alternate board view over workspaces | v2 | **parity** w/ Vibe Kanban / Vibeyard — an *alt view*, never the pitch; the ranked Queue stays primary |
+| **BridgeSpace** — integrated code editor | edit diffs/files in-window | v2+ | heavy; parity; defer |
+| **BridgeCode** — terminal-first multi-provider agent | — | n/a | this *is* a harness; Agent Teams orchestrates harnesses (incl. BridgeCode if it ships), doesn't rebuild one |
+| **BridgeVoice** — on-device voice | **dictate the reply/approval to the top-of-queue blocked agent** | v1–v2 | **composes with the wedge** — "agent needs you → you *speak* the answer." On-device whisper. Genuine differentiator *because* it pairs with the Queue, not standalone |
+| **BridgeMCP** — protocol layer | expose team state (queue / workspaces / status) over **MCP** so agents + external tools query & coordinate | v2 | this realizes the deferred **Context Router** as MCP — the state adapter becomes an MCP resource. Strong v2 architecture |
+
+**Discipline:** adopting BridgeMind's full surface (board + editor + panes + voice + MCP) on day one = rebuilding BridgeSpace/Vibeyard and *losing the wedge*. Sequence them all onto the **same state-adapter spine**; lead with the ranked Queue + Cursor support. Voice is the one worth pulling earlier — it amplifies the core "an agent needs you" loop.
+
+## 13. Open questions / assumptions
+
+- **[assumption]** Solo-operator MVP; distribution-ready but not a v1 goal. — confirm
+- **[confirm]** Tauri as the stack. — confirm or override (Electron/SwiftUI)
+- **[open]** Cross-app-restart session persistence in MVP, or within-session only? (drives whether we need a detached daemon now)
+- **[open]** Timeframe — phased real product vs weekend MVP of just the Queue+adapter?
+- **[open]** First harness to wire end-to-end: claude (hooks, easiest) then cursor (the differentiator) — confirm order.
+- **[open]** BridgeMind features (§12): default keeps MVP = Queue-only, with voice/panes at v1 and board/MCP/editor at v2. Pull any forward? (Voice is the only one that *amplifies* the wedge rather than diluting it.)
+
+---
+
+*Drafted 2026-06-02 from a problem-first interview + an 11-agent ideate→develop→multi-judge-panel synthesis (3 independent diverse-lens judges, deterministic vote tally — single-synthesizer bias removed). Panel run: `wf_b192453a-727`.*

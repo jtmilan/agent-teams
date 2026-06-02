@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agent Teams</title>
+    <link rel="stylesheet" href="/vendor/xterm.css" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="rail">
+        <div id="rail-head">
+          <span>WHO NEEDS YOU</span>
+          <button id="new-btn" title="New workspace (⌘N)">+ New</button>
+        </div>
+        <ul id="queue"></ul>
+        <div id="hint">⌘⇧J → jump to top of queue</div>
+      </aside>
+      <main id="main">
+        <div id="topbar"><span id="active-label">no session</span></div>
+        <div id="terminal"></div>
+      </main>
+    </div>
+
+    <div id="modal" class="hidden">
+      <div class="modal-card">
+        <h2>New workspace</h2>
+        <label>ID<input id="f-id" placeholder="ws-1" /></label>
+        <label>Harness
+          <select id="f-harness">
+            <option value="claude">claude</option>
+            <option value="cursor">cursor</option>
+            <option value="bash">bash (test)</option>
+          </select>
+        </label>
+        <label>Repo path<input id="f-repo" placeholder="/path/to/repo" /></label>
+        <label>Initial prompt (optional)<textarea id="f-prompt" rows="3"></textarea></label>
+        <div class="modal-actions">
+          <button id="f-cancel">Cancel</button>
+          <button id="f-create" class="primary">Create</button>
+        </div>
+        <p id="f-error"></p>
+      </div>
+    </div>
+
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>

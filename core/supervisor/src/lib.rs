@@ -1,0 +1,185 @@
+//! Agent Teams — PTY session supervisor + git-worktree isolation (Plan 02-01).
+//!
+//! Spawns a harness CLI in a PTY inside a per-workspace git worktree, with the
+//! Phase-01 hooks injected and `AGENT_TEAMS_STATE_DIR` set so the agent's events
+//! flow to the state adapter. Streams output (background reader thread), accepts
+//! input, exposes lifecycle. The Tauri backend (02-02) drives this.
+//!
+//! Reattach = within-session: the [`Supervisor`] owns the PTY handle for the
+//! lifetime of the app process (D7). Cross-restart durability is a v1 daemon.
+
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use state_adapter::inject::{inject, InjectConfig, InjectHarness};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Harness {
+    Claude,
+    Cursor,
+    /// test harness — a plain shell; no hook injection
+    Bash,
+}
+
+impl Harness {
+    fn command(self) -> CommandBuilder {
+        match self {
+            Harness::Claude => CommandBuilder::new("claude"),
+            Harness::Cursor => CommandBuilder::new("cursor-agent"),
+            Harness::Bash => CommandBuilder::new("bash"),
+        }
+    }
+
+    fn inject_harness(self) -> Option<InjectHarness> {
+        match self {
+            Harness::Claude => Some(InjectHarness::Claude),
+            Harness::Cursor => Some(InjectHarness::Cursor),
+            Harness::Bash => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceSpec {
+    pub id: String,
+    pub harness: Harness,
+    /// directory to run in (a git worktree, created via [`add_worktree`])
+    pub worktree: PathBuf,
+}
+
+/// `git worktree add -B agent-teams/<id> .agent-teams-worktrees/<id>`.
+/// Returns (worktree_path, branch_name). The repo must have at least one commit.
+pub fn add_worktree(repo: &Path, id: &str) -> std::io::Result<(PathBuf, String)> {
+    let branch = format!("agent-teams/{id}");
+    let path = repo.join(".agent-teams-worktrees").join(id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(["worktree", "add", "-B", &branch])
+        .arg(&path)
+        .output()?;
+    if !out.status.success() {
+        return Err(io_err(format!(
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok((path, branch))
+}
+
+/// Remove a workspace worktree and its branch (best-effort).
+pub fn remove_worktree(repo: &Path, id: &str, path: &Path) -> std::io::Result<()> {
+    let branch = format!("agent-teams/{id}");
+    Command::new("git")
+        .current_dir(repo)
+        .args(["worktree", "remove", "--force"])
+        .arg(path)
+        .output()?;
+    Command::new("git")
+        .current_dir(repo)
+        .args(["branch", "-D", &branch])
+        .output()?;
+    Ok(())
+}
+
+/// A live PTY-backed agent session.
+pub struct Supervisor {
+    pub id: String,
+    pub harness: Harness,
+    _master: Box<dyn MasterPty + Send>, // kept alive (also enables future resize)
+    child: Box<dyn Child + Send + Sync>,
+    writer: Box<dyn Write + Send>,
+    output: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Supervisor {
+    /// Inject hooks (unless Bash test harness), open a PTY, spawn the harness in
+    /// the worktree with `AGENT_TEAMS_STATE_DIR` set, and start draining output.
+    pub fn spawn(spec: &WorkspaceSpec, hooks_dir: &Path, state_root: &Path) -> std::io::Result<Self> {
+        if let Some(ih) = spec.harness.inject_harness() {
+            let cfg = InjectConfig {
+                workspace_id: spec.id.clone(),
+                repo_dir: spec.worktree.clone(),
+                writer_path: hooks_dir.join("state-writer.sh"),
+                templates_dir: hooks_dir.to_path_buf(),
+            };
+            inject(&cfg, ih)?;
+        }
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 30,
+                cols: 100,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(io_err)?;
+
+        let mut cmd = spec.harness.command();
+        cmd.cwd(&spec.worktree);
+        cmd.env("AGENT_TEAMS_STATE_DIR", state_root);
+
+        let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
+        drop(pair.slave); // let EOF propagate when the child exits
+
+        let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
+        let writer = pair.master.take_writer().map_err(io_err)?;
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = output.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut o) = sink.lock() {
+                            o.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Supervisor {
+            id: spec.id.clone(),
+            harness: spec.harness,
+            _master: pair.master,
+            child,
+            writer,
+            output,
+        })
+    }
+
+    /// Send input to the PTY (what the user types into the session).
+    pub fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.writer.write_all(data)?;
+        self.writer.flush()
+    }
+
+    /// All output captured so far (lossy UTF-8). The Tauri layer streams deltas;
+    /// this is the simple whole-buffer accessor for the MVP.
+    pub fn snapshot(&self) -> String {
+        self.output
+            .lock()
+            .map(|o| String::from_utf8_lossy(&o).to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+fn io_err<E: std::fmt::Display>(e: E) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+}

@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["core/state-adapter", "core/supervisor"]
+# app/ is the Tauri project — its own build (own target, own deps tree); it
+# depends on the core crates by path. Excluded so cargo doesn't absorb it.
+exclude = ["app"]
+
+# Agent Teams — cargo workspace.
+# core/state-adapter : Phase 01 — hook normalization + ranking + injection (dep-free)
+# core/supervisor    : Phase 02 — PTY session supervisor + git-worktree isolation
+# app/src-tauri      : Phase 02 — Tauri shell (added in 02-02)
