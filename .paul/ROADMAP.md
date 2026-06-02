@@ -8,9 +8,9 @@ Derived from PRD §11 (pains → phases) + post-spike decomposition. The whole p
 |---|---|---|---|
 | **00** | Spike | spike-gate: is cursor blocked-state reliably detectable? → **PASSED** (hook-driven; B1 overturned) | ✅ Complete (`SUMMARY.md`) |
 | **01** | **Spine** | cross-harness **state adapter** — per-workspace hooks (claude+cursor) → state-writer → file-watcher → normalized `{state, waiting_reason, needs_human}` + ranking. The hard 80%; stack-agnostic; headless-provable. | ✅ **Complete** 2026-06-02 (1/1 plan; 8 tests; AC-6 live) |
-| **02** | Supervisor + Queue | PTY supervisor + worktree (02-01) · Tauri shell + xterm (02-02) · ranked Queue rail + new-workspace modal + ⌘⇧J (02-03). | 🟢 **Built** 2026-06-02 — `tauri dev` boots; pending live verify |
+| **02** | Supervisor + Queue | PTY supervisor + worktree (02-01) · Tauri shell + xterm (02-02) · ranked Queue + modal + ⌘⇧J (02-03) · live-verify + grid/preset/per-tile/cleanup (02-04). | ✅ **Complete** 2026-06-02 — live-verified (claude TUI renders); PR #47 |
 
-**Progress:** milestone v0.1 — ~95% (Spike ✅, Spine ✅, Supervisor+Queue built; one live human-verify to close the MVP).
+**Progress:** milestone v0.1 — ✅ **100% COMPLETE** (Spike ✅, Spine ✅, Supervisor+Queue ✅). MVP shipped; PR #47 open. Next = v1 (HUD / scheduler / voice) when desired.
 
 **v0.1 done =** ≥3 concurrent pinned sessions, isolated worktrees, blocked-state surfaces <2s in one ranked queue across claude+cursor.
 

@@ -2,25 +2,24 @@
 
 ## Current Position
 
-Milestone: v0.1 — MVP (kills pain #1: blocked-state blindness)
-Phase: 02 — Supervisor + Queue — BUILD COMPLETE, pending live verify (goal D12)
-Plan: 02-01 ✅ PTY supervisor · 02-02 ✅ Tauri shell + xterm · 02-03 ✅ queue rail + modal + ⌘⇧J
-Status: MVP packaged. Blank-terminal bug FIXED (e52dd84): diagnosed via headless probe (backend captures claude ✓) + in-browser test (xterm renders claude's bytes ✓) → real cause was a resize/SIGWINCH feedback loop + reset-on-select churn. Now per-workspace terminals + dedup'd resize. Release "Agent Teams.app" rebuilt. Pending: user relaunch + answer claude's trust prompt.
-Last activity: 2026-06-02 — terminal renders live (user-confirmed) + grid view (cf34a4d) + setup preset (N terminals) / per-tile close / auto-folder+recents / worktree cleanup-on-close (9b0932f). Branch feat/agent-teams-mvp.
+Milestone: v0.1 — MVP — ✅ COMPLETE (kills pain #1: blocked-state blindness)
+Phase: 02 — Supervisor + Queue — ✅ COMPLETE (live-verified). Milestone v0.1 done.
+Plan: 02-01 ✅ supervisor · 02-02 ✅ Tauri+xterm · 02-03 ✅ queue/modal/hotkey · 02-04 ✅ live-verify + grid/preset/tiles
+Status: MVP SHIPPED. App builds + runs; claude TUI renders live (user-confirmed); grid/preset/per-tile/cleanup landed. PR #47 open (clean branch off origin/main). Loop closed.
+Last activity: 2026-06-02 — Phase 02 UNIFY; milestone v0.1 complete; PR #47; stale worktrees swept
 
 Progress:
-- Milestone v0.1: [█████████░] ~95% (Spike ✅, Spine ✅, Supervisor ✅, Tauri MVP ✅; final live verify pending)
-- Phase 02 (Supervisor + Queue): [█████████░] ~95% (built; human-verify to close)
+- Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅)
+- Phase 02 (Supervisor + Queue): [██████████] 100%
 
 ## Loop Position
 
 ```
 PLAN ──▶ APPLY ──▶ UNIFY
-  ○        ○        ○     [Phase 02 — ready for /paul:plan]
+  ✓        ✓        ✓     [Phase 02 closed — MILESTONE v0.1 COMPLETE]
 ```
-Phase 01 (Spine) closed: PLAN ✓ → APPLY ✓ → UNIFY ✓ (`.paul/phases/01-spine/01-01-SUMMARY.md`).
-
-Prior loop: Phase 00 Spike — PLAN ✓ → APPLY ✓ → UNIFY ✓ (closed; `SUMMARY.md` at project root).
+Phase 00 Spike ✓ · Phase 01 Spine ✓ · Phase 02 Supervisor+Queue ✓ — all loops closed.
+PR: https://github.com/jtmilan/memory/pull/47 (head `feat/agent-teams`, base main).
 
 ## Decisions
 

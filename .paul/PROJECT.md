@@ -40,6 +40,7 @@ A local macOS app that runs a **team of interactive coding agents** — each wor
 
 - ✅ **Cross-harness state adapter (the wedge)** — Phase 01. Hook-driven, claude+cursor, `{state, waiting_reason, needs_human}` + ranked queue. Block-signal verified from primary sources (Vibeyard `PermissionRequest`→input; cursor defer). 8 tests, AC-6 live-approved. Contract: `core/hooks/SIGNALS.md`.
 - ✅ **No false-positive queue** — routine (allowlisted) commands stay `working`; only deferred commands raise `needs_human`. Confirmed live.
+- ✅ **MVP app (Phase 02)** — Tauri desktop app: PTY supervisor + worktree isolation, live per-workspace terminals (claude TUI renders, user-confirmed), ranked queue, in-app + OS-global ⌘⇧J, **setup preset (N terminals) + tiled grid + per-tile maximize/close**, worktree cleanup-on-close. Milestone **v0.1 complete**. PR #47.
 
 ## What's explicitly NOT this project
 
@@ -56,4 +57,4 @@ A local macOS app that runs a **team of interactive coding agents** — each wor
 Spike-gate PASSED 2026-06-02 — see `SUMMARY.md` (flat, at project root). Architecture proven build-ready; remaining work is build + spec, not existential.
 
 ---
-*Last updated: 2026-06-02 after Phase 01 (Spine) — adapter shipped.*
+*Last updated: 2026-06-02 after Phase 02 — milestone v0.1 (MVP) COMPLETE. Spike → Spine → Supervisor+Queue all shipped; PR #47.*
