@@ -15,8 +15,23 @@ function invoke(cmd, args) {
 }
 
 const host = document.getElementById("terminal");
-const sessions = {}; // id -> { term, fit, el, consumed, lastRows, lastCols }
-let activeId = null;
+const sessions = {}; // paneId -> { term, fit, el, consumed, lastRows, lastCols }
+let activeId = null; // active pane id
+
+// ---- workspaces: a frontend grouping of PTY panes (backend stays per-pane) ----
+const workspaces = {}; // wsId -> { name, color, repo, harness, paneIds:[], counter, count, dormant }
+let activeWs = null;
+let wsSeq = 0;
+const WS_PALETTE = ["#4f8cff", "#42c98e", "#ffb454", "#ff6b6b", "#b78cff", "#4fd2ff"];
+
+function newWsId() { return "ws" + (Date.now() % 100000) + "x" + wsSeq++; }
+// reverse lookup: which workspace owns a pane id
+function paneOwner(paneId) {
+  for (const wsId of Object.keys(workspaces)) {
+    if (workspaces[wsId].paneIds.includes(paneId)) return wsId;
+  }
+  return null;
+}
 
 function ensureSession(id) {
   if (sessions[id]) return sessions[id];
@@ -76,42 +91,55 @@ let gridMode = false;
 let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
 
 function setActive(id) {
+  // switching to a pane in another workspace must make that workspace active,
+  // or relayout() (scoped to activeWs) won't render it.
+  if (id) {
+    const owner = paneOwner(id);
+    if (owner && owner !== activeWs) activeWs = owner;
+  }
   activeId = id;
   gridMode = false; // focusing a session leaves grid view
   updateGridBtn();
   document.getElementById("active-label").textContent = id ? `▸ ${id}` : "no session";
   if (id) ensureSession(id);
   relayout();
+  renderWorkspaces();
   if (id) {
     const s = sessions[id];
-    requestAnimationFrame(() => { fitSession(s, id); s.term.focus(); });
+    requestAnimationFrame(() => { if (s) { fitSession(s, id); s.term.focus(); } });
   }
 }
 
-// Lay out the terminal host: grid (all sessions tiled) or focus (active only).
+// Lay out the terminal host for the ACTIVE workspace only: grid (its panes
+// tiled) or focus (active pane). Panes of other workspaces are hidden but stay
+// alive (PTY + xterm) — within-session retention (D7).
 function relayout() {
   const ids = Object.keys(sessions);
   const colsSelEl = document.getElementById("cols-sel");
-  if (gridMode && ids.length > 0) {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  const activePanes = ws ? ws.paneIds.filter((id) => sessions[id]) : [];
+  const inActive = new Set(activePanes);
+  if (gridMode && activePanes.length > 0) {
     host.classList.add("grid");
-    const cols = gridCols > 0 ? gridCols : Math.min(5, Math.ceil(Math.sqrt(ids.length)));
+    const cols = gridCols > 0 ? gridCols : Math.min(5, Math.ceil(Math.sqrt(activePanes.length)));
     host.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
     if (colsSelEl) colsSelEl.style.display = "";
     for (const id of ids) {
-      sessions[id].el.style.display = "flex";
-      sessions[id].el.classList.toggle("active", id === activeId);
+      const show = inActive.has(id);
+      sessions[id].el.style.display = show ? "flex" : "none";
+      sessions[id].el.classList.toggle("active", show && id === activeId);
     }
   } else {
     host.classList.remove("grid");
     host.style.gridTemplateColumns = "";
     if (colsSelEl) colsSelEl.style.display = "none";
     for (const id of ids) {
-      sessions[id].el.style.display = id === activeId ? "flex" : "none";
+      sessions[id].el.style.display = inActive.has(id) && id === activeId ? "flex" : "none";
       sessions[id].el.classList.remove("active");
     }
   }
   requestAnimationFrame(() => {
-    const visible = gridMode ? ids : activeId ? [activeId] : [];
+    const visible = gridMode ? activePanes : activeId && inActive.has(activeId) ? [activeId] : [];
     for (const id of visible) {
       const s = sessions[id];
       if (s) fitSession(s, id);
@@ -157,6 +185,7 @@ async function pollQueue() {
         invoke("list_workspaces"),
       ]);
       renderRail(queue, all);
+      renderWorkspaces(queue);
     } catch (_) {}
   }
   setTimeout(pollQueue, 1000);
@@ -197,6 +226,154 @@ async function focusTop() {
     const top = queue.find((r) => r.needs_human) || queue[0];
     if (top) setActive(top.id);
   } catch (_) {}
+}
+
+// ---- workspaces (frontend grouping of PTY panes) ----
+
+// Spawn one pane into a workspace. The pane id is machine-safe (derived from
+// wsId, never the user's display name) since it becomes a git branch/worktree.
+async function spawnPane(wsId, prompt) {
+  const ws = workspaces[wsId];
+  if (!ws) return null;
+  const id = `${wsId}-p${ws.counter++}`;
+  if (hasTauri()) {
+    try { await invoke("spawn_workspace", { id, harness: ws.harness, repo: ws.repo }); }
+    catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); return null; }
+  }
+  ensureSession(id);
+  ws.paneIds.push(id);
+  if (prompt) setTimeout(() => invoke("send_input", { id, data: prompt + "\n" }), 900);
+  return id;
+}
+
+// Create a workspace with N panes and make it active.
+async function createWorkspace({ name, color, repo, harness, count, prompt }) {
+  const wsId = newWsId();
+  workspaces[wsId] = { name, color, repo, harness, paneIds: [], counter: 0, count, dormant: false };
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt);
+  setActiveWs(wsId);
+  persistWorkspaces();
+  renderWorkspaces();
+  return wsId;
+}
+
+// Add one agent to an existing (or dormant) workspace.
+async function addAgent(wsId) {
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  if (ws.dormant) return reopenWorkspace(wsId);
+  await spawnPane(wsId);
+  ws.count = ws.paneIds.length;
+  if (activeWs === wsId && ws.paneIds.length > 1) { gridMode = true; updateGridBtn(); }
+  persistWorkspaces();
+  renderWorkspaces();
+  relayout();
+}
+
+// Close a whole workspace: kill every pane's PTY + worktree, drop the def.
+async function closeWorkspaceGroup(wsId) {
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  for (const id of [...ws.paneIds]) await closeWorkspace(id);
+  delete workspaces[wsId];
+  if (activeWs === wsId) {
+    const next = Object.keys(workspaces).find((w) => !workspaces[w].dormant) || null;
+    if (next) setActiveWs(next);
+    else { activeWs = null; activeId = null; document.getElementById("active-label").textContent = "no session"; relayout(); }
+  }
+  persistWorkspaces();
+  renderWorkspaces();
+}
+
+// Make a workspace active; default the active pane to its first.
+function setActiveWs(wsId) {
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  if (ws.dormant) return reopenWorkspace(wsId);
+  activeWs = wsId;
+  activeId = ws.paneIds[0] || null;
+  document.getElementById("active-label").textContent = activeId ? `▸ ${activeId}` : "no session";
+  updateGridBtn();
+  relayout();
+  renderWorkspaces();
+  if (activeId) {
+    const s = sessions[activeId];
+    requestAnimationFrame(() => { if (s) { fitSession(s, activeId); s.term.focus(); } });
+  }
+}
+
+// Render the WORKSPACES list. `queue` (latest poll) drives the amber dot.
+function renderWorkspaces(queue) {
+  const ul = document.getElementById("workspaces");
+  if (!ul) return;
+  const needIds = new Set((queue || []).filter((r) => r.needs_human).map((r) => r.id));
+  ul.replaceChildren();
+  for (const wsId of Object.keys(workspaces)) {
+    const ws = workspaces[wsId];
+    const needs = !ws.dormant && ws.paneIds.some((p) => needIds.has(p));
+    const li = document.createElement("li");
+    li.className = "wsrow" + (wsId === activeWs ? " active" : "") + (ws.dormant ? " dormant" : "");
+    const dot = document.createElement("span");
+    dot.className = "ws-dot";
+    dot.style.background = ws.dormant ? "var(--muted)" : needs ? "var(--need)" : ws.color;
+    const name = document.createElement("span");
+    name.className = "ws-name";
+    name.textContent = ws.name;
+    name.title = ws.dormant ? `${ws.name} — click to reopen (${ws.repo})` : ws.repo;
+    const badge = document.createElement("span");
+    badge.className = "ws-badge";
+    badge.textContent = String(ws.dormant ? ws.count : ws.paneIds.length);
+    const add = document.createElement("button");
+    add.className = "ws-add";
+    add.textContent = "+";
+    add.title = "Add an agent";
+    add.onclick = (e) => { e.stopPropagation(); addAgent(wsId); };
+    const close = document.createElement("button");
+    close.className = "ws-close";
+    close.textContent = "✕";
+    close.title = ws.dormant ? "Forget workspace" : "Close workspace (kills agents)";
+    close.onclick = (e) => { e.stopPropagation(); closeWorkspaceGroup(wsId); };
+    li.append(dot, name, badge, add, close);
+    li.onclick = () => (ws.dormant ? reopenWorkspace(wsId) : setActiveWs(wsId));
+    ul.appendChild(li);
+  }
+}
+
+// ---- workspace persistence (defs only; PTYs don't survive restart, D7) ----
+function persistWorkspaces() {
+  const defs = Object.keys(workspaces)
+    .map((wsId) => {
+      const ws = workspaces[wsId];
+      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length };
+    })
+    .filter((d) => d.count > 0);
+  localStorage.setItem("at_workspaces", JSON.stringify(defs));
+}
+
+// On startup, persisted workspaces appear as dormant "reopen" rows (no live PTYs).
+function loadWorkspaces() {
+  let defs = [];
+  try { defs = JSON.parse(localStorage.getItem("at_workspaces") || "[]"); } catch (_) { defs = []; }
+  for (const d of defs) {
+    if (!d.wsId) continue;
+    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], counter: 0, count: d.count || 1, dormant: true };
+  }
+  renderWorkspaces();
+}
+
+// Reopen a dormant workspace in place (same wsId, no duplicate): respawn N panes.
+async function reopenWorkspace(wsId) {
+  const ws = workspaces[wsId];
+  if (!ws || !ws.dormant) return;
+  ws.dormant = false;
+  ws.counter = 0;
+  ws.paneIds = [];
+  const n = ws.count || 1;
+  gridMode = n > 1;
+  for (let i = 0; i < n; i++) await spawnPane(wsId);
+  setActiveWs(wsId);
+  persistWorkspaces();
+  renderWorkspaces();
 }
 
 // ---- new-workspace modal ----
@@ -255,37 +432,41 @@ document.getElementById("f-create").onclick = async () => {
   const harness = document.getElementById("f-harness").value;
   const folder = document.getElementById("f-repo").value.trim();
   const prompt = document.getElementById("f-prompt").value;
+  const nameRaw = document.getElementById("f-name").value.trim();
   const err = document.getElementById("f-error");
   if (!folder) { err.textContent = "working folder is required"; return; }
   if (!hasTauri()) { err.textContent = "Tauri API unavailable"; return; }
   rememberFolder(folder);
-  const base = "ws-" + (Date.now() % 100000);
-  const ids = [];
-  for (let i = 0; i < selectedCount; i++) {
-    const id = selectedCount === 1 ? base : `${base}-${i + 1}`;
-    try { await invoke("spawn_workspace", { id, harness, repo: folder }); ids.push(id); }
-    catch (e) { err.textContent = String(e); }
-  }
+  // display name only — never feeds the machine-safe pane/branch id
+  const name = nameRaw || folder.split("/").filter(Boolean).pop() || "workspace";
+  const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+  gridMode = selectedCount > 1;
   closeModal();
   document.getElementById("f-prompt").value = "";
-  if (ids.length) {
-    ids.forEach(ensureSession);
-    activeId = ids[0];
-    gridMode = selectedCount > 1;
-    updateGridBtn();
-    relayout();
-    if (prompt) ids.forEach((id) => setTimeout(() => invoke("send_input", { id, data: prompt + "\n" }), 900));
-  }
+  document.getElementById("f-name").value = "";
+  await createWorkspace({ name, color, repo: folder, harness, count: selectedCount, prompt });
 };
 
-// close a session: kill PTY + remove worktree (backend) + dispose terminal
+// close one pane: kill PTY + remove worktree (backend) + dispose terminal, and
+// splice it out of its owning workspace (else relayout() crashes on a stale id).
 async function closeWorkspace(id) {
   if (!id) return;
+  const wsId = paneOwner(id);
   if (hasTauri()) { try { await invoke("close_workspace", { id }); } catch (_) {} }
   const s = sessions[id];
   if (s) { try { s.term.dispose(); } catch (_) {} s.el.remove(); delete sessions[id]; }
-  if (activeId === id) activeId = Object.keys(sessions)[0] || null;
+  if (wsId && workspaces[wsId]) {
+    const ws = workspaces[wsId];
+    ws.paneIds = ws.paneIds.filter((p) => p !== id);
+    ws.count = ws.paneIds.length;
+  }
+  if (activeId === id) {
+    const ws = activeWs ? workspaces[activeWs] : null;
+    activeId = ws && ws.paneIds.length ? ws.paneIds[0] : null;
+  }
   document.getElementById("active-label").textContent = activeId ? `▸ ${activeId}` : "no session";
+  persistWorkspaces();
+  renderWorkspaces();
   relayout();
 }
 const closeBtnEl = document.getElementById("close-btn");
@@ -318,7 +499,9 @@ let resizeTimer;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    const ids = gridMode ? Object.keys(sessions) : activeId ? [activeId] : [];
+    const ws = activeWs ? workspaces[activeWs] : null;
+    const activePanes = ws ? ws.paneIds.filter((id) => sessions[id]) : [];
+    const ids = gridMode ? activePanes : activeId ? [activeId] : [];
     for (const id of ids) {
       const s = sessions[id];
       if (s) fitSession(s, id);
@@ -331,5 +514,16 @@ if (gridBtnEl) gridBtnEl.onclick = () => toggleGrid();
 const colsSelEl = document.getElementById("cols-sel");
 if (colsSelEl) colsSelEl.onchange = () => { gridCols = parseInt(colsSelEl.value, 10) || 0; relayout(); };
 
+// WORKSPACES section header: + New (modal) and a collapse caret.
+const wsNewBtnEl = document.getElementById("ws-new-btn");
+if (wsNewBtnEl) wsNewBtnEl.onclick = openModal;
+const wsCollapseEl = document.getElementById("ws-collapse");
+if (wsCollapseEl) wsCollapseEl.onclick = () => {
+  const list = document.getElementById("workspaces");
+  const collapsed = list.classList.toggle("collapsed");
+  wsCollapseEl.textContent = collapsed ? "▸" : "▾";
+};
+
+loadWorkspaces();
 pollOutput();
 pollQueue();

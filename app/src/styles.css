@@ -21,11 +21,46 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   padding: 12px 14px; font-size: 11px; letter-spacing: 0.08em; color: var(--muted);
   border-bottom: 1px solid var(--line);
 }
-#new-btn {
+#new-btn, #ws-new-btn {
   background: var(--accent); color: #fff; border: 0; border-radius: 6px;
   padding: 4px 10px; font-size: 12px; cursor: pointer;
 }
-#queue { list-style: none; margin: 0; padding: 6px; flex: 1; overflow-y: auto; }
+#queue { list-style: none; margin: 0; padding: 6px; flex: 1 1 0; min-height: 60px; overflow-y: auto; }
+
+/* WORKSPACES section */
+#ws-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 14px; font-size: 11px; letter-spacing: 0.08em; color: var(--muted);
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+}
+.ws-head-actions { display: flex; align-items: center; gap: 6px; }
+#ws-collapse {
+  background: transparent; color: var(--muted); border: 0; cursor: pointer;
+  font-size: 11px; padding: 2px 4px;
+}
+#ws-collapse:hover { color: var(--fg); }
+#workspaces { list-style: none; margin: 0; padding: 6px; flex: 1 1 0; min-height: 60px; overflow-y: auto; }
+#workspaces.collapsed { display: none; }
+.wsrow {
+  display: grid; grid-template-columns: 12px 1fr auto auto auto; align-items: center; gap: 8px;
+  padding: 8px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 2px;
+}
+.wsrow:hover { background: #161d29; }
+.wsrow.active { background: #18222f; outline: 1px solid var(--line); }
+.wsrow.dormant { opacity: 0.6; }
+.ws-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.ws-name { font-size: 13px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-badge {
+  font-size: 11px; color: var(--muted); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 999px; padding: 1px 7px; min-width: 20px; text-align: center;
+}
+.ws-add, .ws-close {
+  background: transparent; border: 0; color: var(--muted); cursor: pointer;
+  font-size: 13px; padding: 0 4px; border-radius: 4px; visibility: hidden;
+}
+.wsrow:hover .ws-add, .wsrow:hover .ws-close { visibility: visible; }
+.ws-add:hover { color: var(--accent); }
+.ws-close:hover { color: #ff6b6b; }
 .qrow {
   display: grid; grid-template-columns: 16px 1fr; gap: 2px 6px;
   padding: 8px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 2px;

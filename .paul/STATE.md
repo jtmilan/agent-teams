@@ -2,23 +2,23 @@
 
 ## Current Position
 
-Milestone: v0.1 — MVP — ✅ COMPLETE (kills pain #1: blocked-state blindness)
-Phase: 02 — Supervisor + Queue — ✅ COMPLETE (live-verified). Milestone v0.1 done.
-Plan: 02-01 ✅ supervisor · 02-02 ✅ Tauri+xterm · 02-03 ✅ queue/modal/hotkey · 02-04 ✅ live-verify + grid/preset/tiles
-Status: MVP SHIPPED. App builds + runs; claude TUI renders live (user-confirmed); grid/preset/per-tile/cleanup landed. PR #47 open (clean branch off origin/main). Loop closed.
-Last activity: 2026-06-02 — Phase 02 UNIFY; milestone v0.1 complete; PR #47; stale worktrees swept
+Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Workspaces + Browser/Capture)
+Phase: 03 — Workspaces + Browser pane + Capture — 🟡 APPLY in progress
+Plan: 03-01 🟡 Workspaces (commit 1) · 03-02 ⏳ Browser + Capture (commit 2)
+Status: PLAN✓ (advisor-reviewed, 5 wiring landmines noted). Building Part A → Part B as two commits.
+Last activity: 2026-06-02 — Phase 03 PLAN approved; APPLY started (frontend Workspaces grouping)
 
 Progress:
-- Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅)
-- Phase 02 (Supervisor + Queue): [██████████] 100%
+- Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
+- Phase 03 (Workspaces + Browser/Capture): [▱▱▱▱▱▱▱▱▱▱] 0% → APPLY
 
 ## Loop Position
 
 ```
 PLAN ──▶ APPLY ──▶ UNIFY
-  ✓        ✓        ✓     [Phase 02 closed — MILESTONE v0.1 COMPLETE]
+  ✓        🟡        ·     [Phase 03 — Workspaces + Browser/Capture]
 ```
-Phase 00 Spike ✓ · Phase 01 Spine ✓ · Phase 02 Supervisor+Queue ✓ — all loops closed.
+Phase 00 Spike ✓ · Phase 01 Spine ✓ · Phase 02 Supervisor+Queue ✓ (v0.1 done) · Phase 03 🟡 APPLY.
 PR: https://github.com/jtmilan/memory/pull/47 (head `feat/agent-teams`, base main).
 
 ## Decisions
