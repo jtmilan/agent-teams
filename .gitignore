@@ -9,5 +9,5 @@ app/dist/
 .agent-teams-worktrees/
 
 # scratch / generated
-agent-teams-mvp-ui.png
+agent-teams-*.png
 .playwright-mcp/
