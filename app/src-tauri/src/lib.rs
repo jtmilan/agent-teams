@@ -94,11 +94,16 @@ fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
     state.sups.lock().unwrap().keys().cloned().collect()
 }
 
-/// The ranked "who needs you" queue, read from the adapter's event files.
+/// The ranked "who needs you" queue. Only sessions LIVE in this process's
+/// registry are shown — stale event files from prior runs are ignored (D7:
+/// reattach is within-session only).
 #[tauri::command]
 fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
+    let live: std::collections::HashSet<String> =
+        state.sups.lock().unwrap().keys().cloned().collect();
     current_states(&discover(&state.state_root))
         .into_iter()
+        .filter(|(id, _, _)| live.contains(id))
         .map(|(id, h, st)| QueueRow {
             id,
             harness: match h {
@@ -134,10 +139,14 @@ fn default_hooks_dir() -> PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let state_root = default_state_root();
+    // within-session only (D7): clear stale per-workspace event files from prior
+    // runs so the queue reflects only sessions live in THIS process.
+    let _ = std::fs::remove_dir_all(&state_root);
     let app_state = AppState {
         sups: Mutex::new(HashMap::new()),
         hooks_dir: default_hooks_dir(),
-        state_root: default_state_root(),
+        state_root,
     };
 
     tauri::Builder::default()

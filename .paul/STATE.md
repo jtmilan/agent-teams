@@ -5,8 +5,8 @@
 Milestone: v0.1 — MVP (kills pain #1: blocked-state blindness)
 Phase: 02 — Supervisor + Queue — BUILD COMPLETE, pending live verify (goal D12)
 Plan: 02-01 ✅ PTY supervisor · 02-02 ✅ Tauri shell + xterm · 02-03 ✅ queue rail + modal + ⌘⇧J
-Status: MVP COMPLETE + packaged. Rust core 10 tests ✓; frontend renders (Playwright); OS-global ⌘⇧J added; release "Agent Teams.app" bundled. Committed (b55acd7, a2c7d37, + conf). Unverified (user-gated): live Tauri invoke-bridge + real-agent loop → launch the app.
-Last activity: 2026-06-02 — release .app built; global hotkey wired; committed on feat/agent-teams-mvp
+Status: MVP packaged. Blank-terminal bug FIXED (e52dd84): diagnosed via headless probe (backend captures claude ✓) + in-browser test (xterm renders claude's bytes ✓) → real cause was a resize/SIGWINCH feedback loop + reset-on-select churn. Now per-workspace terminals + dedup'd resize. Release "Agent Teams.app" rebuilt. Pending: user relaunch + answer claude's trust prompt.
+Last activity: 2026-06-02 — fixed blank terminal (per-workspace xterm); committed e52dd84
 
 Progress:
 - Milestone v0.1: [█████████░] ~95% (Spike ✅, Spine ✅, Supervisor ✅, Tauri MVP ✅; final live verify pending)
