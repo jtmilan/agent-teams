@@ -23,6 +23,13 @@ function ensureSession(id) {
   const el = document.createElement("div");
   el.className = "term-pane";
   el.style.display = "none";
+  const head = document.createElement("div");
+  head.className = "pane-head";
+  head.textContent = id;
+  head.onclick = () => setActive(id); // click a tile header → focus it
+  const mount = document.createElement("div");
+  mount.className = "pane-term";
+  el.append(head, mount);
   host.appendChild(el);
   const term = new Terminal({
     fontSize: 13,
@@ -33,7 +40,7 @@ function ensureSession(id) {
   });
   let fit = null;
   try { fit = new FitAddon(); term.loadAddon(fit); } catch (_) { fit = null; }
-  term.open(el);
+  term.open(mount);
   term.onData((d) => { if (hasTauri()) invoke("send_input", { id, data: d }); });
   const s = { term, fit, el, consumed: 0, lastRows: 0, lastCols: 0 };
   sessions[id] = s;
@@ -52,17 +59,58 @@ function fitSession(s, id) {
   }
 }
 
+let gridMode = false;
+
 function setActive(id) {
   activeId = id;
+  gridMode = false; // focusing a session leaves grid view
+  updateGridBtn();
   document.getElementById("active-label").textContent = id ? `▸ ${id}` : "no session";
   if (id) ensureSession(id);
-  for (const [sid, s] of Object.entries(sessions)) {
-    s.el.style.display = sid === id ? "block" : "none";
-  }
+  relayout();
   if (id) {
     const s = sessions[id];
     requestAnimationFrame(() => { fitSession(s, id); s.term.focus(); });
   }
+}
+
+// Lay out the terminal host: grid (all sessions tiled) or focus (active only).
+function relayout() {
+  const ids = Object.keys(sessions);
+  if (gridMode && ids.length > 0) {
+    host.classList.add("grid");
+    const cols = Math.min(5, Math.ceil(Math.sqrt(ids.length)));
+    host.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+    for (const id of ids) {
+      sessions[id].el.style.display = "flex";
+      sessions[id].el.classList.toggle("active", id === activeId);
+    }
+  } else {
+    host.classList.remove("grid");
+    host.style.gridTemplateColumns = "";
+    for (const id of ids) {
+      sessions[id].el.style.display = id === activeId ? "flex" : "none";
+      sessions[id].el.classList.remove("active");
+    }
+  }
+  requestAnimationFrame(() => {
+    const visible = gridMode ? ids : activeId ? [activeId] : [];
+    for (const id of visible) {
+      const s = sessions[id];
+      if (s) fitSession(s, id);
+    }
+  });
+}
+
+function updateGridBtn() {
+  const b = document.getElementById("grid-btn");
+  if (b) b.textContent = gridMode ? "▢ Focus" : "⊞ Grid";
+}
+
+function toggleGrid() {
+  gridMode = !gridMode;
+  updateGridBtn();
+  relayout();
 }
 
 // Stream each session's output incrementally into its own terminal (in order,
@@ -175,6 +223,9 @@ document.addEventListener("keydown", (e) => {
   } else if (e.metaKey && (e.key === "n" || e.key === "N")) {
     e.preventDefault();
     openModal();
+  } else if (e.metaKey && (e.key === "g" || e.key === "G")) {
+    e.preventDefault();
+    toggleGrid();
   } else if (e.key === "Escape" && !modal.classList.contains("hidden")) {
     closeModal();
   }
@@ -191,9 +242,16 @@ let resizeTimer;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    if (activeId && sessions[activeId]) fitSession(sessions[activeId], activeId);
+    const ids = gridMode ? Object.keys(sessions) : activeId ? [activeId] : [];
+    for (const id of ids) {
+      const s = sessions[id];
+      if (s) fitSession(s, id);
+    }
   }, 120);
 });
+
+const gridBtnEl = document.getElementById("grid-btn");
+if (gridBtnEl) gridBtnEl.onclick = () => toggleGrid();
 
 pollOutput();
 pollQueue();
