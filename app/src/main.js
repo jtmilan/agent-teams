@@ -472,6 +472,179 @@ async function closeWorkspace(id) {
 const closeBtnEl = document.getElementById("close-btn");
 if (closeBtnEl) closeBtnEl.onclick = () => { if (activeId) closeWorkspace(activeId); };
 
+// ---- browser pane (iframe preview + capture) ----
+let tabs = []; // {id, title, url}
+let activeTab = null;
+let tabSeq = 0;
+
+function bFrame() { return document.getElementById("b-frame"); }
+function bUrlInput() { return document.getElementById("b-url"); }
+
+// localhost / bare host:port → http; everything else → https.
+function normalizeUrl(raw) {
+  let u = (raw || "").trim();
+  if (!u) return "";
+  if (!/^https?:\/\//i.test(u)) {
+    u = (/^(localhost|127\.|0\.0\.0\.0|\d+\.\d+\.\d+\.\d+|\[)/i.test(u) ? "http://" : "https://") + u;
+  }
+  return u;
+}
+function shortLabel(url) {
+  try { const u = new URL(url); return (u.host + u.pathname).replace(/\/$/, "") || url; }
+  catch (_) { return url; }
+}
+
+function getBrowserRecents() {
+  try {
+    const r = JSON.parse(localStorage.getItem("at_browser_recents") || "null");
+    if (Array.isArray(r) && r.length) return r;
+  } catch (_) {}
+  return ["localhost:5173", "localhost:3000"]; // seed with common dev ports
+}
+function addBrowserRecent(url) {
+  const rec = getBrowserRecents().filter((x) => x !== url);
+  rec.unshift(url);
+  localStorage.setItem("at_browser_recents", JSON.stringify(rec.slice(0, 8)));
+  renderBrowserRecents();
+}
+function renderBrowserRecents() {
+  const box = document.getElementById("b-recents");
+  if (!box) return;
+  box.replaceChildren();
+  for (const r of getBrowserRecents()) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "recent-chip";
+    chip.textContent = r;
+    chip.title = r;
+    chip.onclick = () => navigate(r);
+    box.appendChild(chip);
+  }
+}
+
+function renderTabs() {
+  const strip = document.getElementById("browser-tabs");
+  if (!strip) return;
+  strip.querySelectorAll(".b-tab").forEach((el) => el.remove());
+  const newBtn = document.getElementById("b-newtab");
+  for (const t of tabs) {
+    const el = document.createElement("span");
+    el.className = "b-tab" + (t.id === activeTab ? " active" : "");
+    const title = document.createElement("span");
+    title.className = "b-tab-title";
+    title.textContent = t.title || "new tab";
+    const close = document.createElement("span");
+    close.className = "b-tab-close";
+    close.textContent = "✕";
+    close.onclick = (e) => { e.stopPropagation(); closeTab(t.id); };
+    el.append(title, close);
+    el.onclick = () => setActiveTab(t.id);
+    strip.insertBefore(el, newBtn);
+  }
+}
+
+function newTab(url) {
+  const id = "t" + tabSeq++;
+  tabs.push({ id, title: url ? shortLabel(normalizeUrl(url)) : "new tab", url: url ? normalizeUrl(url) : "" });
+  setActiveTab(id);
+  if (url) navigate(url);
+}
+function setActiveTab(id) {
+  activeTab = id;
+  const t = tabs.find((x) => x.id === id);
+  if (t) { bUrlInput().value = t.url || ""; bFrame().src = t.url || "about:blank"; }
+  renderTabs();
+}
+function closeTab(id) {
+  const i = tabs.findIndex((x) => x.id === id);
+  if (i < 0) return;
+  tabs.splice(i, 1);
+  if (activeTab === id) {
+    const next = tabs[i] || tabs[i - 1] || null;
+    if (next) setActiveTab(next.id);
+    else { activeTab = null; bUrlInput().value = ""; bFrame().src = "about:blank"; renderTabs(); }
+  } else {
+    renderTabs();
+  }
+}
+
+function navigate(raw) {
+  const url = normalizeUrl(raw);
+  if (!url) return;
+  if (!activeTab) { newTab(raw); return; }
+  const t = tabs.find((x) => x.id === activeTab);
+  if (t) { t.url = url; t.title = shortLabel(url); }
+  bUrlInput().value = url;
+  bFrame().src = url;
+  addBrowserRecent(raw.trim());
+  renderTabs();
+}
+
+function reloadFrame() {
+  const f = bFrame();
+  const u = f.src;
+  if (!u || u === "about:blank") return;
+  f.src = "about:blank";
+  requestAnimationFrame(() => { f.src = u; });
+}
+
+function currentUrl() {
+  const t = activeTab && tabs.find((x) => x.id === activeTab);
+  return (t && t.url) || normalizeUrl(bUrlInput().value);
+}
+
+function toggleBrowser() {
+  const b = document.getElementById("browser");
+  const hidden = b.classList.toggle("hidden");
+  const btn = document.getElementById("browser-btn");
+  if (btn) btn.classList.toggle("active", !hidden);
+  if (!hidden && tabs.length === 0) newTab(""); // open with one empty tab
+  relayout(); // terminals refit to the narrower/wider #main
+  if (!hidden) requestAnimationFrame(() => bUrlInput().focus());
+}
+
+// small transient toast (bottom-center)
+let toastTimer;
+function showToast(msg) {
+  let t = document.getElementById("toast");
+  if (!t) { t = document.createElement("div"); t.id = "toast"; document.body.appendChild(t); }
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+async function doCapture() {
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  try { await invoke("capture_region"); showToast("Captured → ⌘V into an agent."); }
+  catch (e) { showToast(String(e)); }
+}
+async function openExternal() {
+  const url = currentUrl();
+  if (!url) { showToast("enter a url first"); return; }
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  try { await invoke("open_external", { url }); } catch (e) { showToast(String(e)); }
+}
+
+// wire browser controls
+const browserBtnEl = document.getElementById("browser-btn");
+if (browserBtnEl) browserBtnEl.onclick = () => toggleBrowser();
+const bCloseEl = document.getElementById("b-close");
+if (bCloseEl) bCloseEl.onclick = () => toggleBrowser();
+const bGoEl = document.getElementById("b-go");
+if (bGoEl) bGoEl.onclick = () => navigate(bUrlInput().value);
+const bReloadEl = document.getElementById("b-reload");
+if (bReloadEl) bReloadEl.onclick = () => reloadFrame();
+const bNewTabEl = document.getElementById("b-newtab");
+if (bNewTabEl) bNewTabEl.onclick = () => newTab("");
+const bCaptureEl = document.getElementById("b-capture");
+if (bCaptureEl) bCaptureEl.onclick = () => doCapture();
+const bExternalEl = document.getElementById("b-external");
+if (bExternalEl) bExternalEl.onclick = () => openExternal();
+const bUrlEl = document.getElementById("b-url");
+if (bUrlEl) bUrlEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); navigate(bUrlEl.value); } });
+renderBrowserRecents();
+
 // ---- hotkeys ----
 document.addEventListener("keydown", (e) => {
   if (e.metaKey && e.shiftKey && (e.key === "J" || e.key === "j")) {
@@ -483,6 +656,9 @@ document.addEventListener("keydown", (e) => {
   } else if (e.metaKey && (e.key === "g" || e.key === "G")) {
     e.preventDefault();
     toggleGrid();
+  } else if (e.metaKey && (e.key === "b" || e.key === "B")) {
+    e.preventDefault();
+    toggleBrowser();
   } else if (e.key === "Escape" && !modal.classList.contains("hidden")) {
     closeModal();
   }

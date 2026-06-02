@@ -38,12 +38,34 @@
             </select>
             <button id="close-btn" title="Close active session">✕</button>
             <button id="grid-btn" title="Grid / focus view (⌘G)">⊞ Grid</button>
+            <button id="browser-btn" title="Browser (⌘B)">🌐 Browser</button>
           </span>
         </div>
         <div id="terminal">
           <div id="placeholder">Click “+ New” (⌘N) to start an agent · ⌘⇧J jumps to who needs you</div>
         </div>
       </main>
+      <aside id="browser" class="hidden">
+        <div id="browser-head">
+          <span class="browser-title">🌐 Browser</span>
+          <span class="browser-actions">
+            <button id="b-capture" title="Capture a region → clipboard">📷 Capture</button>
+            <button id="b-external" title="Open current URL in your browser">↗</button>
+            <button id="b-close" title="Close (⌘B)">✕</button>
+          </span>
+        </div>
+        <div id="browser-urlbar">
+          <input id="b-url" placeholder="enter a url to open" spellcheck="false" />
+          <button id="b-go">Go</button>
+          <button id="b-reload" title="Reload">⟳</button>
+        </div>
+        <div id="browser-tabs"><button id="b-newtab" title="New tab">+ New tab</button></div>
+        <div id="browser-recents-wrap">
+          <div class="browser-section-label">Recently opened</div>
+          <div id="b-recents"></div>
+        </div>
+        <iframe id="b-frame" sandbox="allow-same-origin allow-scripts allow-forms allow-popups"></iframe>
+      </aside>
     </div>
 
     <div id="modal" class="hidden">

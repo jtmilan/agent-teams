@@ -87,6 +87,34 @@ fn default_folder() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
 }
 
+/// Interactive region screenshot → clipboard, silently (macOS `screencapture`).
+/// `-i` blocks until the user finishes dragging, so run it on the blocking pool
+/// (an `async` command) instead of the main thread — otherwise the webview
+/// freezes while the crosshair is up.
+#[tauri::command]
+async fn capture_region() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        std::process::Command::new("/usr/sbin/screencapture")
+            .args(["-i", "-c", "-x"]) // interactive region → clipboard → silent
+            .status()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Open a URL in the user's default browser (escape hatch for sites that refuse
+/// framing via X-Frame-Options). Direct `open` spawn → no extra Tauri capability.
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(&url)
+        .status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Send input bytes to a session's PTY (what the user types).
 #[tauri::command]
 fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result<(), String> {
@@ -202,6 +230,8 @@ pub fn run() {
             spawn_workspace,
             close_workspace,
             default_folder,
+            capture_region,
+            open_external,
             send_input,
             resize_pty,
             read_output,
