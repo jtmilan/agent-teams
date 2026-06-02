@@ -25,8 +25,16 @@ function ensureSession(id) {
   el.style.display = "none";
   const head = document.createElement("div");
   head.className = "pane-head";
-  head.textContent = id;
-  head.onclick = () => setActive(id); // click a tile header → focus it
+  head.onclick = () => setActive(id); // click header → focus this tile
+  const phId = document.createElement("span");
+  phId.className = "ph-id";
+  phId.textContent = id;
+  const phClose = document.createElement("button");
+  phClose.className = "ph-btn ph-close";
+  phClose.textContent = "✕";
+  phClose.title = "Close";
+  phClose.onclick = (e) => { e.stopPropagation(); closeWorkspace(id); };
+  head.append(phId, phClose);
   const mount = document.createElement("div");
   mount.className = "pane-term";
   el.append(head, mount);
@@ -184,36 +192,95 @@ async function focusTop() {
 
 // ---- new-workspace modal ----
 const modal = document.getElementById("modal");
-function openModal() {
+let selectedCount = 1;
+
+function getRecents() {
+  try { return JSON.parse(localStorage.getItem("at_recent_folders") || "[]"); } catch (_) { return []; }
+}
+function rememberFolder(f) {
+  localStorage.setItem("at_last_folder", f);
+  const rec = getRecents().filter((x) => x !== f);
+  rec.unshift(f);
+  localStorage.setItem("at_recent_folders", JSON.stringify(rec.slice(0, 6)));
+}
+function renderRecents() {
+  const box = document.getElementById("f-recents");
+  box.replaceChildren();
+  for (const f of getRecents()) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "recent-chip";
+    chip.textContent = f;
+    chip.title = f;
+    chip.onclick = () => { document.getElementById("f-repo").value = f; };
+    box.appendChild(chip);
+  }
+}
+
+async function openModal() {
   document.getElementById("f-error").textContent = "";
-  const idEl = document.getElementById("f-id");
-  if (!idEl.value) idEl.value = "ws-" + (Date.now() % 100000);
+  const repoEl = document.getElementById("f-repo");
+  if (!repoEl.value) {
+    repoEl.value = localStorage.getItem("at_last_folder") || "";
+    if (!repoEl.value && hasTauri()) {
+      try { repoEl.value = await invoke("default_folder"); } catch (_) {}
+    }
+  }
+  renderRecents();
   modal.classList.remove("hidden");
-  idEl.focus();
+  repoEl.focus();
 }
 function closeModal() { modal.classList.add("hidden"); }
+
 document.getElementById("new-btn").onclick = openModal;
 document.getElementById("f-cancel").onclick = closeModal;
+
+document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
+  btn.onclick = () => {
+    selectedCount = parseInt(btn.dataset.n, 10) || 1;
+    document.querySelectorAll("#f-count .count-tile").forEach((b) => b.classList.toggle("active", b === btn));
+  };
+});
+
 document.getElementById("f-create").onclick = async () => {
-  const id = document.getElementById("f-id").value.trim();
   const harness = document.getElementById("f-harness").value;
-  const repo = document.getElementById("f-repo").value.trim();
+  const folder = document.getElementById("f-repo").value.trim();
   const prompt = document.getElementById("f-prompt").value;
   const err = document.getElementById("f-error");
-  if (!id || !repo) { err.textContent = "id and repo are required"; return; }
+  if (!folder) { err.textContent = "working folder is required"; return; }
   if (!hasTauri()) { err.textContent = "Tauri API unavailable"; return; }
-  try {
-    await invoke("spawn_workspace", { id, harness, repo });
-    setActive(id);
-    closeModal();
-    document.getElementById("f-id").value = "";
-    document.getElementById("f-repo").value = "";
-    document.getElementById("f-prompt").value = "";
-    if (prompt) setTimeout(() => invoke("send_input", { id, data: prompt + "\n" }), 800);
-  } catch (e) {
-    err.textContent = String(e);
+  rememberFolder(folder);
+  const base = "ws-" + (Date.now() % 100000);
+  const ids = [];
+  for (let i = 0; i < selectedCount; i++) {
+    const id = selectedCount === 1 ? base : `${base}-${i + 1}`;
+    try { await invoke("spawn_workspace", { id, harness, repo: folder }); ids.push(id); }
+    catch (e) { err.textContent = String(e); }
+  }
+  closeModal();
+  document.getElementById("f-prompt").value = "";
+  if (ids.length) {
+    ids.forEach(ensureSession);
+    activeId = ids[0];
+    gridMode = selectedCount > 1;
+    updateGridBtn();
+    relayout();
+    if (prompt) ids.forEach((id) => setTimeout(() => invoke("send_input", { id, data: prompt + "\n" }), 900));
   }
 };
+
+// close a session: kill PTY + remove worktree (backend) + dispose terminal
+async function closeWorkspace(id) {
+  if (!id) return;
+  if (hasTauri()) { try { await invoke("close_workspace", { id }); } catch (_) {} }
+  const s = sessions[id];
+  if (s) { try { s.term.dispose(); } catch (_) {} s.el.remove(); delete sessions[id]; }
+  if (activeId === id) activeId = Object.keys(sessions)[0] || null;
+  document.getElementById("active-label").textContent = activeId ? `▸ ${activeId}` : "no session";
+  relayout();
+}
+const closeBtnEl = document.getElementById("close-btn");
+if (closeBtnEl) closeBtnEl.onclick = () => { if (activeId) closeWorkspace(activeId); };
 
 // ---- hotkeys ----
 document.addEventListener("keydown", (e) => {

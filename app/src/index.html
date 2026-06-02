@@ -20,7 +20,10 @@
       <main id="main">
         <div id="topbar">
           <span id="active-label">no session</span>
-          <button id="grid-btn" title="Grid / focus view (⌘G)">⊞ Grid</button>
+          <span class="topbar-actions">
+            <button id="close-btn" title="Close session (⌘W)">✕</button>
+            <button id="grid-btn" title="Grid / focus view (⌘G)">⊞ Grid</button>
+          </span>
         </div>
         <div id="terminal">
           <div id="placeholder">Click “+ New” (⌘N) to start an agent · ⌘⇧J jumps to who needs you</div>
@@ -30,8 +33,10 @@
 
     <div id="modal" class="hidden">
       <div class="modal-card">
-        <h2>New workspace</h2>
-        <label>ID<input id="f-id" placeholder="ws-1" /></label>
+        <h2>Set up your workspace</h2>
+        <p class="modal-sub">Pick a folder and how many agents to spawn.</p>
+        <label>Working folder<input id="f-repo" placeholder="/path/to/folder" /></label>
+        <div id="f-recents"></div>
         <label>Harness
           <select id="f-harness">
             <option value="claude">claude</option>
@@ -39,8 +44,15 @@
             <option value="bash">bash (test)</option>
           </select>
         </label>
-        <label>Repo path<input id="f-repo" placeholder="/path/to/repo" /></label>
-        <label>Initial prompt (optional)<textarea id="f-prompt" rows="3"></textarea></label>
+        <label>How many terminals?</label>
+        <div id="f-count">
+          <button type="button" class="count-tile active" data-n="1">1</button>
+          <button type="button" class="count-tile" data-n="2">2</button>
+          <button type="button" class="count-tile" data-n="4">4</button>
+          <button type="button" class="count-tile" data-n="6">6</button>
+          <button type="button" class="count-tile" data-n="9">9</button>
+        </div>
+        <label>Initial prompt (optional, sent to every agent)<textarea id="f-prompt" rows="2"></textarea></label>
         <div class="modal-actions">
           <button id="f-cancel">Cancel</button>
           <button id="f-create" class="primary">Create</button>

@@ -10,11 +10,13 @@ use state_adapter::Harness as AdapterHarness;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use supervisor::{add_worktree, Harness, Supervisor, WorkspaceSpec};
+use supervisor::{add_worktree, remove_worktree, Harness, Supervisor, WorkspaceSpec};
 use tauri::{Emitter, Manager};
 
 struct AppState {
     sups: Mutex<HashMap<String, Supervisor>>,
+    // id -> (original repo, worktree) for cleanup on close
+    meta: Mutex<HashMap<String, (PathBuf, PathBuf)>>,
     hooks_dir: PathBuf,
     state_root: PathBuf,
 }
@@ -55,12 +57,34 @@ fn spawn_workspace(
     let spec = WorkspaceSpec {
         id: id.clone(),
         harness: h,
-        worktree,
+        worktree: worktree.clone(),
     };
     let sup = Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root)
         .map_err(|e| e.to_string())?;
-    state.sups.lock().unwrap().insert(id, sup);
+    state.sups.lock().unwrap().insert(id.clone(), sup);
+    state.meta.lock().unwrap().insert(id, (repo_path, worktree));
     Ok(())
+}
+
+/// Close a session: kill the PTY, remove its git worktree (if any), drop state.
+#[tauri::command]
+fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), String> {
+    if let Some(mut sup) = state.sups.lock().unwrap().remove(&id) {
+        sup.kill();
+    }
+    if let Some((repo, worktree)) = state.meta.lock().unwrap().remove(&id) {
+        if worktree != repo {
+            let _ = remove_worktree(&repo, &id, &worktree);
+        }
+    }
+    let _ = std::fs::remove_dir_all(state.state_root.join(&id));
+    Ok(())
+}
+
+/// Default working folder for the new-workspace preset (so the user needn't type one).
+#[tauri::command]
+fn default_folder() -> String {
+    std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
 }
 
 /// Send input bytes to a session's PTY (what the user types).
@@ -145,6 +169,7 @@ pub fn run() {
     let _ = std::fs::remove_dir_all(&state_root);
     let app_state = AppState {
         sups: Mutex::new(HashMap::new()),
+        meta: Mutex::new(HashMap::new()),
         hooks_dir: default_hooks_dir(),
         state_root,
     };
@@ -175,6 +200,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             spawn_workspace,
+            close_workspace,
+            default_folder,
             send_input,
             resize_pty,
             read_output,

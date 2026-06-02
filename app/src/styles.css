@@ -46,11 +46,13 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   display: flex; align-items: center; justify-content: space-between;
 }
 #active-label { color: var(--fg); }
-#grid-btn {
+#grid-btn, #close-btn {
   background: var(--panel); color: var(--fg); border: 1px solid var(--line);
   border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
 }
 #grid-btn:hover { border-color: var(--accent); }
+#close-btn:hover { border-color: #ff6b6b; color: #ff6b6b; }
+.topbar-actions { display: flex; gap: 8px; }
 #terminal { flex: 1; position: relative; overflow: hidden; }
 .term-pane { position: absolute; inset: 0; background: var(--bg); display: flex; flex-direction: column; }
 .pane-head { display: none; }
@@ -95,3 +97,26 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 .modal-actions .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 #f-error { color: #ff6b6b; font-size: 12px; min-height: 16px; margin: 8px 0 0; }
+.modal-sub { color: var(--muted); font-size: 12px; margin: -6px 0 14px; }
+#f-recents { display: flex; flex-wrap: wrap; gap: 6px; margin: -6px 0 12px; }
+.recent-chip {
+  font-size: 11px; color: var(--fg); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 999px; padding: 3px 9px; cursor: pointer; max-width: 230px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.recent-chip:hover { border-color: var(--accent); }
+#f-count { display: flex; gap: 8px; margin: 4px 0 14px; }
+.count-tile {
+  flex: 1; padding: 12px 0; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--fg); cursor: pointer; font-size: 14px; font-weight: 600;
+}
+.count-tile:hover { border-color: var(--accent); }
+.count-tile.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+/* grid tile header buttons */
+.ph-id { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-btn {
+  background: transparent; border: 0; color: var(--muted); cursor: pointer;
+  font-size: 12px; padding: 0 4px; border-radius: 4px;
+}
+.ph-btn:hover { color: var(--fg); }
+.ph-close:hover { color: #ff6b6b; }
