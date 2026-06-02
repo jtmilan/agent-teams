@@ -91,7 +91,7 @@ pub fn remove_worktree(repo: &Path, id: &str, path: &Path) -> std::io::Result<()
 pub struct Supervisor {
     pub id: String,
     pub harness: Harness,
-    _master: Box<dyn MasterPty + Send>, // kept alive (also enables future resize)
+    master: Box<dyn MasterPty + Send>, // kept for resize (sync PTY size to the UI terminal)
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
     output: Arc<Mutex<Vec<u8>>>,
@@ -123,6 +123,8 @@ impl Supervisor {
         let mut cmd = spec.harness.command();
         cmd.cwd(&spec.worktree);
         cmd.env("AGENT_TEAMS_STATE_DIR", state_root);
+        // a real terminal type so the harness TUIs (claude/cursor) paint
+        cmd.env("TERM", "xterm-256color");
 
         let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
         drop(pair.slave); // let EOF propagate when the child exits
@@ -149,7 +151,7 @@ impl Supervisor {
         Ok(Supervisor {
             id: spec.id.clone(),
             harness: spec.harness,
-            _master: pair.master,
+            master: pair.master,
             child,
             writer,
             output,
@@ -160,6 +162,17 @@ impl Supervisor {
     pub fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
         self.writer.write_all(data)?;
         self.writer.flush()
+    }
+
+    /// Resize the PTY to match the UI terminal (sends SIGWINCH → the harness
+    /// TUI repaints at the new size). Call whenever xterm fits/resizes.
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
     }
 
     /// All output captured so far (lossy UTF-8). The Tauri layer streams deltas;

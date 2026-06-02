@@ -71,6 +71,15 @@ fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result
     sup.write(data.as_bytes()).map_err(|e| e.to_string())
 }
 
+/// Resize a session's PTY to match the UI terminal (rows/cols).
+#[tauri::command]
+fn resize_pty(state: tauri::State<AppState>, id: String, rows: u16, cols: u16) -> Result<(), String> {
+    let m = state.sups.lock().unwrap();
+    let sup = m.get(&id).ok_or("no such workspace")?;
+    sup.resize(rows, cols);
+    Ok(())
+}
+
 /// Full output captured for a session so far (the frontend diffs against its
 /// last length to append into xterm).
 #[tauri::command]
@@ -158,6 +167,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             spawn_workspace,
             send_input,
+            resize_pty,
             read_output,
             list_workspaces,
             list_queue

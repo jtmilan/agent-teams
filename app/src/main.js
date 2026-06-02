@@ -24,9 +24,20 @@ const term = new Terminal({
 let fit = null;
 try { fit = new FitAddon(); term.loadAddon(fit); } catch (_) { fit = null; }
 term.open(document.getElementById("terminal"));
-const doFit = () => { try { fit && fit.fit(); } catch (_) {} };
-doFit();
+const doFit = () => {
+  try { fit && fit.fit(); } catch (_) {}
+  // sync the PTY to the UI terminal so the harness TUI paints at the right size
+  if (activeId && hasTauri()) {
+    invoke("resize_pty", { id: activeId, rows: term.rows, cols: term.cols });
+  }
+};
 window.addEventListener("resize", doFit);
+// refit whenever the terminal container actually changes size (window, layout)
+try {
+  const ro = new ResizeObserver(() => doFit());
+  ro.observe(document.getElementById("terminal"));
+} catch (_) {}
+setTimeout(doFit, 0); // first fit after layout settles (activeId is declared below)
 
 let activeId = null;
 const consumed = {}; // id -> output chars already written to the terminal
