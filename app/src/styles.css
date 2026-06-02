@@ -52,7 +52,11 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 #grid-btn:hover { border-color: var(--accent); }
 #close-btn:hover { border-color: #ff6b6b; color: #ff6b6b; }
-.topbar-actions { display: flex; gap: 8px; }
+.topbar-actions { display: flex; gap: 8px; align-items: center; }
+.topbar-sel {
+  background: var(--panel); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer;
+}
 #terminal { flex: 1; position: relative; overflow: hidden; }
 .term-pane { position: absolute; inset: 0; background: var(--bg); display: flex; flex-direction: column; }
 .pane-head { display: none; }

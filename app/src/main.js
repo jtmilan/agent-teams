@@ -29,12 +29,17 @@ function ensureSession(id) {
   const phId = document.createElement("span");
   phId.className = "ph-id";
   phId.textContent = id;
+  const phMax = document.createElement("button");
+  phMax.className = "ph-btn ph-max";
+  phMax.textContent = "⤢";
+  phMax.title = "Maximize / focus";
+  phMax.onclick = (e) => { e.stopPropagation(); setActive(id); };
   const phClose = document.createElement("button");
   phClose.className = "ph-btn ph-close";
   phClose.textContent = "✕";
   phClose.title = "Close";
   phClose.onclick = (e) => { e.stopPropagation(); closeWorkspace(id); };
-  head.append(phId, phClose);
+  head.append(phId, phMax, phClose);
   const mount = document.createElement("div");
   mount.className = "pane-term";
   el.append(head, mount);
@@ -68,6 +73,7 @@ function fitSession(s, id) {
 }
 
 let gridMode = false;
+let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
 
 function setActive(id) {
   activeId = id;
@@ -85,10 +91,12 @@ function setActive(id) {
 // Lay out the terminal host: grid (all sessions tiled) or focus (active only).
 function relayout() {
   const ids = Object.keys(sessions);
+  const colsSelEl = document.getElementById("cols-sel");
   if (gridMode && ids.length > 0) {
     host.classList.add("grid");
-    const cols = Math.min(5, Math.ceil(Math.sqrt(ids.length)));
+    const cols = gridCols > 0 ? gridCols : Math.min(5, Math.ceil(Math.sqrt(ids.length)));
     host.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+    if (colsSelEl) colsSelEl.style.display = "";
     for (const id of ids) {
       sessions[id].el.style.display = "flex";
       sessions[id].el.classList.toggle("active", id === activeId);
@@ -96,6 +104,7 @@ function relayout() {
   } else {
     host.classList.remove("grid");
     host.style.gridTemplateColumns = "";
+    if (colsSelEl) colsSelEl.style.display = "none";
     for (const id of ids) {
       sessions[id].el.style.display = id === activeId ? "flex" : "none";
       sessions[id].el.classList.remove("active");
@@ -319,6 +328,8 @@ window.addEventListener("resize", () => {
 
 const gridBtnEl = document.getElementById("grid-btn");
 if (gridBtnEl) gridBtnEl.onclick = () => toggleGrid();
+const colsSelEl = document.getElementById("cols-sel");
+if (colsSelEl) colsSelEl.onchange = () => { gridCols = parseInt(colsSelEl.value, 10) || 0; relayout(); };
 
 pollOutput();
 pollQueue();

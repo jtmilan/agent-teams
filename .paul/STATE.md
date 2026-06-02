@@ -6,7 +6,7 @@ Milestone: v0.1 — MVP (kills pain #1: blocked-state blindness)
 Phase: 02 — Supervisor + Queue — BUILD COMPLETE, pending live verify (goal D12)
 Plan: 02-01 ✅ PTY supervisor · 02-02 ✅ Tauri shell + xterm · 02-03 ✅ queue rail + modal + ⌘⇧J
 Status: MVP packaged. Blank-terminal bug FIXED (e52dd84): diagnosed via headless probe (backend captures claude ✓) + in-browser test (xterm renders claude's bytes ✓) → real cause was a resize/SIGWINCH feedback loop + reset-on-select churn. Now per-workspace terminals + dedup'd resize. Release "Agent Teams.app" rebuilt. Pending: user relaunch + answer claude's trust prompt.
-Last activity: 2026-06-02 — terminal RENDERS live (confirmed by user); added stale-state clear (3c8b38a) + tiled grid view ⌘G (cf34a4d, 2x2 verified)
+Last activity: 2026-06-02 — terminal renders live (user-confirmed) + grid view (cf34a4d) + setup preset (N terminals) / per-tile close / auto-folder+recents / worktree cleanup-on-close (9b0932f). Branch feat/agent-teams-mvp.
 
 Progress:
 - Milestone v0.1: [█████████░] ~95% (Spike ✅, Spine ✅, Supervisor ✅, Tauri MVP ✅; final live verify pending)

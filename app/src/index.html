@@ -21,7 +21,14 @@
         <div id="topbar">
           <span id="active-label">no session</span>
           <span class="topbar-actions">
-            <button id="close-btn" title="Close session (⌘W)">✕</button>
+            <select id="cols-sel" class="topbar-sel" title="Grid columns" style="display:none">
+              <option value="0">Auto</option>
+              <option value="1">1 col</option>
+              <option value="2">2 col</option>
+              <option value="3">3 col</option>
+              <option value="4">4 col</option>
+            </select>
+            <button id="close-btn" title="Close active session">✕</button>
             <button id="grid-btn" title="Grid / focus view (⌘G)">⊞ Grid</button>
           </span>
         </div>
