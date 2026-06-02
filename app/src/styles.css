@@ -45,7 +45,12 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   font-size: 13px; color: var(--muted);
 }
 #active-label { color: var(--fg); }
-#terminal { flex: 1; padding: 8px 10px; overflow: hidden; }
+#terminal { flex: 1; position: relative; overflow: hidden; }
+.term-pane { position: absolute; inset: 0; padding: 6px 8px; background: var(--bg); }
+#placeholder {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: var(--muted); font-size: 13px; text-align: center; padding: 0 40px;
+}
 
 .hidden { display: none !important; }
 #modal {

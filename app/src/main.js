@@ -1,10 +1,9 @@
-// Agent Teams — frontend (Plan 02-02 terminal + 02-03 queue/modal/hotkey).
-// No bundler: ESM-vendored xterm + withGlobalTauri's window.__TAURI__.
+// Agent Teams — frontend. One xterm Terminal PER workspace (no reset/replay on
+// switch); PTY size synced to xterm only when it actually changes (no SIGWINCH
+// feedback loop). No bundler: ESM-vendored xterm + withGlobalTauri.
 import { Terminal } from "/vendor/xterm.mjs";
 import { FitAddon } from "/vendor/addon-fit.mjs";
 
-// Read the Tauri bridge at call time (not once at load) so injection timing
-// can't strand us with a null invoke for the whole session.
 function tauriInvoke() {
   const t = window.__TAURI__;
   return t && t.core && t.core.invoke;
@@ -15,57 +14,76 @@ function invoke(cmd, args) {
   return f ? f(cmd, args) : Promise.reject(new Error("Tauri API unavailable"));
 }
 
-const term = new Terminal({
-  fontSize: 13,
-  fontFamily: "Menlo, Monaco, monospace",
-  cursorBlink: true,
-  theme: { background: "#0b0e14", foreground: "#cbd5e1" },
-});
-let fit = null;
-try { fit = new FitAddon(); term.loadAddon(fit); } catch (_) { fit = null; }
-term.open(document.getElementById("terminal"));
-const doFit = () => {
-  try { fit && fit.fit(); } catch (_) {}
-  // sync the PTY to the UI terminal so the harness TUI paints at the right size
-  if (activeId && hasTauri()) {
-    invoke("resize_pty", { id: activeId, rows: term.rows, cols: term.cols });
-  }
-};
-window.addEventListener("resize", doFit);
-// refit whenever the terminal container actually changes size (window, layout)
-try {
-  const ro = new ResizeObserver(() => doFit());
-  ro.observe(document.getElementById("terminal"));
-} catch (_) {}
-setTimeout(doFit, 0); // first fit after layout settles (activeId is declared below)
-
+const host = document.getElementById("terminal");
+const sessions = {}; // id -> { term, fit, el, consumed, lastRows, lastCols }
 let activeId = null;
-const consumed = {}; // id -> output chars already written to the terminal
 
-term.onData((d) => { if (activeId && hasTauri()) invoke("send_input", { id: activeId, data: d }); });
+function ensureSession(id) {
+  if (sessions[id]) return sessions[id];
+  const el = document.createElement("div");
+  el.className = "term-pane";
+  el.style.display = "none";
+  host.appendChild(el);
+  const term = new Terminal({
+    fontSize: 13,
+    fontFamily: "Menlo, Monaco, monospace",
+    cursorBlink: true,
+    scrollback: 5000,
+    theme: { background: "#0b0e14", foreground: "#cbd5e1" },
+  });
+  let fit = null;
+  try { fit = new FitAddon(); term.loadAddon(fit); } catch (_) { fit = null; }
+  term.open(el);
+  term.onData((d) => { if (hasTauri()) invoke("send_input", { id, data: d }); });
+  const s = { term, fit, el, consumed: 0, lastRows: 0, lastCols: 0 };
+  sessions[id] = s;
+  return s;
+}
+
+// Fit the visible terminal; only tell the PTY to resize when rows/cols actually
+// changed — prevents a resize→SIGWINCH→repaint→resize feedback loop.
+function fitSession(s, id) {
+  if (!s || !s.fit) return;
+  try { s.fit.fit(); } catch (_) {}
+  if (hasTauri() && (s.term.rows !== s.lastRows || s.term.cols !== s.lastCols)) {
+    s.lastRows = s.term.rows;
+    s.lastCols = s.term.cols;
+    invoke("resize_pty", { id, rows: s.term.rows, cols: s.term.cols });
+  }
+}
 
 function setActive(id) {
   activeId = id;
-  consumed[id] = 0;
-  term.reset();
   document.getElementById("active-label").textContent = id ? `▸ ${id}` : "no session";
-  doFit();
-}
-
-async function pollOutput() {
-  if (activeId && hasTauri()) {
-    try {
-      const out = await invoke("read_output", { id: activeId });
-      const prev = consumed[activeId] || 0;
-      if (out.length > prev) {
-        term.write(out.slice(prev));
-        consumed[activeId] = out.length;
-      }
-    } catch (_) {}
+  if (id) ensureSession(id);
+  for (const [sid, s] of Object.entries(sessions)) {
+    s.el.style.display = sid === id ? "block" : "none";
   }
-  setTimeout(pollOutput, 150);
+  if (id) {
+    const s = sessions[id];
+    requestAnimationFrame(() => { fitSession(s, id); s.term.focus(); });
+  }
 }
 
+// Stream each session's output incrementally into its own terminal (in order,
+// never reset). xterm handles partial escape sequences across writes.
+async function pollOutput() {
+  if (hasTauri()) {
+    for (const id of Object.keys(sessions)) {
+      try {
+        const out = await invoke("read_output", { id });
+        const s = sessions[id];
+        if (s && out.length > s.consumed) {
+          s.term.write(out.slice(s.consumed));
+          s.consumed = out.length;
+        }
+      } catch (_) {}
+    }
+  }
+  setTimeout(pollOutput, 120);
+}
+
+// ---- ranked "who needs you" rail ----
 async function pollQueue() {
   if (hasTauri()) {
     try {
@@ -143,13 +161,13 @@ document.getElementById("f-create").onclick = async () => {
     document.getElementById("f-id").value = "";
     document.getElementById("f-repo").value = "";
     document.getElementById("f-prompt").value = "";
-    if (prompt) setTimeout(() => invoke("send_input", { id, data: prompt + "\n" }), 700);
+    if (prompt) setTimeout(() => invoke("send_input", { id, data: prompt + "\n" }), 800);
   } catch (e) {
     err.textContent = String(e);
   }
 };
 
-// ---- hotkeys (in-app; OS-global summon is a v1 follow-on via global-shortcut plugin) ----
+// ---- hotkeys ----
 document.addEventListener("keydown", (e) => {
   if (e.metaKey && e.shiftKey && (e.key === "J" || e.key === "j")) {
     e.preventDefault();
@@ -162,18 +180,20 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-if (!hasTauri()) {
-  term.write("\x1b[31mTauri API unavailable — launch with `bun run tauri dev`.\x1b[0m\r\n");
-} else {
-  term.write('Agent Teams. Click "+ New" (or ⌘N) to start an agent.\r\n');
-  term.write("⌘⇧J jumps to the agent that needs you.\r\n\r\n");
-}
-// OS-global ⌘⇧J: the Rust side raises the window and emits "jump-to-top".
-// (The in-app ⌘⇧J keydown above still works when the window is focused.)
+// OS-global ⌘⇧J: Rust raises the window + emits "jump-to-top".
 const tauriEvent = window.__TAURI__ && window.__TAURI__.event;
 if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("jump-to-top", () => focusTop());
 }
+
+// refit the active terminal on window resize (debounced; active only)
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (activeId && sessions[activeId]) fitSession(sessions[activeId], activeId);
+  }, 120);
+});
 
 pollOutput();
 pollQueue();
