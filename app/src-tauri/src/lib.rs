@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use supervisor::{add_worktree, Harness, Supervisor, WorkspaceSpec};
+use tauri::{Emitter, Manager};
 
 struct AppState {
     sups: Mutex<HashMap<String, Supervisor>>,
@@ -132,7 +133,28 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(app_state)
+        .setup(|app| {
+            // OS-global ⌘⇧J: raise the window + tell the frontend to jump to the
+            // top of the queue (works even when the app is in the background).
+            use tauri_plugin_global_shortcut::{
+                Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
+            };
+            let handle = app.handle().clone();
+            let jump = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyJ);
+            app.global_shortcut().on_shortcut(jump, move |_app, _scut, event| {
+                if event.state() == ShortcutState::Pressed {
+                    if let Some(w) = handle.get_webview_window("main") {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                    let _ = handle.emit("jump-to-top", ());
+                }
+            })?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             spawn_workspace,
             send_input,

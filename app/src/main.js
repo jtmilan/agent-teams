@@ -157,5 +157,12 @@ if (!hasTauri()) {
   term.write('Agent Teams. Click "+ New" (or ⌘N) to start an agent.\r\n');
   term.write("⌘⇧J jumps to the agent that needs you.\r\n\r\n");
 }
+// OS-global ⌘⇧J: the Rust side raises the window and emits "jump-to-top".
+// (The in-app ⌘⇧J keydown above still works when the window is focused.)
+const tauriEvent = window.__TAURI__ && window.__TAURI__.event;
+if (tauriEvent && tauriEvent.listen) {
+  tauriEvent.listen("jump-to-top", () => focusTop());
+}
+
 pollOutput();
 pollQueue();
