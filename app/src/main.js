@@ -27,6 +27,16 @@ let wsSeq = 0;
 // can't be mistaken for a live status signal. Status dots use --need/--muted in renderWorkspaces.
 const WS_PALETTE = ["#6f8fd6", "#8a7fd0", "#5fa8c4", "#c98fb0", "#7fb098", "#b0a06f"];
 
+// xterm surface sourced from the CSS design tokens so the terminal stays in sync
+// with --bg/--fg/--font-mono (no hardcoded-hex drift). Read once at module load
+// (styles.css is in <head>, so computed values are available).
+const _cssVar = (name, fallback) => {
+  try { return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback; }
+  catch (_) { return fallback; }
+};
+const TERM_THEME = { background: _cssVar("--bg", "#0a0d12"), foreground: _cssVar("--fg", "#cbd5e1") };
+const TERM_FONT = _cssVar("--font-mono", "Menlo, Monaco, monospace");
+
 function newWsId() { return "ws" + (Date.now() % 100000) + "x" + wsSeq++; }
 // reverse lookup: which workspace owns a pane id
 function paneOwner(paneId) {
@@ -67,10 +77,10 @@ function ensureSession(id) {
   host.appendChild(el);
   const term = new Terminal({
     fontSize: 13,
-    fontFamily: "Menlo, Monaco, monospace",
+    fontFamily: TERM_FONT,
     cursorBlink: true,
     scrollback: 5000,
-    theme: { background: "#0b0e14", foreground: "#cbd5e1" },
+    theme: TERM_THEME,
   });
   let fit = null;
   try { fit = new FitAddon(); term.loadAddon(fit); } catch (_) { fit = null; }
@@ -248,6 +258,13 @@ function renderRail(queue, all) {
     .map((id) => ({ id, harness: "", state: "starting", reason: "-", needs_human: false }));
   const rows = [...queue, ...extra];
   ul.replaceChildren();
+  if (rows.length === 0) {
+    const li = document.createElement("li");
+    li.className = "queue-empty";
+    li.textContent = "No agents yet — ⌘N to start one.";
+    ul.appendChild(li);
+    return;
+  }
   for (const r of rows) {
     const li = document.createElement("li");
     li.className =
@@ -379,15 +396,18 @@ function renderWorkspaces(queue) {
   const ul = document.getElementById("workspaces");
   if (!ul) return;
   const needIds = new Set((queue || []).filter((r) => r.needs_human).map((r) => r.id));
+  const errIds = new Set((queue || []).filter((r) => r.state === "error").map((r) => r.id));
   ul.replaceChildren();
   for (const wsId of Object.keys(workspaces)) {
     const ws = workspaces[wsId];
     const needs = !ws.dormant && ws.paneIds.some((p) => needIds.has(p));
+    const errored = !ws.dormant && !needs && ws.paneIds.some((p) => errIds.has(p));
     const li = document.createElement("li");
     li.className = "wsrow" + (wsId === activeWs ? " active" : "") + (ws.dormant ? " dormant" : "");
     const dot = document.createElement("span");
     dot.className = "ws-dot";
-    dot.style.background = ws.dormant ? "var(--muted)" : needs ? "var(--need)" : ws.color;
+    // dot precedence: dormant → muted, needs-you → amber, errored → red, else identity color
+    dot.style.background = ws.dormant ? "var(--muted)" : needs ? "var(--need)" : errored ? "var(--danger)" : ws.color;
     const name = document.createElement("span");
     name.className = "ws-name";
     name.textContent = ws.name;
