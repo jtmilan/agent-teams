@@ -7,7 +7,7 @@ Phase: 04 — Team Orchestration ✅ COMPLETE (merged to main, PR #4) · 05 — 
 Plan: 04-01 ✅ (90ac3f7) · 04-02 persistence/resume ✅ · 04-03 Bridge ✅ (403ee50) · **05-01 HUD ✅ merged → main (commit bf8b8aa, PR #5; main HEAD d837882)** · 05-02 Scheduler next · 05-03 Voice TBD
 Status: **Phase 04 implementation COMPLETE** (3/3 plans closed). 04-03 Bridge orchestrator: talk to one bridge → headless claude synthesizes a tailored task per pane → read-only preview → dispatch per-pane (broadcast stays the dumb primitive). Synthesizer mechanic PROVEN headlessly. core 17 + app 5 tests pass; cargo check + node --check green. **Phase 04 merged to main (PR #4, 2026-06-03).** The GUI-verify checklist (04-03-SUMMARY) was the user's pre-merge gate — not separately recorded in docs at merge. Phase-04 work was on `feat/agent-teams-phase04` in EXCLUSIVE worktree `~/Personal/agent-teams-phase04-wt` (a sibling session collided on the shared main checkout — see [[multi-session-worktree-collision]]). Prior: 🚢 v0.1.1 RELEASED 2026-06-03 (D18).
 Prior: **v0.1.0 RELEASED 2026-06-03** — tag v0.1.0 + GitHub Release (private repo) with arm64 .dmg. Release-readiness audit (1 blocker/7 warns/8 polish): blocker FIXED (hooks now bundled as app resources + staged at runtime; {{WRITER}} quoted for spaced paths), cleanups applied (mac-only targets, real Cargo metadata, root README+MIT LICENSE, stale ~/Memory sibling retired). core 11 tests pass; bundle verified end-to-end. Phase 04 = 3 plans; 1/3 done.
-Last activity: 2026-06-03 — released v0.1.0 then v0.1.1 (GUI-PATH spawn fix); release UNIFY'd → .paul/RELEASE-v0.1.1-SUMMARY.md. STATE/ROADMAP refreshed 2026-06-03 (PR #4 Phase 04 + PR #5 05-01 HUD both merged; main HEAD d837882; 0 open PRs) ahead of the UI/aesthetics pass on branch `feat/agent-teams-ui-aesthetics`.
+Last activity: 2026-06-03 — released v0.1.0 then v0.1.1 (GUI-PATH spawn fix); release UNIFY'd → .paul/RELEASE-v0.1.1-SUMMARY.md. STATE/ROADMAP refreshed 2026-06-03 (PR #4 Phase 04 + PR #5 05-01 HUD both merged; main HEAD d837882; 0 open PRs) ahead of the UI/aesthetics pass. Then 🚢 **v0.1.2 RELEASED 2026-06-03** — first-class UI (#6 design tokens/a11y/icons) + polish (#7 D/E/F) + **Bridge fan-in** (#8 round-trip synth); tag v0.1.2, arm64 .dmg on GitHub Release (Latest); cut from main `4370265`. See .paul/RELEASE-v0.1.2-SUMMARY.md.
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
@@ -25,8 +25,8 @@ Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Works
 PR: #47 (v0.1) merged · #4 (Phase 04) merged · #5 (05-01 HUD) merged. **0 open PRs.** main HEAD d837882.
 
 ### Git State
-Branch: main (d837882). Merges: PR #1 (Phase 03+04-01), PR #2 (release/v0.1.0 → dca35f8), PR #3 (fix/gui-path-spawn → 869ad20), PR #4 (Phase 04 Team Orchestration; 403ee50 Bridge), PR #5 (Phase 05-01 HUD; bf8b8aa). **0 open PRs.**
-Tags: **v0.1.0** (dca35f8) · **v0.1.1** (869ad20, Latest) → GitHub Releases with arm64 .dmg. v0.1.0 demoted.
+Branch: main (4370265). Merges: PR #1 (Phase 03+04-01), PR #2 (release/v0.1.0 → dca35f8), PR #3 (fix/gui-path-spawn → 869ad20), PR #4 (Phase 04 Team Orchestration; 403ee50 Bridge), PR #5 (Phase 05-01 HUD; bf8b8aa), PR #6 (UI design system; bdb1bcd), PR #7 (UI polish D/E/F + v0.1.2 bump), PR #8 (Bridge fan-in). **0 open PRs.**
+Tags: **v0.1.0** (dca35f8) · **v0.1.1** (869ad20) · **v0.1.2** (4370265, Latest) → GitHub Releases with arm64 .dmg. Older demoted.
 Key commits: 618bd63 (bundle hooks + polish) · 16674b0 (GUI PATH fix) · 4c15661 (lock+STATE) · 403ee50 (04-03 Bridge UI) · d837882 (05-01 HUD, main HEAD).
 Note: `gh` requires `env -u GITHUB_TOKEN` (bad GITHUB_TOKEN in env; keyring auth works once unset).
 

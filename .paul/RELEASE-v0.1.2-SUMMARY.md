@@ -1,7 +1,9 @@
-# Release v0.1.2 — UI polish & accessibility
+# Release v0.1.2 — first-class UI + Bridge fan-in
 
-**Status:** PREPARED (version bumped, notes written). **NOT yet tagged/built/published** — gated on merges + one GUI pass (see Release gate below).
-**Theme:** first-class visual polish of the desktop UI. No backend/protocol changes; no new product capability. Patch bump 0.1.1 → 0.1.2.
+**Status:** 🚢 **RELEASED 2026-06-03** — tag `v0.1.2`, arm64 `.dmg` on the GitHub Release (Latest). Cut from main HEAD `4370265` (merge #8). PRs #6 (design system) + #7 (D/E/F + bump) + #8 (Bridge fan-in) all merged.
+**Theme:** first-class visual polish of the desktop UI **plus** the Bridge round-trip (fan-in). Patch bump 0.1.1 → 0.1.2 (#8 fan-in folded in at release time rather than a separate v0.1.3).
+
+**Verification basis:** Rust workspace builds clean (release profile, 37s); app crate tests 6 pass; `node --check` OK; Bridge fan-in synth proven end-to-end vs real claude. Interactive GUI items (entrance animations, error/needs-human dots, full fan-in round-trip incl. agents writing their files) are behavioral/temporal — verified by the user at release, not by the headless gate.
 
 > Version choice: **0.1.2 (patch)** follows the project's v0.1.0→v0.1.1 cadence and reflects "polish, no new feature." The combined visual overhaul is large, so **v0.2.0 (minor) is a defensible alternative** — decide at release time; if chosen, re-bump the 3 app manifests before tagging.
 
@@ -14,10 +16,14 @@
 - **State language**: `WS_PALETTE` → identity-only ramp (workspace dot can't be mistaken for status); active-row accent bar; queue height priority; mono ID labels.
 - Bridge feature (Plan 04-03) absorbed into the new tokenized/iconified style.
 
-### PR (stacked) — `feat/agent-teams-ui-polish` (held lanes D/E/F)
+### PR #7 — `feat/agent-teams-ui-polish` (held lanes D/E/F)
 - **D** — `renderRail` "all clear" empty-state when no agents; `renderWorkspaces` dot now shows **error → red** (precedence: dormant→muted, needs→amber, error→red, else identity).
 - **E** — CSS **entrance animations** (overlay fade, card rise, browser-pane slide) that replay on display-flip. Entrance-only (`.hidden` removes the element instantly, so exit can't animate); killed under reduced-motion.
 - **F** — xterm terminal theme + font now read from CSS tokens (`--bg`/`--fg`/`--font-mono`) at boot, so the terminal surface can't drift from the design tokens.
+
+### PR #8 — `feat/agent-teams-bridge-fanin` (Bridge round-trip)
+- **Fan-in** — the Bridge was fan-OUT only (D24 deferred fan-in to v2). Now: dispatch tells each agent to write its result to `<run-dir>/<pane>.md`; a new "Synthesize Results →" step reads them, runs headless claude, writes `<run-dir>/final.md`, opens it. Run persists across modal close (localStorage). New commands `bridge_new_run` + `bridge_synthesize`; +1 unit test.
+- **Known follow-up (NOT in v0.1.2):** `send_input` has no liveness check → dispatch to a dead pane (failed `claude --resume`) vanishes silently, and dead panes don't surface as `error` so the new red dot never lights. Gate send_input on `is_alive` + surface "N panes dead, skipped".
 
 ## Release gate (MUST pass before tag/build/publish)
 This release is double-gated and both gates are outside the headless toolchain:
