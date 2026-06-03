@@ -16,14 +16,15 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
-/// A usable PATH for spawning the harness CLIs.
+/// A usable PATH for spawning the harness CLIs (the canonical dev PATH — reused by
+/// the app backend for any headless harness spawn, e.g. the Bridge orchestrator).
 ///
 /// GUI apps launched from Finder/Dock inherit only a minimal PATH
 /// (`/usr/bin:/bin:/usr/sbin:/sbin`), so a bare `claude` / `cursor-agent` fails
 /// with ENOENT — the binaries live in Homebrew / `~/.local/bin`. Build a real
 /// PATH once: ask the user's login shell for its PATH (sources their profile →
 /// Homebrew, etc.) and always prepend the common dev bin dirs as a guarantee.
-fn harness_path() -> &'static str {
+pub fn harness_path() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
         let home = std::env::var("HOME").unwrap_or_default();
