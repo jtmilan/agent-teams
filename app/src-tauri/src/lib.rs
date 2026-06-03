@@ -4,7 +4,7 @@
 //! calls: spawn a workspace, send input, read output, and read the ranked
 //! "who needs you" queue (from the Phase-01 state adapter).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
 use state_adapter::Harness as AdapterHarness;
 use std::collections::HashMap;
@@ -19,6 +19,88 @@ struct AppState {
     meta: Mutex<HashMap<String, (PathBuf, PathBuf)>>,
     hooks_dir: PathBuf,
     state_root: PathBuf,
+    // persistent record of live worktrees (sibling of state_root so it survives
+    // the startup wipe) — lets us sweep orphans left by crashes/restarts.
+    worktree_registry: PathBuf,
+}
+
+/// One persisted worktree record (JSONL line in the registry file).
+#[derive(Serialize, Deserialize)]
+struct WtEntry {
+    id: String,
+    repo: PathBuf,
+    worktree: PathBuf,
+}
+
+/// Append a worktree to the persistent registry (best-effort).
+fn registry_add(registry: &std::path::Path, id: &str, repo: &std::path::Path, worktree: &std::path::Path) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(registry) {
+        let line = serde_json::json!({ "id": id, "repo": repo, "worktree": worktree }).to_string();
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Drop a worktree from the registry by id (rewrite without that line).
+fn registry_remove(registry: &std::path::Path, id: &str) {
+    let Ok(content) = std::fs::read_to_string(registry) else { return };
+    let kept: Vec<&str> = content
+        .lines()
+        .filter(|l| serde_json::from_str::<WtEntry>(l).map(|e| e.id != id).unwrap_or(true))
+        .collect();
+    let _ = std::fs::write(registry, kept.join("\n"));
+}
+
+/// On startup, sweep orphan worktrees recorded in the registry (sessions don't
+/// survive restart — D7 — so every recorded worktree is now dead). A worktree
+/// with uncommitted changes is KEPT (never silently nuke real agent work) and
+/// logged; clean/missing ones are removed along with their `agent-teams/*`
+/// branch. The registry is rewritten to only the kept (dirty) entries.
+fn sweep_orphan_worktrees(registry: &std::path::Path) {
+    let Ok(content) = std::fs::read_to_string(registry) else { return };
+    let mut kept: Vec<String> = Vec::new();
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(e) = serde_json::from_str::<WtEntry>(line) else { continue };
+        let dirty = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&e.worktree)
+            .args(["status", "--porcelain"])
+            .output()
+            .map(|o| o.status.success() && !o.stdout.is_empty())
+            .unwrap_or(false);
+        if dirty {
+            eprintln!(
+                "[agent-teams] keeping orphan worktree with uncommitted changes: {} ({})",
+                e.id,
+                e.worktree.display()
+            );
+            kept.push(line.to_string());
+        } else {
+            let _ = remove_worktree(&e.repo, &e.id, &e.worktree);
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&e.repo)
+                .args(["worktree", "prune"])
+                .output();
+        }
+    }
+    let _ = std::fs::write(registry, kept.join("\n"));
+}
+
+/// Registry file path — a sibling of state_root so the startup state-dir wipe
+/// doesn't erase it.
+fn default_registry_path() -> PathBuf {
+    let sr = default_state_root();
+    let name = sr
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agent-teams".to_string());
+    sr.parent()
+        .map(|p| p.join(format!("{name}-worktrees.jsonl")))
+        .unwrap_or_else(|| PathBuf::from("agent-teams-worktrees.jsonl"))
 }
 
 #[derive(Serialize)]
@@ -61,6 +143,12 @@ fn spawn_workspace(
     };
     let sup = Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root)
         .map_err(|e| e.to_string())?;
+    // record the worktree so it can be swept if this session is orphaned by a
+    // crash/restart (only when a real worktree was created, not the repo-dir
+    // fallback — we must never sweep the user's actual repo).
+    if worktree != repo_path {
+        registry_add(&state.worktree_registry, &id, &repo_path, &worktree);
+    }
     state.sups.lock().unwrap().insert(id.clone(), sup);
     state.meta.lock().unwrap().insert(id, (repo_path, worktree));
     Ok(())
@@ -77,6 +165,7 @@ fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), Stri
             let _ = remove_worktree(&repo, &id, &worktree);
         }
     }
+    registry_remove(&state.worktree_registry, &id);
     let _ = std::fs::remove_dir_all(state.state_root.join(&id));
     Ok(())
 }
@@ -211,6 +300,11 @@ fn default_hooks_dir() -> PathBuf {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state_root = default_state_root();
+    let worktree_registry = default_registry_path();
+    // sweep worktrees orphaned by a prior crash/restart (sessions don't survive
+    // restart — D7 — so recorded worktrees are dead). Dirty ones are kept; run
+    // before the state-dir wipe (the registry is a sibling, so the wipe spares it).
+    sweep_orphan_worktrees(&worktree_registry);
     // within-session only (D7): clear stale per-workspace event files from prior
     // runs so the queue reflects only sessions live in THIS process.
     let _ = std::fs::remove_dir_all(&state_root);
@@ -219,6 +313,7 @@ pub fn run() {
         meta: Mutex::new(HashMap::new()),
         hooks_dir: default_hooks_dir(),
         state_root,
+        worktree_registry,
     };
 
     tauri::Builder::default()

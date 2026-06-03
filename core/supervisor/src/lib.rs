@@ -64,6 +64,11 @@ pub fn add_worktree(repo: &Path, id: &str) -> std::io::Result<(PathBuf, String)>
         .arg(&path)
         .output()?;
     if !out.status.success() {
+        // don't leave an empty `.agent-teams-worktrees/` behind when the target
+        // isn't a git repo (best-effort; remove_dir only succeeds if empty).
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
         return Err(io_err(format!(
             "git worktree add failed: {}",
             String::from_utf8_lossy(&out.stderr)
