@@ -317,12 +317,8 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
     ws.sessionIds[idx] = sessionId;
   }
   if (hasTauri()) {
-    try {
-      // Plan 04-04: cursor mints its own chat id (create-chat) and returns it; persist
-      // the authoritative id so reopen resumes the exact chat (claude keeps its uuid).
-      const minted = await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume });
-      if (minted) ws.sessionIds[idx] = minted;
-    } catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); return null; }
+    try { await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume }); }
+    catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); return null; }
   }
   ensureSession(id);
   ws.paneIds.push(id);
