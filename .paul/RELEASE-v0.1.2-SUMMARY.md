@@ -1,0 +1,42 @@
+# Release v0.1.2 — UI polish & accessibility
+
+**Status:** PREPARED (version bumped, notes written). **NOT yet tagged/built/published** — gated on merges + one GUI pass (see Release gate below).
+**Theme:** first-class visual polish of the desktop UI. No backend/protocol changes; no new product capability. Patch bump 0.1.1 → 0.1.2.
+
+> Version choice: **0.1.2 (patch)** follows the project's v0.1.0→v0.1.1 cadence and reflects "polish, no new feature." The combined visual overhaul is large, so **v0.2.0 (minor) is a defensible alternative** — decide at release time; if chosen, re-bump the 3 app manifests before tagging.
+
+## What ships (two PRs bundled)
+
+### PR #6 — `feat/agent-teams-ui-aesthetics` (design system)
+- Centralized **CSS design-token system**: surfaces (base/panel/elevated/overlay) + elevation ladder & shadows, border/text/accent ramps, semantic colors (success/need/danger/warning/info), 4pt spacing, radius scale, type scale + line-heights, motion tokens.
+- **Accessibility**: 2 computed WCAG-AA fixes (`--muted` 4.21→5.9:1; dark ink on accent buttons 3.22→6.9:1); global `:focus-visible` ring; `prefers-reduced-motion`.
+- **Icons**: inline Lucide SVG sprite replacing color emoji; crosshair for Bridge.
+- **State language**: `WS_PALETTE` → identity-only ramp (workspace dot can't be mistaken for status); active-row accent bar; queue height priority; mono ID labels.
+- Bridge feature (Plan 04-03) absorbed into the new tokenized/iconified style.
+
+### PR (stacked) — `feat/agent-teams-ui-polish` (held lanes D/E/F)
+- **D** — `renderRail` "all clear" empty-state when no agents; `renderWorkspaces` dot now shows **error → red** (precedence: dormant→muted, needs→amber, error→red, else identity).
+- **E** — CSS **entrance animations** (overlay fade, card rise, browser-pane slide) that replay on display-flip. Entrance-only (`.hidden` removes the element instantly, so exit can't animate); killed under reduced-motion.
+- **F** — xterm terminal theme + font now read from CSS tokens (`--bg`/`--fg`/`--font-mono`) at boot, so the terminal surface can't drift from the design tokens.
+
+## Release gate (MUST pass before tag/build/publish)
+This release is double-gated and both gates are outside the headless toolchain:
+1. **Merges** — PR #6 **and** the polish PR merged to `main`. Tag/build must come from merged `main`, not the unmerged branches.
+2. **One real `bun tauri dev` GUI pass** — clears everything the static gate can't:
+   - **E** (animations are temporal — a static frame won't show them)
+   - **F** (xterm only paints in a live terminal)
+   - **`needs_human` amber dot** — deferred/unexercised end-to-end since Phase 03; trigger a real approval and confirm the queue + dot light.
+   - This pass is consistent with the project's own GUI-verify-before-merge discipline (the Phase 04 gate the audit flagged as unrecorded).
+
+## Cut steps (post-merge, after the GUI pass)
+1. `git checkout main && git pull` (with PRs merged).
+2. Confirm manifests at 0.1.2 (or re-bump to 0.2.0 if chosen). `cargo check -p app` to sync `Cargo.lock`.
+3. `bun tauri build` → arm64 `.dmg` (unsigned ad-hoc per D17).
+4. `git tag v0.1.2` + push.
+5. `gh release create v0.1.2` (private repo) with the `.dmg`; mark Latest, demote v0.1.1.
+
+## Deferred / known limitations (carried)
+Code signing/notarization, universal/Intel build, `state-writer.sh` python3 dep, latent `~/Memory/apps/agent-teams` bundle-id collision, repo private. (Carried from v0.1.1 — RELEASE-v0.1.1-SUMMARY.)
+
+## Gates passed in CI/headless this round
+`node --check app/src/main.js` OK · no color emoji / no raw hex outside `:root` · sprite refs = symbols · headless-Chrome render confirms the D empty-state renders + layout holds. Rust workspace unaffected (frontend + docs/manifests only). E/F unverifiable headless → fold into the GUI gate above.
