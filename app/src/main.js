@@ -72,7 +72,16 @@ function ensureSession(id) {
   let fit = null;
   try { fit = new FitAddon(); term.loadAddon(fit); } catch (_) { fit = null; }
   term.open(mount);
-  term.onData((d) => { if (hasTauri()) invoke("send_input", { id, data: d }); });
+  term.onData((d) => {
+    if (!hasTauri()) return;
+    // broadcast mode: one keystroke → every pane in the active workspace
+    // (tmux synchronize-panes / iTerm2 broadcast). Otherwise just this pane.
+    if (broadcast) {
+      for (const pid of broadcastTargets()) invoke("send_input", { id: pid, data: d });
+    } else {
+      invoke("send_input", { id, data: d });
+    }
+  });
   const s = { term, fit, el, consumed: 0, lastRows: 0, lastCols: 0 };
   sessions[id] = s;
   return s;
@@ -92,6 +101,13 @@ function fitSession(s, id) {
 
 let gridMode = false;
 let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
+let broadcast = false; // type once → every pane in the active workspace
+
+// panes that receive broadcast input: the active workspace's live panes.
+function broadcastTargets() {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  return ws ? ws.paneIds.filter((id) => sessions[id]) : [];
+}
 
 // Select a tile as the active pane WITHOUT leaving grid — the active outline
 // follows the click. Use setActive (or ⤢) to maximize/focus the active pane.
@@ -174,6 +190,18 @@ function toggleGrid() {
   gridMode = !gridMode;
   updateGridBtn();
   relayout();
+}
+
+// Broadcast mode: keystrokes in the focused pane fan out to every pane in the
+// active workspace. Tile outlines turn accent so it's obvious it's armed.
+function toggleBroadcast() {
+  broadcast = !broadcast;
+  const b = document.getElementById("broadcast-btn");
+  if (b) b.classList.toggle("active", broadcast);
+  host.classList.toggle("broadcast", broadcast);
+  const n = broadcastTargets().length;
+  showToast(broadcast ? `Broadcast ON → typing goes to all ${n} pane${n === 1 ? "" : "s"}` : "Broadcast off");
+  if (activeId && sessions[activeId]) sessions[activeId].term.focus();
 }
 
 // Stream each session's output incrementally into its own terminal (in order,
@@ -733,6 +761,9 @@ document.addEventListener("keydown", (e) => {
   } else if (e.metaKey && (e.key === "b" || e.key === "B")) {
     e.preventDefault();
     toggleBrowser();
+  } else if (e.metaKey && e.shiftKey && (e.key === "I" || e.key === "i")) {
+    e.preventDefault();
+    toggleBroadcast();
   } else if (e.key === "Escape" && !modal.classList.contains("hidden")) {
     closeModal();
   }
@@ -761,6 +792,8 @@ window.addEventListener("resize", () => {
 
 const gridBtnEl = document.getElementById("grid-btn");
 if (gridBtnEl) gridBtnEl.onclick = () => toggleGrid();
+const broadcastBtnEl = document.getElementById("broadcast-btn");
+if (broadcastBtnEl) broadcastBtnEl.onclick = () => toggleBroadcast();
 const colsSelEl = document.getElementById("cols-sel");
 if (colsSelEl) colsSelEl.onchange = () => { gridCols = parseInt(colsSelEl.value, 10) || 0; relayout(); };
 

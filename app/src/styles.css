@@ -151,12 +151,17 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 .count-tile:hover { border-color: var(--accent); }
 .count-tile.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-#browser-btn {
+#browser-btn, #broadcast-btn {
   background: var(--panel); color: var(--fg); border: 1px solid var(--line);
   border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
 }
-#browser-btn:hover { border-color: var(--accent); }
+#browser-btn:hover, #broadcast-btn:hover { border-color: var(--accent); }
 #browser-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+#broadcast-btn.active { background: var(--need); border-color: var(--need); color: #1a1205; }
+
+/* broadcast armed: every active-workspace tile outlined so it's obvious typing fans out */
+#terminal.broadcast .term-pane { outline: 2px solid var(--need); outline-offset: -2px; }
+#terminal.grid.broadcast .term-pane { border-color: var(--need); }
 
 /* ---- right-side Browser pane ---- */
 #browser {
