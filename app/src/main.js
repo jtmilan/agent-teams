@@ -308,6 +308,12 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
   const id = `${wsId}-p${idx}`;
   const harness = harnessOverride || ws.harness; // per-agent harness; ws.harness stays the default
   ws.sessionIds = ws.sessionIds || [];
+  // Persist the harness PER PANE (not just the workspace default): a mixed
+  // workspace (e.g. p0–p3 claude + p4 cursor) must reopen each pane with ITS
+  // harness, else cursor panes respawn as claude and `--resume` a uuid claude
+  // never registered → "No conversation found".
+  ws.harnesses = ws.harnesses || [];
+  ws.harnesses[idx] = harness;
   let sessionId = ws.sessionIds[idx];
   if (!resume || !sessionId) {
     // create (or reopen with no tracked id) → mint a fresh one and persist by index
@@ -329,7 +335,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
 // Create a workspace with N panes and make it active.
 async function createWorkspace({ name, color, repo, harness, count, prompt }) {
   const wsId = newWsId();
-  workspaces[wsId] = { name, color, repo, harness, paneIds: [], sessionIds: [], counter: 0, count, dormant: false };
+  workspaces[wsId] = { name, color, repo, harness, paneIds: [], sessionIds: [], harnesses: [], counter: 0, count, dormant: false };
   for (let i = 0; i < count; i++) await spawnPane(wsId, prompt);
   setActiveWs(wsId);
   persistWorkspaces();
@@ -438,7 +444,9 @@ function persistWorkspaces() {
       const ws = workspaces[wsId];
       // sessionIds persist so a dormant workspace can RESUME each pane's conversation
       // on reopen (Plan 04-02), not just respawn fresh agents.
-      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length, sessionIds: ws.sessionIds || [] };
+      // harnesses[] persists the PER-PANE harness so a mixed workspace reopens
+      // each pane with its own harness (not just the workspace default).
+      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length, sessionIds: ws.sessionIds || [], harnesses: ws.harnesses || [] };
     })
     .filter((d) => d.count > 0);
   localStorage.setItem("at_workspaces", JSON.stringify(defs));
@@ -450,7 +458,7 @@ function loadWorkspaces() {
   try { defs = JSON.parse(localStorage.getItem("at_workspaces") || "[]"); } catch (_) { defs = []; }
   for (const d of defs) {
     if (!d.wsId) continue;
-    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], sessionIds: Array.isArray(d.sessionIds) ? d.sessionIds : [], counter: 0, count: d.count || 1, dormant: true };
+    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], sessionIds: Array.isArray(d.sessionIds) ? d.sessionIds : [], harnesses: Array.isArray(d.harnesses) ? d.harnesses : [], counter: 0, count: d.count || 1, dormant: true };
   }
   renderWorkspaces();
 }
@@ -466,9 +474,12 @@ async function reopenWorkspace(wsId) {
   ws.counter = 0;
   ws.paneIds = [];
   ws.sessionIds = ws.sessionIds || [];
+  ws.harnesses = ws.harnesses || [];
   const n = ws.count || 1;
   gridMode = n > 1;
-  for (let i = 0; i < n; i++) await spawnPane(wsId, null, null, true);
+  // reopen each pane with ITS persisted harness (falls back to the workspace
+  // default for pre-existing workspaces saved before harnesses[] was tracked).
+  for (let i = 0; i < n; i++) await spawnPane(wsId, null, ws.harnesses[i] || ws.harness, true);
   setActiveWs(wsId);
   persistWorkspaces();
   renderWorkspaces();

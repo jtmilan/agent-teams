@@ -122,6 +122,59 @@ fn parse_harness(s: &str) -> Option<Harness> {
     }
 }
 
+/// Plan 04-05 safety net: true if claude has a stored transcript `<id>.jsonl`
+/// anywhere under `projects`. Globs ALL project dirs (encoding-independent) so a
+/// false "missing" can never make us pass `--session-id <existing-id>` (a
+/// collision); a true "exists" only ever keeps the safe `--resume <id>` path.
+fn claude_session_exists_in(projects: &std::path::Path, session_id: &str) -> bool {
+    let file = format!("{session_id}.jsonl");
+    match std::fs::read_dir(projects) {
+        Ok(rd) => rd.flatten().any(|e| e.path().join(&file).is_file()),
+        Err(_) => false,
+    }
+}
+
+fn claude_session_exists(session_id: &str) -> bool {
+    match std::env::var_os("HOME") {
+        Some(home) => claude_session_exists_in(
+            &std::path::Path::new(&home).join(".claude").join("projects"),
+            session_id,
+        ),
+        None => false,
+    }
+}
+
+/// Plan 04-05 safety net: true if cursor has a NON-EMPTY chat store for `cwd`.
+/// Cursor keys chats by `md5(absolute-cwd)` under `~/.cursor/chats/<hash>/`
+/// (verified). Uses the macOS `md5` CLI (this app ships macOS-only). Any failure
+/// → false, so the caller starts a fresh chat rather than running
+/// `cursor-agent --continue`, which hard-exits ("No previous chats found").
+fn cursor_chat_exists(cwd: &std::path::Path) -> bool {
+    let home = match std::env::var_os("HOME") {
+        Some(h) => h,
+        None => return false,
+    };
+    let out = std::process::Command::new("/sbin/md5")
+        .args(["-q", "-s"])
+        .arg(cwd.as_os_str())
+        .output();
+    let hash = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return false,
+    };
+    if hash.len() != 32 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let dir = std::path::Path::new(&home)
+        .join(".cursor")
+        .join("chats")
+        .join(&hash);
+    match std::fs::read_dir(&dir) {
+        Ok(mut rd) => rd.next().is_some(), // non-empty
+        Err(_) => false,
+    }
+}
+
 /// Create a worktree (best-effort) and spawn the harness in a PTY session.
 #[tauri::command]
 fn spawn_workspace(
@@ -144,12 +197,39 @@ fn spawn_workspace(
         .as_ref()
         .map(|w| w.cwd.clone())
         .unwrap_or_else(|| repo_path.clone());
+
+    // Plan 04-05 safety net: on a reopen, only resume if a session actually
+    // exists on disk; otherwise start FRESH so a missing session never errors
+    // the pane (the red "No conversation found" / cursor's "No previous chats").
+    //   claude: no transcript → fall to `--session-id <id>` (fresh, but the id
+    //           stays stable so the NEXT reopen can resume).
+    //   cursor: no chat for this cwd → no `--continue` (fresh chat) instead of
+    //           `cursor-agent --continue` hard-exiting.
+    let sess_id = session_id;
+    let mut do_resume = resume.unwrap_or(false);
+    if do_resume {
+        match h {
+            Harness::Claude => {
+                let exists = sess_id.as_deref().map(claude_session_exists).unwrap_or(false);
+                if !exists {
+                    do_resume = false; // → session_args = --session-id <id> (fresh, id-stable)
+                }
+            }
+            Harness::Cursor => {
+                if !cursor_chat_exists(&cwd) {
+                    do_resume = false; // → session_args = [] (fresh chat)
+                }
+            }
+            Harness::Bash => {}
+        }
+    }
+
     let spec = WorkspaceSpec {
         id: id.clone(),
         harness: h,
         worktree: cwd,
-        session_id,
-        resume: resume.unwrap_or(false),
+        session_id: sess_id,
+        resume: do_resume,
     };
     let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root) {
         Ok(s) => s,
@@ -887,6 +967,24 @@ mod orchestrate_tests {
         let d = parse_dispatch(&env, &known(&["a"])).unwrap();
         assert_eq!(d.len(), 1, "unknown pane id dropped");
         assert_eq!(d[0].id, "a");
+    }
+
+    #[test]
+    fn claude_session_exists_globs_all_project_dirs() {
+        // Plan 04-05: the safety net must find a transcript regardless of how the
+        // project dir is encoded, and must report missing ids as missing (so a
+        // reopen falls back to a fresh --session-id, never a stale --resume).
+        let tmp = std::env::temp_dir().join(format!("at-claude-net-{}", std::process::id()));
+        let proj = tmp.join("some--encoded--cwd--ws-p0");
+        std::fs::create_dir_all(&proj).unwrap();
+        let sid = "54105c8f-0a2a-4dd1-9f65-3742deb2838d";
+        std::fs::write(proj.join(format!("{sid}.jsonl")), b"{}\n").unwrap();
+
+        assert!(claude_session_exists_in(&tmp, sid), "present transcript found");
+        assert!(!claude_session_exists_in(&tmp, "no-such-id"), "absent id reported missing");
+        assert!(!claude_session_exists_in(std::path::Path::new("/nonexistent/x"), sid), "missing root → false, not panic");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
