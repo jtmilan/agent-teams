@@ -7,7 +7,7 @@ Phase: 04 — Team Orchestration — 🟡 IN PROGRESS (04-01 ✅ closed; 04-02 n
 Plan: 04-01 worktree-scope + fast-create ✅ CLOSED (90ac3f7) · 04-02 persistence/resume (plan next) · 04-03 orchestrator (headline)
 Status: 04-01 loop CLOSED. **🚢 v0.1.1 RELEASED 2026-06-03 (Latest)** — patch fixing GUI-launch agent spawn (minimal PATH → claude/cursor ENOENT; now inject PATH). User-verified terminal spawns. v0.1.0 demoted.
 Prior: **v0.1.0 RELEASED 2026-06-03** — tag v0.1.0 + GitHub Release (private repo) with arm64 .dmg. Release-readiness audit (1 blocker/7 warns/8 polish): blocker FIXED (hooks now bundled as app resources + staged at runtime; {{WRITER}} quoted for spaced paths), cleanups applied (mac-only targets, real Cargo metadata, root README+MIT LICENSE, stale ~/Memory sibling retired). core 11 tests pass; bundle verified end-to-end. Phase 04 = 3 plans; 1/3 done.
-Last activity: 2026-06-03 — cut first release v0.1.0 (PR #2 merged → main, tagged, GitHub Release)
+Last activity: 2026-06-03 — released v0.1.0 then v0.1.1 (GUI-PATH spawn fix); release UNIFY'd → .paul/RELEASE-v0.1.1-SUMMARY.md
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
@@ -24,9 +24,9 @@ Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Works
 PR: #47 (v0.1, head `feat/agent-teams`). Phase 03 on branch `feat/agent-teams-workspaces-browser` — no PR yet.
 
 ### Git State
-Branch: main (dca35f8). Feature work merged via PR #1 (Phase 03+04-01) and PR #2 (release/v0.1.0).
-Tag: **v0.1.0** (dca35f8) → GitHub Release with `Agent.Teams_0.1.0_aarch64.dmg`.
-Release commit: 618bd63 release(v0.1.0): bundle hooks + first-release polish.
+Branch: main (4c15661). Merges: PR #1 (Phase 03+04-01), PR #2 (release/v0.1.0 → dca35f8), PR #3 (fix/gui-path-spawn → 869ad20).
+Tags: **v0.1.0** (dca35f8) · **v0.1.1** (869ad20, Latest) → GitHub Releases with arm64 .dmg. v0.1.0 demoted.
+Key commits: 618bd63 (bundle hooks + polish) · 16674b0 (GUI PATH fix) · 4c15661 (lock+STATE).
 Note: `gh` requires `env -u GITHUB_TOKEN` (bad GITHUB_TOKEN in env; keyring auth works once unset).
 
 ## Decisions
@@ -53,10 +53,10 @@ Note: `gh` requires `env -u GITHUB_TOKEN` (bad GITHUB_TOKEN in env; keyring auth
 ## Session Continuity
 
 Last session: 2026-06-03
-Stopped at: 🚢 v0.1.0 RELEASED (tag + GitHub Release, dmg attached). Release-readiness audit blocker fixed + cleanups landed via PR #2 → main.
+Stopped at: 🚢 v0.1.1 RELEASED (Latest) — GUI-launch agent spawn fixed (PATH injection), user-verified. Release loop UNIFY'd → .paul/RELEASE-v0.1.1-SUMMARY.md. Release was an unplanned ship task atop closed 04-01; NO phase transition (Phase 04 still 1/3).
 Next action: `/paul:plan` Phase 04 Plan 04-02 (persistent/resumable sessions — claude --resume on reopen)
-Resume file: .paul/phases/04-team-orchestration/04-01-SUMMARY.md
-Resume context: v0.1.0 shipped from main (dca35f8). Phase 04 = Team Orchestration (3 plans); 04-01 ✅, next 04-02 persistence/resume, then 04-03 orchestrator (headline). Release gotchas: arm64-only dmg (no Intel); unsigned (xattr workaround); `gh` needs `env -u GITHUB_TOKEN`. The ~/Memory/apps/agent-teams *source* still has the same bundle id — a rebuild THERE re-creates the collision (its built artifact was removed this session; tracked source untouched). Phase 05 = HUD/Scheduler/Voice.
+Resume file: .paul/RELEASE-v0.1.1-SUMMARY.md (release) · .paul/phases/04-team-orchestration/04-01-SUMMARY.md (last plan)
+Resume context: v0.1.1 shipped from main (4c15661). Phase 04 = Team Orchestration (3 plans); 04-01 ✅, next 04-02 persistence/resume, then 04-03 orchestrator (headline). Deferred (see RELEASE summary): signing/notarization, universal/Intel, state-writer python3 dep, needs_human amber dot, ~/Memory source bundle-id (latent), repo private. Gotchas: `gh` needs `env -u GITHUB_TOKEN`; arm64-only + unsigned (xattr). Phase 05 = HUD/Scheduler/Voice.
 
 ## Notes
 
