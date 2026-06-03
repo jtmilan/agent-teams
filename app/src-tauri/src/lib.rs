@@ -129,11 +129,16 @@ fn spawn_workspace(
     id: String,
     harness: String,
     repo: String,
+    // Plan 04-02: stable conversation id (frontend-owned, persisted in localStorage)
+    // and whether this spawn is a reopen (resume) vs a fresh create. Optional so
+    // cursor (no settable id) and any older call site still work.
+    session_id: Option<String>,
+    resume: Option<bool>,
 ) -> Result<(), String> {
     let h = parse_harness(&harness).ok_or("unknown harness")?;
     let repo_path = PathBuf::from(&repo);
     // isolate in a (sparse-scoped) worktree; fall back to the folder itself if
-    // it's not inside a git repo.
+    // it's not inside a git repo. On reopen this reuses an existing worktree dir.
     let wt = add_worktree(&repo_path, &id).ok();
     let cwd = wt
         .as_ref()
@@ -143,6 +148,8 @@ fn spawn_workspace(
         id: id.clone(),
         harness: h,
         worktree: cwd,
+        session_id,
+        resume: resume.unwrap_or(false),
     };
     let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root) {
         Ok(s) => s,
