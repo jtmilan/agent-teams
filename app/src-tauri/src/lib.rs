@@ -104,6 +104,80 @@ fn default_registry_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("agent-teams-worktrees.jsonl"))
 }
 
+// ---- dev self-updater ---------------------------------------------------
+// Lets a dogfooded install (running from /Applications) notice when a fresh
+// `tauri build` lands in the dev tree and offer a one-click swap+relaunch —
+// WITHOUT the running app ever being killed by the rebuild itself (the build
+// only rewrites files under target/, never the /Applications copy in use).
+
+/// Skew (secs) to ignore equal-mtime jitter right after an install (ditto
+/// preserves the source mtime, so a freshly-installed self == target).
+const UPDATE_SKEW_SECS: u64 = 2;
+
+/// Pure decision: is the target build newer than the running binary?
+fn update_available(self_mtime: u64, target_mtime: u64) -> bool {
+    target_mtime > self_mtime.saturating_add(UPDATE_SKEW_SECS)
+}
+
+/// Pointer file naming the dev **target bundle** to update from — a sibling of
+/// state_root (survives the startup wipe). Written by scripts/install-app.sh.
+/// Absent on a real install → the updater stays completely silent.
+fn default_dev_source_path() -> PathBuf {
+    let sr = default_state_root();
+    let name = sr
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agent-teams".to_string());
+    sr.parent()
+        .map(|p| p.join(format!("{name}-dev-source")))
+        .unwrap_or_else(|| PathBuf::from("agent-teams-dev-source"))
+}
+
+/// Read the dev-source pointer → the target `.app` bundle path, iff it exists.
+fn read_dev_source() -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(default_dev_source_path()).ok()?;
+    let bundle = PathBuf::from(raw.trim());
+    if bundle.is_dir() {
+        Some(bundle)
+    } else {
+        None
+    }
+}
+
+/// mtime (unix secs) of a file, or None.
+fn file_mtime_secs(p: &std::path::Path) -> Option<u64> {
+    let md = std::fs::metadata(p).ok()?;
+    md.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// mtime of a bundle's Mach-O executable (`Contents/MacOS/app`).
+fn bundle_binary_mtime(bundle: &std::path::Path) -> Option<u64> {
+    file_mtime_secs(&bundle.join("Contents/MacOS/app"))
+}
+
+/// mtime of the currently-running executable.
+fn self_binary_mtime() -> Option<u64> {
+    std::env::current_exe().ok().and_then(|p| file_mtime_secs(&p))
+}
+
+/// CFBundleShortVersionString of a bundle (best-effort, via PlistBuddy).
+fn bundle_version(bundle: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :CFBundleShortVersionString"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
 #[derive(Serialize)]
 struct QueueRow {
     id: String,
@@ -734,6 +808,38 @@ fn tray_icon_image() -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, w, h)
 }
 
+/// Dev self-update: swap the running app for the newer dev build, then relaunch.
+/// A running Mach-O can't replace itself, so we spawn a DETACHED helper that
+/// waits for THIS process to exit, then `ditto`s the target bundle over the
+/// /Applications copy, re-signs ad-hoc, clears quarantine, and relaunches — then
+/// we exit so the helper can proceed. Errs (no-op) when no dev-source is set.
+#[tauri::command]
+fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
+    let src = read_dev_source().ok_or_else(|| "no dev build available to apply".to_string())?;
+    let dest = "/Applications/Agent Teams.app";
+    let pid = std::process::id();
+    // single-quote the paths (handles spaces); dev paths won't contain quotes.
+    let script = format!(
+        "while /bin/kill -0 {pid} 2>/dev/null; do /bin/sleep 0.3; done; \
+         /usr/bin/ditto '{src}' '{dest}'; \
+         /usr/bin/codesign --force --deep -s - '{dest}'; \
+         /usr/bin/xattr -dr com.apple.quarantine '{dest}'; \
+         /usr/bin/open '{dest}'",
+        pid = pid,
+        src = src.display(),
+        dest = dest,
+    );
+    std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .spawn()
+        .map_err(|e| format!("spawn updater: {e}"))?;
+    // give the child a beat to start waiting, then exit so it can replace us.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -842,6 +948,11 @@ pub fn run() {
             std::thread::spawn(move || {
                 use tauri_plugin_notification::NotificationExt;
                 let mut prev: std::collections::HashSet<String> = std::collections::HashSet::new();
+                // dev self-updater state: own binary mtime (constant for this
+                // process) + the target mtime we've already announced (so a
+                // pending update is surfaced exactly once per fresh build).
+                let self_mtime = self_binary_mtime();
+                let mut announced: Option<u64> = None;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(1000));
                     let live: std::collections::HashSet<String> = {
@@ -874,6 +985,32 @@ pub fn run() {
                         }
                     }
                     prev = needs.iter().map(|r| r.id.clone()).collect();
+
+                    // dev self-updater: if a dev-source pointer exists and the
+                    // target build is newer than us, surface it ONCE (edge-
+                    // triggered on the target mtime) — emit `update-available`
+                    // + one OS notification. Never auto-applies; the user
+                    // clicks "Update Now" → the `apply_update` command.
+                    if let (Some(sm), Some(bundle)) = (self_mtime, read_dev_source()) {
+                        if let Some(tm) = bundle_binary_mtime(&bundle) {
+                            if update_available(sm, tm) && announced != Some(tm) {
+                                announced = Some(tm);
+                                let ver = bundle_version(&bundle).unwrap_or_else(|| "new".into());
+                                let _ = timer_handle.emit(
+                                    "update-available",
+                                    serde_json::json!({ "version": ver, "mtime": tm }),
+                                );
+                                if !focused {
+                                    let _ = timer_handle
+                                        .notification()
+                                        .builder()
+                                        .title("Agent Teams — update available")
+                                        .body(format!("v{ver} is ready. Click Update in the app."))
+                                        .show();
+                                }
+                            }
+                        }
+                    }
                 }
             });
 
@@ -892,10 +1029,38 @@ pub fn run() {
             list_queue,
             orchestrate,
             bridge_new_run,
-            bridge_synthesize
+            bridge_synthesize,
+            apply_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+
+    #[test]
+    fn update_available_only_when_target_is_newer_beyond_skew() {
+        // equal mtimes (fresh install, ditto preserves) → no update
+        assert!(!update_available(1_000, 1_000));
+        // within skew → ignored (jitter)
+        assert!(!update_available(1_000, 1_000 + UPDATE_SKEW_SECS));
+        // strictly newer beyond skew → update
+        assert!(update_available(1_000, 1_000 + UPDATE_SKEW_SECS + 1));
+        // older target → never
+        assert!(!update_available(2_000, 1_500));
+    }
+
+    #[test]
+    fn dev_source_path_is_sibling_of_state_root() {
+        let p = default_dev_source_path();
+        let sr = default_state_root();
+        assert_eq!(p.parent(), sr.parent(), "dev-source must be a sibling of state_root");
+        assert_ne!(p, sr);
+        // not UNDER state_root → survives the startup wipe
+        assert!(!p.starts_with(&sr));
+    }
 }
 
 #[cfg(test)]
