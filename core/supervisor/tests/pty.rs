@@ -27,13 +27,45 @@ fn worktree_add_then_remove() {
         &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"],
     );
 
-    let (path, branch) = add_worktree(&repo, "wsx").unwrap();
-    assert!(path.exists(), "worktree dir created");
-    assert_eq!(branch, "agent-teams/wsx");
+    let wt = add_worktree(&repo, "wsx").unwrap();
+    assert!(wt.root.exists(), "worktree dir created");
+    assert_eq!(wt.branch, "agent-teams/wsx");
+    // repo-root target → cwd is the worktree root (no sparse subpath)
+    assert_eq!(wt.cwd, wt.root);
+    assert_eq!(wt.git_root, std::fs::canonicalize(&repo).unwrap_or(repo.clone()));
 
-    remove_worktree(&repo, "wsx", &path).unwrap();
-    assert!(!path.exists(), "worktree removed");
+    remove_worktree(&wt.git_root, "wsx", &wt.root).unwrap();
+    assert!(!wt.root.exists(), "worktree removed");
 
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn worktree_subfolder_is_sparse() {
+    // AC-1: targeting a subfolder of a larger repo materializes ONLY that subtree.
+    let repo = std::env::temp_dir().join(format!("at-sup-sparse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(repo.join("apps/proj/src")).unwrap();
+    std::fs::create_dir_all(repo.join("other/big")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("apps/proj/src/main.txt"), "a").unwrap();
+    std::fs::write(repo.join("ROOT.md"), "root").unwrap();
+    for i in 0..20 {
+        std::fs::write(repo.join(format!("other/big/f{i}.txt")), "filler").unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+
+    let wt = add_worktree(&repo.join("apps/proj"), "wssub").unwrap();
+    // agent cwd is the subfolder inside the worktree
+    assert!(wt.cwd.ends_with("apps/proj"), "cwd is the subfolder: {:?}", wt.cwd);
+    assert!(wt.cwd.join("src/main.txt").exists(), "subfolder file materialized");
+    // the unrelated big subtree must NOT be checked out
+    assert!(!wt.root.join("other/big").exists(), "other/big NOT materialized (sparse)");
+    assert!(wt.root.join("ROOT.md").exists(), "repo-root files present (cone mode)");
+
+    remove_worktree(&wt.git_root, "wssub", &wt.root).unwrap();
+    assert!(!wt.root.exists(), "worktree removed");
     let _ = std::fs::remove_dir_all(&repo);
 }
 

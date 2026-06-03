@@ -477,6 +477,9 @@ async function openModal() {
   document.getElementById("row-folder").style.display = "";
   document.getElementById("f-recents").style.display = "";
   document.getElementById("f-create").textContent = "Create";
+  // default harness + count to last-used (faster repeat creation)
+  document.getElementById("f-harness").value = localStorage.getItem("at_last_harness") || "claude";
+  setCount(parseInt(localStorage.getItem("at_last_count"), 10) || 1);
   const repoEl = document.getElementById("f-repo");
   if (!repoEl.value) {
     repoEl.value = localStorage.getItem("at_last_folder") || "";
@@ -518,7 +521,7 @@ document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
   btn.onclick = () => setCount(parseInt(btn.dataset.n, 10) || 1);
 });
 
-document.getElementById("f-create").onclick = async () => {
+async function submitModal() {
   const harness = document.getElementById("f-harness").value;
   const prompt = document.getElementById("f-prompt").value;
   const err = document.getElementById("f-error");
@@ -536,6 +539,9 @@ document.getElementById("f-create").onclick = async () => {
   const nameRaw = document.getElementById("f-name").value.trim();
   if (!folder) { err.textContent = "working folder is required"; return; }
   rememberFolder(folder);
+  // remember last harness + count so the next create (and Quick Create) repeats them
+  localStorage.setItem("at_last_harness", harness);
+  localStorage.setItem("at_last_count", String(selectedCount));
   // display name only — never feeds the machine-safe pane/branch id
   const name = nameRaw || folder.split("/").filter(Boolean).pop() || "workspace";
   const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
@@ -544,7 +550,27 @@ document.getElementById("f-create").onclick = async () => {
   document.getElementById("f-prompt").value = "";
   document.getElementById("f-name").value = "";
   await createWorkspace({ name, color, repo: folder, harness, count: selectedCount, prompt });
-};
+}
+document.getElementById("f-create").onclick = submitModal;
+// Enter in the Name or Working-folder field submits (textarea prompt keeps its newline)
+["f-name", "f-repo"].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitModal(); } });
+});
+
+// Quick Create: spawn a workspace from the last-used folder/harness/count with no
+// modal. Falls back to opening the modal if there's no remembered folder yet.
+async function quickCreate() {
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  const folder = localStorage.getItem("at_last_folder");
+  if (!folder) { openModal(); return; }
+  const harness = localStorage.getItem("at_last_harness") || "claude";
+  const count = parseInt(localStorage.getItem("at_last_count"), 10) || 1;
+  const name = folder.split("/").filter(Boolean).pop() || "workspace";
+  const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+  gridMode = count > 1;
+  await createWorkspace({ name, color, repo: folder, harness, count });
+}
 
 // close one pane: kill PTY + remove worktree (backend) + dispose terminal, and
 // splice it out of its owning workspace (else relayout() crashes on a stale id).
@@ -798,6 +824,8 @@ const colsSelEl = document.getElementById("cols-sel");
 if (colsSelEl) colsSelEl.onchange = () => { gridCols = parseInt(colsSelEl.value, 10) || 0; relayout(); };
 
 // WORKSPACES section header: + New (modal) and a collapse caret.
+const wsQuickBtnEl = document.getElementById("ws-quick-btn");
+if (wsQuickBtnEl) wsQuickBtnEl.onclick = () => quickCreate();
 const wsNewBtnEl = document.getElementById("ws-new-btn");
 if (wsNewBtnEl) wsNewBtnEl.onclick = openModal;
 const wsCollapseEl = document.getElementById("ws-collapse");

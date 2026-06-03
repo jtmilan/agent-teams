@@ -15,8 +15,9 @@ use tauri::{Emitter, Manager};
 
 struct AppState {
     sups: Mutex<HashMap<String, Supervisor>>,
-    // id -> (original repo, worktree) for cleanup on close
-    meta: Mutex<HashMap<String, (PathBuf, PathBuf)>>,
+    // id -> Some((git_root, worktree_root)) for cleanup on close; None = ran in
+    // the folder directly (not a git repo → no worktree to remove).
+    meta: Mutex<HashMap<String, Option<(PathBuf, PathBuf)>>>,
     hooks_dir: PathBuf,
     state_root: PathBuf,
     // persistent record of live worktrees (sibling of state_root so it survives
@@ -131,26 +132,37 @@ fn spawn_workspace(
 ) -> Result<(), String> {
     let h = parse_harness(&harness).ok_or("unknown harness")?;
     let repo_path = PathBuf::from(&repo);
-    // isolate in a worktree; fall back to the repo dir if it's not a git repo
-    let worktree = match add_worktree(&repo_path, &id) {
-        Ok((p, _branch)) => p,
-        Err(_) => repo_path.clone(),
-    };
+    // isolate in a (sparse-scoped) worktree; fall back to the folder itself if
+    // it's not inside a git repo.
+    let wt = add_worktree(&repo_path, &id).ok();
+    let cwd = wt
+        .as_ref()
+        .map(|w| w.cwd.clone())
+        .unwrap_or_else(|| repo_path.clone());
     let spec = WorkspaceSpec {
         id: id.clone(),
         harness: h,
-        worktree: worktree.clone(),
+        worktree: cwd,
     };
-    let sup = Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root)
-        .map_err(|e| e.to_string())?;
-    // record the worktree so it can be swept if this session is orphaned by a
-    // crash/restart (only when a real worktree was created, not the repo-dir
-    // fallback — we must never sweep the user's actual repo).
-    if worktree != repo_path {
-        registry_add(&state.worktree_registry, &id, &repo_path, &worktree);
-    }
+    let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root) {
+        Ok(s) => s,
+        Err(e) => {
+            // spawn failed — don't leak the worktree we just created
+            if let Some(w) = &wt {
+                let _ = remove_worktree(&w.git_root, &id, &w.root);
+            }
+            return Err(e.to_string());
+        }
+    };
+    // record the worktree (git_root + root) so it can be swept if this session is
+    // orphaned by a crash/restart. Only when a real worktree exists — never the
+    // fallback, so we never sweep the user's actual repo.
+    let wt_meta = wt.map(|w| {
+        registry_add(&state.worktree_registry, &id, &w.git_root, &w.root);
+        (w.git_root, w.root)
+    });
     state.sups.lock().unwrap().insert(id.clone(), sup);
-    state.meta.lock().unwrap().insert(id, (repo_path, worktree));
+    state.meta.lock().unwrap().insert(id, wt_meta);
     Ok(())
 }
 
@@ -160,10 +172,8 @@ fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), Stri
     if let Some(mut sup) = state.sups.lock().unwrap().remove(&id) {
         sup.kill();
     }
-    if let Some((repo, worktree)) = state.meta.lock().unwrap().remove(&id) {
-        if worktree != repo {
-            let _ = remove_worktree(&repo, &id, &worktree);
-        }
+    if let Some(Some((git_root, wt_root))) = state.meta.lock().unwrap().remove(&id) {
+        let _ = remove_worktree(&git_root, &id, &wt_root);
     }
     registry_remove(&state.worktree_registry, &id);
     let _ = std::fs::remove_dir_all(state.state_root.join(&id));

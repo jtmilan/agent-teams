@@ -50,31 +50,98 @@ pub struct WorkspaceSpec {
     pub worktree: PathBuf,
 }
 
-/// `git worktree add -B agent-teams/<id> .agent-teams-worktrees/<id>`.
-/// Returns (worktree_path, branch_name). The repo must have at least one commit.
-pub fn add_worktree(repo: &Path, id: &str) -> std::io::Result<(PathBuf, String)> {
+/// A git worktree created for a workspace.
+pub struct Worktree {
+    /// where the agent runs — the selected subfolder inside the worktree, or
+    /// the worktree root when the selected folder IS the repo root.
+    pub cwd: PathBuf,
+    /// the worktree root (what `git worktree remove` operates on).
+    pub root: PathBuf,
+    /// the repo's git toplevel (run git worktree commands from here).
+    pub git_root: PathBuf,
+    pub branch: String,
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("git").current_dir(dir).args(args).output()
+}
+
+/// Create an isolated git worktree for `selected`, scoped to only that folder.
+///
+/// If `selected` is a SUBDIRECTORY of a larger repo (git root != selected), the
+/// worktree is created with `--no-checkout` + cone sparse-checkout so ONLY that
+/// subtree (+ repo-root files) materializes — instead of cloning the whole repo
+/// (a large monorepo/vault would otherwise copy 100s of MB per pane). The agent
+/// runs in `<worktree>/<subpath>`. If `selected` IS the repo root, a normal full
+/// worktree is created. Errs if `selected` isn't inside a git repo (caller falls
+/// back to running in the folder directly). The repo must have ≥1 commit.
+pub fn add_worktree(selected: &Path, id: &str) -> std::io::Result<Worktree> {
     let branch = format!("agent-teams/{id}");
-    let path = repo.join(".agent-teams-worktrees").join(id);
-    if let Some(parent) = path.parent() {
+
+    // git toplevel — errs (→ caller fallback) if `selected` isn't in a git repo
+    let top = git_out(selected, &["rev-parse", "--show-toplevel"])?;
+    if !top.status.success() {
+        return Err(io_err(format!(
+            "not a git repo: {}",
+            String::from_utf8_lossy(&top.stderr)
+        )));
+    }
+    let git_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim().to_string());
+
+    // subpath of `selected` within the repo ("" if selected == git root)
+    let canon_sel = std::fs::canonicalize(selected).unwrap_or_else(|_| selected.to_path_buf());
+    let canon_root = std::fs::canonicalize(&git_root).unwrap_or_else(|_| git_root.clone());
+    let subpath = canon_sel
+        .strip_prefix(&canon_root)
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+
+    let root = git_root.join(".agent-teams-worktrees").join(id);
+    if let Some(parent) = root.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let out = Command::new("git")
-        .current_dir(repo)
-        .args(["worktree", "add", "-B", &branch])
-        .arg(&path)
-        .output()?;
-    if !out.status.success() {
-        // don't leave an empty `.agent-teams-worktrees/` behind when the target
-        // isn't a git repo (best-effort; remove_dir only succeeds if empty).
-        if let Some(parent) = path.parent() {
+
+    // create the worktree but don't populate it yet (sparse decides what lands)
+    let add = git_out(
+        &git_root,
+        &["worktree", "add", "--no-checkout", "-B", &branch, &root.to_string_lossy()],
+    )?;
+    if !add.status.success() {
+        if let Some(parent) = root.parent() {
             let _ = std::fs::remove_dir(parent);
         }
         return Err(io_err(format!(
             "git worktree add failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&add.stderr)
         )));
     }
-    Ok((path, branch))
+
+    // helper: run a git step in the worktree; on failure, unwind the worktree
+    let run = |args: &[&str]| -> std::io::Result<()> {
+        let r = git_out(&root, args)?;
+        if !r.status.success() {
+            let _ = remove_worktree(&git_root, id, &root);
+            return Err(io_err(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&r.stderr)
+            )));
+        }
+        Ok(())
+    };
+
+    let cwd = if subpath.as_os_str().is_empty() {
+        run(&["checkout"])?; // repo-root target → full checkout
+        root.clone()
+    } else {
+        let sub = subpath.to_string_lossy().to_string();
+        run(&["sparse-checkout", "init", "--cone"])?;
+        run(&["sparse-checkout", "set", sub.as_str()])?;
+        run(&["checkout"])?; // materialize only the sparse subtree
+        root.join(&subpath)
+    };
+
+    Ok(Worktree { cwd, root, git_root, branch })
 }
 
 /// Remove a workspace worktree and its branch (best-effort).

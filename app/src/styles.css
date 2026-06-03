@@ -34,11 +34,13 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
 }
 .ws-head-actions { display: flex; align-items: center; gap: 6px; }
-#ws-collapse {
+#ws-collapse, #ws-quick-btn {
   background: transparent; color: var(--muted); border: 0; cursor: pointer;
   font-size: 11px; padding: 2px 4px;
 }
 #ws-collapse:hover { color: var(--fg); }
+#ws-quick-btn { font-size: 13px; }
+#ws-quick-btn:hover { color: var(--need); }
 #workspaces { list-style: none; margin: 0; padding: 6px; flex: 1 1 0; min-height: 60px; overflow-y: auto; }
 #workspaces.collapsed { display: none; }
 .wsrow {
