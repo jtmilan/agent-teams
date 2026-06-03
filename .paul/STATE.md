@@ -3,10 +3,10 @@
 ## Current Position
 
 Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; Phase 04 Team Orchestration planning)
-Phase: 04 — Team Orchestration — 🟡 PLANNING (04-01 created, awaiting approval)
-Plan: 04-01 worktree-scope + fast-create (created) · 04-02 persistence/resume (next) · 04-03 orchestrator (headline, next)
-Status: Phase 03 CLOSED + live-verified. Phase 04 opened (user redefined it = Team Orchestration; HUD/Scheduler/Voice → Phase 05). 04-01 PLAN written. Branch feat/agent-teams-workspaces-browser (8 commits incl. broadcast); not merged.
-Last activity: 2026-06-03 — Phase 04 PLAN 04-01 created (worktree scoping + faster create); cleaned 1.5GB orphan worktrees from ~/Memory
+Phase: 04 — Team Orchestration — 🟡 IN PROGRESS (04-01 APPLY✓ live-verified, UNIFY next)
+Plan: 04-01 worktree-scope + fast-create (APPLY✓, commit 90ac3f7) · 04-02 persistence/resume (next) · 04-03 orchestrator (headline)
+Status: 04-01 applied + live-verified ("approved"). core 11 tests pass (incl. sparse subfolder test); app builds clean. Branch feat/agent-teams-workspaces-browser (9 commits); not merged.
+Last activity: 2026-06-03 — Phase 04 / 04-01 APPLY complete (scoped sparse worktrees + faster create)
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
@@ -17,7 +17,7 @@ Progress:
 
 ```
 PLAN ──▶ APPLY ──▶ UNIFY
-  ✓        ○        ○     [Phase 04 / Plan 04-01 created, awaiting approval]
+  ✓        ✓        ○     [Phase 04 / Plan 04-01 applied + verified — UNIFY next]
 ```
 Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Workspaces+Browser ✓ · 04 Team Orchestration 🟡 PLAN.
 PR: #47 (v0.1, head `feat/agent-teams`). Phase 03 on branch `feat/agent-teams-workspaces-browser` — no PR yet.
