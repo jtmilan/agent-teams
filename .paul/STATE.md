@@ -7,7 +7,7 @@ Phase: 04 — Team Orchestration — ✅ IMPLEMENTATION COMPLETE (04-01 ✅; 04-
 Plan: 04-01 worktree-scope ✅ CLOSED (90ac3f7) · 04-02 persistence/resume ✅ CLOSED · 04-03 orchestrator (Bridge) ✅ CLOSED (403ee50)
 Status: **Phase 04 implementation COMPLETE** (3/3 plans closed). 04-03 Bridge orchestrator: talk to one bridge → headless claude synthesizes a tailored task per pane → read-only preview → dispatch per-pane (broadcast stays the dumb primitive). Synthesizer mechanic PROVEN headlessly. core 17 + app 5 tests pass; cargo check + node --check green. **GUI-verify pending for 04-02 (resume) + 04-03 (Bridge)** — cannot click Tauri headlessly (consolidated checklist in 04-03-SUMMARY). Work on `feat/agent-teams-phase04` in EXCLUSIVE worktree `~/Personal/agent-teams-phase04-wt` (a sibling session collided on the shared main checkout — see [[multi-session-worktree-collision]]). Prior: 🚢 v0.1.1 RELEASED 2026-06-03 (D18).
 Prior: **v0.1.0 RELEASED 2026-06-03** — tag v0.1.0 + GitHub Release (private repo) with arm64 .dmg. Release-readiness audit (1 blocker/7 warns/8 polish): blocker FIXED (hooks now bundled as app resources + staged at runtime; {{WRITER}} quoted for spaced paths), cleanups applied (mac-only targets, real Cargo metadata, root README+MIT LICENSE, stale ~/Memory sibling retired). core 11 tests pass; bundle verified end-to-end. Phase 04 = 3 plans; 1/3 done.
-Last activity: 2026-06-03 — cut first release v0.1.0 (PR #2 merged → main, tagged, GitHub Release)
+Last activity: 2026-06-03 — released v0.1.0 then v0.1.1 (GUI-PATH spawn fix); release UNIFY'd → .paul/RELEASE-v0.1.1-SUMMARY.md
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
@@ -24,9 +24,9 @@ Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Works
 PR: #47 (v0.1). Phase 04 on branch `feat/agent-teams-phase04` → PR to main (open at phase close; GUI-verify + merge are the user's gate).
 
 ### Git State
-Branch: main (dca35f8). Feature work merged via PR #1 (Phase 03+04-01) and PR #2 (release/v0.1.0).
-Tag: **v0.1.0** (dca35f8) → GitHub Release with `Agent.Teams_0.1.0_aarch64.dmg`.
-Release commit: 618bd63 release(v0.1.0): bundle hooks + first-release polish.
+Branch: main (4c15661). Merges: PR #1 (Phase 03+04-01), PR #2 (release/v0.1.0 → dca35f8), PR #3 (fix/gui-path-spawn → 869ad20).
+Tags: **v0.1.0** (dca35f8) · **v0.1.1** (869ad20, Latest) → GitHub Releases with arm64 .dmg. v0.1.0 demoted.
+Key commits: 618bd63 (bundle hooks + polish) · 16674b0 (GUI PATH fix) · 4c15661 (lock+STATE).
 Note: `gh` requires `env -u GITHUB_TOKEN` (bad GITHUB_TOKEN in env; keyring auth works once unset).
 
 ## Decisions
@@ -63,6 +63,10 @@ Stopped at: **Phase 04 implementation COMPLETE** (04-01/02/03 all closed). On `f
 Next action: open PR `feat/agent-teams-phase04` → main; user runs the GUI-verify checklist (04-03-SUMMARY) then merges. Then Phase 05 (HUD/Scheduler/Voice).
 Resume file: .paul/phases/04-team-orchestration/04-03-SUMMARY.md
 Resume context: ⚠️ MULTI-SESSION repo — do NOT work in the shared main checkout; use the dedicated worktree (a sibling session collided once, scattering commits; recovered via reflog — see [[multi-session-worktree-collision]]). `feat/agent-teams-phase04` is locked to the dedicated worktree. Phase 04 = scoped worktrees (04-01) + resumable conversations (04-02, D19–D21) + Bridge orchestrator (04-03, D22–D24). GUI-verify is the user's gate before merge (cannot drive Tauri headlessly). `gh` needs `env -u GITHUB_TOKEN`. Phase 05 = HUD/Scheduler/Voice.
+Stopped at: 🚢 v0.1.1 RELEASED (Latest) — GUI-launch agent spawn fixed (PATH injection), user-verified. Release loop UNIFY'd → .paul/RELEASE-v0.1.1-SUMMARY.md. Release was an unplanned ship task atop closed 04-01; NO phase transition (Phase 04 still 1/3).
+Next action: `/paul:plan` Phase 04 Plan 04-02 (persistent/resumable sessions — claude --resume on reopen)
+Resume file: .paul/RELEASE-v0.1.1-SUMMARY.md (release) · .paul/phases/04-team-orchestration/04-01-SUMMARY.md (last plan)
+Resume context: v0.1.1 shipped from main (4c15661). Phase 04 = Team Orchestration (3 plans); 04-01 ✅, next 04-02 persistence/resume, then 04-03 orchestrator (headline). Deferred (see RELEASE summary): signing/notarization, universal/Intel, state-writer python3 dep, needs_human amber dot, ~/Memory source bundle-id (latent), repo private. Gotchas: `gh` needs `env -u GITHUB_TOKEN`; arm64-only + unsigned (xattr). Phase 05 = HUD/Scheduler/Voice.
 
 ## Notes
 
