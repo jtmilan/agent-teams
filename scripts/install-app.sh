@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# install-app.sh — install the built Tauri bundle to /Applications and run THAT copy.
+#
+# WHY: launching the app straight from target/release/bundle/... means every
+# `tauri build` rewrites the exact Mach-O you're running -> macOS SIGKILLs it
+# ("Killed: 9"). Running a copy in /Applications decouples "the app I use" from
+# "the build output", so phase rebuilds (which only touch target/) never
+# interrupt the running app.
+#
+# Usage:
+#   bash scripts/install-app.sh            # install latest built bundle, relaunch
+#   bash scripts/install-app.sh --build    # `bun tauri build` first, then install
+#   bash scripts/install-app.sh --no-open  # install only, don't relaunch
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_NAME="Agent Teams"
+SRC="$REPO/app/src-tauri/target/release/bundle/macos/$APP_NAME.app"
+DEST="/Applications/$APP_NAME.app"
+
+DO_BUILD=0
+DO_OPEN=1
+for arg in "$@"; do
+  case "$arg" in
+    --build)   DO_BUILD=1 ;;
+    --no-open) DO_OPEN=0 ;;
+    *) echo "unknown arg: $arg" >&2; exit 2 ;;
+  esac
+done
+
+if [[ "$DO_BUILD" == "1" ]]; then
+  echo "==> building (bun tauri build)…"
+  ( cd "$REPO/app" && bun tauri build )
+fi
+
+if [[ ! -d "$SRC" ]]; then
+  echo "ERROR: no built bundle at: $SRC" >&2
+  echo "       run with --build, or run \`bun tauri build\` in app/ first." >&2
+  exit 1
+fi
+
+# Quit ALL running instances first — two instances would collide on the shared
+# app-support state_root + WKWebView localStorage (same bundle id).
+echo "==> quitting any running '$APP_NAME'…"
+osascript -e "quit app \"$APP_NAME\"" 2>/dev/null || true
+sleep 1
+pkill -f "$APP_NAME.app/Contents/MacOS/app" 2>/dev/null || true
+sleep 1
+
+echo "==> installing -> $DEST"
+rm -rf "$DEST"
+ditto "$SRC" "$DEST"                       # bundle-correct copy (preserves perms/xattrs)
+codesign --force --deep -s - "$DEST"       # re-apply ad-hoc signature
+xattr -dr com.apple.quarantine "$DEST"     # clear Gatekeeper quarantine
+
+VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$DEST/Contents/Info.plist" 2>/dev/null || echo '?')"
+echo "==> installed v$VER"
+
+# Seed the dev-updater pointer: a sibling of state_root (survives the startup
+# wipe) naming the dev TARGET bundle. The running /Applications app reads this,
+# notices when a fresh `tauri build` lands, and offers a one-click in-app update
+# (no terminal needed) — without the rebuild ever killing the running app.
+STATE_DIR="${AGENT_TEAMS_STATE_DIR:-$HOME/Library/Application Support/agent-teams}"
+DEV_SOURCE="$(dirname "$STATE_DIR")/$(basename "$STATE_DIR")-dev-source"
+mkdir -p "$(dirname "$DEV_SOURCE")"
+printf '%s\n' "$SRC" > "$DEV_SOURCE"
+echo "==> dev-updater pointer -> $DEV_SOURCE"
+
+if [[ "$DO_OPEN" == "1" ]]; then
+  echo "==> launching $DEST"
+  open "$DEST"
+fi
+echo "done. Use the /Applications copy from now on — phase rebuilds won't touch it."
+echo "     After each \`bun tauri build\`, the running app shows an 'Update Now' card."

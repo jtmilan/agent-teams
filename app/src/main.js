@@ -1070,6 +1070,33 @@ if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("jump-to-top", () => focusTop());
 }
 
+// ---- dev self-updater: "Update Available" card + persistent sidebar pill ----
+// The backend (1s timer) emits `update-available` once per fresh dev build when
+// a dev-source pointer exists. We surface a card + a sidebar pill; the user
+// chooses when to apply. Applying relaunches (a running app can't hot-swap its
+// own binary), so it's never automatic — "just don't close it" until I click.
+function showUpdate(version) {
+  const sub = document.getElementById("up-sub");
+  if (sub) sub.textContent = version ? `Agent Teams v${version}` : "Agent Teams";
+  document.getElementById("update-card")?.classList.remove("hidden");
+  document.getElementById("update-pill")?.classList.remove("hidden");
+}
+function hideUpdateCard() { document.getElementById("update-card")?.classList.add("hidden"); }
+async function applyUpdate() {
+  hideUpdateCard();
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  showToast("Updating — the app will relaunch…");
+  try { await invoke("apply_update"); }
+  catch (e) { showToast("Update failed: " + String(e)); }
+}
+document.getElementById("up-now")?.addEventListener("click", applyUpdate);
+document.getElementById("update-pill")?.addEventListener("click", applyUpdate);
+document.getElementById("up-later")?.addEventListener("click", hideUpdateCard);
+document.getElementById("up-x")?.addEventListener("click", hideUpdateCard);
+if (tauriEvent && tauriEvent.listen) {
+  tauriEvent.listen("update-available", (e) => showUpdate(e && e.payload && e.payload.version));
+}
+
 // refit the active terminal on window resize (debounced; active only)
 let resizeTimer;
 window.addEventListener("resize", () => {
