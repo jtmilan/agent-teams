@@ -2,17 +2,18 @@
 
 ## Current Position
 
-Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; Phase 04 ✅ implemented — GUI-verify pending)
-Phase: 04 — Team Orchestration — ✅ IMPLEMENTATION COMPLETE (04-01 ✅; 04-02 ✅; 04-03 ✅) — GUI-verify pending
-Plan: 04-01 worktree-scope ✅ CLOSED (90ac3f7) · 04-02 persistence/resume ✅ CLOSED · 04-03 orchestrator (Bridge) ✅ CLOSED (403ee50)
+Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; Phase 04 ✅ implemented — GUI-verify pending; Phase 05 started — 05-01 HUD ✅ PR #5)
+Phase: 04 — Team Orchestration ✅ IMPL COMPLETE (GUI-verify pending) · 05 — HUD/Scheduler/Voice 🟡 IN PROGRESS (05-01 ✅ CLOSED, PR #5; 05-02 next)
+Plan: 04-01 ✅ (90ac3f7) · 04-02 persistence/resume ✅ · 04-03 Bridge ✅ (403ee50) · **05-01 HUD ✅ CLOSED → commit bf8b8aa, PR #5 (base main)** · 05-02 Scheduler next · 05-03 Voice TBD
 Status: **Phase 04 implementation COMPLETE** (3/3 plans closed). 04-03 Bridge orchestrator: talk to one bridge → headless claude synthesizes a tailored task per pane → read-only preview → dispatch per-pane (broadcast stays the dumb primitive). Synthesizer mechanic PROVEN headlessly. core 17 + app 5 tests pass; cargo check + node --check green. **GUI-verify pending for 04-02 (resume) + 04-03 (Bridge)** — cannot click Tauri headlessly (consolidated checklist in 04-03-SUMMARY). Work on `feat/agent-teams-phase04` in EXCLUSIVE worktree `~/Personal/agent-teams-phase04-wt` (a sibling session collided on the shared main checkout — see [[multi-session-worktree-collision]]). Prior: 🚢 v0.1.1 RELEASED 2026-06-03 (D18).
 Prior: **v0.1.0 RELEASED 2026-06-03** — tag v0.1.0 + GitHub Release (private repo) with arm64 .dmg. Release-readiness audit (1 blocker/7 warns/8 polish): blocker FIXED (hooks now bundled as app resources + staged at runtime; {{WRITER}} quoted for spaced paths), cleanups applied (mac-only targets, real Cargo metadata, root README+MIT LICENSE, stale ~/Memory sibling retired). core 11 tests pass; bundle verified end-to-end. Phase 04 = 3 plans; 1/3 done.
 Last activity: 2026-06-03 — released v0.1.0 then v0.1.1 (GUI-PATH spawn fix); release UNIFY'd → .paul/RELEASE-v0.1.1-SUMMARY.md
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
-- Milestone v1: [███████▱▱▱] ~70% (Phase 03 ✅; Phase 04 ✅ implemented/GUI-verify pending; Phase 05 HUD/Scheduler/Voice later)
+- Milestone v1: [████████▱▱] ~75% (Phase 03 ✅; Phase 04 ✅ impl/GUI-verify pending; Phase 05 1/3 — 05-01 ✅)
 - Phase 04 (Team Orchestration): [█████████] 100% impl — 04-01 ✅, 04-02 ✅, 04-03 ✅ (GUI-verify pending)
+- Phase 05 (HUD/Scheduler/Voice): [███▱▱▱▱▱▱▱] ~33% — 05-01 HUD ✅ CLOSED (PR #5), 05-02/05-03 remain
 
 ## Loop Position
 
@@ -55,10 +56,15 @@ Note: `gh` requires `env -u GITHUB_TOKEN` (bad GITHUB_TOKEN in env; keyring auth
 | D22 | **Orchestrator synthesizer = headless `claude -p --output-format json --no-session-persistence`** (HOME cwd, injected PATH, stdin nulled). Two-layer parse: envelope JSON → `.result` → inner `[{id,task}]`. Broadcast (⇉) stays the dumb same-to-all primitive; the Bridge is the smart split. | 04-03 |
 | D23 | **Preview-then-dispatch, fail-safe.** Backend returns the {id,task} mapping; frontend shows a READ-ONLY preview, then dispatches each task to its own pane via `send_input`. `parse_dispatch` Errs on unparseable/zero-match → UI dispatches NOTHING (no garbage to N agents). | 04-03 |
 | D24 | **Per-pane focus is request-only** (Bridge UI inputs, not persisted; no per-pane role in the data model). Synthesis is **claude-only**; cursor panes only RECEIVE dispatched tasks. One-shot synthesize→dispatch; no multi-turn relay (that's ROADMAP v2 Context Router/MCP). | 04-03 |
+| D25 | **Phase 05 = 3 plans, HUD-first**: 05-01 HUD → 05-02 Scheduler (429) → 05-03 Voice. HUD leads on lowest new-tech risk + pure leverage over the shipped queue; PRD "pull voice earlier" = v1-not-v2 (already satisfied), not voice-before-HUD within the phase. | Phase 05 / 05-01 |
+| D26 | **HUD (05-01) = backend-driven, asset-free, command-free.** Tray badge + notifications run off a 1s backend timer sharing `compute_queue` with `list_queue` (one ranking, correct window-hidden). Tray icon = template `Image` generated in code (no asset; tauri.conf untouched). `invoke_handler![]` untouched. Notifications edge-triggered + focus-suppressed; name workspace **id** not Name (D12); RateLimit excluded (→ Scheduler 05-02, D4). `app/src-tauri` made own `[workspace] resolver=2` (nested-worktree build fix). | Phase 05 / 05-01 |
 
 ## Session Continuity
 
 Last session: 2026-06-03
+Stopped at: **05-01 HUD CLOSED + rebased onto main** (which now has Phase 04 merged). Commit bf8b8aa, **PR #5** (base main). Rebase resolved 2 conflicts: lib.rs (kept BOTH Bridge orchestrator + HUD; invoke_handler has both) + this STATE.md. `cargo check` app ✓ post-merge. Next: `/paul:plan` 05-02 Scheduler.
+Resume file (Phase 05): .paul/phases/05-hud-scheduler-voice/05-01-SUMMARY.md
+--- (Phase 04, from main) ---
 Stopped at: **Phase 04 implementation COMPLETE** (04-01/02/03 all closed). On `feat/agent-teams-phase04` in EXCLUSIVE worktree `~/Personal/agent-teams-phase04-wt`. core 17 + app 5 tests pass; node --check green. GUI-verify pending (resume + Bridge).
 Next action: open PR `feat/agent-teams-phase04` → main; user runs the GUI-verify checklist (04-03-SUMMARY) then merges. Then Phase 05 (HUD/Scheduler/Voice).
 Resume file: .paul/phases/04-team-orchestration/04-03-SUMMARY.md

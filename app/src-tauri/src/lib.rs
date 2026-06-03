@@ -271,14 +271,16 @@ fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
     state.sups.lock().unwrap().keys().cloned().collect()
 }
 
-/// The ranked "who needs you" queue. Only sessions LIVE in this process's
-/// registry are shown — stale event files from prior runs are ignored (D7:
-/// reattach is within-session only).
-#[tauri::command]
-fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
-    let live: std::collections::HashSet<String> =
-        state.sups.lock().unwrap().keys().cloned().collect();
-    current_states(&discover(&state.state_root))
+/// Compute the "who needs you" queue rows for the given live workspace ids.
+/// Shared by the `list_queue` command (frontend) AND the backend HUD timer (tray
+/// badge + notifications) so both read the SAME signal — the menubar stays correct
+/// even when the frontend isn't rendering (Plan 05-01). Only sessions LIVE in this
+/// process are included; stale event files from prior runs are ignored (D7).
+fn compute_queue(
+    state_root: &std::path::Path,
+    live: &std::collections::HashSet<String>,
+) -> Vec<QueueRow> {
+    current_states(&discover(state_root))
         .into_iter()
         .filter(|(id, _, _)| live.contains(id))
         .map(|(id, h, st)| QueueRow {
@@ -296,6 +298,15 @@ fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
             needs_human: st.needs_human,
         })
         .collect()
+}
+
+/// The ranked "who needs you" queue (frontend command). Thin wrapper over
+/// [`compute_queue`] — returns identical rows as before the 05-01 refactor.
+#[tauri::command]
+fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
+    let live: std::collections::HashSet<String> =
+        state.sups.lock().unwrap().keys().cloned().collect();
+    compute_queue(&state.state_root, &live)
 }
 
 fn default_state_root() -> PathBuf {
@@ -488,11 +499,47 @@ async fn orchestrate(panes: Vec<PaneCtx>, goal: String) -> Result<Vec<Dispatch>,
     parse_dispatch(&raw, &known)
 }
 
+/// Raise + focus the main window and tell the frontend to jump to the top of the
+/// queue. Single shared path for the ⌘⇧J global shortcut, the tray left-click, and
+/// the tray "Jump to top" menu item (Plan 05-01 — don't fork the jump logic).
+fn raise_and_jump(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+    let _ = app.emit("jump-to-top", ());
+}
+
+/// A small monochrome glyph (filled circle) for the menubar tray, generated in
+/// code so there's no asset to bundle. Rendered as a macOS *template* image
+/// (alpha-only) so the system tints it for light/dark menubars — the needs-you
+/// COUNT is carried by the tray title, not color.
+fn tray_icon_image() -> tauri::image::Image<'static> {
+    let (w, h) = (32u32, 32u32);
+    let (cx, cy, r) = (16.0f32, 16.0f32, 11.0f32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            if dx * dx + dy * dy <= r * r {
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = 0;
+                rgba[i + 1] = 0;
+                rgba[i + 2] = 0;
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+    tauri::image::Image::new_owned(rgba, w, h)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let state_root = default_state_root();
             let worktree_registry = default_registry_path();
@@ -508,6 +555,8 @@ pub fn run() {
             // and register state here rather than before the builder.
             let hooks_dir = resolve_hooks_dir(app);
             eprintln!("[agent-teams] hooks_dir = {}", hooks_dir.display());
+            // clone for the HUD timer thread before state_root is moved into AppState
+            let state_root_timer = state_root.clone();
             app.manage(AppState {
                 sups: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
@@ -525,14 +574,109 @@ pub fn run() {
             let jump = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyJ);
             app.global_shortcut().on_shortcut(jump, move |_app, _scut, event| {
                 if event.state() == ShortcutState::Pressed {
-                    if let Some(w) = handle.get_webview_window("main") {
-                        let _ = w.unminimize();
-                        let _ = w.show();
-                        let _ = w.set_focus();
-                    }
-                    let _ = handle.emit("jump-to-top", ());
+                    raise_and_jump(&handle);
                 }
             })?;
+
+            // ---- Phase 05 / 05-01: menubar HUD (tray badge + OS notifications) ----
+            // Tray icon: left-click = jump-to-top (reuses raise_and_jump); right-click
+            // opens a menu (Jump / Show / Quit). The badge (title) is driven by the
+            // backend timer below, so it's correct while the window is hidden.
+            {
+                use tauri::menu::{Menu, MenuItem};
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+                let jump_i = MenuItem::with_id(app, "jump", "Jump to top of queue", true, None::<&str>)?;
+                let show_i = MenuItem::with_id(app, "show", "Show window", true, None::<&str>)?;
+                let quit_i = MenuItem::with_id(app, "quit", "Quit Agent Teams", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&jump_i, &show_i, &quit_i])?;
+
+                let _tray = TrayIconBuilder::with_id("at-tray")
+                    .icon(tray_icon_image())
+                    .icon_as_template(true)
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id().as_ref() {
+                        "jump" => raise_and_jump(app),
+                        "show" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            raise_and_jump(tray.app_handle());
+                        }
+                    })
+                    .build(app)?;
+            }
+
+            // Request notification permission once (best-effort: a denial leaves the
+            // tray working and notifications no-op — never panic on the result).
+            {
+                use tauri::plugin::PermissionState;
+                use tauri_plugin_notification::NotificationExt;
+                if let Ok(state) = app.notification().permission_state() {
+                    if state != PermissionState::Granted {
+                        let _ = app.notification().request_permission();
+                    }
+                }
+            }
+
+            // Backend HUD timer: every ~1s recompute the queue, update the tray badge
+            // (count of needs_human; None = neutral, no "0"), and fire ONE OS
+            // notification on the transition a workspace ENTERS needs_human — unless
+            // the window is focused. Edge-triggered via a prev-set; `prev` is updated
+            // every tick (even when focused) so a persisting block won't fire later.
+            let timer_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                use tauri_plugin_notification::NotificationExt;
+                let mut prev: std::collections::HashSet<String> = std::collections::HashSet::new();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    let live: std::collections::HashSet<String> = {
+                        let st = timer_handle.state::<AppState>();
+                        let g = st.sups.lock().unwrap();
+                        g.keys().cloned().collect()
+                    };
+                    let rows = compute_queue(&state_root_timer, &live);
+                    let needs: Vec<&QueueRow> = rows.iter().filter(|r| r.needs_human).collect();
+                    let count = needs.len();
+
+                    if let Some(tray) = timer_handle.tray_by_id("at-tray") {
+                        let _ = tray.set_title(if count > 0 { Some(count.to_string()) } else { None });
+                    }
+
+                    let focused = timer_handle
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_focused().ok())
+                        .unwrap_or(false);
+                    if !focused {
+                        for r in &needs {
+                            if !prev.contains(&r.id) {
+                                let _ = timer_handle
+                                    .notification()
+                                    .builder()
+                                    .title(format!("{} · {} needs you", r.harness, r.id))
+                                    .body(format!("waiting: {}", r.reason))
+                                    .show();
+                            }
+                        }
+                    }
+                    prev = needs.iter().map(|r| r.id.clone()).collect();
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

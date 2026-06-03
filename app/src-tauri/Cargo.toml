@@ -1,3 +1,13 @@
+# This Tauri app is its own cargo workspace root: `app/` is excluded from the repo
+# root workspace (own target + deps tree). The empty [workspace] table stops cargo
+# walking UP into an enclosing workspace — required when the checkout is a git
+# worktree physically nested inside the main repo (else cargo binds to the main
+# repo's workspace and errors). Harmless in the main checkout (app already excluded).
+# resolver "2" pinned to match the repo root workspace + how v0.1.1 was built
+# (a bare table can default to resolver 1 → different feature unification).
+[workspace]
+resolver = "2"
+
 [package]
 name = "app"
 version = "0.1.1"
@@ -18,9 +28,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 supervisor = { path = "../../core/supervisor" }
