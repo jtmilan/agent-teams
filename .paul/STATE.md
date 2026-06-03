@@ -23,8 +23,9 @@ Phase 00 Spike ✓ · Phase 01 Spine ✓ · Phase 02 Supervisor+Queue ✓ (v0.1 
 PR: #47 (v0.1, head `feat/agent-teams`). Phase 03 on branch `feat/agent-teams-workspaces-browser` — no PR yet.
 
 ### Git State
-Last commit: 0bd061e (Phase 03 UNIFY docs) · Branch: feat/agent-teams-workspaces-browser
+Last commit: docs(agent-teams) Phase 03 UNIFY (branch tip) · Branch: feat/agent-teams-workspaces-browser
 Feature branches merged: none (Phase 03 not yet merged to main)
+Phase 03 commits: af3d49d (workspaces) · 8d511a9 (browser+capture) · 865fc4d (verify-fixes) · 7f6cd25 (state) · + UNIFY docs
 
 ## Decisions
 
