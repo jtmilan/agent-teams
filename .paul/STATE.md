@@ -2,26 +2,26 @@
 
 ## Current Position
 
-Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; Phase 04 Team Orchestration planning)
-Phase: 04 — Team Orchestration — 🟡 IN PROGRESS (04-01 ✅ closed; 04-02 next)
-Plan: 04-01 worktree-scope + fast-create ✅ CLOSED (90ac3f7) · 04-02 persistence/resume (plan next) · 04-03 orchestrator (headline)
-Status: 04-01 loop CLOSED. **🚢 v0.1.1 RELEASED 2026-06-03 (Latest)** — patch fixing GUI-launch agent spawn (minimal PATH → claude/cursor ENOENT; now inject PATH). User-verified terminal spawns. v0.1.0 demoted.
+Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; Phase 04 Team Orchestration 2/3)
+Phase: 04 — Team Orchestration — 🟡 IN PROGRESS (04-01 ✅; 04-02 ✅ closed; 04-03 orchestrator next)
+Plan: 04-01 worktree-scope ✅ CLOSED (90ac3f7) · 04-02 persistence/resume ✅ CLOSED (feat/agent-teams-phase04) · 04-03 orchestrator (headline) — NEXT
+Status: 04-02 loop CLOSED. Resumable sessions: reopen continues prior conversation (claude --resume <id> / cursor --continue). Resume mechanic PROVEN headlessly (BANANA round-trip incl. worktree delete+recreate). core 17 tests pass; cargo check + node --check green. **GUI-verify pending** (cannot click Tauri headlessly). Work on branch `feat/agent-teams-phase04` (off main 4c15661) — NOT yet PR'd; will PR at phase end. Prior: 🚢 v0.1.1 RELEASED 2026-06-03 (GUI-launch PATH fix, D18).
 Prior: **v0.1.0 RELEASED 2026-06-03** — tag v0.1.0 + GitHub Release (private repo) with arm64 .dmg. Release-readiness audit (1 blocker/7 warns/8 polish): blocker FIXED (hooks now bundled as app resources + staged at runtime; {{WRITER}} quoted for spaced paths), cleanups applied (mac-only targets, real Cargo metadata, root README+MIT LICENSE, stale ~/Memory sibling retired). core 11 tests pass; bundle verified end-to-end. Phase 04 = 3 plans; 1/3 done.
 Last activity: 2026-06-03 — cut first release v0.1.0 (PR #2 merged → main, tagged, GitHub Release)
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
-- Milestone v1: [████▱▱▱▱▱▱] ~40% (Phase 03 ✅; Phase 04 1/3; Phase 05 HUD/Scheduler/Voice later)
-- Phase 04 (Team Orchestration): [███▱▱▱▱▱▱▱] ~33% — 04-01 ✅, 04-02/04-03 remain
+- Milestone v1: [█████▱▱▱▱▱] ~50% (Phase 03 ✅; Phase 04 2/3; Phase 05 HUD/Scheduler/Voice later)
+- Phase 04 (Team Orchestration): [██████▱▱▱] ~67% — 04-01 ✅, 04-02 ✅, 04-03 (orchestrator) remains
 
 ## Loop Position
 
 ```
 PLAN ──▶ APPLY ──▶ UNIFY
-  ✓        ✓        ✓     [04-01 loop closed — ready to PLAN 04-02]
+  ✓        ✓        ✓     [04-02 loop closed — ready to PLAN 04-03 orchestrator]
 ```
-Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Workspaces+Browser ✓ · 04 Team Orchestration 🟡 (1/3).
-PR: #47 (v0.1, head `feat/agent-teams`). Phase 03 on branch `feat/agent-teams-workspaces-browser` — no PR yet.
+Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Workspaces+Browser ✓ · 04 Team Orchestration 🟡 (2/3).
+PR: #47 (v0.1, head `feat/agent-teams`). Phase 03 on branch `feat/agent-teams-workspaces-browser` — no PR yet. Phase 04 (04-02 onward) on `feat/agent-teams-phase04` — PR at phase end.
 
 ### Git State
 Branch: main (dca35f8). Feature work merged via PR #1 (Phase 03+04-01) and PR #2 (release/v0.1.0).
@@ -49,14 +49,17 @@ Note: `gh` requires `env -u GITHUB_TOKEN` (bad GITHUB_TOKEN in env; keyring auth
 | D16 | **Hooks ship as Tauri `bundle.resources` (map form → `$RESOURCE/hooks`), staged at runtime to a writable exec-bit-correct dir; `{{WRITER}}` quoted in templates** for spaced bundle paths. Packaged app no longer depends on the source tree. | v0.1.0 release |
 | D17 | **First release = unsigned ad-hoc arm64 .dmg**, private GitHub Release; Gatekeeper via `xattr -dr com.apple.quarantine`. Signing/notarization (paid Apple Dev) deferred; universal/Intel deferred. | v0.1.0 release |
 | D18 | **GUI launch loses shell PATH** → `Supervisor::spawn` injects a PATH (login-shell PATH + prepend /opt/homebrew/bin, /usr/local/bin, ~/.local/bin, ~/.cargo/bin) so claude/cursor resolve. Login-shell capture alone was insufficient here; the explicit prepend is load-bearing. | v0.1.1 fix |
+| D19 | **Resume is CONVERSATION-level, not full git-state persistence.** Harnesses persist transcripts cwd-path-keyed (`~/.claude/projects/`), surviving worktree delete. A CLEAN worktree still resets to committed git state on restart; the existing dirty-keep sweep preserves uncommitted files. Do not over-claim "persistence". | 04-02 |
+| D20 | **Session id is frontend-owned + persisted in localStorage; backend stays stateless across restart** (state_root is wiped on startup, D7). Resume = a frontend-driven replay (pass stored id + resume flag), NOT a live-PTY reattach. | 04-02 |
+| D21 | **claude resume = dictated `--session-id <uuid>` (create) + `--resume <uuid>` (reopen); cursor = `--continue`** (no settable id; resumes most-recent-in-cwd, 1:1 with the pane). `session_args()` is a pure, unit-tested arg-builder. Proven headless before plumbing (BANANA round-trip incl. worktree delete+recreate). | 04-02 |
 
 ## Session Continuity
 
 Last session: 2026-06-03
-Stopped at: 🚢 v0.1.0 RELEASED (tag + GitHub Release, dmg attached). Release-readiness audit blocker fixed + cleanups landed via PR #2 → main.
-Next action: `/paul:plan` Phase 04 Plan 04-02 (persistent/resumable sessions — claude --resume on reopen)
-Resume file: .paul/phases/04-team-orchestration/04-01-SUMMARY.md
-Resume context: v0.1.0 shipped from main (dca35f8). Phase 04 = Team Orchestration (3 plans); 04-01 ✅, next 04-02 persistence/resume, then 04-03 orchestrator (headline). Release gotchas: arm64-only dmg (no Intel); unsigned (xattr workaround); `gh` needs `env -u GITHUB_TOKEN`. The ~/Memory/apps/agent-teams *source* still has the same bundle id — a rebuild THERE re-creates the collision (its built artifact was removed this session; tracked source untouched). Phase 05 = HUD/Scheduler/Voice.
+Stopped at: 04-02 loop CLOSED (persistence/resume). On branch `feat/agent-teams-phase04` (off main 4c15661). 04-02 implemented + headless-verified + core 17 tests pass; GUI-verify pending. Goal: finish Phase 04 (04-03 orchestrator next) — do not stop.
+Next action: `/paul:plan` Phase 04 Plan 04-03 (agent-to-agent orchestrator — the phase headline)
+Resume file: .paul/phases/04-team-orchestration/04-02-SUMMARY.md
+Resume context: Phase 04 work lives on `feat/agent-teams-phase04` (NOT p0/pool worktrees — main-worktree checkout to avoid the orphan-sweep yanking a pool dir mid-session). PR to main at PHASE END (after 04-03). 04-02 = resumable conversations (D19–D21). 04-03 = orchestrator: talk to one bridge → it synthesizes + dispatches per-pane tasks to claude/cursor (broadcast ⇉ is the dumb primitive; this is the smart layer). Two GUI-verify checklists pending (04-02 resume + 04-03 orchestrator) — consolidated at phase end for the user (cannot drive Tauri headlessly). Release gotchas still apply: arm64-only dmg; unsigned; `gh` needs `env -u GITHUB_TOKEN`.
 
 ## Notes
 
