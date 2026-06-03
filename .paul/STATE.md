@@ -3,20 +3,20 @@
 ## Current Position
 
 Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Workspaces + Browser/Capture)
-Phase: 03 — Workspaces + Browser pane + Capture — 🟢 APPLY✓ (pending live-verify + UNIFY)
-Plan: 03-01 ✅ Workspaces (commit af3d49d) · 03-02 ✅ Browser + Capture (commit 2)
-Status: Both commits landed on branch feat/agent-teams-workspaces-browser. cargo build ✓, core tests 10✓, frontend static smoke ✓ (two-section sidebar + browser pane + tabs/recents render; URL normalize works). End-to-end tauri-dev verify pending (user).
-Last activity: 2026-06-02 — Phase 03 APPLY complete (Workspaces grouping + Browser/Capture, 2 commits)
+Phase: 03 — Workspaces + Browser pane + Capture — 🟢 APPLY✓ + LIVE-VERIFIED (UNIFY next)
+Plan: 03-01 ✅ Workspaces (af3d49d) · 03-02 ✅ Browser + Capture (8d511a9) · verify-fixes (865fc4d)
+Status: 3 commits on branch feat/agent-teams-workspaces-browser. cargo build ✓, core tests 10✓. LIVE tauri-dev verified by user ("all good"): workspaces spawn/grid/switch, dormant reopen, browser iframe frames localhost:5173, Capture (Screen Recording granted → Preview markup), Name field, per-row + add-agent. Verify surfaced + fixed 3 issues: click-to-focus (setActivePane), per-agent harness picker, Capture→markup.
+Last activity: 2026-06-02 — Phase 03 APPLY + live-verify done; verification fixes committed (865fc4d)
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
-- Phase 03 (Workspaces + Browser/Capture): [████████▱▱] 80% → APPLY✓, UNIFY pending
+- Phase 03 (Workspaces + Browser/Capture): [█████████▱] 95% → live-verified, UNIFY pending
 
 ## Loop Position
 
 ```
 PLAN ──▶ APPLY ──▶ UNIFY
-  ✓        ✓        ·     [Phase 03 — APPLY done, live-verify + UNIFY next]
+  ✓        ✓        ·     [Phase 03 — APPLY + live-verify done, UNIFY (SUMMARYs) next]
 ```
 Phase 00 Spike ✓ · Phase 01 Spine ✓ · Phase 02 Supervisor+Queue ✓ (v0.1 done) · Phase 03 🟡 APPLY.
 PR: https://github.com/jtmilan/memory/pull/47 (head `feat/agent-teams`, base main).
