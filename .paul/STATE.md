@@ -5,8 +5,8 @@
 Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; Phase 04 Team Orchestration planning)
 Phase: 04 — Team Orchestration — 🟡 IN PROGRESS (04-01 ✅ closed; 04-02 next)
 Plan: 04-01 worktree-scope + fast-create ✅ CLOSED (90ac3f7) · 04-02 persistence/resume (plan next) · 04-03 orchestrator (headline)
-Status: 04-01 loop CLOSED (PLAN✓ APPLY✓ UNIFY✓), live-verified. SUMMARY written. core 11 tests pass; app builds clean. Branch feat/agent-teams-workspaces-browser (10 commits); not merged. Phase 04 = 3 plans; 1/3 done (NOT a phase transition yet).
-Last activity: 2026-06-03 — Phase 04 / 04-01 UNIFY complete (scoped sparse worktrees + faster create)
+Status: 04-01 loop CLOSED. **🚢 v0.1.0 RELEASED 2026-06-03** — tag v0.1.0 + GitHub Release (private repo) with arm64 .dmg. Release-readiness audit (1 blocker/7 warns/8 polish): blocker FIXED (hooks now bundled as app resources + staged at runtime; {{WRITER}} quoted for spaced paths), cleanups applied (mac-only targets, real Cargo metadata, root README+MIT LICENSE, stale ~/Memory sibling retired). core 11 tests pass; bundle verified end-to-end. Phase 04 = 3 plans; 1/3 done.
+Last activity: 2026-06-03 — cut first release v0.1.0 (PR #2 merged → main, tagged, GitHub Release)
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
@@ -23,9 +23,10 @@ Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Works
 PR: #47 (v0.1, head `feat/agent-teams`). Phase 03 on branch `feat/agent-teams-workspaces-browser` — no PR yet.
 
 ### Git State
-Last commit: docs(agent-teams) Phase 03 UNIFY (branch tip) · Branch: feat/agent-teams-workspaces-browser
-Feature branches merged: none (Phase 03 not yet merged to main)
-Phase 03 commits: af3d49d (workspaces) · 8d511a9 (browser+capture) · 865fc4d (verify-fixes) · 7f6cd25 (state) · + UNIFY docs
+Branch: main (dca35f8). Feature work merged via PR #1 (Phase 03+04-01) and PR #2 (release/v0.1.0).
+Tag: **v0.1.0** (dca35f8) → GitHub Release with `Agent.Teams_0.1.0_aarch64.dmg`.
+Release commit: 618bd63 release(v0.1.0): bundle hooks + first-release polish.
+Note: `gh` requires `env -u GITHUB_TOKEN` (bad GITHUB_TOKEN in env; keyring auth works once unset).
 
 ## Decisions
 
@@ -44,14 +45,16 @@ Phase 03 commits: af3d49d (workspaces) · 8d511a9 (browser+capture) · 865fc4d (
 | D10 | **Model A** (MVP): hook detects + defers → harness's native prompt → human answers in live PTY; **no app-side approval UI** (Model B) until Phase 02+ | advisor 2026-06-02 |
 | D11 | Phase 01 build is **Rust** (`core/state-adapter`) — low-regret core under any UI framework; ratify at plan approval | this plan |
 | D15 | **Worktree scoping = git-root detect + cone sparse-checkout** (subfolder targets materialize only that subtree); worktree root at `<git_root>/.agent-teams-worktrees/<id>` | Phase 04 / 04-01 |
+| D16 | **Hooks ship as Tauri `bundle.resources` (map form → `$RESOURCE/hooks`), staged at runtime to a writable exec-bit-correct dir; `{{WRITER}}` quoted in templates** for spaced bundle paths. Packaged app no longer depends on the source tree. | v0.1.0 release |
+| D17 | **First release = unsigned ad-hoc arm64 .dmg**, private GitHub Release; Gatekeeper via `xattr -dr com.apple.quarantine`. Signing/notarization (paid Apple Dev) deferred; universal/Intel deferred. | v0.1.0 release |
 
 ## Session Continuity
 
 Last session: 2026-06-03
-Stopped at: Phase 04 / 04-01 loop CLOSED (worktree scoping + faster create), live-verified
+Stopped at: 🚢 v0.1.0 RELEASED (tag + GitHub Release, dmg attached). Release-readiness audit blocker fixed + cleanups landed via PR #2 → main.
 Next action: `/paul:plan` Phase 04 Plan 04-02 (persistent/resumable sessions — claude --resume on reopen)
 Resume file: .paul/phases/04-team-orchestration/04-01-SUMMARY.md
-Resume context: Phase 04 = Team Orchestration (3 plans). 04-01 ✅ (scoped sparse worktrees + fast create, commit 90ac3f7). Next: 04-02 persistence/resume, then 04-03 agent-to-agent orchestrator (headline). Cleaned 1.5GB orphan worktrees from ~/Memory earlier. Capture needs Screen Recording perm; don't `open -b` (stale ~/Memory/apps/agent-teams bundle). Branch feat/agent-teams-workspaces-browser, 10 commits, not merged. Phase 05 = HUD/Scheduler/Voice.
+Resume context: v0.1.0 shipped from main (dca35f8). Phase 04 = Team Orchestration (3 plans); 04-01 ✅, next 04-02 persistence/resume, then 04-03 orchestrator (headline). Release gotchas: arm64-only dmg (no Intel); unsigned (xattr workaround); `gh` needs `env -u GITHUB_TOKEN`. The ~/Memory/apps/agent-teams *source* still has the same bundle id — a rebuild THERE re-creates the collision (its built artifact was removed this session; tracked source untouched). Phase 05 = HUD/Scheduler/Voice.
 
 ## Notes
 
