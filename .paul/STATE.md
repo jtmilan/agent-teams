@@ -11,9 +11,10 @@ Last activity: 2026-06-03 — released v0.1.0 then v0.1.1 (GUI-PATH spawn fix); 
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
-- Milestone v1: [████████▱▱] ~75% (Phase 03 ✅; Phase 04 ✅ impl/GUI-verify pending; Phase 05 1/3 — 05-01 ✅)
-- Phase 04 (Team Orchestration): [█████████] 100% impl — 04-01 ✅, 04-02 ✅, 04-03 ✅ (GUI-verify pending)
-- Phase 05 (HUD/Scheduler/Voice): [███▱▱▱▱▱▱▱] ~33% — 05-01 HUD ✅ CLOSED (PR #5), 05-02/05-03 remain
+- Milestone v1: [████████▱▱] ~80% (Phase 03 ✅; Phase 04 ✅ merged PR #4; Phase 05 1/3 — 05-01 ✅; UI overhaul + Bridge fan-in shipped in v0.1.2)
+- Phase 04 (Team Orchestration): [██████████] 100% — 04-01 ✅, 04-02 ✅, 04-03 ✅; merged to main (PR #4)
+- Phase 05 (HUD/Scheduler/Voice): [███▱▱▱▱▱▱▱] ~33% — 05-01 HUD ✅ merged (PR #5); 05-02 Scheduler / 05-03 Voice remain
+- Off-phase ship: 🚢 **v0.1.2** — first-class UI (#6/#7) + Bridge fan-in (#8); unplanned task, no phase transition (cf. v0.1.1)
 
 ## Loop Position
 
@@ -58,10 +59,18 @@ Note: `gh` requires `env -u GITHUB_TOKEN` (bad GITHUB_TOKEN in env; keyring auth
 | D24 | **Per-pane focus is request-only** (Bridge UI inputs, not persisted; no per-pane role in the data model). Synthesis is **claude-only**; cursor panes only RECEIVE dispatched tasks. One-shot synthesize→dispatch; no multi-turn relay (that's ROADMAP v2 Context Router/MCP). | 04-03 |
 | D25 | **Phase 05 = 3 plans, HUD-first**: 05-01 HUD → 05-02 Scheduler (429) → 05-03 Voice. HUD leads on lowest new-tech risk + pure leverage over the shipped queue; PRD "pull voice earlier" = v1-not-v2 (already satisfied), not voice-before-HUD within the phase. | Phase 05 / 05-01 |
 | D26 | **HUD (05-01) = backend-driven, asset-free, command-free.** Tray badge + notifications run off a 1s backend timer sharing `compute_queue` with `list_queue` (one ranking, correct window-hidden). Tray icon = template `Image` generated in code (no asset; tauri.conf untouched). `invoke_handler![]` untouched. Notifications edge-triggered + focus-suppressed; name workspace **id** not Name (D12); RateLimit excluded (→ Scheduler 05-02, D4). `app/src-tauri` made own `[workspace] resolver=2` (nested-worktree build fix). | Phase 05 / 05-01 |
+| D27 | **UI = centralized CSS design-token system** (surfaces/elevation ladder, accent + semantic colors, 4pt spacing, type scale, motion tokens); **icons = inline Lucide SVG sprite** (no emoji, `currentColor`); **`WS_PALETTE` = identity-only ramp** so a workspace's identity dot can never be mistaken for a status color (amber/green/red reserved for status). Sourced from 2 deep design audits. | v0.1.2 (unplanned UI ship) |
+| D28 | **a11y baseline:** fix WCAG-AA contrast (`--muted`→#828ea3, dark `--on-accent` ink on accent buttons — white failed at 3.22:1); global `:focus-visible` ring; `prefers-reduced-motion` kills movement. Entrance animations are CSS keyframes that replay on `display`-flip (entrance-only — `.hidden` removes the element so exit can't animate). | v0.1.2 |
+| D29 | **Bridge fan-in = file-convention round-trip** (EXTENDS D24, pulls v2 Context Router fan-in forward). Dispatch tells each agent to write `<run-dir>/<pane>.md`; `bridge_synthesize` reads them → headless claude → `<run-dir>/final.md` (save + open). Run persists in localStorage across modal close. **GOTCHA:** `send_input` types raw bytes into the TUI where `\n` submits → task+instruction must be ONE line, single trailing `\n`. | v0.1.2 / PR #8 |
+| D30 | **KNOWN BUG (deferred fix):** `send_input` (lib.rs:248) has no `is_alive` gate → dispatch/broadcast to a dead pane (e.g. failed `claude --resume`) writes into a dead PTY silently; dead panes also don't surface as `error` state, so the new error red-dot (D27) never lights for them. Fix = gate on `is_alive` + surface "N panes dead, skipped" + mark dead panes error. Not in v0.1.2. | v0.1.2 testing |
 
 ## Session Continuity
 
 Last session: 2026-06-03
+Stopped at: 🚢 **v0.1.2 SHIPPED + UNIFY'd** — first-class UI (design tokens/a11y/icons #6, polish D/E/F #7) + **Bridge fan-in** (#8 round-trip synth). Unplanned ship task atop main (cf. v0.1.1) → closure doc = `.paul/RELEASE-v0.1.2-SUMMARY.md`; **NO phase transition** (Phase 05 still 1/3). Decisions D27–D30 recorded. main HEAD `4e53ec0`; tag v0.1.2 (Latest, arm64 .dmg); 0 open PRs. Known follow-up: dead-pane dispatch bug (D30 — `send_input` needs an `is_alive` gate).
+Next action: `/paul:plan` **05-02 Scheduler** (429 admission) — OR fix **D30** (dead-pane dispatch) first if Bridge reliability matters.
+Resume file: `.paul/RELEASE-v0.1.2-SUMMARY.md`
+--- (prior) ---
 Stopped at: **05-01 HUD CLOSED + merged to main** (which also has Phase 04 merged). Commit bf8b8aa, **PR #5 merged → main (HEAD d837882)**. Rebase resolved 2 conflicts: lib.rs (kept BOTH Bridge orchestrator + HUD; invoke_handler has both) + this STATE.md. `cargo check` app ✓ post-merge. Next: `/paul:plan` 05-02 Scheduler.
 Resume file (Phase 05): .paul/phases/05-hud-scheduler-voice/05-01-SUMMARY.md
 --- (Phase 04, from main) ---

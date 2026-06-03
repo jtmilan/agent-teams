@@ -45,4 +45,27 @@ This release is double-gated and both gates are outside the headless toolchain:
 Code signing/notarization, universal/Intel build, `state-writer.sh` python3 dep, latent `~/Memory/apps/agent-teams` bundle-id collision, repo private. (Carried from v0.1.1 — RELEASE-v0.1.1-SUMMARY.)
 
 ## Gates passed in CI/headless this round
-`node --check app/src/main.js` OK · no color emoji / no raw hex outside `:root` · sprite refs = symbols · headless-Chrome render confirms the D empty-state renders + layout holds. Rust workspace unaffected (frontend + docs/manifests only). E/F unverifiable headless → fold into the GUI gate above.
+`node --check app/src/main.js` OK · no color emoji / no raw hex outside `:root` · sprite refs = symbols · headless-Chrome render confirms the SHELL (icons, tokens, layout, Bridge button). Rust workspace builds clean; app crate tests 6 pass; Bridge fan-in synth proven end-to-end vs real claude. Correction: D's empty-state/dot are JS-driven (renderRail runs only under a live Tauri poll) so they verify in the live app, NOT headless — confirmed in the `bun tauri dev` run (screenshot in session).
+
+---
+
+## Reconciliation (UNIFY — 2026-06-03)
+
+**Track:** UNPLANNED ship task — there is no PLAN.md for the UI overhaul or Bridge fan-in (no UI/aesthetics phase exists in PAUL). Same shape as v0.1.1; **this RELEASE-SUMMARY is the loop-closure doc**, and there is **NO phase transition** (Phase 05 remains 1/3 — 05-01 done, 05-02/05-03 remain).
+
+**Intent vs delivered:**
+| Intent (user request) | Delivered |
+|---|---|
+| "Improve UI/colors, make it first-class" | Design-token system + elevation + a11y + Lucide icons (#6); empty-state/error-dot/animations/xterm-theme polish (#7) — Pass |
+| Bridge "doesn't synthesize results into a final PRD" | Fan-in round-trip: agents → `<run-dir>/<pane>.md` → synthesized `final.md` (#8) — Pass |
+| "Make a new release" | v0.1.2 tagged + arm64 .dmg published (Latest), cut from merged main — Pass |
+
+**Decisions recorded:** D27 (design-token system + identity-only palette), D28 (a11y baseline), D29 (Bridge fan-in / file-convention, extends D24), D30 (KNOWN BUG — dead-pane dispatch, deferred). See STATE.md.
+
+**Cut steps (this doc, above):** all executed — main synced, manifests at 0.1.2, `cargo check`/lock synced, `bun tauri build` → dmg, tag pushed, `gh release create` done.
+
+**Verification honesty:** build + tests + fan-in synth verified mechanically. Interactive GUI items (entrance animations, error/needs-human dots lighting, full fan-in round-trip incl. agents writing their files) are temporal/behavioral — the user's call at release, not provable headless.
+
+**Skill audit:** no `.paul/SPECIAL-FLOWS.md` → skipped. `paul.json`: not present (pre-v1.1) → skipped.
+
+**Next:** `/paul:plan` 05-02 Scheduler — or fix D30 (dead-pane dispatch) first if Bridge reliability is the priority.
