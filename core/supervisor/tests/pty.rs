@@ -70,6 +70,39 @@ fn worktree_subfolder_is_sparse() {
 }
 
 #[test]
+fn spawn_injects_dev_path() {
+    // GUI apps get a minimal PATH; the supervisor must inject Homebrew/.local so
+    // claude/cursor resolve. Spawn bash, echo $PATH, assert the prepend landed.
+    let dir = std::env::temp_dir().join(format!("at-sup-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = WorkspaceSpec {
+        id: "wspath".into(),
+        harness: Harness::Bash,
+        worktree: dir.clone(),
+    };
+    let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
+    let state = std::env::temp_dir().join("at-sup-state");
+
+    let mut sup = Supervisor::spawn(&spec, &hooks, &state).unwrap();
+    sup.write(b"printf 'PATHIS:%s\\n' \"$PATH\"\n").unwrap();
+
+    let start = Instant::now();
+    let mut ok = false;
+    while start.elapsed() < Duration::from_secs(5) {
+        if sup.snapshot().contains("/opt/homebrew/bin") {
+            ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(ok, "injected dev PATH must reach the child; got: {:?}", sup.snapshot());
+
+    sup.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn pty_io_roundtrip_and_lifecycle() {
     let dir = std::env::temp_dir().join(format!("at-sup-pty-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

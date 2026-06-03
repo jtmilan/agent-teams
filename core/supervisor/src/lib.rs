@@ -13,8 +13,39 @@ use state_adapter::inject::{inject, InjectConfig, InjectHarness};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+
+/// A usable PATH for spawning the harness CLIs.
+///
+/// GUI apps launched from Finder/Dock inherit only a minimal PATH
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`), so a bare `claude` / `cursor-agent` fails
+/// with ENOENT — the binaries live in Homebrew / `~/.local/bin`. Build a real
+/// PATH once: ask the user's login shell for its PATH (sources their profile →
+/// Homebrew, etc.) and always prepend the common dev bin dirs as a guarantee.
+fn harness_path() -> &'static str {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+        // login shell → sources .zprofile/.bash_profile (Homebrew's shellenv etc.);
+        // a sentinel brackets the value so any profile chatter on stdout is ignored.
+        let from_shell = Command::new(&shell)
+            .args(["-lc", "printf '___ATPATH___%s___ATPATH___' \"$PATH\""])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split("___ATPATH___")
+                    .nth(1)
+                    .map(str::to_string)
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+        format!("/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:{home}/.cargo/bin:{from_shell}")
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {
@@ -197,6 +228,8 @@ impl Supervisor {
         cmd.env("AGENT_TEAMS_STATE_DIR", state_root);
         // a real terminal type so the harness TUIs (claude/cursor) paint
         cmd.env("TERM", "xterm-256color");
+        // GUI launch loses the shell PATH → inject one so claude/cursor resolve
+        cmd.env("PATH", harness_path());
 
         let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
         drop(pair.slave); // let EOF propagate when the child exits
