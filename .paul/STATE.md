@@ -2,24 +2,24 @@
 
 ## Current Position
 
-Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; HUD/Scheduler/Voice next)
-Phase: 03 — Workspaces + Browser pane + Capture — ✅ COMPLETE (loop closed, live-verified)
-Plan: 03-01 ✅ Workspaces (af3d49d) · 03-02 ✅ Browser + Capture (8d511a9) · verify-fixes (865fc4d) · SUMMARYs + transition
-Status: Phase 03 loop CLOSED. 4 commits on branch feat/agent-teams-workspaces-browser (not merged — base main, no PR yet). cargo build ✓, core tests 10✓. Live-verified ("all good"). Both SUMMARYs written; PROJECT/ROADMAP evolved.
-Last activity: 2026-06-02 — Phase 03 UNIFY + transition complete (v1 milestone opened)
+Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; Phase 04 Team Orchestration planning)
+Phase: 04 — Team Orchestration — 🟡 PLANNING (04-01 created, awaiting approval)
+Plan: 04-01 worktree-scope + fast-create (created) · 04-02 persistence/resume (next) · 04-03 orchestrator (headline, next)
+Status: Phase 03 CLOSED + live-verified. Phase 04 opened (user redefined it = Team Orchestration; HUD/Scheduler/Voice → Phase 05). 04-01 PLAN written. Branch feat/agent-teams-workspaces-browser (8 commits incl. broadcast); not merged.
+Last activity: 2026-06-03 — Phase 04 PLAN 04-01 created (worktree scoping + faster create); cleaned 1.5GB orphan worktrees from ~/Memory
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
-- Milestone v1: [███▱▱▱▱▱▱▱] ~30% (Phase 03 ✅; HUD/Scheduler/Voice remain)
-- Phase 03 (Workspaces + Browser/Capture): [██████████] 100% — 2/2 plans + verify-fixes, live-verified
+- Milestone v1: [███▱▱▱▱▱▱▱] ~30% (Phase 03 ✅; Phase 04 planning; Phase 05 HUD/Scheduler/Voice later)
+- Phase 04 (Team Orchestration): [▱▱▱▱▱▱▱▱▱▱] 0% — 04-01 planned, 0/3 plans applied
 
 ## Loop Position
 
 ```
 PLAN ──▶ APPLY ──▶ UNIFY
-  ✓        ✓        ✓     [Phase 03 complete — ready for next PLAN (Phase 04)]
+  ✓        ○        ○     [Phase 04 / Plan 04-01 created, awaiting approval]
 ```
-Phase 00 Spike ✓ · Phase 01 Spine ✓ · Phase 02 Supervisor+Queue ✓ (v0.1 done) · Phase 03 ✅ (v1 started).
+Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Workspaces+Browser ✓ · 04 Team Orchestration 🟡 PLAN.
 PR: #47 (v0.1, head `feat/agent-teams`). Phase 03 on branch `feat/agent-teams-workspaces-browser` — no PR yet.
 
 ### Git State
@@ -46,11 +46,11 @@ Phase 03 commits: af3d49d (workspaces) · 8d511a9 (browser+capture) · 865fc4d (
 
 ## Session Continuity
 
-Last session: 2026-06-02
-Stopped at: Phase 03 (Workspaces + Browser/Capture) COMPLETE — loop closed, live-verified, SUMMARYs written, PROJECT/ROADMAP evolved
-Next action: `/paul:plan` Phase 04 (HUD / Scheduler / Voice — next v1), OR open a PR for the Phase 03 branch, OR pause
-Resume file: .paul/phases/03-workspaces-browser/03-02-SUMMARY.md
-Resume context: Phase 03 ran from an inline approved plan (no .paul PLAN.md). Branch `feat/agent-teams-workspaces-browser` (4 commits) not merged. Capture needs macOS Screen Recording perm; a stale duplicate .app lives at ~/Memory/apps/agent-teams (different checkout, shares bundle id — don't `open -b`). Deferred: needs_human amber dot not exercised end-to-end; empty badge-0 row after last-pane per-tile close (cosmetic).
+Last session: 2026-06-03
+Stopped at: Phase 04 PLAN 04-01 created (worktree scoping + faster create), awaiting approval
+Next action: review + `/paul:apply .paul/phases/04-team-orchestration/04-01-PLAN.md`
+Resume file: .paul/phases/04-team-orchestration/04-01-PLAN.md
+Resume context: Phase 04 = Team Orchestration (3 plans: 04-01 worktree-scope+create, 04-02 persistence/resume, 04-03 agent-to-agent orchestrator). 04-01 fixes the full-repo-worktree bloat via git-root detection + sparse-checkout (subfolder targets) and faster create (defaults + Enter + Quick Create). Cleaned 1.5GB of orphan vault-copy worktrees from ~/Memory. Capture needs Screen Recording perm; don't `open -b` (stale ~/Memory/apps/agent-teams bundle). Broadcast (⌘⇧I) shipped. Point workspaces at standalone repos, not vault subdirs, until 04-01 lands.
 
 ## Notes
 
