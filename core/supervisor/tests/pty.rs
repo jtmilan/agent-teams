@@ -70,6 +70,35 @@ fn worktree_subfolder_is_sparse() {
 }
 
 #[test]
+fn worktree_reused_when_dir_exists() {
+    // AC-3 (Plan 04-02): reopening when the worktree dir still exists (e.g. kept by
+    // the dirty-sweep) must REUSE it — same root/cwd, no `already exists` error.
+    let repo = std::env::temp_dir().join(format!("at-sup-reuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(repo.join("apps/proj")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("apps/proj/main.txt"), "a").unwrap();
+    std::fs::write(repo.join("ROOT.md"), "root").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+
+    // first call creates a sparse worktree of the subfolder
+    let first = add_worktree(&repo.join("apps/proj"), "wsreuse").unwrap();
+    // simulate an agent leaving an uncommitted file (dirty → sweep would keep it)
+    std::fs::write(first.cwd.join("scratch.txt"), "wip").unwrap();
+
+    // second call (reopen) must reuse the SAME worktree, not error
+    let second = add_worktree(&repo.join("apps/proj"), "wsreuse").unwrap();
+    assert_eq!(second.root, first.root, "reuse keeps the same worktree root");
+    assert_eq!(second.cwd, first.cwd, "reuse keeps the same agent cwd");
+    assert!(second.cwd.ends_with("apps/proj"), "cwd still the subfolder: {:?}", second.cwd);
+    assert!(second.cwd.join("scratch.txt").exists(), "uncommitted work preserved on reuse");
+
+    remove_worktree(&second.git_root, "wsreuse", &second.root).unwrap();
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
 fn spawn_injects_dev_path() {
     // GUI apps get a minimal PATH; the supervisor must inject Homebrew/.local so
     // claude/cursor resolve. Spawn bash, echo $PATH, assert the prepend landed.
@@ -80,6 +109,8 @@ fn spawn_injects_dev_path() {
         id: "wspath".into(),
         harness: Harness::Bash,
         worktree: dir.clone(),
+        session_id: None,
+        resume: false,
     };
     let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
     let state = std::env::temp_dir().join("at-sup-state");
@@ -112,6 +143,8 @@ fn pty_io_roundtrip_and_lifecycle() {
         id: "wsbash".into(),
         harness: Harness::Bash,
         worktree: dir.clone(),
+        session_id: None,
+        resume: false,
     };
     let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
     let state = std::env::temp_dir().join("at-sup-state");

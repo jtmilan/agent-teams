@@ -40,6 +40,7 @@
             <button id="close-btn" title="Close active session">✕</button>
             <button id="grid-btn" title="Grid / focus view (⌘G)">⊞ Grid</button>
             <button id="broadcast-btn" title="Broadcast typing to all panes (⌘⇧I)">⇉ Broadcast</button>
+            <button id="bridge-btn" title="Bridge — one goal → a tailored task per pane (⌘⇧O)">⌖ Bridge</button>
             <button id="browser-btn" title="Browser (⌘B)">🌐 Browser</button>
           </span>
         </div>
@@ -98,6 +99,26 @@
           <button id="f-create" class="primary">Create</button>
         </div>
         <p id="f-error"></p>
+      </div>
+    </div>
+
+    <div id="bridge" class="hidden">
+      <div class="modal-card">
+        <h2>⌖ Bridge — orchestrate the team</h2>
+        <p class="modal-sub">One goal → a tailored task per pane. Broadcast sends the same keystrokes; the Bridge splits the work.</p>
+        <label>Goal<textarea id="br-goal" rows="3" placeholder="e.g. add a /health endpoint returning {status:ok}, wire it up, and test it"></textarea></label>
+        <div class="br-section-label">Panes (give each a focus — optional)</div>
+        <div id="br-panes"></div>
+        <div id="br-preview" class="hidden">
+          <div class="br-section-label">Synthesized tasks (read-only)</div>
+          <div id="br-preview-list"></div>
+        </div>
+        <div class="modal-actions">
+          <button id="br-cancel">Cancel</button>
+          <button id="br-synth" class="primary">Synthesize</button>
+          <button id="br-dispatch" class="primary hidden">Dispatch →</button>
+        </div>
+        <p id="br-error"></p>
       </div>
     </div>
 

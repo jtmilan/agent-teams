@@ -129,11 +129,16 @@ fn spawn_workspace(
     id: String,
     harness: String,
     repo: String,
+    // Plan 04-02: stable conversation id (frontend-owned, persisted in localStorage)
+    // and whether this spawn is a reopen (resume) vs a fresh create. Optional so
+    // cursor (no settable id) and any older call site still work.
+    session_id: Option<String>,
+    resume: Option<bool>,
 ) -> Result<(), String> {
     let h = parse_harness(&harness).ok_or("unknown harness")?;
     let repo_path = PathBuf::from(&repo);
     // isolate in a (sparse-scoped) worktree; fall back to the folder itself if
-    // it's not inside a git repo.
+    // it's not inside a git repo. On reopen this reuses an existing worktree dir.
     let wt = add_worktree(&repo_path, &id).ok();
     let cwd = wt
         .as_ref()
@@ -143,6 +148,8 @@ fn spawn_workspace(
         id: id.clone(),
         harness: h,
         worktree: cwd,
+        session_id,
+        resume: resume.unwrap_or(false),
     };
     let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root) {
         Ok(s) => s,
@@ -361,6 +368,126 @@ fn resolve_hooks_dir(app: &tauri::App) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../core/hooks")
 }
 
+// ---- Bridge orchestrator (Plan 04-03) ----
+// Talk to ONE bridge → it synthesizes a tailored task per pane and the frontend
+// dispatches each to its own pane. Broadcast (⇉) is the dumb primitive (same input
+// to all); this is the smart layer (different, focus-aware task to each).
+
+/// One pane's context for orchestration: id + harness + an optional one-line focus the
+/// user typed in the Bridge (focus is request-only, never persisted).
+#[derive(Deserialize)]
+struct PaneCtx {
+    id: String,
+    harness: String,
+    focus: Option<String>,
+}
+
+/// A synthesized per-pane task to dispatch.
+#[derive(Serialize, Deserialize)]
+struct Dispatch {
+    id: String,
+    task: String,
+}
+
+/// Build the synthesis prompt: enumerate the team's panes (+focus) + the goal and
+/// demand a strict JSON array of {id, task}. Pure → unit-testable.
+fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx]) -> String {
+    let mut s = String::from(
+        "You are a team orchestrator coordinating parallel AI coding agents.\n\
+         The team has these agent panes:\n",
+    );
+    for p in panes {
+        let focus = p
+            .focus
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .unwrap_or("(no specific focus)");
+        s.push_str(&format!("- id={}, harness={}, focus={}\n", p.id, p.harness, focus));
+    }
+    s.push_str(&format!("\nGoal: {goal}\n\n"));
+    s.push_str(
+        "Assign each pane ONE specific, self-contained task toward the goal, respecting \
+         each pane's focus. Cover the goal across the team without overlap. Output ONLY a \
+         JSON array, no prose and no code fence:\n\
+         [{\"id\":\"<pane id>\",\"task\":\"<imperative task for that pane>\"}]\n",
+    );
+    s
+}
+
+/// Slice out the JSON array (first '[' … last ']'), tolerating ```json fences and
+/// leading prose. None if there's no array.
+fn extract_json_array(s: &str) -> Option<&str> {
+    let start = s.find('[')?;
+    let end = s.rfind(']')?;
+    (end > start).then(|| &s[start..=end])
+}
+
+/// Parse the claude `--output-format json` envelope → `.result` → inner [{id,task}],
+/// keeping only ids in `known`. Fail-safe: any error or zero matches → Err (the UI then
+/// dispatches NOTHING — no malformed input ever reaches an agent).
+fn parse_dispatch(
+    envelope: &str,
+    known: &std::collections::HashSet<String>,
+) -> Result<Vec<Dispatch>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(envelope).map_err(|e| format!("bad envelope: {e}"))?;
+    let result = v
+        .get("result")
+        .and_then(|r| r.as_str())
+        .ok_or("no .result in claude envelope")?;
+    let arr = extract_json_array(result).ok_or("no JSON array in synthesis result")?;
+    let parsed: Vec<Dispatch> =
+        serde_json::from_str(arr).map_err(|e| format!("bad task array: {e}"))?;
+    let kept: Vec<Dispatch> = parsed
+        .into_iter()
+        .filter(|d| known.contains(&d.id) && !d.task.trim().is_empty())
+        .collect();
+    if kept.is_empty() {
+        return Err("synthesis produced no tasks for the team's panes".into());
+    }
+    Ok(kept)
+}
+
+/// Bridge: synthesize one tailored task per pane from a single goal, via a headless,
+/// session-less claude. Returns the {id, task} mapping; the frontend previews it then
+/// dispatches each via send_input. Never dispatches from here.
+#[tauri::command]
+async fn orchestrate(panes: Vec<PaneCtx>, goal: String) -> Result<Vec<Dispatch>, String> {
+    if goal.trim().is_empty() {
+        return Err("empty goal".into());
+    }
+    if panes.is_empty() {
+        return Err("no panes to orchestrate".into());
+    }
+    let known: std::collections::HashSet<String> = panes.iter().map(|p| p.id.clone()).collect();
+    let prompt = build_orchestration_prompt(&goal, &panes);
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+    let raw = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        // --no-session-persistence: a one-shot synthesizer must NOT leave a transcript
+        // that pollutes the conversations 04-02 resumes. Neutral cwd (HOME), injected
+        // PATH (D18), stdin nulled (else claude waits ~3s on stdin).
+        let out = std::process::Command::new("claude")
+            .args(["-p", "--output-format", "json", "--no-session-persistence"])
+            .arg(&prompt)
+            .env("PATH", supervisor::harness_path())
+            .current_dir(&home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "claude synthesis failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    parse_dispatch(&raw, &known)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -418,8 +545,71 @@ pub fn run() {
             resize_pty,
             read_output,
             list_workspaces,
-            list_queue
+            list_queue,
+            orchestrate
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod orchestrate_tests {
+    use super::*;
+
+    fn ctx(id: &str, h: &str, focus: Option<&str>) -> PaneCtx {
+        PaneCtx { id: id.into(), harness: h.into(), focus: focus.map(|s| s.into()) }
+    }
+    fn envelope(result_inner: &str) -> String {
+        serde_json::json!({ "type": "result", "result": result_inner }).to_string()
+    }
+    fn known(ids: &[&str]) -> std::collections::HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn prompt_lists_every_pane_and_goal() {
+        let panes = vec![ctx("ws-p0", "claude", Some("backend")), ctx("ws-p1", "cursor", None)];
+        let p = build_orchestration_prompt("ship a health endpoint", &panes);
+        assert!(p.contains("ws-p0") && p.contains("ws-p1"), "all pane ids present");
+        assert!(p.contains("backend"), "focus included");
+        assert!(p.contains("ship a health endpoint"), "goal included");
+        assert!(p.contains("(no specific focus)"), "None focus rendered as placeholder");
+    }
+
+    #[test]
+    fn parse_clean_array() {
+        let env = envelope("[{\"id\":\"a\",\"task\":\"do x\"},{\"id\":\"b\",\"task\":\"do y\"}]");
+        let d = parse_dispatch(&env, &known(&["a", "b"])).unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].id, "a");
+        assert_eq!(d[1].task, "do y");
+    }
+
+    #[test]
+    fn parse_fenced_and_prose() {
+        let env = envelope("Sure, here:\n```json\n[{\"id\":\"a\",\"task\":\"do x\"}]\n```\n");
+        let d = parse_dispatch(&env, &known(&["a"])).unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].id, "a");
+    }
+
+    #[test]
+    fn parse_filters_unknown_ids() {
+        let env = envelope("[{\"id\":\"a\",\"task\":\"x\"},{\"id\":\"ghost\",\"task\":\"y\"}]");
+        let d = parse_dispatch(&env, &known(&["a"])).unwrap();
+        assert_eq!(d.len(), 1, "unknown pane id dropped");
+        assert_eq!(d[0].id, "a");
+    }
+
+    #[test]
+    fn parse_failsafe_is_err() {
+        // not JSON at all
+        assert!(parse_dispatch("garbage", &known(&["a"])).is_err());
+        // envelope ok but no array in .result
+        assert!(parse_dispatch(&envelope("no array here"), &known(&["a"])).is_err());
+        // valid array but zero matchable panes → Err (dispatch nothing)
+        assert!(parse_dispatch(&envelope("[{\"id\":\"ghost\",\"task\":\"y\"}]"), &known(&["a"])).is_err());
+        // empty task filtered → zero kept → Err
+        assert!(parse_dispatch(&envelope("[{\"id\":\"a\",\"task\":\"  \"}]"), &known(&["a"])).is_err());
+    }
 }

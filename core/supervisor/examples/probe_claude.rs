@@ -23,6 +23,8 @@ fn main() {
         id: "probe".into(),
         harness,
         worktree: dir.clone(),
+        session_id: None,
+        resume: false,
     };
     let mut sup = Supervisor::spawn(&spec, &hooks, &state).expect("spawn");
     sup.resize(40, 120);

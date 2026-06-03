@@ -116,7 +116,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 
 .hidden { display: none !important; }
-#modal {
+#modal, #bridge {
   position: fixed; inset: 0; background: rgba(0,0,0,0.55);
   display: flex; align-items: center; justify-content: center;
 }
@@ -153,11 +153,11 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 .count-tile:hover { border-color: var(--accent); }
 .count-tile.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-#browser-btn, #broadcast-btn {
+#browser-btn, #broadcast-btn, #bridge-btn {
   background: var(--panel); color: var(--fg); border: 1px solid var(--line);
   border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
 }
-#browser-btn:hover, #broadcast-btn:hover { border-color: var(--accent); }
+#browser-btn:hover, #broadcast-btn:hover, #bridge-btn:hover { border-color: var(--accent); }
 #browser-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
 #broadcast-btn.active { background: var(--need); border-color: var(--need); color: #1a1205; }
 
@@ -233,3 +233,23 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 .ph-btn:hover { color: var(--fg); }
 .ph-close:hover { color: #ff6b6b; }
+
+/* ---- Bridge orchestrator overlay (Plan 04-03) ---- */
+#bridge .modal-card { width: 520px; }
+#br-error { color: #ff6b6b; font-size: 12px; min-height: 16px; margin: 8px 0 0; }
+.br-section-label { font-size: 10px; letter-spacing: 0.08em; color: var(--muted); margin: 4px 0 8px; }
+#br-panes { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; max-height: 180px; overflow-y: auto; }
+.br-pane-row { display: grid; grid-template-columns: 130px 1fr; align-items: center; gap: 8px; }
+.br-pane-id { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.br-focus {
+  width: 100%; padding: 6px 9px; background: var(--bg); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 6px; font-size: 12px; font-family: inherit;
+}
+.br-focus:focus { outline: none; border-color: var(--accent); }
+#br-preview { margin: 4px 0 12px; }
+#br-preview-list { display: flex; flex-direction: column; gap: 8px; max-height: 240px; overflow-y: auto; }
+.br-task-row {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+}
+.br-task-id { font-size: 11px; color: var(--accent); margin-bottom: 3px; }
+.br-task-text { font-size: 12px; color: var(--fg); line-height: 1.4; white-space: pre-wrap; }

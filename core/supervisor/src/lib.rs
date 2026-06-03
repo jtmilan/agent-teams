@@ -16,14 +16,15 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
-/// A usable PATH for spawning the harness CLIs.
+/// A usable PATH for spawning the harness CLIs (the canonical dev PATH — reused by
+/// the app backend for any headless harness spawn, e.g. the Bridge orchestrator).
 ///
 /// GUI apps launched from Finder/Dock inherit only a minimal PATH
 /// (`/usr/bin:/bin:/usr/sbin:/sbin`), so a bare `claude` / `cursor-agent` fails
 /// with ENOENT — the binaries live in Homebrew / `~/.local/bin`. Build a real
 /// PATH once: ask the user's login shell for its PATH (sources their profile →
 /// Homebrew, etc.) and always prepend the common dev bin dirs as a guarantee.
-fn harness_path() -> &'static str {
+pub fn harness_path() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -79,6 +80,36 @@ pub struct WorkspaceSpec {
     pub harness: Harness,
     /// directory to run in (a git worktree, created via [`add_worktree`])
     pub worktree: PathBuf,
+    /// stable conversation id for the harness (claude `--session-id` on create,
+    /// `--resume <id>` on reopen). `None` → let the harness pick (cursor has no
+    /// settable id; bash ignores it).
+    pub session_id: Option<String>,
+    /// reopen an existing conversation rather than start fresh (Plan 04-02).
+    pub resume: bool,
+}
+
+/// Build the harness CLI args that select/resume a conversation (Plan 04-02).
+///
+/// - **create** (`resume == false`): claude dictates its own session id
+///   (`--session-id <id>`) so reopen can target it; cursor/bash take none.
+/// - **reopen** (`resume == true`): claude `--resume <id>` (or `--continue` if no
+///   id was tracked); cursor `--continue` (no settable id — resumes the
+///   most-recent conversation in the cwd, which is 1:1 with the pane); bash none.
+///
+/// Pure + total so it can be unit-tested without spawning a process.
+fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec<String> {
+    match harness {
+        Harness::Claude if resume => match session_id {
+            Some(id) => vec!["--resume".into(), id.into()],
+            None => vec!["--continue".into()],
+        },
+        Harness::Claude => match session_id {
+            Some(id) => vec!["--session-id".into(), id.into()],
+            None => vec![],
+        },
+        Harness::Cursor if resume => vec!["--continue".into()],
+        Harness::Cursor | Harness::Bash => vec![],
+    }
 }
 
 /// A git worktree created for a workspace.
@@ -128,6 +159,24 @@ pub fn add_worktree(selected: &Path, id: &str) -> std::io::Result<Worktree> {
         .unwrap_or_default();
 
     let root = git_root.join(".agent-teams-worktrees").join(id);
+
+    // Reuse (Plan 04-02): if a live worktree already sits at `root` — e.g. one the
+    // startup dirty-sweep kept, or a same-session reopen — don't re-`worktree add`
+    // (which would error "already exists" → caller falls back to the raw repo dir →
+    // wrong cwd → resume keys the wrong conversation). Recompute cwd and return.
+    if root.exists()
+        && git_out(&root, &["rev-parse", "--is-inside-work-tree"])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    {
+        let cwd = if subpath.as_os_str().is_empty() {
+            root.clone()
+        } else {
+            root.join(&subpath)
+        };
+        return Ok(Worktree { cwd, root, git_root, branch });
+    }
+
     if let Some(parent) = root.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -224,6 +273,10 @@ impl Supervisor {
             .map_err(io_err)?;
 
         let mut cmd = spec.harness.command();
+        // create dictates a session id; reopen resumes it (Plan 04-02)
+        for arg in session_args(spec.harness, spec.session_id.as_deref(), spec.resume) {
+            cmd.arg(arg);
+        }
         cmd.cwd(&spec.worktree);
         cmd.env("AGENT_TEAMS_STATE_DIR", state_root);
         // a real terminal type so the harness TUIs (claude/cursor) paint
@@ -300,4 +353,43 @@ impl Supervisor {
 
 fn io_err<E: std::fmt::Display>(e: E) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_args_claude_create_dictates_id() {
+        assert_eq!(
+            session_args(Harness::Claude, Some("abc"), false),
+            vec!["--session-id", "abc"]
+        );
+        // no id tracked on create → let claude pick its own
+        assert!(session_args(Harness::Claude, None, false).is_empty());
+    }
+
+    #[test]
+    fn session_args_claude_reopen_resumes_id() {
+        assert_eq!(
+            session_args(Harness::Claude, Some("abc"), true),
+            vec!["--resume", "abc"]
+        );
+        // reopen without a tracked id → continue most-recent-in-cwd
+        assert_eq!(session_args(Harness::Claude, None, true), vec!["--continue"]);
+    }
+
+    #[test]
+    fn session_args_cursor_create_none_reopen_continue() {
+        assert!(session_args(Harness::Cursor, Some("abc"), false).is_empty());
+        // cursor has no settable id; an id is ignored even on reopen
+        assert_eq!(session_args(Harness::Cursor, Some("abc"), true), vec!["--continue"]);
+        assert_eq!(session_args(Harness::Cursor, None, true), vec!["--continue"]);
+    }
+
+    #[test]
+    fn session_args_bash_never() {
+        assert!(session_args(Harness::Bash, Some("abc"), false).is_empty());
+        assert!(session_args(Harness::Bash, Some("abc"), true).is_empty());
+    }
 }

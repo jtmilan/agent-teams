@@ -278,13 +278,26 @@ async function focusTop() {
 
 // Spawn one pane into a workspace. The pane id is machine-safe (derived from
 // wsId, never the user's display name) since it becomes a git branch/worktree.
-async function spawnPane(wsId, prompt, harnessOverride) {
+// Plan 04-02: each pane carries a stable conversation id. A fresh spawn mints one
+// (claude `--session-id`); a reopen reuses the persisted id (claude `--resume`) so
+// the prior conversation continues instead of starting blank.
+async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
   const ws = workspaces[wsId];
   if (!ws) return null;
-  const id = `${wsId}-p${ws.counter++}`;
+  const idx = ws.counter++;
+  const id = `${wsId}-p${idx}`;
   const harness = harnessOverride || ws.harness; // per-agent harness; ws.harness stays the default
+  ws.sessionIds = ws.sessionIds || [];
+  let sessionId = ws.sessionIds[idx];
+  if (!resume || !sessionId) {
+    // create (or reopen with no tracked id) → mint a fresh one and persist by index
+    sessionId = (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : `${wsId}-p${idx}-${Date.now()}`;
+    ws.sessionIds[idx] = sessionId;
+  }
   if (hasTauri()) {
-    try { await invoke("spawn_workspace", { id, harness, repo: ws.repo }); }
+    try { await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume }); }
     catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); return null; }
   }
   ensureSession(id);
@@ -296,7 +309,7 @@ async function spawnPane(wsId, prompt, harnessOverride) {
 // Create a workspace with N panes and make it active.
 async function createWorkspace({ name, color, repo, harness, count, prompt }) {
   const wsId = newWsId();
-  workspaces[wsId] = { name, color, repo, harness, paneIds: [], counter: 0, count, dormant: false };
+  workspaces[wsId] = { name, color, repo, harness, paneIds: [], sessionIds: [], counter: 0, count, dormant: false };
   for (let i = 0; i < count; i++) await spawnPane(wsId, prompt);
   setActiveWs(wsId);
   persistWorkspaces();
@@ -400,7 +413,9 @@ function persistWorkspaces() {
   const defs = Object.keys(workspaces)
     .map((wsId) => {
       const ws = workspaces[wsId];
-      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length };
+      // sessionIds persist so a dormant workspace can RESUME each pane's conversation
+      // on reopen (Plan 04-02), not just respawn fresh agents.
+      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length, sessionIds: ws.sessionIds || [] };
     })
     .filter((d) => d.count > 0);
   localStorage.setItem("at_workspaces", JSON.stringify(defs));
@@ -412,21 +427,25 @@ function loadWorkspaces() {
   try { defs = JSON.parse(localStorage.getItem("at_workspaces") || "[]"); } catch (_) { defs = []; }
   for (const d of defs) {
     if (!d.wsId) continue;
-    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], counter: 0, count: d.count || 1, dormant: true };
+    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], sessionIds: Array.isArray(d.sessionIds) ? d.sessionIds : [], counter: 0, count: d.count || 1, dormant: true };
   }
   renderWorkspaces();
 }
 
-// Reopen a dormant workspace in place (same wsId, no duplicate): respawn N panes.
+// Reopen a dormant workspace in place (same wsId, no duplicate): respawn N panes,
+// RESUMING each pane's prior conversation (Plan 04-02). counter resets to 0 so pane
+// ids + indices line up with the persisted sessionIds; sessionIds is preserved (not
+// reset) so spawnPane(resume=true) reuses the stored id per index.
 async function reopenWorkspace(wsId) {
   const ws = workspaces[wsId];
   if (!ws || !ws.dormant) return;
   ws.dormant = false;
   ws.counter = 0;
   ws.paneIds = [];
+  ws.sessionIds = ws.sessionIds || [];
   const n = ws.count || 1;
   gridMode = n > 1;
-  for (let i = 0; i < n; i++) await spawnPane(wsId);
+  for (let i = 0; i < n; i++) await spawnPane(wsId, null, null, true);
   setActiveWs(wsId);
   persistWorkspaces();
   renderWorkspaces();
@@ -773,6 +792,122 @@ const bUrlEl = document.getElementById("b-url");
 if (bUrlEl) bUrlEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); navigate(bUrlEl.value); } });
 renderBrowserRecents();
 
+// ---- Bridge orchestrator (Plan 04-03): one goal → a tailored task per pane ----
+// Broadcast (⇉) sends the SAME keystrokes to every pane; the Bridge synthesizes a
+// DIFFERENT, focus-aware task per pane (headless claude) and dispatches each to its
+// own pane after a read-only preview.
+const bridgeEl = document.getElementById("bridge");
+let bridgePreview = []; // last synthesized [{id, task}]
+
+// live panes of the active workspace (harness = the workspace default; per-pane
+// overrides aren't tracked in the model, so this is a best-effort hint).
+function bridgeLivePanes() {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  if (!ws) return [];
+  return ws.paneIds.filter((id) => sessions[id]).map((id) => ({ id, harness: ws.harness }));
+}
+
+function resetBridgePreview() {
+  bridgePreview = [];
+  document.getElementById("br-preview").classList.add("hidden");
+  document.getElementById("br-preview-list").replaceChildren();
+  document.getElementById("br-dispatch").classList.add("hidden");
+}
+
+function openBridge() {
+  const err = document.getElementById("br-error");
+  if (err) err.textContent = "";
+  const panes = bridgeLivePanes();
+  if (panes.length === 0) { showToast("Open a workspace with at least one agent first"); return; }
+  const list = document.getElementById("br-panes");
+  list.replaceChildren();
+  for (const p of panes) {
+    const row = document.createElement("div");
+    row.className = "br-pane-row";
+    const label = document.createElement("span");
+    label.className = "br-pane-id";
+    label.textContent = `${p.id} · ${p.harness}`;
+    const input = document.createElement("input");
+    input.className = "br-focus";
+    input.dataset.id = p.id;
+    input.dataset.harness = p.harness;
+    input.placeholder = "focus (optional)";
+    input.value = p.harness; // pre-fill with the harness as a default focus hint
+    row.append(label, input);
+    list.appendChild(row);
+  }
+  document.getElementById("br-goal").value = "";
+  resetBridgePreview();
+  bridgeEl.classList.remove("hidden");
+  requestAnimationFrame(() => document.getElementById("br-goal").focus());
+}
+
+function closeBridge() { bridgeEl.classList.add("hidden"); }
+
+async function synthesizeBridge() {
+  const err = document.getElementById("br-error");
+  err.textContent = "";
+  const goal = document.getElementById("br-goal").value.trim();
+  if (!goal) { err.textContent = "Enter a goal first."; return; }
+  // re-read live panes from the focus inputs; only panes still alive are sent
+  const panes = [...document.querySelectorAll("#br-panes .br-focus")]
+    .map((i) => ({ id: i.dataset.id, harness: i.dataset.harness, focus: i.value.trim() || null }))
+    .filter((p) => sessions[p.id]);
+  if (panes.length === 0) { err.textContent = "No live panes to orchestrate."; return; }
+  if (!hasTauri()) { err.textContent = "Tauri API unavailable."; return; }
+  const synthBtn = document.getElementById("br-synth");
+  synthBtn.disabled = true;
+  synthBtn.textContent = "Synthesizing…";
+  resetBridgePreview();
+  try {
+    const dispatch = await invoke("orchestrate", { panes, goal });
+    bridgePreview = Array.isArray(dispatch) ? dispatch.filter((d) => d && d.id && d.task) : [];
+    if (bridgePreview.length === 0) { err.textContent = "Synthesis produced no tasks."; return; }
+    const plist = document.getElementById("br-preview-list");
+    plist.replaceChildren();
+    for (const d of bridgePreview) {
+      const row = document.createElement("div");
+      row.className = "br-task-row";
+      const pid = document.createElement("div");
+      pid.className = "br-task-id";
+      pid.textContent = d.id;
+      const task = document.createElement("div");
+      task.className = "br-task-text";
+      task.textContent = d.task;
+      row.append(pid, task);
+      plist.appendChild(row);
+    }
+    document.getElementById("br-preview").classList.remove("hidden");
+    document.getElementById("br-dispatch").classList.remove("hidden");
+  } catch (e) {
+    bridgePreview = [];
+    err.textContent = "Synthesis failed: " + String(e);
+  } finally {
+    synthBtn.disabled = false;
+    synthBtn.textContent = "Synthesize";
+  }
+}
+
+// dispatch each synthesized task to ITS pane only (never broadcast); skip dead panes
+function dispatchBridge() {
+  if (!bridgePreview.length) return;
+  let n = 0;
+  for (const d of bridgePreview) {
+    if (sessions[d.id]) { invoke("send_input", { id: d.id, data: d.task + "\n" }); n++; }
+  }
+  closeBridge();
+  showToast(`Bridge dispatched to ${n} pane${n === 1 ? "" : "s"}`);
+}
+
+const bridgeBtnEl = document.getElementById("bridge-btn");
+if (bridgeBtnEl) bridgeBtnEl.onclick = () => openBridge();
+const brCancelEl = document.getElementById("br-cancel");
+if (brCancelEl) brCancelEl.onclick = () => closeBridge();
+const brSynthEl = document.getElementById("br-synth");
+if (brSynthEl) brSynthEl.onclick = () => synthesizeBridge();
+const brDispatchEl = document.getElementById("br-dispatch");
+if (brDispatchEl) brDispatchEl.onclick = () => dispatchBridge();
+
 // ---- hotkeys ----
 document.addEventListener("keydown", (e) => {
   if (e.metaKey && e.shiftKey && (e.key === "J" || e.key === "j")) {
@@ -790,6 +925,11 @@ document.addEventListener("keydown", (e) => {
   } else if (e.metaKey && e.shiftKey && (e.key === "I" || e.key === "i")) {
     e.preventDefault();
     toggleBroadcast();
+  } else if (e.metaKey && e.shiftKey && (e.key === "O" || e.key === "o")) {
+    e.preventDefault();
+    openBridge();
+  } else if (e.key === "Escape" && !bridgeEl.classList.contains("hidden")) {
+    closeBridge();
   } else if (e.key === "Escape" && !modal.classList.contains("hidden")) {
     closeModal();
   }
