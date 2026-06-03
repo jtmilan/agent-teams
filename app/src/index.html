@@ -49,7 +49,7 @@
         <div id="browser-head">
           <span class="browser-title">🌐 Browser</span>
           <span class="browser-actions">
-            <button id="b-capture" title="Capture a region → clipboard">📷 Capture</button>
+            <button id="b-capture" title="Capture a region → annotate in Preview">📷 Capture</button>
             <button id="b-external" title="Open current URL in your browser">↗</button>
             <button id="b-close" title="Close (⌘B)">✕</button>
           </span>
@@ -70,10 +70,10 @@
 
     <div id="modal" class="hidden">
       <div class="modal-card">
-        <h2>Set up your workspace</h2>
-        <p class="modal-sub">Name it, pick a folder, and how many agents to spawn.</p>
-        <label>Name<input id="f-name" placeholder="defaults to folder name" /></label>
-        <label>Working folder<input id="f-repo" placeholder="/path/to/folder" /></label>
+        <h2 id="modal-title">Set up your workspace</h2>
+        <p class="modal-sub" id="modal-sub">Name it, pick a folder, and how many agents to spawn.</p>
+        <label id="row-name">Name<input id="f-name" placeholder="defaults to folder name" /></label>
+        <label id="row-folder">Working folder<input id="f-repo" placeholder="/path/to/folder" /></label>
         <div id="f-recents"></div>
         <label>Harness
           <select id="f-harness">

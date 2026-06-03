@@ -40,7 +40,7 @@ function ensureSession(id) {
   el.style.display = "none";
   const head = document.createElement("div");
   head.className = "pane-head";
-  head.onclick = () => setActive(id); // click header → focus this tile
+  head.onclick = () => setActivePane(id); // click header → select this tile (stay in grid)
   const phId = document.createElement("span");
   phId.className = "ph-id";
   phId.textContent = id;
@@ -57,6 +57,9 @@ function ensureSession(id) {
   head.append(phId, phMax, phClose);
   const mount = document.createElement("div");
   mount.className = "pane-term";
+  // click anywhere in the tile body → select it as the active pane (the active
+  // outline follows the click; xterm still gets the event for its own focus).
+  mount.addEventListener("mousedown", () => setActivePane(id));
   el.append(head, mount);
   host.appendChild(el);
   const term = new Terminal({
@@ -89,6 +92,21 @@ function fitSession(s, id) {
 
 let gridMode = false;
 let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
+
+// Select a tile as the active pane WITHOUT leaving grid — the active outline
+// follows the click. Use setActive (or ⤢) to maximize/focus the active pane.
+function setActivePane(id) {
+  if (!id || !sessions[id]) return;
+  const owner = paneOwner(id);
+  if (owner && owner !== activeWs) { activeWs = owner; relayout(); renderWorkspaces(); }
+  activeId = id;
+  document.getElementById("active-label").textContent = `▸ ${id}`;
+  for (const pid of Object.keys(sessions)) {
+    sessions[pid].el.classList.toggle("active", gridMode && pid === activeId);
+  }
+  const s = sessions[id];
+  if (s) requestAnimationFrame(() => s.term.focus());
+}
 
 function setActive(id) {
   // switching to a pane in another workspace must make that workspace active,
@@ -232,12 +250,13 @@ async function focusTop() {
 
 // Spawn one pane into a workspace. The pane id is machine-safe (derived from
 // wsId, never the user's display name) since it becomes a git branch/worktree.
-async function spawnPane(wsId, prompt) {
+async function spawnPane(wsId, prompt, harnessOverride) {
   const ws = workspaces[wsId];
   if (!ws) return null;
   const id = `${wsId}-p${ws.counter++}`;
+  const harness = harnessOverride || ws.harness; // per-agent harness; ws.harness stays the default
   if (hasTauri()) {
-    try { await invoke("spawn_workspace", { id, harness: ws.harness, repo: ws.repo }); }
+    try { await invoke("spawn_workspace", { id, harness, repo: ws.repo }); }
     catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); return null; }
   }
   ensureSession(id);
@@ -257,12 +276,21 @@ async function createWorkspace({ name, color, repo, harness, count, prompt }) {
   return wsId;
 }
 
-// Add one agent to an existing (or dormant) workspace.
-async function addAgent(wsId) {
+// Per-row `+`: dormant → reopen; live → open the "add agent" picker (choose
+// harness/count, like the create modal but scoped to this workspace's folder).
+function addAgent(wsId) {
   const ws = workspaces[wsId];
   if (!ws) return;
   if (ws.dormant) return reopenWorkspace(wsId);
-  await spawnPane(wsId);
+  openAddAgent(wsId);
+}
+
+// Spawn N agents (with the chosen harness) into an existing workspace.
+async function addAgentsToWorkspace(wsId, { harness, count, prompt }) {
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  if (activeWs !== wsId) setActiveWs(wsId);
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, harness);
   ws.count = ws.paneIds.length;
   if (activeWs === wsId && ws.paneIds.length > 1) { gridMode = true; updateGridBtn(); }
   persistWorkspaces();
@@ -376,9 +404,17 @@ async function reopenWorkspace(wsId) {
   renderWorkspaces();
 }
 
-// ---- new-workspace modal ----
+// ---- new-workspace / add-agent modal ----
 const modal = document.getElementById("modal");
 let selectedCount = 1;
+let modalMode = "create"; // "create" (new workspace) | "add" (agents into modalWsId)
+let modalWsId = null;
+
+function setCount(n) {
+  selectedCount = n || 1;
+  document.querySelectorAll("#f-count .count-tile").forEach((b) =>
+    b.classList.toggle("active", parseInt(b.dataset.n, 10) === selectedCount));
+}
 
 function getRecents() {
   try { return JSON.parse(localStorage.getItem("at_recent_folders") || "[]"); } catch (_) { return []; }
@@ -404,7 +440,15 @@ function renderRecents() {
 }
 
 async function openModal() {
+  modalMode = "create";
+  modalWsId = null;
   document.getElementById("f-error").textContent = "";
+  document.getElementById("modal-title").textContent = "Set up your workspace";
+  document.getElementById("modal-sub").textContent = "Name it, pick a folder, and how many agents to spawn.";
+  document.getElementById("row-name").style.display = "";
+  document.getElementById("row-folder").style.display = "";
+  document.getElementById("f-recents").style.display = "";
+  document.getElementById("f-create").textContent = "Create";
   const repoEl = document.getElementById("f-repo");
   if (!repoEl.value) {
     repoEl.value = localStorage.getItem("at_last_folder") || "";
@@ -416,26 +460,53 @@ async function openModal() {
   modal.classList.remove("hidden");
   repoEl.focus();
 }
+
+// Add-agent variant: same modal, but folder/name are locked to the workspace —
+// you only choose the harness (and how many) for the new agent(s).
+function openAddAgent(wsId) {
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  modalMode = "add";
+  modalWsId = wsId;
+  document.getElementById("f-error").textContent = "";
+  document.getElementById("modal-title").textContent = `Add an agent to ${ws.name}`;
+  document.getElementById("modal-sub").textContent = `Folder: ${ws.repo}`;
+  document.getElementById("row-name").style.display = "none";
+  document.getElementById("row-folder").style.display = "none";
+  document.getElementById("f-recents").style.display = "none";
+  document.getElementById("f-harness").value = ws.harness; // default to the workspace's harness
+  document.getElementById("f-prompt").value = "";
+  document.getElementById("f-create").textContent = "Add";
+  setCount(1);
+  modal.classList.remove("hidden");
+  document.getElementById("f-harness").focus();
+}
 function closeModal() { modal.classList.add("hidden"); }
 
 document.getElementById("new-btn").onclick = openModal;
 document.getElementById("f-cancel").onclick = closeModal;
 
 document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
-  btn.onclick = () => {
-    selectedCount = parseInt(btn.dataset.n, 10) || 1;
-    document.querySelectorAll("#f-count .count-tile").forEach((b) => b.classList.toggle("active", b === btn));
-  };
+  btn.onclick = () => setCount(parseInt(btn.dataset.n, 10) || 1);
 });
 
 document.getElementById("f-create").onclick = async () => {
   const harness = document.getElementById("f-harness").value;
-  const folder = document.getElementById("f-repo").value.trim();
   const prompt = document.getElementById("f-prompt").value;
-  const nameRaw = document.getElementById("f-name").value.trim();
   const err = document.getElementById("f-error");
-  if (!folder) { err.textContent = "working folder is required"; return; }
   if (!hasTauri()) { err.textContent = "Tauri API unavailable"; return; }
+
+  if (modalMode === "add") {
+    const wsId = modalWsId;
+    closeModal();
+    document.getElementById("f-prompt").value = "";
+    await addAgentsToWorkspace(wsId, { harness, count: selectedCount, prompt });
+    return;
+  }
+
+  const folder = document.getElementById("f-repo").value.trim();
+  const nameRaw = document.getElementById("f-name").value.trim();
+  if (!folder) { err.textContent = "working folder is required"; return; }
   rememberFolder(folder);
   // display name only — never feeds the machine-safe pane/branch id
   const name = nameRaw || folder.split("/").filter(Boolean).pop() || "workspace";
@@ -616,8 +687,11 @@ function showToast(msg) {
 
 async function doCapture() {
   if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
-  try { await invoke("capture_region"); showToast("Captured → ⌘V into an agent."); }
-  catch (e) { showToast(String(e)); }
+  try {
+    const path = await invoke("capture_region");
+    if (path) showToast("Captured → annotate in Preview, then ⌘A ⌘C and paste (⌘V/Ctrl+V) into an agent.");
+    else showToast("Capture cancelled.");
+  } catch (e) { showToast(String(e)); }
 }
 async function openExternal() {
   const url = currentUrl();

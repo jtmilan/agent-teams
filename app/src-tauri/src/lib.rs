@@ -87,21 +87,40 @@ fn default_folder() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
 }
 
-/// Interactive region screenshot → clipboard, silently (macOS `screencapture`).
-/// `-i` blocks until the user finishes dragging, so run it on the blocking pool
-/// (an `async` command) instead of the main thread — otherwise the webview
-/// freezes while the crosshair is up.
+/// Interactive region screenshot → temp file → open in Preview for markup
+/// (draw/highlight/annotate before pasting into an agent). `-i` blocks until the
+/// user finishes dragging, so run it on the blocking pool (an `async` command)
+/// instead of the main thread — otherwise the webview freezes while the
+/// crosshair is up. Returns the saved file path, or empty string if cancelled.
 #[tauri::command]
-async fn capture_region() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        std::process::Command::new("/usr/sbin/screencapture")
-            .args(["-i", "-c", "-x"]) // interactive region → clipboard → silent
+async fn capture_region() -> Result<String, String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("agent-teams-capture-{ts}.png"));
+    let p = path.clone();
+    let captured = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let status = std::process::Command::new("/usr/sbin/screencapture")
+            .args(["-i", "-x"]) // interactive region → file → silent (no -c)
+            .arg(&p)
             .status()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        // the file exists only if the user completed the drag (Esc → no file)
+        Ok(status.success() && p.exists())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    if !captured {
+        return Ok(String::new());
+    }
+    // open in Preview so the user can annotate (markup: shapes, text, red pen)
+    let _ = std::process::Command::new("open")
+        .args(["-a", "Preview"])
+        .arg(&path)
+        .status();
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// Open a URL in the user's default browser (escape hatch for sites that refuse
