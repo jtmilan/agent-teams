@@ -792,6 +792,122 @@ const bUrlEl = document.getElementById("b-url");
 if (bUrlEl) bUrlEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); navigate(bUrlEl.value); } });
 renderBrowserRecents();
 
+// ---- Bridge orchestrator (Plan 04-03): one goal → a tailored task per pane ----
+// Broadcast (⇉) sends the SAME keystrokes to every pane; the Bridge synthesizes a
+// DIFFERENT, focus-aware task per pane (headless claude) and dispatches each to its
+// own pane after a read-only preview.
+const bridgeEl = document.getElementById("bridge");
+let bridgePreview = []; // last synthesized [{id, task}]
+
+// live panes of the active workspace (harness = the workspace default; per-pane
+// overrides aren't tracked in the model, so this is a best-effort hint).
+function bridgeLivePanes() {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  if (!ws) return [];
+  return ws.paneIds.filter((id) => sessions[id]).map((id) => ({ id, harness: ws.harness }));
+}
+
+function resetBridgePreview() {
+  bridgePreview = [];
+  document.getElementById("br-preview").classList.add("hidden");
+  document.getElementById("br-preview-list").replaceChildren();
+  document.getElementById("br-dispatch").classList.add("hidden");
+}
+
+function openBridge() {
+  const err = document.getElementById("br-error");
+  if (err) err.textContent = "";
+  const panes = bridgeLivePanes();
+  if (panes.length === 0) { showToast("Open a workspace with at least one agent first"); return; }
+  const list = document.getElementById("br-panes");
+  list.replaceChildren();
+  for (const p of panes) {
+    const row = document.createElement("div");
+    row.className = "br-pane-row";
+    const label = document.createElement("span");
+    label.className = "br-pane-id";
+    label.textContent = `${p.id} · ${p.harness}`;
+    const input = document.createElement("input");
+    input.className = "br-focus";
+    input.dataset.id = p.id;
+    input.dataset.harness = p.harness;
+    input.placeholder = "focus (optional)";
+    input.value = p.harness; // pre-fill with the harness as a default focus hint
+    row.append(label, input);
+    list.appendChild(row);
+  }
+  document.getElementById("br-goal").value = "";
+  resetBridgePreview();
+  bridgeEl.classList.remove("hidden");
+  requestAnimationFrame(() => document.getElementById("br-goal").focus());
+}
+
+function closeBridge() { bridgeEl.classList.add("hidden"); }
+
+async function synthesizeBridge() {
+  const err = document.getElementById("br-error");
+  err.textContent = "";
+  const goal = document.getElementById("br-goal").value.trim();
+  if (!goal) { err.textContent = "Enter a goal first."; return; }
+  // re-read live panes from the focus inputs; only panes still alive are sent
+  const panes = [...document.querySelectorAll("#br-panes .br-focus")]
+    .map((i) => ({ id: i.dataset.id, harness: i.dataset.harness, focus: i.value.trim() || null }))
+    .filter((p) => sessions[p.id]);
+  if (panes.length === 0) { err.textContent = "No live panes to orchestrate."; return; }
+  if (!hasTauri()) { err.textContent = "Tauri API unavailable."; return; }
+  const synthBtn = document.getElementById("br-synth");
+  synthBtn.disabled = true;
+  synthBtn.textContent = "Synthesizing…";
+  resetBridgePreview();
+  try {
+    const dispatch = await invoke("orchestrate", { panes, goal });
+    bridgePreview = Array.isArray(dispatch) ? dispatch.filter((d) => d && d.id && d.task) : [];
+    if (bridgePreview.length === 0) { err.textContent = "Synthesis produced no tasks."; return; }
+    const plist = document.getElementById("br-preview-list");
+    plist.replaceChildren();
+    for (const d of bridgePreview) {
+      const row = document.createElement("div");
+      row.className = "br-task-row";
+      const pid = document.createElement("div");
+      pid.className = "br-task-id";
+      pid.textContent = d.id;
+      const task = document.createElement("div");
+      task.className = "br-task-text";
+      task.textContent = d.task;
+      row.append(pid, task);
+      plist.appendChild(row);
+    }
+    document.getElementById("br-preview").classList.remove("hidden");
+    document.getElementById("br-dispatch").classList.remove("hidden");
+  } catch (e) {
+    bridgePreview = [];
+    err.textContent = "Synthesis failed: " + String(e);
+  } finally {
+    synthBtn.disabled = false;
+    synthBtn.textContent = "Synthesize";
+  }
+}
+
+// dispatch each synthesized task to ITS pane only (never broadcast); skip dead panes
+function dispatchBridge() {
+  if (!bridgePreview.length) return;
+  let n = 0;
+  for (const d of bridgePreview) {
+    if (sessions[d.id]) { invoke("send_input", { id: d.id, data: d.task + "\n" }); n++; }
+  }
+  closeBridge();
+  showToast(`Bridge dispatched to ${n} pane${n === 1 ? "" : "s"}`);
+}
+
+const bridgeBtnEl = document.getElementById("bridge-btn");
+if (bridgeBtnEl) bridgeBtnEl.onclick = () => openBridge();
+const brCancelEl = document.getElementById("br-cancel");
+if (brCancelEl) brCancelEl.onclick = () => closeBridge();
+const brSynthEl = document.getElementById("br-synth");
+if (brSynthEl) brSynthEl.onclick = () => synthesizeBridge();
+const brDispatchEl = document.getElementById("br-dispatch");
+if (brDispatchEl) brDispatchEl.onclick = () => dispatchBridge();
+
 // ---- hotkeys ----
 document.addEventListener("keydown", (e) => {
   if (e.metaKey && e.shiftKey && (e.key === "J" || e.key === "j")) {
@@ -809,6 +925,11 @@ document.addEventListener("keydown", (e) => {
   } else if (e.metaKey && e.shiftKey && (e.key === "I" || e.key === "i")) {
     e.preventDefault();
     toggleBroadcast();
+  } else if (e.metaKey && e.shiftKey && (e.key === "O" || e.key === "o")) {
+    e.preventDefault();
+    openBridge();
+  } else if (e.key === "Escape" && !bridgeEl.classList.contains("hidden")) {
+    closeBridge();
   } else if (e.key === "Escape" && !modal.classList.contains("hidden")) {
     closeModal();
   }
