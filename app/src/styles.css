@@ -21,11 +21,48 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   padding: 12px 14px; font-size: 11px; letter-spacing: 0.08em; color: var(--muted);
   border-bottom: 1px solid var(--line);
 }
-#new-btn {
+#new-btn, #ws-new-btn {
   background: var(--accent); color: #fff; border: 0; border-radius: 6px;
   padding: 4px 10px; font-size: 12px; cursor: pointer;
 }
-#queue { list-style: none; margin: 0; padding: 6px; flex: 1; overflow-y: auto; }
+#queue { list-style: none; margin: 0; padding: 6px; flex: 1 1 0; min-height: 60px; overflow-y: auto; }
+
+/* WORKSPACES section */
+#ws-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 14px; font-size: 11px; letter-spacing: 0.08em; color: var(--muted);
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+}
+.ws-head-actions { display: flex; align-items: center; gap: 6px; }
+#ws-collapse, #ws-quick-btn {
+  background: transparent; color: var(--muted); border: 0; cursor: pointer;
+  font-size: 11px; padding: 2px 4px;
+}
+#ws-collapse:hover { color: var(--fg); }
+#ws-quick-btn { font-size: 13px; }
+#ws-quick-btn:hover { color: var(--need); }
+#workspaces { list-style: none; margin: 0; padding: 6px; flex: 1 1 0; min-height: 60px; overflow-y: auto; }
+#workspaces.collapsed { display: none; }
+.wsrow {
+  display: grid; grid-template-columns: 12px 1fr auto auto auto; align-items: center; gap: 8px;
+  padding: 8px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 2px;
+}
+.wsrow:hover { background: #161d29; }
+.wsrow.active { background: #18222f; outline: 1px solid var(--line); }
+.wsrow.dormant { opacity: 0.6; }
+.ws-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.ws-name { font-size: 13px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-badge {
+  font-size: 11px; color: var(--muted); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 999px; padding: 1px 7px; min-width: 20px; text-align: center;
+}
+.ws-add, .ws-close {
+  background: transparent; border: 0; color: var(--muted); cursor: pointer;
+  font-size: 13px; padding: 0 4px; border-radius: 4px; visibility: hidden;
+}
+.wsrow:hover .ws-add, .wsrow:hover .ws-close { visibility: visible; }
+.ws-add:hover { color: var(--accent); }
+.ws-close:hover { color: #ff6b6b; }
 .qrow {
   display: grid; grid-template-columns: 16px 1fr; gap: 2px 6px;
   padding: 8px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 2px;
@@ -116,6 +153,78 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 .count-tile:hover { border-color: var(--accent); }
 .count-tile.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+#browser-btn, #broadcast-btn {
+  background: var(--panel); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+}
+#browser-btn:hover, #broadcast-btn:hover { border-color: var(--accent); }
+#browser-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+#broadcast-btn.active { background: var(--need); border-color: var(--need); color: #1a1205; }
+
+/* broadcast armed: every active-workspace tile outlined so it's obvious typing fans out */
+#terminal.broadcast .term-pane { outline: 2px solid var(--need); outline-offset: -2px; }
+#terminal.grid.broadcast .term-pane { border-color: var(--need); }
+
+/* ---- right-side Browser pane ---- */
+#browser {
+  flex: 0 0 420px; min-width: 0; background: var(--panel);
+  border-left: 1px solid var(--line); display: flex; flex-direction: column;
+}
+#browser-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 12px; border-bottom: 1px solid var(--line);
+}
+.browser-title { font-size: 12px; color: var(--fg); }
+.browser-actions { display: flex; gap: 6px; align-items: center; }
+.browser-actions button {
+  background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer;
+}
+#b-capture:hover { border-color: var(--need); color: var(--need); }
+#b-external:hover, #b-close:hover { border-color: var(--accent); }
+#b-close:hover { border-color: #ff6b6b; color: #ff6b6b; }
+#browser-urlbar { display: flex; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+#b-url {
+  flex: 1; min-width: 0; background: var(--bg); color: var(--fg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; font-size: 12px;
+}
+#b-url:focus { outline: none; border-color: var(--accent); }
+#browser-urlbar button {
+  background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+}
+#browser-urlbar button:hover { border-color: var(--accent); }
+#browser-tabs {
+  display: flex; gap: 6px; padding: 6px 10px; overflow-x: auto; border-bottom: 1px solid var(--line);
+}
+#b-newtab {
+  flex: 0 0 auto; background: transparent; color: var(--muted); border: 1px dashed var(--line);
+  border-radius: 6px; padding: 4px 9px; font-size: 11px; cursor: pointer; white-space: nowrap;
+}
+#b-newtab:hover { border-color: var(--accent); color: var(--fg); }
+.b-tab {
+  display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; max-width: 160px;
+  background: var(--bg); color: var(--muted); border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 8px; font-size: 11px; cursor: pointer;
+}
+.b-tab.active { color: var(--fg); border-color: var(--accent); }
+.b-tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.b-tab-close { color: var(--muted); cursor: pointer; }
+.b-tab-close:hover { color: #ff6b6b; }
+#browser-recents-wrap { padding: 8px 10px; border-bottom: 1px solid var(--line); }
+.browser-section-label { font-size: 10px; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px; }
+#b-recents { display: flex; flex-wrap: wrap; gap: 6px; }
+#b-frame { flex: 1; min-height: 0; width: 100%; border: 0; background: #fff; }
+
+/* toast */
+#toast {
+  position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%) translateY(8px);
+  background: #18222f; color: var(--fg); border: 1px solid var(--line);
+  border-radius: 8px; padding: 10px 16px; font-size: 13px; z-index: 50;
+  opacity: 0; pointer-events: none; transition: opacity 0.18s, transform 0.18s;
+}
+#toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
 /* grid tile header buttons */
 .ph-id { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ph-btn {

@@ -15,6 +15,15 @@
           <button id="new-btn" title="New workspace (⌘N)">+ New</button>
         </div>
         <ul id="queue"></ul>
+        <div id="ws-head">
+          <span>WORKSPACES</span>
+          <span class="ws-head-actions">
+            <button id="ws-quick-btn" title="Quick create — repeat last workspace (folder/harness/count)">⚡</button>
+            <button id="ws-new-btn" title="New workspace (⌘N)">+ New</button>
+            <button id="ws-collapse" title="Collapse">▾</button>
+          </span>
+        </div>
+        <ul id="workspaces"></ul>
         <div id="hint">⌘⇧J → jump to top of queue</div>
       </aside>
       <main id="main">
@@ -30,19 +39,43 @@
             </select>
             <button id="close-btn" title="Close active session">✕</button>
             <button id="grid-btn" title="Grid / focus view (⌘G)">⊞ Grid</button>
+            <button id="broadcast-btn" title="Broadcast typing to all panes (⌘⇧I)">⇉ Broadcast</button>
+            <button id="browser-btn" title="Browser (⌘B)">🌐 Browser</button>
           </span>
         </div>
         <div id="terminal">
           <div id="placeholder">Click “+ New” (⌘N) to start an agent · ⌘⇧J jumps to who needs you</div>
         </div>
       </main>
+      <aside id="browser" class="hidden">
+        <div id="browser-head">
+          <span class="browser-title">🌐 Browser</span>
+          <span class="browser-actions">
+            <button id="b-capture" title="Capture a region → annotate in Preview">📷 Capture</button>
+            <button id="b-external" title="Open current URL in your browser">↗</button>
+            <button id="b-close" title="Close (⌘B)">✕</button>
+          </span>
+        </div>
+        <div id="browser-urlbar">
+          <input id="b-url" placeholder="enter a url to open" spellcheck="false" />
+          <button id="b-go">Go</button>
+          <button id="b-reload" title="Reload">⟳</button>
+        </div>
+        <div id="browser-tabs"><button id="b-newtab" title="New tab">+ New tab</button></div>
+        <div id="browser-recents-wrap">
+          <div class="browser-section-label">Recently opened</div>
+          <div id="b-recents"></div>
+        </div>
+        <iframe id="b-frame" sandbox="allow-same-origin allow-scripts allow-forms allow-popups"></iframe>
+      </aside>
     </div>
 
     <div id="modal" class="hidden">
       <div class="modal-card">
-        <h2>Set up your workspace</h2>
-        <p class="modal-sub">Pick a folder and how many agents to spawn.</p>
-        <label>Working folder<input id="f-repo" placeholder="/path/to/folder" /></label>
+        <h2 id="modal-title">Set up your workspace</h2>
+        <p class="modal-sub" id="modal-sub">Name it, pick a folder, and how many agents to spawn.</p>
+        <label id="row-name">Name<input id="f-name" placeholder="defaults to folder name" /></label>
+        <label id="row-folder">Working folder<input id="f-repo" placeholder="/path/to/folder" /></label>
         <div id="f-recents"></div>
         <label>Harness
           <select id="f-harness">

@@ -4,7 +4,7 @@
 //! calls: spawn a workspace, send input, read output, and read the ranked
 //! "who needs you" queue (from the Phase-01 state adapter).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
 use state_adapter::Harness as AdapterHarness;
 use std::collections::HashMap;
@@ -15,10 +15,93 @@ use tauri::{Emitter, Manager};
 
 struct AppState {
     sups: Mutex<HashMap<String, Supervisor>>,
-    // id -> (original repo, worktree) for cleanup on close
-    meta: Mutex<HashMap<String, (PathBuf, PathBuf)>>,
+    // id -> Some((git_root, worktree_root)) for cleanup on close; None = ran in
+    // the folder directly (not a git repo → no worktree to remove).
+    meta: Mutex<HashMap<String, Option<(PathBuf, PathBuf)>>>,
     hooks_dir: PathBuf,
     state_root: PathBuf,
+    // persistent record of live worktrees (sibling of state_root so it survives
+    // the startup wipe) — lets us sweep orphans left by crashes/restarts.
+    worktree_registry: PathBuf,
+}
+
+/// One persisted worktree record (JSONL line in the registry file).
+#[derive(Serialize, Deserialize)]
+struct WtEntry {
+    id: String,
+    repo: PathBuf,
+    worktree: PathBuf,
+}
+
+/// Append a worktree to the persistent registry (best-effort).
+fn registry_add(registry: &std::path::Path, id: &str, repo: &std::path::Path, worktree: &std::path::Path) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(registry) {
+        let line = serde_json::json!({ "id": id, "repo": repo, "worktree": worktree }).to_string();
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Drop a worktree from the registry by id (rewrite without that line).
+fn registry_remove(registry: &std::path::Path, id: &str) {
+    let Ok(content) = std::fs::read_to_string(registry) else { return };
+    let kept: Vec<&str> = content
+        .lines()
+        .filter(|l| serde_json::from_str::<WtEntry>(l).map(|e| e.id != id).unwrap_or(true))
+        .collect();
+    let _ = std::fs::write(registry, kept.join("\n"));
+}
+
+/// On startup, sweep orphan worktrees recorded in the registry (sessions don't
+/// survive restart — D7 — so every recorded worktree is now dead). A worktree
+/// with uncommitted changes is KEPT (never silently nuke real agent work) and
+/// logged; clean/missing ones are removed along with their `agent-teams/*`
+/// branch. The registry is rewritten to only the kept (dirty) entries.
+fn sweep_orphan_worktrees(registry: &std::path::Path) {
+    let Ok(content) = std::fs::read_to_string(registry) else { return };
+    let mut kept: Vec<String> = Vec::new();
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(e) = serde_json::from_str::<WtEntry>(line) else { continue };
+        let dirty = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&e.worktree)
+            .args(["status", "--porcelain"])
+            .output()
+            .map(|o| o.status.success() && !o.stdout.is_empty())
+            .unwrap_or(false);
+        if dirty {
+            eprintln!(
+                "[agent-teams] keeping orphan worktree with uncommitted changes: {} ({})",
+                e.id,
+                e.worktree.display()
+            );
+            kept.push(line.to_string());
+        } else {
+            let _ = remove_worktree(&e.repo, &e.id, &e.worktree);
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&e.repo)
+                .args(["worktree", "prune"])
+                .output();
+        }
+    }
+    let _ = std::fs::write(registry, kept.join("\n"));
+}
+
+/// Registry file path — a sibling of state_root so the startup state-dir wipe
+/// doesn't erase it.
+fn default_registry_path() -> PathBuf {
+    let sr = default_state_root();
+    let name = sr
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agent-teams".to_string());
+    sr.parent()
+        .map(|p| p.join(format!("{name}-worktrees.jsonl")))
+        .unwrap_or_else(|| PathBuf::from("agent-teams-worktrees.jsonl"))
 }
 
 #[derive(Serialize)]
@@ -49,20 +132,37 @@ fn spawn_workspace(
 ) -> Result<(), String> {
     let h = parse_harness(&harness).ok_or("unknown harness")?;
     let repo_path = PathBuf::from(&repo);
-    // isolate in a worktree; fall back to the repo dir if it's not a git repo
-    let worktree = match add_worktree(&repo_path, &id) {
-        Ok((p, _branch)) => p,
-        Err(_) => repo_path.clone(),
-    };
+    // isolate in a (sparse-scoped) worktree; fall back to the folder itself if
+    // it's not inside a git repo.
+    let wt = add_worktree(&repo_path, &id).ok();
+    let cwd = wt
+        .as_ref()
+        .map(|w| w.cwd.clone())
+        .unwrap_or_else(|| repo_path.clone());
     let spec = WorkspaceSpec {
         id: id.clone(),
         harness: h,
-        worktree: worktree.clone(),
+        worktree: cwd,
     };
-    let sup = Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root)
-        .map_err(|e| e.to_string())?;
+    let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root) {
+        Ok(s) => s,
+        Err(e) => {
+            // spawn failed — don't leak the worktree we just created
+            if let Some(w) = &wt {
+                let _ = remove_worktree(&w.git_root, &id, &w.root);
+            }
+            return Err(e.to_string());
+        }
+    };
+    // record the worktree (git_root + root) so it can be swept if this session is
+    // orphaned by a crash/restart. Only when a real worktree exists — never the
+    // fallback, so we never sweep the user's actual repo.
+    let wt_meta = wt.map(|w| {
+        registry_add(&state.worktree_registry, &id, &w.git_root, &w.root);
+        (w.git_root, w.root)
+    });
     state.sups.lock().unwrap().insert(id.clone(), sup);
-    state.meta.lock().unwrap().insert(id, (repo_path, worktree));
+    state.meta.lock().unwrap().insert(id, wt_meta);
     Ok(())
 }
 
@@ -72,11 +172,10 @@ fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), Stri
     if let Some(mut sup) = state.sups.lock().unwrap().remove(&id) {
         sup.kill();
     }
-    if let Some((repo, worktree)) = state.meta.lock().unwrap().remove(&id) {
-        if worktree != repo {
-            let _ = remove_worktree(&repo, &id, &worktree);
-        }
+    if let Some(Some((git_root, wt_root))) = state.meta.lock().unwrap().remove(&id) {
+        let _ = remove_worktree(&git_root, &id, &wt_root);
     }
+    registry_remove(&state.worktree_registry, &id);
     let _ = std::fs::remove_dir_all(state.state_root.join(&id));
     Ok(())
 }
@@ -85,6 +184,53 @@ fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), Stri
 #[tauri::command]
 fn default_folder() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+}
+
+/// Interactive region screenshot → temp file → open in Preview for markup
+/// (draw/highlight/annotate before pasting into an agent). `-i` blocks until the
+/// user finishes dragging, so run it on the blocking pool (an `async` command)
+/// instead of the main thread — otherwise the webview freezes while the
+/// crosshair is up. Returns the saved file path, or empty string if cancelled.
+#[tauri::command]
+async fn capture_region() -> Result<String, String> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("agent-teams-capture-{ts}.png"));
+    let p = path.clone();
+    let captured = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let status = std::process::Command::new("/usr/sbin/screencapture")
+            .args(["-i", "-x"]) // interactive region → file → silent (no -c)
+            .arg(&p)
+            .status()
+            .map_err(|e| e.to_string())?;
+        // the file exists only if the user completed the drag (Esc → no file)
+        Ok(status.success() && p.exists())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if !captured {
+        return Ok(String::new());
+    }
+    // open in Preview so the user can annotate (markup: shapes, text, red pen)
+    let _ = std::process::Command::new("open")
+        .args(["-a", "Preview"])
+        .arg(&path)
+        .status();
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Open a URL in the user's default browser (escape hatch for sites that refuse
+/// framing via X-Frame-Options). Direct `open` spawn → no extra Tauri capability.
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(&url)
+        .status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Send input bytes to a session's PTY (what the user types).
@@ -164,6 +310,11 @@ fn default_hooks_dir() -> PathBuf {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state_root = default_state_root();
+    let worktree_registry = default_registry_path();
+    // sweep worktrees orphaned by a prior crash/restart (sessions don't survive
+    // restart — D7 — so recorded worktrees are dead). Dirty ones are kept; run
+    // before the state-dir wipe (the registry is a sibling, so the wipe spares it).
+    sweep_orphan_worktrees(&worktree_registry);
     // within-session only (D7): clear stale per-workspace event files from prior
     // runs so the queue reflects only sessions live in THIS process.
     let _ = std::fs::remove_dir_all(&state_root);
@@ -172,6 +323,7 @@ pub fn run() {
         meta: Mutex::new(HashMap::new()),
         hooks_dir: default_hooks_dir(),
         state_root,
+        worktree_registry,
     };
 
     tauri::Builder::default()
@@ -202,6 +354,8 @@ pub fn run() {
             spawn_workspace,
             close_workspace,
             default_folder,
+            capture_region,
+            open_external,
             send_input,
             resize_pty,
             read_output,

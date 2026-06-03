@@ -35,12 +35,16 @@ A local macOS app that runs a **team of interactive coding agents** — each wor
 | D9 | `needs_human` = the hook's POLICY decision (defer), NOT the event type | LOCKED (Phase 01) | `beforeShell` fires on every command; auto-allow ⇒ empty queue ⇒ no product |
 | D10 | **Model A** — hook detects + defers → harness native prompt → human answers in live PTY; no app approval UI in MVP | LOCKED (Phase 01) | no app-side Model-B UI until Phase 02+ |
 | D11 | Phase-01 core in **Rust** (`core/state-adapter`, dependency-free) | SHIPPED (Phase 01) | offline-testable; UI framework still open (D8) |
+| D12 | **Workspace = frontend grouping** of per-PTY panes (no backend rename churn) | LOCKED (Phase 03) | wsId→paneIds map in the UI; pane id stays machine-safe (git branch), Name is display-only |
+| D13 | **Browser preview = in-DOM iframe + `open_external` escape hatch** | LOCKED (Phase 03) | inherits grid/resize/z-index; CSP=null frames localhost; ↗ handles X-Frame-Options refusals |
+| D14 | **Capture = macOS `screencapture` → temp file → Preview markup** | LOCKED (Phase 03) | annotate before paste; spawned via std::process (no new Tauri capability); needs Screen Recording perm |
 
 ## Validated (shipped & proven)
 
 - ✅ **Cross-harness state adapter (the wedge)** — Phase 01. Hook-driven, claude+cursor, `{state, waiting_reason, needs_human}` + ranked queue. Block-signal verified from primary sources (Vibeyard `PermissionRequest`→input; cursor defer). 8 tests, AC-6 live-approved. Contract: `core/hooks/SIGNALS.md`.
 - ✅ **No false-positive queue** — routine (allowlisted) commands stay `working`; only deferred commands raise `needs_human`. Confirmed live.
 - ✅ **MVP app (Phase 02)** — Tauri desktop app: PTY supervisor + worktree isolation, live per-workspace terminals (claude TUI renders, user-confirmed), ranked queue, in-app + OS-global ⌘⇧J, **setup preset (N terminals) + tiled grid + per-tile maximize/close**, worktree cleanup-on-close. Milestone **v0.1 complete**. PR #47.
+- ✅ **Workspaces + Browser/Capture (Phase 03 — v1 BridgeMind UX start)** — flat tiles consolidated into named **Workspaces** (two-section sidebar, create-with-N-agents + Name, per-row add-agent **harness picker**, group close, dormant reopen, click-to-focus); right-side **Browser** pane (in-DOM iframe frames `localhost`, tabs/recents, ↗ open-in-OS); region **Capture** → temp PNG → Preview markup → paste into an agent. Live-verified (user "all good"). 3 commits on `feat/agent-teams-workspaces-browser`.
 
 ## What's explicitly NOT this project
 
@@ -57,4 +61,4 @@ A local macOS app that runs a **team of interactive coding agents** — each wor
 Spike-gate PASSED 2026-06-02 — see `SUMMARY.md` (flat, at project root). Architecture proven build-ready; remaining work is build + spec, not existential.
 
 ---
-*Last updated: 2026-06-02 after Phase 02 — milestone v0.1 (MVP) COMPLETE. Spike → Spine → Supervisor+Queue all shipped; PR #47.*
+*Last updated: 2026-06-02 after Phase 03 — v1 (BridgeMind UX) started: Workspaces + Browser/Capture shipped & live-verified (branch `feat/agent-teams-workspaces-browser`).*

@@ -2,24 +2,30 @@
 
 ## Current Position
 
-Milestone: v0.1 — MVP — ✅ COMPLETE (kills pain #1: blocked-state blindness)
-Phase: 02 — Supervisor + Queue — ✅ COMPLETE (live-verified). Milestone v0.1 done.
-Plan: 02-01 ✅ supervisor · 02-02 ✅ Tauri+xterm · 02-03 ✅ queue/modal/hotkey · 02-04 ✅ live-verify + grid/preset/tiles
-Status: MVP SHIPPED. App builds + runs; claude TUI renders live (user-confirmed); grid/preset/per-tile/cleanup landed. PR #47 open (clean branch off origin/main). Loop closed.
-Last activity: 2026-06-02 — Phase 02 UNIFY; milestone v0.1 complete; PR #47; stale worktrees swept
+Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; Phase 04 Team Orchestration planning)
+Phase: 04 — Team Orchestration — 🟡 IN PROGRESS (04-01 ✅ closed; 04-02 next)
+Plan: 04-01 worktree-scope + fast-create ✅ CLOSED (90ac3f7) · 04-02 persistence/resume (plan next) · 04-03 orchestrator (headline)
+Status: 04-01 loop CLOSED (PLAN✓ APPLY✓ UNIFY✓), live-verified. SUMMARY written. core 11 tests pass; app builds clean. Branch feat/agent-teams-workspaces-browser (10 commits); not merged. Phase 04 = 3 plans; 1/3 done (NOT a phase transition yet).
+Last activity: 2026-06-03 — Phase 04 / 04-01 UNIFY complete (scoped sparse worktrees + faster create)
 
 Progress:
-- Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅)
-- Phase 02 (Supervisor + Queue): [██████████] 100%
+- Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
+- Milestone v1: [████▱▱▱▱▱▱] ~40% (Phase 03 ✅; Phase 04 1/3; Phase 05 HUD/Scheduler/Voice later)
+- Phase 04 (Team Orchestration): [███▱▱▱▱▱▱▱] ~33% — 04-01 ✅, 04-02/04-03 remain
 
 ## Loop Position
 
 ```
 PLAN ──▶ APPLY ──▶ UNIFY
-  ✓        ✓        ✓     [Phase 02 closed — MILESTONE v0.1 COMPLETE]
+  ✓        ✓        ✓     [04-01 loop closed — ready to PLAN 04-02]
 ```
-Phase 00 Spike ✓ · Phase 01 Spine ✓ · Phase 02 Supervisor+Queue ✓ — all loops closed.
-PR: https://github.com/jtmilan/memory/pull/47 (head `feat/agent-teams`, base main).
+Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Workspaces+Browser ✓ · 04 Team Orchestration 🟡 (1/3).
+PR: #47 (v0.1, head `feat/agent-teams`). Phase 03 on branch `feat/agent-teams-workspaces-browser` — no PR yet.
+
+### Git State
+Last commit: docs(agent-teams) Phase 03 UNIFY (branch tip) · Branch: feat/agent-teams-workspaces-browser
+Feature branches merged: none (Phase 03 not yet merged to main)
+Phase 03 commits: af3d49d (workspaces) · 8d511a9 (browser+capture) · 865fc4d (verify-fixes) · 7f6cd25 (state) · + UNIFY docs
 
 ## Decisions
 
@@ -37,14 +43,15 @@ PR: https://github.com/jtmilan/memory/pull/47 (head `feat/agent-teams`, base mai
 | D9 | **`needs_human` = the hook's POLICY decision (defer non-allowlisted), NOT the event type** — `beforeShell` fires on every command; auto-allow ⇒ empty queue ⇒ no product | advisor 2026-06-02 |
 | D10 | **Model A** (MVP): hook detects + defers → harness's native prompt → human answers in live PTY; **no app-side approval UI** (Model B) until Phase 02+ | advisor 2026-06-02 |
 | D11 | Phase 01 build is **Rust** (`core/state-adapter`) — low-regret core under any UI framework; ratify at plan approval | this plan |
+| D15 | **Worktree scoping = git-root detect + cone sparse-checkout** (subfolder targets materialize only that subtree); worktree root at `<git_root>/.agent-teams-worktrees/<id>` | Phase 04 / 04-01 |
 
 ## Session Continuity
 
-Last session: 2026-06-02
-Stopped at: Phase 01 (Spine) COMPLETE — adapter shipped, loop closed (SUMMARY written)
-Next action: `/paul:plan` Phase 02 (Supervisor + Queue). Phase commit offered, pending user go-ahead.
-Resume file: .paul/phases/01-spine/01-01-SUMMARY.md
-Resume context: core/state-adapter/ + core/hooks/SIGNALS.md; Phase 02 opens B5 (reattach) + Tauri confirm
+Last session: 2026-06-03
+Stopped at: Phase 04 / 04-01 loop CLOSED (worktree scoping + faster create), live-verified
+Next action: `/paul:plan` Phase 04 Plan 04-02 (persistent/resumable sessions — claude --resume on reopen)
+Resume file: .paul/phases/04-team-orchestration/04-01-SUMMARY.md
+Resume context: Phase 04 = Team Orchestration (3 plans). 04-01 ✅ (scoped sparse worktrees + fast create, commit 90ac3f7). Next: 04-02 persistence/resume, then 04-03 agent-to-agent orchestrator (headline). Cleaned 1.5GB orphan worktrees from ~/Memory earlier. Capture needs Screen Recording perm; don't `open -b` (stale ~/Memory/apps/agent-teams bundle). Branch feat/agent-teams-workspaces-browser, 10 commits, not merged. Phase 05 = HUD/Scheduler/Voice.
 
 ## Notes
 

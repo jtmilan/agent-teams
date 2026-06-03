@@ -15,8 +15,23 @@ function invoke(cmd, args) {
 }
 
 const host = document.getElementById("terminal");
-const sessions = {}; // id -> { term, fit, el, consumed, lastRows, lastCols }
-let activeId = null;
+const sessions = {}; // paneId -> { term, fit, el, consumed, lastRows, lastCols }
+let activeId = null; // active pane id
+
+// ---- workspaces: a frontend grouping of PTY panes (backend stays per-pane) ----
+const workspaces = {}; // wsId -> { name, color, repo, harness, paneIds:[], counter, count, dormant }
+let activeWs = null;
+let wsSeq = 0;
+const WS_PALETTE = ["#4f8cff", "#42c98e", "#ffb454", "#ff6b6b", "#b78cff", "#4fd2ff"];
+
+function newWsId() { return "ws" + (Date.now() % 100000) + "x" + wsSeq++; }
+// reverse lookup: which workspace owns a pane id
+function paneOwner(paneId) {
+  for (const wsId of Object.keys(workspaces)) {
+    if (workspaces[wsId].paneIds.includes(paneId)) return wsId;
+  }
+  return null;
+}
 
 function ensureSession(id) {
   if (sessions[id]) return sessions[id];
@@ -25,7 +40,7 @@ function ensureSession(id) {
   el.style.display = "none";
   const head = document.createElement("div");
   head.className = "pane-head";
-  head.onclick = () => setActive(id); // click header → focus this tile
+  head.onclick = () => setActivePane(id); // click header → select this tile (stay in grid)
   const phId = document.createElement("span");
   phId.className = "ph-id";
   phId.textContent = id;
@@ -42,6 +57,9 @@ function ensureSession(id) {
   head.append(phId, phMax, phClose);
   const mount = document.createElement("div");
   mount.className = "pane-term";
+  // click anywhere in the tile body → select it as the active pane (the active
+  // outline follows the click; xterm still gets the event for its own focus).
+  mount.addEventListener("mousedown", () => setActivePane(id));
   el.append(head, mount);
   host.appendChild(el);
   const term = new Terminal({
@@ -54,7 +72,16 @@ function ensureSession(id) {
   let fit = null;
   try { fit = new FitAddon(); term.loadAddon(fit); } catch (_) { fit = null; }
   term.open(mount);
-  term.onData((d) => { if (hasTauri()) invoke("send_input", { id, data: d }); });
+  term.onData((d) => {
+    if (!hasTauri()) return;
+    // broadcast mode: one keystroke → every pane in the active workspace
+    // (tmux synchronize-panes / iTerm2 broadcast). Otherwise just this pane.
+    if (broadcast) {
+      for (const pid of broadcastTargets()) invoke("send_input", { id: pid, data: d });
+    } else {
+      invoke("send_input", { id, data: d });
+    }
+  });
   const s = { term, fit, el, consumed: 0, lastRows: 0, lastCols: 0 };
   sessions[id] = s;
   return s;
@@ -74,44 +101,79 @@ function fitSession(s, id) {
 
 let gridMode = false;
 let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
+let broadcast = false; // type once → every pane in the active workspace
+
+// panes that receive broadcast input: the active workspace's live panes.
+function broadcastTargets() {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  return ws ? ws.paneIds.filter((id) => sessions[id]) : [];
+}
+
+// Select a tile as the active pane WITHOUT leaving grid — the active outline
+// follows the click. Use setActive (or ⤢) to maximize/focus the active pane.
+function setActivePane(id) {
+  if (!id || !sessions[id]) return;
+  const owner = paneOwner(id);
+  if (owner && owner !== activeWs) { activeWs = owner; relayout(); renderWorkspaces(); }
+  activeId = id;
+  document.getElementById("active-label").textContent = `▸ ${id}`;
+  for (const pid of Object.keys(sessions)) {
+    sessions[pid].el.classList.toggle("active", gridMode && pid === activeId);
+  }
+  const s = sessions[id];
+  if (s) requestAnimationFrame(() => s.term.focus());
+}
 
 function setActive(id) {
+  // switching to a pane in another workspace must make that workspace active,
+  // or relayout() (scoped to activeWs) won't render it.
+  if (id) {
+    const owner = paneOwner(id);
+    if (owner && owner !== activeWs) activeWs = owner;
+  }
   activeId = id;
   gridMode = false; // focusing a session leaves grid view
   updateGridBtn();
   document.getElementById("active-label").textContent = id ? `▸ ${id}` : "no session";
   if (id) ensureSession(id);
   relayout();
+  renderWorkspaces();
   if (id) {
     const s = sessions[id];
-    requestAnimationFrame(() => { fitSession(s, id); s.term.focus(); });
+    requestAnimationFrame(() => { if (s) { fitSession(s, id); s.term.focus(); } });
   }
 }
 
-// Lay out the terminal host: grid (all sessions tiled) or focus (active only).
+// Lay out the terminal host for the ACTIVE workspace only: grid (its panes
+// tiled) or focus (active pane). Panes of other workspaces are hidden but stay
+// alive (PTY + xterm) — within-session retention (D7).
 function relayout() {
   const ids = Object.keys(sessions);
   const colsSelEl = document.getElementById("cols-sel");
-  if (gridMode && ids.length > 0) {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  const activePanes = ws ? ws.paneIds.filter((id) => sessions[id]) : [];
+  const inActive = new Set(activePanes);
+  if (gridMode && activePanes.length > 0) {
     host.classList.add("grid");
-    const cols = gridCols > 0 ? gridCols : Math.min(5, Math.ceil(Math.sqrt(ids.length)));
+    const cols = gridCols > 0 ? gridCols : Math.min(5, Math.ceil(Math.sqrt(activePanes.length)));
     host.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
     if (colsSelEl) colsSelEl.style.display = "";
     for (const id of ids) {
-      sessions[id].el.style.display = "flex";
-      sessions[id].el.classList.toggle("active", id === activeId);
+      const show = inActive.has(id);
+      sessions[id].el.style.display = show ? "flex" : "none";
+      sessions[id].el.classList.toggle("active", show && id === activeId);
     }
   } else {
     host.classList.remove("grid");
     host.style.gridTemplateColumns = "";
     if (colsSelEl) colsSelEl.style.display = "none";
     for (const id of ids) {
-      sessions[id].el.style.display = id === activeId ? "flex" : "none";
+      sessions[id].el.style.display = inActive.has(id) && id === activeId ? "flex" : "none";
       sessions[id].el.classList.remove("active");
     }
   }
   requestAnimationFrame(() => {
-    const visible = gridMode ? ids : activeId ? [activeId] : [];
+    const visible = gridMode ? activePanes : activeId && inActive.has(activeId) ? [activeId] : [];
     for (const id of visible) {
       const s = sessions[id];
       if (s) fitSession(s, id);
@@ -128,6 +190,18 @@ function toggleGrid() {
   gridMode = !gridMode;
   updateGridBtn();
   relayout();
+}
+
+// Broadcast mode: keystrokes in the focused pane fan out to every pane in the
+// active workspace. Tile outlines turn accent so it's obvious it's armed.
+function toggleBroadcast() {
+  broadcast = !broadcast;
+  const b = document.getElementById("broadcast-btn");
+  if (b) b.classList.toggle("active", broadcast);
+  host.classList.toggle("broadcast", broadcast);
+  const n = broadcastTargets().length;
+  showToast(broadcast ? `Broadcast ON → typing goes to all ${n} pane${n === 1 ? "" : "s"}` : "Broadcast off");
+  if (activeId && sessions[activeId]) sessions[activeId].term.focus();
 }
 
 // Stream each session's output incrementally into its own terminal (in order,
@@ -157,6 +231,7 @@ async function pollQueue() {
         invoke("list_workspaces"),
       ]);
       renderRail(queue, all);
+      renderWorkspaces(queue);
     } catch (_) {}
   }
   setTimeout(pollQueue, 1000);
@@ -199,9 +274,175 @@ async function focusTop() {
   } catch (_) {}
 }
 
-// ---- new-workspace modal ----
+// ---- workspaces (frontend grouping of PTY panes) ----
+
+// Spawn one pane into a workspace. The pane id is machine-safe (derived from
+// wsId, never the user's display name) since it becomes a git branch/worktree.
+async function spawnPane(wsId, prompt, harnessOverride) {
+  const ws = workspaces[wsId];
+  if (!ws) return null;
+  const id = `${wsId}-p${ws.counter++}`;
+  const harness = harnessOverride || ws.harness; // per-agent harness; ws.harness stays the default
+  if (hasTauri()) {
+    try { await invoke("spawn_workspace", { id, harness, repo: ws.repo }); }
+    catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); return null; }
+  }
+  ensureSession(id);
+  ws.paneIds.push(id);
+  if (prompt) setTimeout(() => invoke("send_input", { id, data: prompt + "\n" }), 900);
+  return id;
+}
+
+// Create a workspace with N panes and make it active.
+async function createWorkspace({ name, color, repo, harness, count, prompt }) {
+  const wsId = newWsId();
+  workspaces[wsId] = { name, color, repo, harness, paneIds: [], counter: 0, count, dormant: false };
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt);
+  setActiveWs(wsId);
+  persistWorkspaces();
+  renderWorkspaces();
+  return wsId;
+}
+
+// Per-row `+`: dormant → reopen; live → open the "add agent" picker (choose
+// harness/count, like the create modal but scoped to this workspace's folder).
+function addAgent(wsId) {
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  if (ws.dormant) return reopenWorkspace(wsId);
+  openAddAgent(wsId);
+}
+
+// Spawn N agents (with the chosen harness) into an existing workspace.
+async function addAgentsToWorkspace(wsId, { harness, count, prompt }) {
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  if (activeWs !== wsId) setActiveWs(wsId);
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, harness);
+  ws.count = ws.paneIds.length;
+  if (activeWs === wsId && ws.paneIds.length > 1) { gridMode = true; updateGridBtn(); }
+  persistWorkspaces();
+  renderWorkspaces();
+  relayout();
+}
+
+// Close a whole workspace: kill every pane's PTY + worktree, drop the def.
+async function closeWorkspaceGroup(wsId) {
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  for (const id of [...ws.paneIds]) await closeWorkspace(id);
+  delete workspaces[wsId];
+  if (activeWs === wsId) {
+    const next = Object.keys(workspaces).find((w) => !workspaces[w].dormant) || null;
+    if (next) setActiveWs(next);
+    else { activeWs = null; activeId = null; document.getElementById("active-label").textContent = "no session"; relayout(); }
+  }
+  persistWorkspaces();
+  renderWorkspaces();
+}
+
+// Make a workspace active; default the active pane to its first.
+function setActiveWs(wsId) {
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  if (ws.dormant) return reopenWorkspace(wsId);
+  activeWs = wsId;
+  activeId = ws.paneIds[0] || null;
+  document.getElementById("active-label").textContent = activeId ? `▸ ${activeId}` : "no session";
+  updateGridBtn();
+  relayout();
+  renderWorkspaces();
+  if (activeId) {
+    const s = sessions[activeId];
+    requestAnimationFrame(() => { if (s) { fitSession(s, activeId); s.term.focus(); } });
+  }
+}
+
+// Render the WORKSPACES list. `queue` (latest poll) drives the amber dot.
+function renderWorkspaces(queue) {
+  const ul = document.getElementById("workspaces");
+  if (!ul) return;
+  const needIds = new Set((queue || []).filter((r) => r.needs_human).map((r) => r.id));
+  ul.replaceChildren();
+  for (const wsId of Object.keys(workspaces)) {
+    const ws = workspaces[wsId];
+    const needs = !ws.dormant && ws.paneIds.some((p) => needIds.has(p));
+    const li = document.createElement("li");
+    li.className = "wsrow" + (wsId === activeWs ? " active" : "") + (ws.dormant ? " dormant" : "");
+    const dot = document.createElement("span");
+    dot.className = "ws-dot";
+    dot.style.background = ws.dormant ? "var(--muted)" : needs ? "var(--need)" : ws.color;
+    const name = document.createElement("span");
+    name.className = "ws-name";
+    name.textContent = ws.name;
+    name.title = ws.dormant ? `${ws.name} — click to reopen (${ws.repo})` : ws.repo;
+    const badge = document.createElement("span");
+    badge.className = "ws-badge";
+    badge.textContent = String(ws.dormant ? ws.count : ws.paneIds.length);
+    const add = document.createElement("button");
+    add.className = "ws-add";
+    add.textContent = "+";
+    add.title = "Add an agent";
+    add.onclick = (e) => { e.stopPropagation(); addAgent(wsId); };
+    const close = document.createElement("button");
+    close.className = "ws-close";
+    close.textContent = "✕";
+    close.title = ws.dormant ? "Forget workspace" : "Close workspace (kills agents)";
+    close.onclick = (e) => { e.stopPropagation(); closeWorkspaceGroup(wsId); };
+    li.append(dot, name, badge, add, close);
+    li.onclick = () => (ws.dormant ? reopenWorkspace(wsId) : setActiveWs(wsId));
+    ul.appendChild(li);
+  }
+}
+
+// ---- workspace persistence (defs only; PTYs don't survive restart, D7) ----
+function persistWorkspaces() {
+  const defs = Object.keys(workspaces)
+    .map((wsId) => {
+      const ws = workspaces[wsId];
+      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length };
+    })
+    .filter((d) => d.count > 0);
+  localStorage.setItem("at_workspaces", JSON.stringify(defs));
+}
+
+// On startup, persisted workspaces appear as dormant "reopen" rows (no live PTYs).
+function loadWorkspaces() {
+  let defs = [];
+  try { defs = JSON.parse(localStorage.getItem("at_workspaces") || "[]"); } catch (_) { defs = []; }
+  for (const d of defs) {
+    if (!d.wsId) continue;
+    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], counter: 0, count: d.count || 1, dormant: true };
+  }
+  renderWorkspaces();
+}
+
+// Reopen a dormant workspace in place (same wsId, no duplicate): respawn N panes.
+async function reopenWorkspace(wsId) {
+  const ws = workspaces[wsId];
+  if (!ws || !ws.dormant) return;
+  ws.dormant = false;
+  ws.counter = 0;
+  ws.paneIds = [];
+  const n = ws.count || 1;
+  gridMode = n > 1;
+  for (let i = 0; i < n; i++) await spawnPane(wsId);
+  setActiveWs(wsId);
+  persistWorkspaces();
+  renderWorkspaces();
+}
+
+// ---- new-workspace / add-agent modal ----
 const modal = document.getElementById("modal");
 let selectedCount = 1;
+let modalMode = "create"; // "create" (new workspace) | "add" (agents into modalWsId)
+let modalWsId = null;
+
+function setCount(n) {
+  selectedCount = n || 1;
+  document.querySelectorAll("#f-count .count-tile").forEach((b) =>
+    b.classList.toggle("active", parseInt(b.dataset.n, 10) === selectedCount));
+}
 
 function getRecents() {
   try { return JSON.parse(localStorage.getItem("at_recent_folders") || "[]"); } catch (_) { return []; }
@@ -227,7 +468,18 @@ function renderRecents() {
 }
 
 async function openModal() {
+  modalMode = "create";
+  modalWsId = null;
   document.getElementById("f-error").textContent = "";
+  document.getElementById("modal-title").textContent = "Set up your workspace";
+  document.getElementById("modal-sub").textContent = "Name it, pick a folder, and how many agents to spawn.";
+  document.getElementById("row-name").style.display = "";
+  document.getElementById("row-folder").style.display = "";
+  document.getElementById("f-recents").style.display = "";
+  document.getElementById("f-create").textContent = "Create";
+  // default harness + count to last-used (faster repeat creation)
+  document.getElementById("f-harness").value = localStorage.getItem("at_last_harness") || "claude";
+  setCount(parseInt(localStorage.getItem("at_last_count"), 10) || 1);
   const repoEl = document.getElementById("f-repo");
   if (!repoEl.value) {
     repoEl.value = localStorage.getItem("at_last_folder") || "";
@@ -239,57 +491,287 @@ async function openModal() {
   modal.classList.remove("hidden");
   repoEl.focus();
 }
+
+// Add-agent variant: same modal, but folder/name are locked to the workspace —
+// you only choose the harness (and how many) for the new agent(s).
+function openAddAgent(wsId) {
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  modalMode = "add";
+  modalWsId = wsId;
+  document.getElementById("f-error").textContent = "";
+  document.getElementById("modal-title").textContent = `Add an agent to ${ws.name}`;
+  document.getElementById("modal-sub").textContent = `Folder: ${ws.repo}`;
+  document.getElementById("row-name").style.display = "none";
+  document.getElementById("row-folder").style.display = "none";
+  document.getElementById("f-recents").style.display = "none";
+  document.getElementById("f-harness").value = ws.harness; // default to the workspace's harness
+  document.getElementById("f-prompt").value = "";
+  document.getElementById("f-create").textContent = "Add";
+  setCount(1);
+  modal.classList.remove("hidden");
+  document.getElementById("f-harness").focus();
+}
 function closeModal() { modal.classList.add("hidden"); }
 
 document.getElementById("new-btn").onclick = openModal;
 document.getElementById("f-cancel").onclick = closeModal;
 
 document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
-  btn.onclick = () => {
-    selectedCount = parseInt(btn.dataset.n, 10) || 1;
-    document.querySelectorAll("#f-count .count-tile").forEach((b) => b.classList.toggle("active", b === btn));
-  };
+  btn.onclick = () => setCount(parseInt(btn.dataset.n, 10) || 1);
 });
 
-document.getElementById("f-create").onclick = async () => {
+async function submitModal() {
   const harness = document.getElementById("f-harness").value;
-  const folder = document.getElementById("f-repo").value.trim();
   const prompt = document.getElementById("f-prompt").value;
   const err = document.getElementById("f-error");
-  if (!folder) { err.textContent = "working folder is required"; return; }
   if (!hasTauri()) { err.textContent = "Tauri API unavailable"; return; }
-  rememberFolder(folder);
-  const base = "ws-" + (Date.now() % 100000);
-  const ids = [];
-  for (let i = 0; i < selectedCount; i++) {
-    const id = selectedCount === 1 ? base : `${base}-${i + 1}`;
-    try { await invoke("spawn_workspace", { id, harness, repo: folder }); ids.push(id); }
-    catch (e) { err.textContent = String(e); }
+
+  if (modalMode === "add") {
+    const wsId = modalWsId;
+    closeModal();
+    document.getElementById("f-prompt").value = "";
+    await addAgentsToWorkspace(wsId, { harness, count: selectedCount, prompt });
+    return;
   }
+
+  const folder = document.getElementById("f-repo").value.trim();
+  const nameRaw = document.getElementById("f-name").value.trim();
+  if (!folder) { err.textContent = "working folder is required"; return; }
+  rememberFolder(folder);
+  // remember last harness + count so the next create (and Quick Create) repeats them
+  localStorage.setItem("at_last_harness", harness);
+  localStorage.setItem("at_last_count", String(selectedCount));
+  // display name only — never feeds the machine-safe pane/branch id
+  const name = nameRaw || folder.split("/").filter(Boolean).pop() || "workspace";
+  const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+  gridMode = selectedCount > 1;
   closeModal();
   document.getElementById("f-prompt").value = "";
-  if (ids.length) {
-    ids.forEach(ensureSession);
-    activeId = ids[0];
-    gridMode = selectedCount > 1;
-    updateGridBtn();
-    relayout();
-    if (prompt) ids.forEach((id) => setTimeout(() => invoke("send_input", { id, data: prompt + "\n" }), 900));
-  }
-};
+  document.getElementById("f-name").value = "";
+  await createWorkspace({ name, color, repo: folder, harness, count: selectedCount, prompt });
+}
+document.getElementById("f-create").onclick = submitModal;
+// Enter in the Name or Working-folder field submits (textarea prompt keeps its newline)
+["f-name", "f-repo"].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitModal(); } });
+});
 
-// close a session: kill PTY + remove worktree (backend) + dispose terminal
+// Quick Create: spawn a workspace from the last-used folder/harness/count with no
+// modal. Falls back to opening the modal if there's no remembered folder yet.
+async function quickCreate() {
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  const folder = localStorage.getItem("at_last_folder");
+  if (!folder) { openModal(); return; }
+  const harness = localStorage.getItem("at_last_harness") || "claude";
+  const count = parseInt(localStorage.getItem("at_last_count"), 10) || 1;
+  const name = folder.split("/").filter(Boolean).pop() || "workspace";
+  const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+  gridMode = count > 1;
+  await createWorkspace({ name, color, repo: folder, harness, count });
+}
+
+// close one pane: kill PTY + remove worktree (backend) + dispose terminal, and
+// splice it out of its owning workspace (else relayout() crashes on a stale id).
 async function closeWorkspace(id) {
   if (!id) return;
+  const wsId = paneOwner(id);
   if (hasTauri()) { try { await invoke("close_workspace", { id }); } catch (_) {} }
   const s = sessions[id];
   if (s) { try { s.term.dispose(); } catch (_) {} s.el.remove(); delete sessions[id]; }
-  if (activeId === id) activeId = Object.keys(sessions)[0] || null;
+  if (wsId && workspaces[wsId]) {
+    const ws = workspaces[wsId];
+    ws.paneIds = ws.paneIds.filter((p) => p !== id);
+    ws.count = ws.paneIds.length;
+  }
+  if (activeId === id) {
+    const ws = activeWs ? workspaces[activeWs] : null;
+    activeId = ws && ws.paneIds.length ? ws.paneIds[0] : null;
+  }
   document.getElementById("active-label").textContent = activeId ? `▸ ${activeId}` : "no session";
+  persistWorkspaces();
+  renderWorkspaces();
   relayout();
 }
 const closeBtnEl = document.getElementById("close-btn");
 if (closeBtnEl) closeBtnEl.onclick = () => { if (activeId) closeWorkspace(activeId); };
+
+// ---- browser pane (iframe preview + capture) ----
+let tabs = []; // {id, title, url}
+let activeTab = null;
+let tabSeq = 0;
+
+function bFrame() { return document.getElementById("b-frame"); }
+function bUrlInput() { return document.getElementById("b-url"); }
+
+// localhost / bare host:port → http; everything else → https.
+function normalizeUrl(raw) {
+  let u = (raw || "").trim();
+  if (!u) return "";
+  if (!/^https?:\/\//i.test(u)) {
+    u = (/^(localhost|127\.|0\.0\.0\.0|\d+\.\d+\.\d+\.\d+|\[)/i.test(u) ? "http://" : "https://") + u;
+  }
+  return u;
+}
+function shortLabel(url) {
+  try { const u = new URL(url); return (u.host + u.pathname).replace(/\/$/, "") || url; }
+  catch (_) { return url; }
+}
+
+function getBrowserRecents() {
+  try {
+    const r = JSON.parse(localStorage.getItem("at_browser_recents") || "null");
+    if (Array.isArray(r) && r.length) return r;
+  } catch (_) {}
+  return ["localhost:5173", "localhost:3000"]; // seed with common dev ports
+}
+function addBrowserRecent(url) {
+  const rec = getBrowserRecents().filter((x) => x !== url);
+  rec.unshift(url);
+  localStorage.setItem("at_browser_recents", JSON.stringify(rec.slice(0, 8)));
+  renderBrowserRecents();
+}
+function renderBrowserRecents() {
+  const box = document.getElementById("b-recents");
+  if (!box) return;
+  box.replaceChildren();
+  for (const r of getBrowserRecents()) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "recent-chip";
+    chip.textContent = r;
+    chip.title = r;
+    chip.onclick = () => navigate(r);
+    box.appendChild(chip);
+  }
+}
+
+function renderTabs() {
+  const strip = document.getElementById("browser-tabs");
+  if (!strip) return;
+  strip.querySelectorAll(".b-tab").forEach((el) => el.remove());
+  const newBtn = document.getElementById("b-newtab");
+  for (const t of tabs) {
+    const el = document.createElement("span");
+    el.className = "b-tab" + (t.id === activeTab ? " active" : "");
+    const title = document.createElement("span");
+    title.className = "b-tab-title";
+    title.textContent = t.title || "new tab";
+    const close = document.createElement("span");
+    close.className = "b-tab-close";
+    close.textContent = "✕";
+    close.onclick = (e) => { e.stopPropagation(); closeTab(t.id); };
+    el.append(title, close);
+    el.onclick = () => setActiveTab(t.id);
+    strip.insertBefore(el, newBtn);
+  }
+}
+
+function newTab(url) {
+  const id = "t" + tabSeq++;
+  tabs.push({ id, title: url ? shortLabel(normalizeUrl(url)) : "new tab", url: url ? normalizeUrl(url) : "" });
+  setActiveTab(id);
+  if (url) navigate(url);
+}
+function setActiveTab(id) {
+  activeTab = id;
+  const t = tabs.find((x) => x.id === id);
+  if (t) { bUrlInput().value = t.url || ""; bFrame().src = t.url || "about:blank"; }
+  renderTabs();
+}
+function closeTab(id) {
+  const i = tabs.findIndex((x) => x.id === id);
+  if (i < 0) return;
+  tabs.splice(i, 1);
+  if (activeTab === id) {
+    const next = tabs[i] || tabs[i - 1] || null;
+    if (next) setActiveTab(next.id);
+    else { activeTab = null; bUrlInput().value = ""; bFrame().src = "about:blank"; renderTabs(); }
+  } else {
+    renderTabs();
+  }
+}
+
+function navigate(raw) {
+  const url = normalizeUrl(raw);
+  if (!url) return;
+  if (!activeTab) { newTab(raw); return; }
+  const t = tabs.find((x) => x.id === activeTab);
+  if (t) { t.url = url; t.title = shortLabel(url); }
+  bUrlInput().value = url;
+  bFrame().src = url;
+  addBrowserRecent(raw.trim());
+  renderTabs();
+}
+
+function reloadFrame() {
+  const f = bFrame();
+  const u = f.src;
+  if (!u || u === "about:blank") return;
+  f.src = "about:blank";
+  requestAnimationFrame(() => { f.src = u; });
+}
+
+function currentUrl() {
+  const t = activeTab && tabs.find((x) => x.id === activeTab);
+  return (t && t.url) || normalizeUrl(bUrlInput().value);
+}
+
+function toggleBrowser() {
+  const b = document.getElementById("browser");
+  const hidden = b.classList.toggle("hidden");
+  const btn = document.getElementById("browser-btn");
+  if (btn) btn.classList.toggle("active", !hidden);
+  if (!hidden && tabs.length === 0) newTab(""); // open with one empty tab
+  relayout(); // terminals refit to the narrower/wider #main
+  if (!hidden) requestAnimationFrame(() => bUrlInput().focus());
+}
+
+// small transient toast (bottom-center)
+let toastTimer;
+function showToast(msg) {
+  let t = document.getElementById("toast");
+  if (!t) { t = document.createElement("div"); t.id = "toast"; document.body.appendChild(t); }
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+async function doCapture() {
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  try {
+    const path = await invoke("capture_region");
+    if (path) showToast("Captured → annotate in Preview, then ⌘A ⌘C and paste (⌘V/Ctrl+V) into an agent.");
+    else showToast("Capture cancelled.");
+  } catch (e) { showToast(String(e)); }
+}
+async function openExternal() {
+  const url = currentUrl();
+  if (!url) { showToast("enter a url first"); return; }
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  try { await invoke("open_external", { url }); } catch (e) { showToast(String(e)); }
+}
+
+// wire browser controls
+const browserBtnEl = document.getElementById("browser-btn");
+if (browserBtnEl) browserBtnEl.onclick = () => toggleBrowser();
+const bCloseEl = document.getElementById("b-close");
+if (bCloseEl) bCloseEl.onclick = () => toggleBrowser();
+const bGoEl = document.getElementById("b-go");
+if (bGoEl) bGoEl.onclick = () => navigate(bUrlInput().value);
+const bReloadEl = document.getElementById("b-reload");
+if (bReloadEl) bReloadEl.onclick = () => reloadFrame();
+const bNewTabEl = document.getElementById("b-newtab");
+if (bNewTabEl) bNewTabEl.onclick = () => newTab("");
+const bCaptureEl = document.getElementById("b-capture");
+if (bCaptureEl) bCaptureEl.onclick = () => doCapture();
+const bExternalEl = document.getElementById("b-external");
+if (bExternalEl) bExternalEl.onclick = () => openExternal();
+const bUrlEl = document.getElementById("b-url");
+if (bUrlEl) bUrlEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); navigate(bUrlEl.value); } });
+renderBrowserRecents();
 
 // ---- hotkeys ----
 document.addEventListener("keydown", (e) => {
@@ -302,6 +784,12 @@ document.addEventListener("keydown", (e) => {
   } else if (e.metaKey && (e.key === "g" || e.key === "G")) {
     e.preventDefault();
     toggleGrid();
+  } else if (e.metaKey && (e.key === "b" || e.key === "B")) {
+    e.preventDefault();
+    toggleBrowser();
+  } else if (e.metaKey && e.shiftKey && (e.key === "I" || e.key === "i")) {
+    e.preventDefault();
+    toggleBroadcast();
   } else if (e.key === "Escape" && !modal.classList.contains("hidden")) {
     closeModal();
   }
@@ -318,7 +806,9 @@ let resizeTimer;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    const ids = gridMode ? Object.keys(sessions) : activeId ? [activeId] : [];
+    const ws = activeWs ? workspaces[activeWs] : null;
+    const activePanes = ws ? ws.paneIds.filter((id) => sessions[id]) : [];
+    const ids = gridMode ? activePanes : activeId ? [activeId] : [];
     for (const id of ids) {
       const s = sessions[id];
       if (s) fitSession(s, id);
@@ -328,8 +818,23 @@ window.addEventListener("resize", () => {
 
 const gridBtnEl = document.getElementById("grid-btn");
 if (gridBtnEl) gridBtnEl.onclick = () => toggleGrid();
+const broadcastBtnEl = document.getElementById("broadcast-btn");
+if (broadcastBtnEl) broadcastBtnEl.onclick = () => toggleBroadcast();
 const colsSelEl = document.getElementById("cols-sel");
 if (colsSelEl) colsSelEl.onchange = () => { gridCols = parseInt(colsSelEl.value, 10) || 0; relayout(); };
 
+// WORKSPACES section header: + New (modal) and a collapse caret.
+const wsQuickBtnEl = document.getElementById("ws-quick-btn");
+if (wsQuickBtnEl) wsQuickBtnEl.onclick = () => quickCreate();
+const wsNewBtnEl = document.getElementById("ws-new-btn");
+if (wsNewBtnEl) wsNewBtnEl.onclick = openModal;
+const wsCollapseEl = document.getElementById("ws-collapse");
+if (wsCollapseEl) wsCollapseEl.onclick = () => {
+  const list = document.getElementById("workspaces");
+  const collapsed = list.classList.toggle("collapsed");
+  wsCollapseEl.textContent = collapsed ? "▸" : "▾";
+};
+
+loadWorkspaces();
 pollOutput();
 pollQueue();
