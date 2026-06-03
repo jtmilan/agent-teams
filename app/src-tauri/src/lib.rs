@@ -504,18 +504,36 @@ async fn orchestrate(panes: Vec<PaneCtx>, goal: String) -> Result<Vec<Dispatch>,
 /// dispatched pane is told to write `<dir>/<pane-id>.md`; `bridge_synthesize` reads
 /// them back. Returns the absolute path.
 #[tauri::command]
-fn bridge_new_run() -> Result<String, String> {
+fn bridge_new_run(repo: Option<String>, label: String) -> Result<String, String> {
+    let safe = sanitize_run_label(&label);
+    // Prefer the workspace folder: <repo>/bridge/<label> — the output lives with the
+    // project the goal was about and shows up in `git status` (findable, not buried in
+    // Application Support). Fall back to the App Support sibling if there's no workspace
+    // folder or it isn't writable.
+    if let Some(r) = repo.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        let dir = PathBuf::from(r).join("bridge").join(&safe);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return Ok(dir.to_string_lossy().to_string());
+        }
+    }
     let base = default_state_root()
         .parent()
         .map(|p| p.join("agent-teams-bridge"))
         .ok_or("cannot resolve bridge base dir")?;
-    let id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let dir = base.join(format!("run-{id}"));
+    let dir = base.join(&safe);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.to_string_lossy().to_string())
+}
+
+/// Sanitize a run label into a safe single path segment: alnum/`-`/`_` only (no `/`,
+/// no `.` → no `..` traversal), trimmed; empty → "run". Pure → unit-tested.
+fn sanitize_run_label(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let t = cleaned.trim_matches('-');
+    if t.is_empty() { "run".to_string() } else { t.to_string() }
 }
 
 /// Build the fan-in prompt: the shared goal + each agent's produced document,
@@ -822,6 +840,15 @@ mod orchestrate_tests {
         assert!(p.contains("backend"), "focus included");
         assert!(p.contains("ship a health endpoint"), "goal included");
         assert!(p.contains("(no specific focus)"), "None focus rendered as placeholder");
+    }
+
+    #[test]
+    fn run_label_is_a_safe_single_segment() {
+        assert_eq!(sanitize_run_label("2026-06-03-110233"), "2026-06-03-110233");
+        assert_eq!(sanitize_run_label("../../etc/passwd"), "etc-passwd"); // no traversal, no slash
+        assert_eq!(sanitize_run_label("a/b c.d"), "a-b-c-d");
+        assert_eq!(sanitize_run_label("..."), "run"); // all stripped → fallback
+        assert!(!sanitize_run_label("../x").contains('/') && !sanitize_run_label("../x").contains('.'));
     }
 
     #[test]
