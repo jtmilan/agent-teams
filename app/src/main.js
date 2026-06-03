@@ -821,6 +821,8 @@ renderBrowserRecents();
 // own pane after a read-only preview.
 const bridgeEl = document.getElementById("bridge");
 let bridgePreview = []; // last synthesized [{id, task}]
+let bridgeRunDir = null; // fan-in dir for the last dispatch (<dir>/<pane>.md per agent)
+let bridgeGoal = ""; // goal carried from dispatch into result synthesis
 
 // live panes of the active workspace (harness = the workspace default; per-pane
 // overrides aren't tracked in the model, so this is a best-effort hint).
@@ -830,11 +832,33 @@ function bridgeLivePanes() {
   return ws.paneIds.filter((id) => sessions[id]).map((id) => ({ id, harness: ws.harness }));
 }
 
+// resets only the SYNTHESIS PREVIEW (not the fan-in run state — see restoreBridgeRun)
 function resetBridgePreview() {
   bridgePreview = [];
   document.getElementById("br-preview").classList.add("hidden");
   document.getElementById("br-preview-list").replaceChildren();
   document.getElementById("br-dispatch").classList.add("hidden");
+}
+
+// A dispatched fan-in run survives modal close (agents write for minutes while the
+// user watches the grid). Persist it so reopening the Bridge restores the
+// "Synthesize Results" affordance instead of silently losing the run.
+function restoreBridgeRun() {
+  const collect = document.getElementById("br-collect");
+  const note = document.getElementById("br-note");
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem("at_bridge_run") || "null"); } catch (_) { saved = null; }
+  if (saved && saved.dir) {
+    bridgeRunDir = saved.dir;
+    bridgeGoal = saved.goal || "";
+    note.textContent = "A previous dispatch is in progress. Click “Synthesize Results” once the agents finish writing — or enter a new goal to start over.";
+    note.classList.remove("hidden");
+    collect.classList.remove("hidden");
+  } else {
+    bridgeRunDir = null;
+    note.classList.add("hidden");
+    collect.classList.add("hidden");
+  }
 }
 
 function openBridge() {
@@ -861,6 +885,7 @@ function openBridge() {
   }
   document.getElementById("br-goal").value = "";
   resetBridgePreview();
+  restoreBridgeRun(); // bring back "Synthesize Results" if a prior dispatch is still in flight
   bridgeEl.classList.remove("hidden");
   requestAnimationFrame(() => document.getElementById("br-goal").focus());
 }
@@ -911,15 +936,71 @@ async function synthesizeBridge() {
   }
 }
 
-// dispatch each synthesized task to ITS pane only (never broadcast); skip dead panes
-function dispatchBridge() {
+// FAN-OUT: dispatch each synthesized task to ITS pane only (never broadcast); skip
+// dead panes. Each task is appended with an instruction to write the agent's result
+// to <runDir>/<pane>.md, so the Bridge can FAN-IN and synthesize a final document.
+async function dispatchBridge() {
   if (!bridgePreview.length) return;
+  bridgeGoal = document.getElementById("br-goal").value.trim();
+  // mint the shared fan-in dir (best-effort: dispatch still works without it)
+  bridgeRunDir = null;
+  try { bridgeRunDir = await invoke("bridge_new_run"); } catch (_) { bridgeRunDir = null; }
+  // persist so closing the modal (to watch the agents) doesn't lose the fan-in run
+  if (bridgeRunDir) {
+    try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal })); } catch (_) {}
+  }
   let n = 0;
   for (const d of bridgePreview) {
-    if (sessions[d.id]) { invoke("send_input", { id: d.id, data: d.task + "\n" }); n++; }
+    if (!sessions[d.id]) continue;
+    // append the write-instruction INLINE (no embedded newline): send_input types raw
+    // bytes into the agent's TUI where \n submits, so the whole prompt must be one line
+    // with a single trailing newline — else the task submits early and the instruction
+    // lands as a separate message.
+    let task = d.task;
+    if (bridgeRunDir) {
+      task += `  —  When finished, write your COMPLETE result as Markdown to this exact `
+        + `path (create parent dirs, overwrite if it exists): ${bridgeRunDir}/${d.id}.md`;
+    }
+    invoke("send_input", { id: d.id, data: task + "\n" });
+    n++;
   }
-  closeBridge();
   showToast(`Bridge dispatched to ${n} pane${n === 1 ? "" : "s"}`);
+  // FAN-IN step: keep the modal open, swap Dispatch → Synthesize Results.
+  document.getElementById("br-dispatch").classList.add("hidden");
+  const note = document.getElementById("br-note");
+  const collect = document.getElementById("br-collect");
+  if (bridgeRunDir) {
+    note.textContent = `Dispatched to ${n} pane(s). When the agents finish writing their docs, click “Synthesize Results”.`;
+    note.classList.remove("hidden");
+    collect.classList.remove("hidden");
+  } else {
+    // no run dir (e.g. headless) — nothing to fan in; behave like the old one-shot
+    closeBridge();
+  }
+}
+
+// FAN-IN: read each agent's <runDir>/<pane>.md, synthesize one final document
+// (headless claude), save it, and open it.
+async function synthesizeResults() {
+  if (!bridgeRunDir) return;
+  const err = document.getElementById("br-error");
+  const btn = document.getElementById("br-collect");
+  err.textContent = "";
+  btn.disabled = true;
+  btn.textContent = "Synthesizing…";
+  try {
+    const path = await invoke("bridge_synthesize", { dir: bridgeRunDir, goal: bridgeGoal });
+    try { await invoke("open_external", { url: path }); } catch (_) {}
+    showToast(`Final document: ${path}`);
+    try { localStorage.removeItem("at_bridge_run"); } catch (_) {}
+    bridgeRunDir = null;
+    closeBridge();
+  } catch (e) {
+    err.textContent = "Result synthesis failed: " + String(e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Synthesize Results →";
+  }
 }
 
 const bridgeBtnEl = document.getElementById("bridge-btn");
@@ -930,6 +1011,8 @@ const brSynthEl = document.getElementById("br-synth");
 if (brSynthEl) brSynthEl.onclick = () => synthesizeBridge();
 const brDispatchEl = document.getElementById("br-dispatch");
 if (brDispatchEl) brDispatchEl.onclick = () => dispatchBridge();
+const brCollectEl = document.getElementById("br-collect");
+if (brCollectEl) brCollectEl.onclick = () => synthesizeResults();
 
 // ---- hotkeys ----
 document.addEventListener("keydown", (e) => {
