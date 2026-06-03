@@ -499,6 +499,108 @@ async fn orchestrate(panes: Vec<PaneCtx>, goal: String) -> Result<Vec<Dispatch>,
     parse_dispatch(&raw, &known)
 }
 
+/// Mint a fresh fan-in run directory. Lives as a SIBLING of state_root (under
+/// Application Support) so the startup state-dir wipe (D7) never deletes it. Each
+/// dispatched pane is told to write `<dir>/<pane-id>.md`; `bridge_synthesize` reads
+/// them back. Returns the absolute path.
+#[tauri::command]
+fn bridge_new_run() -> Result<String, String> {
+    let base = default_state_root()
+        .parent()
+        .map(|p| p.join("agent-teams-bridge"))
+        .ok_or("cannot resolve bridge base dir")?;
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dir = base.join(format!("run-{id}"));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+/// Build the fan-in prompt: the shared goal + each agent's produced document,
+/// asking for ONE synthesized final document. Pure → unit-testable.
+fn build_synthesis_prompt(goal: &str, docs: &[(String, String)]) -> String {
+    let mut s = String::from(
+        "You are a team lead synthesizing the work of parallel AI coding agents into ONE \
+         final document.\n\nThe shared goal was:\n",
+    );
+    s.push_str(goal.trim());
+    s.push_str("\n\nEach agent produced this document:\n\n");
+    for (pane, body) in docs {
+        s.push_str(&format!("===== BEGIN {pane} =====\n{body}\n===== END {pane} =====\n\n"));
+    }
+    s.push_str(
+        "Synthesize these into a single coherent final document that fulfills the goal. \
+         Merge overlaps, resolve contradictions, keep the best of each. Output ONLY the \
+         final document as clean Markdown — no preamble, no commentary, no code fence.",
+    );
+    s
+}
+
+/// Fan-in: read each pane's `<dir>/<pane>.md`, synthesize them (headless claude, same
+/// invocation discipline as `orchestrate`) into one final document, write `<dir>/final.md`,
+/// and return its path. Errs (dispatching nothing) if no agent outputs exist yet.
+#[tauri::command]
+async fn bridge_synthesize(dir: String, goal: String) -> Result<String, String> {
+    if goal.trim().is_empty() {
+        return Err("empty goal".into());
+    }
+    let dirp = PathBuf::from(&dir);
+    let entries = std::fs::read_dir(&dirp).map_err(|e| format!("no run dir: {e}"))?;
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
+        .filter(|p| p.file_name().and_then(|x| x.to_str()) != Some("final.md"))
+        .collect();
+    paths.sort(); // stable, pane-id order
+    let mut docs: Vec<(String, String)> = Vec::new();
+    for p in &paths {
+        if let Ok(body) = std::fs::read_to_string(p) {
+            if !body.trim().is_empty() {
+                let name = p.file_stem().and_then(|x| x.to_str()).unwrap_or("pane").to_string();
+                docs.push((name, body));
+            }
+        }
+    }
+    if docs.is_empty() {
+        return Err("no agent outputs found yet — let the agents finish writing their docs".into());
+    }
+    let prompt = build_synthesis_prompt(&goal, &docs);
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+    let raw = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let out = std::process::Command::new("claude")
+            .args(["-p", "--output-format", "json", "--no-session-persistence"])
+            .arg(&prompt)
+            .env("PATH", supervisor::harness_path())
+            .current_dir(&home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "claude synthesis failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("bad envelope: {e}"))?;
+    let result = v
+        .get("result")
+        .and_then(|r| r.as_str())
+        .ok_or("no .result in claude envelope")?;
+    if result.trim().is_empty() {
+        return Err("synthesis returned an empty document".into());
+    }
+    let final_path = dirp.join("final.md");
+    std::fs::write(&final_path, result).map_err(|e| e.to_string())?;
+    Ok(final_path.to_string_lossy().to_string())
+}
+
 /// Raise + focus the main window and tell the frontend to jump to the top of the
 /// queue. Single shared path for the ⌘⇧J global shortcut, the tray left-click, and
 /// the tray "Jump to top" menu item (Plan 05-01 — don't fork the jump logic).
@@ -690,7 +792,9 @@ pub fn run() {
             read_output,
             list_workspaces,
             list_queue,
-            orchestrate
+            orchestrate,
+            bridge_new_run,
+            bridge_synthesize
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -718,6 +822,19 @@ mod orchestrate_tests {
         assert!(p.contains("backend"), "focus included");
         assert!(p.contains("ship a health endpoint"), "goal included");
         assert!(p.contains("(no specific focus)"), "None focus rendered as placeholder");
+    }
+
+    #[test]
+    fn synthesis_prompt_includes_goal_and_every_doc() {
+        let docs = vec![
+            ("ws-p0".to_string(), "## Backend\nadd /health".to_string()),
+            ("ws-p1".to_string(), "## Frontend\nwire button".to_string()),
+        ];
+        let p = build_synthesis_prompt("write the PRD", &docs);
+        assert!(p.contains("write the PRD"), "goal included");
+        assert!(p.contains("add /health") && p.contains("wire button"), "every doc body included");
+        assert!(p.contains("BEGIN ws-p0") && p.contains("BEGIN ws-p1"), "panes delimited by id");
+        assert!(p.contains("ONLY the"), "demands only the final doc, no prose");
     }
 
     #[test]
