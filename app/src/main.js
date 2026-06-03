@@ -22,7 +22,10 @@ let activeId = null; // active pane id
 const workspaces = {}; // wsId -> { name, color, repo, harness, paneIds:[], counter, count, dormant }
 let activeWs = null;
 let wsSeq = 0;
-const WS_PALETTE = ["#4f8cff", "#42c98e", "#ffb454", "#ff6b6b", "#b78cff", "#4fd2ff"];
+// Identity-only ramp (muted, status-free): never collides with status colors
+// (--success green / --need amber / --danger red), so a workspace's identity dot
+// can't be mistaken for a live status signal. Status dots use --need/--muted in renderWorkspaces.
+const WS_PALETTE = ["#6f8fd6", "#8a7fd0", "#5fa8c4", "#c98fb0", "#7fb098", "#b0a06f"];
 
 function newWsId() { return "ws" + (Date.now() % 100000) + "x" + wsSeq++; }
 // reverse lookup: which workspace owns a pane id
