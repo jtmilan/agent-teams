@@ -936,6 +936,14 @@ async function synthesizeBridge() {
   }
 }
 
+// human-readable run-folder name: YYYY-MM-DD-HHMMSS (seconds avoid collisions on
+// rapid re-dispatch). Sanitized backend-side into a safe single path segment.
+function bridgeRunLabel() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
 // FAN-OUT: dispatch each synthesized task to ITS pane only (never broadcast); skip
 // dead panes. Each task is appended with an instruction to write the agent's result
 // to <runDir>/<pane>.md, so the Bridge can FAN-IN and synthesize a final document.
@@ -944,7 +952,11 @@ async function dispatchBridge() {
   bridgeGoal = document.getElementById("br-goal").value.trim();
   // mint the shared fan-in dir (best-effort: dispatch still works without it)
   bridgeRunDir = null;
-  try { bridgeRunDir = await invoke("bridge_new_run"); } catch (_) { bridgeRunDir = null; }
+  // write under the active workspace's folder (<repo>/bridge/<timestamp>/) so the
+  // output is findable + shows in git status; backend falls back to App Support.
+  const repo = (activeWs && workspaces[activeWs]) ? workspaces[activeWs].repo : null;
+  try { bridgeRunDir = await invoke("bridge_new_run", { repo, label: bridgeRunLabel() }); }
+  catch (_) { bridgeRunDir = null; }
   // persist so closing the modal (to watch the agents) doesn't lose the fan-in run
   if (bridgeRunDir) {
     try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal })); } catch (_) {}
