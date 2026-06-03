@@ -14,6 +14,15 @@ Derived from PRD §11 (pains → phases) + post-spike decomposition. The whole p
 
 **v0.1 done =** ≥3 concurrent pinned sessions, isolated worktrees, blocked-state surfaces <2s in one ranked queue across claude+cursor.
 
+## Milestone v1 — BridgeMind UX (in progress)
+
+| Phase | Name | Delivers | Status |
+|---|---|---|---|
+| **03** | Workspaces + Browser/Capture | named **Workspaces** grouping PTY panes (two-section sidebar, create-N + Name, add-agent harness picker, group close, dormant reopen, click-to-focus) · right-side **Browser** iframe (localhost preview, tabs/recents, open-in-OS) · region **Capture** → Preview markup | ✅ **Complete** 2026-06-02 (2/2 plans + verify-fixes; live-verified); branch `feat/agent-teams-workspaces-browser` |
+| **04+** | HUD / Scheduler / Voice | menubar HUD + notifications · BYO Scheduler (429 admission) · BridgeVoice-style voice | ⬜ Not started |
+
+**Progress:** milestone v1 — 🟡 in progress (Phase 03 ✅ shipped). Remaining: HUD, scheduler, voice (see below).
+
 ## Later milestones (not v0.1 — hold the line)
 
 | Milestone | Theme | Highlights (all reuse the adapter) |
@@ -26,7 +35,7 @@ Derived from PRD §11 (pains → phases) + post-spike decomposition. The whole p
 ## Phase dependencies
 
 ```
-00 Spike ✅ ──▶ 01 Spine ──▶ 02 Supervisor+Queue ──▶ [v0.1 MVP] ──▶ v1 ──▶ v2
-                  (adapter)     (B5 + Tauri here)
+00 Spike ✅ ──▶ 01 Spine ✅ ──▶ 02 Supervisor+Queue ✅ ──▶ [v0.1 MVP ✅] ──▶ 03 Workspaces+Browser ✅ ──▶ 04+ HUD/Scheduler/Voice ──▶ v2
+                  (adapter)        (B5 + Tauri here)                              [v1 BridgeMind UX]
 ```
-Phase 01 (adapter) is independent of B5/Tauri — those bite at Phase 02.
+Phase 01 (adapter) is independent of B5/Tauri — those bite at Phase 02. v1 (Phase 03+) is UX riding the same adapter.

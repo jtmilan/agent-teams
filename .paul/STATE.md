@@ -2,24 +2,29 @@
 
 ## Current Position
 
-Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Workspaces + Browser/Capture)
-Phase: 03 — Workspaces + Browser pane + Capture — 🟢 APPLY✓ + LIVE-VERIFIED (UNIFY next)
-Plan: 03-01 ✅ Workspaces (af3d49d) · 03-02 ✅ Browser + Capture (8d511a9) · verify-fixes (865fc4d)
-Status: 3 commits on branch feat/agent-teams-workspaces-browser. cargo build ✓, core tests 10✓. LIVE tauri-dev verified by user ("all good"): workspaces spawn/grid/switch, dormant reopen, browser iframe frames localhost:5173, Capture (Screen Recording granted → Preview markup), Name field, per-row + add-agent. Verify surfaced + fixed 3 issues: click-to-focus (setActivePane), per-agent harness picker, Capture→markup.
-Last activity: 2026-06-02 — Phase 03 APPLY + live-verify done; verification fixes committed (865fc4d)
+Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; HUD/Scheduler/Voice next)
+Phase: 03 — Workspaces + Browser pane + Capture — ✅ COMPLETE (loop closed, live-verified)
+Plan: 03-01 ✅ Workspaces (af3d49d) · 03-02 ✅ Browser + Capture (8d511a9) · verify-fixes (865fc4d) · SUMMARYs + transition
+Status: Phase 03 loop CLOSED. 4 commits on branch feat/agent-teams-workspaces-browser (not merged — base main, no PR yet). cargo build ✓, core tests 10✓. Live-verified ("all good"). Both SUMMARYs written; PROJECT/ROADMAP evolved.
+Last activity: 2026-06-02 — Phase 03 UNIFY + transition complete (v1 milestone opened)
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
-- Phase 03 (Workspaces + Browser/Capture): [█████████▱] 95% → live-verified, UNIFY pending
+- Milestone v1: [███▱▱▱▱▱▱▱] ~30% (Phase 03 ✅; HUD/Scheduler/Voice remain)
+- Phase 03 (Workspaces + Browser/Capture): [██████████] 100% — 2/2 plans + verify-fixes, live-verified
 
 ## Loop Position
 
 ```
 PLAN ──▶ APPLY ──▶ UNIFY
-  ✓        ✓        ·     [Phase 03 — APPLY + live-verify done, UNIFY (SUMMARYs) next]
+  ✓        ✓        ✓     [Phase 03 complete — ready for next PLAN (Phase 04)]
 ```
-Phase 00 Spike ✓ · Phase 01 Spine ✓ · Phase 02 Supervisor+Queue ✓ (v0.1 done) · Phase 03 🟡 APPLY.
-PR: https://github.com/jtmilan/memory/pull/47 (head `feat/agent-teams`, base main).
+Phase 00 Spike ✓ · Phase 01 Spine ✓ · Phase 02 Supervisor+Queue ✓ (v0.1 done) · Phase 03 ✅ (v1 started).
+PR: #47 (v0.1, head `feat/agent-teams`). Phase 03 on branch `feat/agent-teams-workspaces-browser` — no PR yet.
+
+### Git State
+Last commit: 0bd061e (Phase 03 UNIFY docs) · Branch: feat/agent-teams-workspaces-browser
+Feature branches merged: none (Phase 03 not yet merged to main)
 
 ## Decisions
 
@@ -41,10 +46,10 @@ PR: https://github.com/jtmilan/memory/pull/47 (head `feat/agent-teams`, base mai
 ## Session Continuity
 
 Last session: 2026-06-02
-Stopped at: Phase 01 (Spine) COMPLETE — adapter shipped, loop closed (SUMMARY written)
-Next action: `/paul:plan` Phase 02 (Supervisor + Queue). Phase commit offered, pending user go-ahead.
-Resume file: .paul/phases/01-spine/01-01-SUMMARY.md
-Resume context: core/state-adapter/ + core/hooks/SIGNALS.md; Phase 02 opens B5 (reattach) + Tauri confirm
+Stopped at: Phase 03 (Workspaces + Browser/Capture) COMPLETE — loop closed, live-verified, SUMMARYs written, PROJECT/ROADMAP evolved
+Next action: `/paul:plan` Phase 04 (HUD / Scheduler / Voice — next v1), OR open a PR for the Phase 03 branch, OR pause
+Resume file: .paul/phases/03-workspaces-browser/03-02-SUMMARY.md
+Resume context: Phase 03 ran from an inline approved plan (no .paul PLAN.md). Branch `feat/agent-teams-workspaces-browser` (4 commits) not merged. Capture needs macOS Screen Recording perm; a stale duplicate .app lives at ~/Memory/apps/agent-teams (different checkout, shares bundle id — don't `open -b`). Deferred: needs_human amber dot not exercised end-to-end; empty badge-0 row after last-pane per-tile close (cosmetic).
 
 ## Notes
 
