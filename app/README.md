@@ -5,7 +5,7 @@ Local macOS app: a **team of interactive coding agents** (claude / cursor), each
 ## Run (dev)
 
 ```bash
-cd apps/agent-teams/app
+cd agent-teams/app
 export AGENT_TEAMS_HOOKS_DIR="$(cd ../core/hooks && pwd)"
 export AGENT_TEAMS_STATE_DIR="$HOME/Library/Application Support/agent-teams"
 bun install          # first time only
