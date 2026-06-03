@@ -11,3 +11,4 @@ app/dist/
 # scratch / generated
 agent-teams-*.png
 .playwright-mcp/
+.claude/scheduled_tasks.lock

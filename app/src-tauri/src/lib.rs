@@ -299,38 +299,96 @@ fn default_state_root() -> PathBuf {
     PathBuf::from(home).join("Library/Application Support/agent-teams")
 }
 
-fn default_hooks_dir() -> PathBuf {
+/// Staging dir for the bundled hooks — a sibling of `state_root`, so the startup
+/// state-dir wipe never touches it. We copy the hooks here and set the exec bit
+/// so the generated hook config can invoke `state-writer.sh` regardless of how
+/// the bundler copied it (and without mutating the read-only .app bundle).
+fn staged_hooks_dir() -> PathBuf {
+    let sr = default_state_root();
+    let name = sr
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agent-teams".to_string());
+    sr.parent()
+        .map(|p| p.join(format!("{name}-hooks")))
+        .unwrap_or_else(|| PathBuf::from("agent-teams-hooks"))
+}
+
+/// Copy the bundled hook files out of the (read-only, possibly mode-stripped)
+/// resource dir into a writable location and ensure `state-writer.sh` is
+/// executable. Returns the staging dir, or `None` on any IO error (caller then
+/// falls back to using the resource dir in place).
+fn stage_hooks(src: &std::path::Path) -> Option<PathBuf> {
+    let dest = staged_hooks_dir();
+    std::fs::create_dir_all(&dest).ok()?;
+    for name in [
+        "state-writer.sh",
+        "claude-hooks.tmpl.json",
+        "cursor-hooks.tmpl.json",
+    ] {
+        std::fs::copy(src.join(name), dest.join(name)).ok()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let writer = dest.join("state-writer.sh");
+        if let Ok(meta) = std::fs::metadata(&writer) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&writer, perms);
+        }
+    }
+    Some(dest)
+}
+
+/// Locate the hooks dir (the two `*.tmpl.json` + `state-writer.sh`). Precedence:
+/// 1. `AGENT_TEAMS_HOOKS_DIR` override (dev / tests).
+/// 2. Files bundled as Tauri resources (packaged app) → staged to a writable dir.
+/// 3. Compile-time source tree (`cargo run` / `tauri dev` without the env var).
+fn resolve_hooks_dir(app: &tauri::App) -> PathBuf {
     if let Ok(d) = std::env::var("AGENT_TEAMS_HOOKS_DIR") {
         return PathBuf::from(d);
     }
-    // compile-time fallback: app/src-tauri → ../../core/hooks
+    if let Ok(res) = app
+        .path()
+        .resolve("hooks", tauri::path::BaseDirectory::Resource)
+    {
+        if res.join("state-writer.sh").exists() {
+            return stage_hooks(&res).unwrap_or(res);
+        }
+    }
+    // dev fallback: app/src-tauri → ../../core/hooks
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../core/hooks")
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let state_root = default_state_root();
-    let worktree_registry = default_registry_path();
-    // sweep worktrees orphaned by a prior crash/restart (sessions don't survive
-    // restart — D7 — so recorded worktrees are dead). Dirty ones are kept; run
-    // before the state-dir wipe (the registry is a sibling, so the wipe spares it).
-    sweep_orphan_worktrees(&worktree_registry);
-    // within-session only (D7): clear stale per-workspace event files from prior
-    // runs so the queue reflects only sessions live in THIS process.
-    let _ = std::fs::remove_dir_all(&state_root);
-    let app_state = AppState {
-        sups: Mutex::new(HashMap::new()),
-        meta: Mutex::new(HashMap::new()),
-        hooks_dir: default_hooks_dir(),
-        state_root,
-        worktree_registry,
-    };
-
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .manage(app_state)
         .setup(|app| {
+            let state_root = default_state_root();
+            let worktree_registry = default_registry_path();
+            // sweep worktrees orphaned by a prior crash/restart (sessions don't
+            // survive restart — D7 — so recorded worktrees are dead). Dirty ones
+            // are kept; run before the state-dir wipe (the registry is a sibling,
+            // so the wipe spares it).
+            sweep_orphan_worktrees(&worktree_registry);
+            // within-session only (D7): clear stale per-workspace event files from
+            // prior runs so the queue reflects only sessions live in THIS process.
+            let _ = std::fs::remove_dir_all(&state_root);
+            // hooks_dir needs the app handle (to find bundled resources), so build
+            // and register state here rather than before the builder.
+            let hooks_dir = resolve_hooks_dir(app);
+            eprintln!("[agent-teams] hooks_dir = {}", hooks_dir.display());
+            app.manage(AppState {
+                sups: Mutex::new(HashMap::new()),
+                meta: Mutex::new(HashMap::new()),
+                hooks_dir,
+                state_root,
+                worktree_registry,
+            });
+
             // OS-global ⌘⇧J: raise the window + tell the frontend to jump to the
             // top of the queue (works even when the app is in the background).
             use tauri_plugin_global_shortcut::{
