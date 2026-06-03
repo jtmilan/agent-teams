@@ -10,7 +10,7 @@ Derived from PRD §11 (pains → phases) + post-spike decomposition. The whole p
 | **01** | **Spine** | cross-harness **state adapter** — per-workspace hooks (claude+cursor) → state-writer → file-watcher → normalized `{state, waiting_reason, needs_human}` + ranking. The hard 80%; stack-agnostic; headless-provable. | ✅ **Complete** 2026-06-02 (1/1 plan; 8 tests; AC-6 live) |
 | **02** | Supervisor + Queue | PTY supervisor + worktree (02-01) · Tauri shell + xterm (02-02) · ranked Queue + modal + ⌘⇧J (02-03) · live-verify + grid/preset/per-tile/cleanup (02-04). | ✅ **Complete** 2026-06-02 — live-verified (claude TUI renders); PR #47 |
 
-**Progress:** milestone v0.1 — ✅ **100% COMPLETE** (Spike ✅, Spine ✅, Supervisor+Queue ✅). MVP shipped; PR #47 open. Next = v1 (HUD / scheduler / voice) when desired.
+**Progress:** milestone v0.1 — ✅ **100% COMPLETE** (Spike ✅, Spine ✅, Supervisor+Queue ✅). MVP shipped; PR #47 merged. Next = v1 (HUD / scheduler / voice) when desired.
 
 **v0.1 done =** ≥3 concurrent pinned sessions, isolated worktrees, blocked-state surfaces <2s in one ranked queue across claude+cursor.
 
@@ -19,10 +19,10 @@ Derived from PRD §11 (pains → phases) + post-spike decomposition. The whole p
 | Phase | Name | Delivers | Status |
 |---|---|---|---|
 | **03** | Workspaces + Browser/Capture | named **Workspaces** grouping PTY panes (two-section sidebar, create-N + Name, add-agent harness picker, group close, dormant reopen, click-to-focus) · right-side **Browser** iframe (localhost preview, tabs/recents, open-in-OS) · region **Capture** → Preview markup · ⇉ Broadcast (sync-input) | ✅ **Complete** 2026-06-02 (2/2 plans + verify-fixes; live-verified); branch `feat/agent-teams-workspaces-browser` |
-| **04** | **Team Orchestration** | **04-01** worktree scoping (git-root + sparse-checkout, kills full-repo bloat) + faster create · **04-02** persistent/resumable sessions (`claude --resume` on reopen) · **04-03** **agent-to-agent orchestrator** (talk to one bridge → synthesizes + dispatches per-pane tasks to claude/cursor; broadcast is the dumb primitive, this is the smart layer) | ✅ **Implemented** 2026-06-03 (3/3 plans; core 17 + app 5 tests; mechanics proven headless) — **GUI-verify + merge pending** (`feat/agent-teams-phase04`) |
-| **05** | HUD / Scheduler / Voice | menubar HUD + notifications · BYO Scheduler (429 admission) · BridgeVoice-style voice | ⬜ Not started |
+| **04** | **Team Orchestration** | **04-01** worktree scoping (git-root + sparse-checkout, kills full-repo bloat) + faster create · **04-02** persistent/resumable sessions (`claude --resume` on reopen) · **04-03** **agent-to-agent orchestrator** (talk to one bridge → synthesizes + dispatches per-pane tasks to claude/cursor; broadcast is the dumb primitive, this is the smart layer) | ✅ **Complete** 2026-06-03 (3/3 plans; core 17 + app 5 tests; mechanics proven headless) — **merged to main (PR #4)** |
+| **05** | HUD / Scheduler / Voice | **05-01** menubar HUD + notifications · **05-02** BYO Scheduler (429 admission) · **05-03** BridgeVoice-style voice | 🟡 **In progress** (1/3) — 05-01 HUD ✅ merged (PR #5); 05-02 Scheduler / 05-03 Voice not started |
 
-**Progress:** milestone v1 — 🟡 in progress (Phase 03 ✅; Phase 04 ✅ implemented, GUI-verify/merge pending). HUD/Scheduler/Voice = Phase 05.
+**Progress:** milestone v1 — 🟡 in progress (Phase 03 ✅; Phase 04 ✅ merged to main, PR #4; Phase 05 1/3 — HUD ✅ merged PR #5, Scheduler/Voice remain).
 
 ## Later milestones (not v0.1 — hold the line)
 
