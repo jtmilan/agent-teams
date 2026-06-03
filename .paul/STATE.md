@@ -3,23 +3,23 @@
 ## Current Position
 
 Milestone: v1 — BridgeMind UX — 🟡 IN PROGRESS (Phase 03 ✅; Phase 04 Team Orchestration planning)
-Phase: 04 — Team Orchestration — 🟡 IN PROGRESS (04-01 APPLY✓ live-verified, UNIFY next)
-Plan: 04-01 worktree-scope + fast-create (APPLY✓, commit 90ac3f7) · 04-02 persistence/resume (next) · 04-03 orchestrator (headline)
-Status: 04-01 applied + live-verified ("approved"). core 11 tests pass (incl. sparse subfolder test); app builds clean. Branch feat/agent-teams-workspaces-browser (9 commits); not merged.
-Last activity: 2026-06-03 — Phase 04 / 04-01 APPLY complete (scoped sparse worktrees + faster create)
+Phase: 04 — Team Orchestration — 🟡 IN PROGRESS (04-01 ✅ closed; 04-02 next)
+Plan: 04-01 worktree-scope + fast-create ✅ CLOSED (90ac3f7) · 04-02 persistence/resume (plan next) · 04-03 orchestrator (headline)
+Status: 04-01 loop CLOSED (PLAN✓ APPLY✓ UNIFY✓), live-verified. SUMMARY written. core 11 tests pass; app builds clean. Branch feat/agent-teams-workspaces-browser (10 commits); not merged. Phase 04 = 3 plans; 1/3 done (NOT a phase transition yet).
+Last activity: 2026-06-03 — Phase 04 / 04-01 UNIFY complete (scoped sparse worktrees + faster create)
 
 Progress:
 - Milestone v0.1: [██████████] 100% (Spike ✅, Spine ✅, Supervisor+Queue ✅) — SHIPPED
-- Milestone v1: [███▱▱▱▱▱▱▱] ~30% (Phase 03 ✅; Phase 04 planning; Phase 05 HUD/Scheduler/Voice later)
-- Phase 04 (Team Orchestration): [▱▱▱▱▱▱▱▱▱▱] 0% — 04-01 planned, 0/3 plans applied
+- Milestone v1: [████▱▱▱▱▱▱] ~40% (Phase 03 ✅; Phase 04 1/3; Phase 05 HUD/Scheduler/Voice later)
+- Phase 04 (Team Orchestration): [███▱▱▱▱▱▱▱] ~33% — 04-01 ✅, 04-02/04-03 remain
 
 ## Loop Position
 
 ```
 PLAN ──▶ APPLY ──▶ UNIFY
-  ✓        ✓        ○     [Phase 04 / Plan 04-01 applied + verified — UNIFY next]
+  ✓        ✓        ✓     [04-01 loop closed — ready to PLAN 04-02]
 ```
-Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Workspaces+Browser ✓ · 04 Team Orchestration 🟡 PLAN.
+Phase 00 Spike ✓ · 01 Spine ✓ · 02 Supervisor+Queue ✓ (v0.1) · 03 Workspaces+Browser ✓ · 04 Team Orchestration 🟡 (1/3).
 PR: #47 (v0.1, head `feat/agent-teams`). Phase 03 on branch `feat/agent-teams-workspaces-browser` — no PR yet.
 
 ### Git State
@@ -43,14 +43,15 @@ Phase 03 commits: af3d49d (workspaces) · 8d511a9 (browser+capture) · 865fc4d (
 | D9 | **`needs_human` = the hook's POLICY decision (defer non-allowlisted), NOT the event type** — `beforeShell` fires on every command; auto-allow ⇒ empty queue ⇒ no product | advisor 2026-06-02 |
 | D10 | **Model A** (MVP): hook detects + defers → harness's native prompt → human answers in live PTY; **no app-side approval UI** (Model B) until Phase 02+ | advisor 2026-06-02 |
 | D11 | Phase 01 build is **Rust** (`core/state-adapter`) — low-regret core under any UI framework; ratify at plan approval | this plan |
+| D15 | **Worktree scoping = git-root detect + cone sparse-checkout** (subfolder targets materialize only that subtree); worktree root at `<git_root>/.agent-teams-worktrees/<id>` | Phase 04 / 04-01 |
 
 ## Session Continuity
 
 Last session: 2026-06-03
-Stopped at: Phase 04 PLAN 04-01 created (worktree scoping + faster create), awaiting approval
-Next action: review + `/paul:apply .paul/phases/04-team-orchestration/04-01-PLAN.md`
-Resume file: .paul/phases/04-team-orchestration/04-01-PLAN.md
-Resume context: Phase 04 = Team Orchestration (3 plans: 04-01 worktree-scope+create, 04-02 persistence/resume, 04-03 agent-to-agent orchestrator). 04-01 fixes the full-repo-worktree bloat via git-root detection + sparse-checkout (subfolder targets) and faster create (defaults + Enter + Quick Create). Cleaned 1.5GB of orphan vault-copy worktrees from ~/Memory. Capture needs Screen Recording perm; don't `open -b` (stale ~/Memory/apps/agent-teams bundle). Broadcast (⌘⇧I) shipped. Point workspaces at standalone repos, not vault subdirs, until 04-01 lands.
+Stopped at: Phase 04 / 04-01 loop CLOSED (worktree scoping + faster create), live-verified
+Next action: `/paul:plan` Phase 04 Plan 04-02 (persistent/resumable sessions — claude --resume on reopen)
+Resume file: .paul/phases/04-team-orchestration/04-01-SUMMARY.md
+Resume context: Phase 04 = Team Orchestration (3 plans). 04-01 ✅ (scoped sparse worktrees + fast create, commit 90ac3f7). Next: 04-02 persistence/resume, then 04-03 agent-to-agent orchestrator (headline). Cleaned 1.5GB orphan worktrees from ~/Memory earlier. Capture needs Screen Recording perm; don't `open -b` (stale ~/Memory/apps/agent-teams bundle). Branch feat/agent-teams-workspaces-browser, 10 commits, not merged. Phase 05 = HUD/Scheduler/Voice.
 
 ## Notes
 
