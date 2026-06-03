@@ -93,8 +93,9 @@ pub struct WorkspaceSpec {
 /// - **create** (`resume == false`): claude dictates its own session id
 ///   (`--session-id <id>`) so reopen can target it; cursor/bash take none.
 /// - **reopen** (`resume == true`): claude `--resume <id>` (or `--continue` if no
-///   id was tracked); cursor `--continue` (no settable id — resumes the
-///   most-recent conversation in the cwd, which is 1:1 with the pane); bash none.
+///   id was tracked); cursor `--resume <chatId>` (Plan 04-04 — id minted by
+///   `cursor-agent create-chat` at create time, persisted like claude's; falls back
+///   to `--continue` most-recent-in-cwd if no id was tracked); bash none.
 ///
 /// Pure + total so it can be unit-tested without spawning a process.
 fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec<String> {
@@ -107,7 +108,12 @@ fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec
             Some(id) => vec!["--session-id".into(), id.into()],
             None => vec![],
         },
-        Harness::Cursor if resume => vec!["--continue".into()],
+        // Plan 04-04: cursor resumes by explicit chat id when one was tracked
+        // (minted via `cursor-agent create-chat` in the app layer), else --continue.
+        Harness::Cursor if resume => match session_id {
+            Some(id) => vec!["--resume".into(), id.into()],
+            None => vec!["--continue".into()],
+        },
         Harness::Cursor | Harness::Bash => vec![],
     }
 }
@@ -380,10 +386,13 @@ mod tests {
     }
 
     #[test]
-    fn session_args_cursor_create_none_reopen_continue() {
+    fn session_args_cursor_resumes_by_id_else_continue() {
+        // create takes no flags here — the id is minted by `cursor-agent create-chat`
+        // in the app layer, then passed back as a reopen (--resume <id>).
         assert!(session_args(Harness::Cursor, Some("abc"), false).is_empty());
-        // cursor has no settable id; an id is ignored even on reopen
-        assert_eq!(session_args(Harness::Cursor, Some("abc"), true), vec!["--continue"]);
+        // Plan 04-04: reopen with a tracked chat id → --resume <id>
+        assert_eq!(session_args(Harness::Cursor, Some("abc"), true), vec!["--resume", "abc"]);
+        // reopen without a tracked id → fall back to --continue (most-recent-in-cwd)
         assert_eq!(session_args(Harness::Cursor, None, true), vec!["--continue"]);
     }
 
