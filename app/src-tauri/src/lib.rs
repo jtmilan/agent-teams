@@ -122,29 +122,6 @@ fn parse_harness(s: &str) -> Option<Harness> {
     }
 }
 
-/// Plan 04-04: mint a cursor chat id up front so reopen can `--resume <id>` it.
-/// `cursor-agent create-chat` prints a single chat id to stdout. Returns None on any
-/// failure (binary missing, non-zero exit, empty/odd output) → caller starts a fresh
-/// chat with no tracked id, degrading to the old `--continue` behavior.
-fn cursor_create_chat(cwd: &std::path::Path) -> Option<String> {
-    let out = std::process::Command::new("cursor-agent")
-        .arg("create-chat")
-        .current_dir(cwd)
-        .env("PATH", supervisor::harness_path())
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    // sanity: a single whitespace-free token — never hand junk to `--resume`
-    if id.is_empty() || id.split_whitespace().count() != 1 {
-        return None;
-    }
-    Some(id)
-}
-
 /// Create a worktree (best-effort) and spawn the harness in a PTY session.
 #[tauri::command]
 fn spawn_workspace(
@@ -157,7 +134,7 @@ fn spawn_workspace(
     // cursor (no settable id) and any older call site still work.
     session_id: Option<String>,
     resume: Option<bool>,
-) -> Result<Option<String>, String> {
+) -> Result<(), String> {
     let h = parse_harness(&harness).ok_or("unknown harness")?;
     let repo_path = PathBuf::from(&repo);
     // isolate in a (sparse-scoped) worktree; fall back to the folder itself if
@@ -167,32 +144,12 @@ fn spawn_workspace(
         .as_ref()
         .map(|w| w.cwd.clone())
         .unwrap_or_else(|| repo_path.clone());
-
-    // Plan 04-04: cursor has no dictated id (unlike claude's --session-id). On a fresh
-    // CREATE, mint one via `cursor-agent create-chat` and bind the live session to it
-    // with `--resume <id>`; return the id so the frontend persists it for reopen.
-    // On reopen the stored id flows straight through. If create-chat is unavailable,
-    // degrade to a fresh chat (no id) → reopen uses --continue.
-    let mut sess_id = session_id;
-    let mut do_resume = resume.unwrap_or(false);
-    let mut minted: Option<String> = None;
-    if h == Harness::Cursor && !do_resume {
-        match cursor_create_chat(&cwd) {
-            Some(cid) => {
-                sess_id = Some(cid.clone());
-                do_resume = true; // → session_args(Cursor, Some(cid), true) = --resume <cid>
-                minted = Some(cid);
-            }
-            None => sess_id = None,
-        }
-    }
-
     let spec = WorkspaceSpec {
         id: id.clone(),
         harness: h,
         worktree: cwd,
-        session_id: sess_id,
-        resume: do_resume,
+        session_id,
+        resume: resume.unwrap_or(false),
     };
     let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root) {
         Ok(s) => s,
@@ -213,7 +170,7 @@ fn spawn_workspace(
     });
     state.sups.lock().unwrap().insert(id.clone(), sup);
     state.meta.lock().unwrap().insert(id, wt_meta);
-    Ok(minted)
+    Ok(())
 }
 
 /// Close a session: kill the PTY, remove its git worktree (if any), drop state.
