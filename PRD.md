@@ -153,7 +153,7 @@ Rust core: PTY spawn/supervise (`portable-pty`), git worktrees, per-harness stat
 - **Spine (wk0):** the cross-harness state adapter (the hard 80%).
 - **MVP:** Queue on the adapter + worktree + reattach + **Cursor support** (kills pain #1).
 - **v1:** HUD (menubar/notifications) + BYO Scheduler (pain #4) + **multi-pane view** + **BridgeVoice-style voice** (speak the answer to the top-of-queue agent) — all reuse the adapter.
-- **v2:** **BridgeMCP-style MCP layer** = Context Router (broadcast/handoff/relay, exposes team state) + **kanban board view** + in-window code editor (pains #2/#3 context).
+- **v2:** **Context Router (MCP)** — a *local* MCP server exposing the ranked queue + team state to your own MCP clients (Cursor/Claude Code/Codex), plus broadcast/handoff/relay primitives. Native-first; BridgeMCP-compat aliases are a demand-gated option, not the pitch. **Kanban + in-window editor stay deferred** (parity, blocked on a Task model). See §14 for the phased plan. **Gate: do not open the v2 line until milestone v1 is complete** (Phase 05 Scheduler + Voice remain).
 
 ## 12. BridgeMind-inspired features (parity & roadmap — NOT MVP)
 
@@ -166,7 +166,7 @@ Rust core: PTY spawn/supervise (`portable-pty`), git worktrees, per-harness stat
 | **BridgeSpace** — integrated code editor | edit diffs/files in-window | v2+ | heavy; parity; defer |
 | **BridgeCode** — terminal-first multi-provider agent | — | n/a | this *is* a harness; Agent Teams orchestrates harnesses (incl. BridgeCode if it ships), doesn't rebuild one |
 | **BridgeVoice** — on-device voice | **dictate the reply/approval to the top-of-queue blocked agent** | v1–v2 | **composes with the wedge** — "agent needs you → you *speak* the answer." On-device whisper. Genuine differentiator *because* it pairs with the Queue, not standalone |
-| **BridgeMCP** — protocol layer | expose team state (queue / workspaces / status) over **MCP** so agents + external tools query & coordinate | v2 | this realizes the deferred **Context Router** as MCP — the state adapter becomes an MCP resource. Strong v2 architecture |
+| **BridgeMCP** — protocol layer | a **local** MCP server (`agent-teams-mcp`) exposing queue/workspaces/status read-only, then mutation + Context Router (broadcast/handoff/relay) — the deferred **Context Router**, realized. Rides the extracted `compute_queue`/`rank()` core; serves your *own* MCP clients | v2 | **Native interop is the value, not BridgeMind-compat.** BridgeMCP-shaped aliases are an optional shim (no persisted Task model → `create_task` unsupportable). Detailed plan: **§14** |
 
 **Discipline:** adopting BridgeMind's full surface (board + editor + panes + voice + MCP) on day one = rebuilding BridgeSpace/Vibeyard and *losing the wedge*. Sequence them all onto the **same state-adapter spine**; lead with the ranked Queue + Cursor support. Voice is the one worth pulling earlier — it amplifies the core "an agent needs you" loop.
 
@@ -179,6 +179,34 @@ Rust core: PTY spawn/supervise (`portable-pty`), git worktrees, per-harness stat
 - **[open]** First harness to wire end-to-end: claude (hooks, easiest) then cursor (the differentiator) — confirm order.
 - **[open]** BridgeMind features (§12): default keeps MVP = Queue-only, with voice/panes at v1 and board/MCP/editor at v2. Pull any forward? (Voice is the only one that *amplifies* the wedge rather than diluting it.)
 
+## 14. Context Router (MCP) — phased plan (milestone v2)
+
+Realizes the deferred Context Router (§4/§11/§12) as a **local MCP server** on the existing state-adapter spine. **Pitch:** expose *your* team state to *your* MCP clients — not BridgeMind interop. **Gate:** opens only after milestone v1 is complete (Phase 05 Scheduler + Voice). MCP is v2; the wedge ships first.
+
+**Why it rides the spine (verified @ rev `4123dbd`).** `compute_queue` (`app/src-tauri/src/lib.rs:359`) is already a pure free function — no Tauri types — and ranking is single-source (`list_queue` + HUD both call `rank()`, `lib.rs:158/386`). Extraction = move a ~22-line fn + `QueueRow` into a new `agent_teams_core` crate. `state-adapter` stays zero-dep; serde/tokio/`rmcp` land only in the new crates.
+
+**Two spine fixes Phase A must carry (not optional):**
+- **Unify the reason projection.** `compute_queue` emits `turnend`/`ratelimit` via `format!("{:?}").to_lowercase()` (`lib.rs:373-377`) — off-spec vs the adapter binary (`turn_end`/`rate_limit`, `adapter.rs:155-156`) and the wire contract. Fix before any golden fixture. (Frontend impact is cosmetic — `main.js` renders the reason as free text, branches only on `needs_human`.)
+- **Add `since`** to the shared row (`QueueRow` lacks it, `lib.rs:108`; `AgentState.since` exists, `state-adapter/lib.rs:74`) for wait-time/tie-break over MCP.
+
+**Library:** `rmcp` (official Rust MCP SDK, tokio; pin current 1.x). Rust — not a TS/Python sidecar — because single-source-of-truth forbids a second `rank()`; `rmcp` keeps ranking in-process.
+
+| Phase | Release | Delivers | Acceptance |
+|---|---|---|---|
+| **A — Read-only MCP** | v0.2/v0.3 | new `agent_teams_core` (extract + unify projection + add `since`); `agent-teams-mcp` stdio via `rmcp`; `team_get_queue`/`list_workspaces`/`get_workspace`; `workspace.json` at spawn | External Cursor sees same order as ⌘⇧J ≤2s; read path works app-down |
+| **B — Mutations + auth** | v0.3 | net-new Unix-domain socket MCP→Tauri; `team_send_input`/`focus`; `mcp-config.json` + Settings UI; loopback HTTP (Origin/Host-validated); Keychain Bearer; `is_alive` + `\n`-rule gate | mutation hits correct *live* PTY; dead-pane write rejected; HTTP rejects bad Bearer |
+| **C — Context Router** | v0.3 | `team_orchestrate`/`team_broadcast`/`team_handoff` wrapping the in-app Bridge backend; preview-then-dispatch preserved | handoff injects as one line+`\n` without corrupting PTY; orchestrate matches Tauri shape |
+
+> ⚠ **Effort honesty:** Phase B is the real underestimate (**2–3wk**, not 1–2) — net-new socket + Keychain + loopback HTTP + mutation gate + Settings UI; no external IPC seam exists today. Phase A is **1–2wk** including the tokio+rmcp+new-crate scaffolding (the *reads* are thin; the *process* is not).
+
+**Cut / deferred.** Kanban (parity per §12; blocked on a Task model) — **cut**. BridgeMCP-compat aliases / `teams.json` / cloud export — **deferred, demand-gated** (build only if a real BridgeMind user appears).
+
+**Invariants (must hold).** Single-source ranking (one `rank()`); read path app-independent off `events.jsonl`, mutations route over IPC to the running app (live `Supervisor`s exist only in Tauri `AppState`); `state-adapter` stays zero-dep; all durable files are **siblings of `state_root`** (startup wipes it, `lib.rs:753`); Model A — MCP notifies/routes, **never auto-approves** (D9-D10); `send_input` is one line + single trailing newline.
+
+**Supporting infra: Session Run Log.** Durable `runs.jsonl` (sibling of `state_root`) built **with the Phase 05-02 Scheduler** as its first consumer (`loginId`/`queuedMs`/`throttledCount`); also serves session-history (pain #3) and later MCP. Not on the approval path → no wedge risk. Effort S. *(final.md framed it as a hard scheduler prerequisite — it isn't: in-memory admission suffices for one app session since `state_root` is wiped on restart. It earns its slot as a 3-consumer enabler, not a blocker.)*
+
+**Open product decisions (see `.paul/analysis/context-router-mcp.md` §7):** (1) accept gating MCP behind milestone v1? (2) cut BridgeMCP-compat entirely vs defer? (3) stdio-only + euid forever, or HTTP+Bearer at all? (4) ship the `turnend`→`turn_end` fix standalone now? (5) Watch Wall companion now or hold?
+
 ---
 
-*Drafted 2026-06-02 from a problem-first interview + an 11-agent ideate→develop→multi-judge-panel synthesis (3 independent diverse-lens judges, deterministic vote tally — single-synthesizer bias removed). Panel run: `wf_b192453a-727`.*
+*Drafted 2026-06-02 from a problem-first interview + an 11-agent ideate→develop→multi-judge-panel synthesis (3 independent diverse-lens judges, deterministic vote tally — single-synthesizer bias removed). Panel run: `wf_b192453a-727`. §14 added 2026-06-03 from a 9-agent validate→critique→synthesize→verify analysis of the bridge-synthesized Context-Router PRD (`bridge/2026-06-03-121731/final.md`); full grounding in `.paul/analysis/context-router-mcp.md`.*
