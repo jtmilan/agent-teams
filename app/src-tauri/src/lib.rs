@@ -939,55 +939,314 @@ fn sanitize_run_label(s: &str) -> String {
     if t.is_empty() { "run".to_string() } else { t.to_string() }
 }
 
-/// Build the fan-in prompt: the shared goal + each agent's produced document,
-/// asking for ONE synthesized final document. Pure → unit-testable.
-fn build_synthesis_prompt(goal: &str, docs: &[(String, String)]) -> String {
+/// Machine-collected git truth for one pane's worktree — what the synthesizer trusts
+/// OVER the pane's self-report (Plan 07-01 / P0-A). Best-effort: a missing/torn-down
+/// worktree degrades to `worktree_found=false`, never errors the whole synthesis.
+#[derive(Clone)]
+struct PaneTruth {
+    pane: String,
+    worktree_found: bool,
+    head: String,
+    base_vs_main: String, // "base == current main (fresh)" or a "STALE BASE …" stamp
+    diff_stat: String,
+    status: String,
+}
+
+/// Run a git subcommand in `wt`, returning trimmed stdout on success.
+fn git_capture(wt: &std::path::Path, args: &[&str]) -> Option<String> {
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(args)
+        .env("PATH", supervisor::harness_path())
+        .output()
+        .ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Collect git ground truth for one pane: HEAD, base-vs-main (with a STALE-BASE stamp
+/// when HEAD != main), `diff --stat` vs the merge-base, and `status --porcelain`. A
+/// pane whose worktree is STALE produced claims that must not be trusted as repo state.
+fn gather_pane_truth(git_root: &std::path::Path, pane: &str, wt: &std::path::Path) -> PaneTruth {
+    if !wt.exists() || git_capture(wt, &["rev-parse", "--is-inside-work-tree"]).is_none() {
+        return PaneTruth {
+            pane: pane.into(),
+            worktree_found: false,
+            head: "—".into(),
+            base_vs_main: "worktree NOT FOUND — this pane's file/test claims are UNVERIFIABLE".into(),
+            diff_stat: "—".into(),
+            status: "—".into(),
+        };
+    }
+    let head = git_capture(wt, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+    let main = git_capture(git_root, &["rev-parse", "--short", "main"]).unwrap_or_default();
+    let mb = git_capture(wt, &["merge-base", "HEAD", "main"]).unwrap_or_default();
+    // `behind` = commits on main the pane LACKS (HEAD..main). Freshness is behind-ness,
+    // NOT sha divergence: a pane that COMMITTED its own work on current main has head!=main
+    // yet behind==0 and is fresh. Stale = forked from an OLD main (behind>0).
+    let behind = git_capture(wt, &["rev-list", "--count", "HEAD..main"]).unwrap_or_default();
+    let base_vs_main = if main.is_empty() {
+        "base UNKNOWN — could not resolve the 'main' ref; do NOT assume fresh".into()
+    } else if behind == "0" {
+        format!("base is current — 0 commits behind main {main} (HEAD {head}) — fresh")
+    } else {
+        format!(
+            "STALE BASE — {behind} commits behind main {main} (HEAD {head}, merge-base {mb}); \
+             treat this pane's file/test claims as SUSPECT (stale tree)"
+        )
+    };
+    let mb_arg = if mb.is_empty() { "HEAD".to_string() } else { mb };
+    PaneTruth {
+        pane: pane.into(),
+        worktree_found: true,
+        head,
+        base_vs_main,
+        diff_stat: git_capture(wt, &["diff", "--stat", &mb_arg]).unwrap_or_default(),
+        status: git_capture(wt, &["status", "--porcelain"]).unwrap_or_default(),
+    }
+}
+
+/// Run the integration suite ONCE against the real repo (the run-dir's git root = main
+/// HEAD), time-boxed (Plan 07-01 / P0-A). The `app` crate is a cargo workspace `exclude`,
+/// so `cargo test -p app` errors — MUST use --manifest-path. Output goes to a temp file
+/// (no pipe deadlock); on timeout / missing toolchain → "tests not run — UNVERIFIED",
+/// NEVER treated as pass. Caller runs this inside spawn_blocking (first run is a cold compile).
+fn run_authoritative_tests(git_root: &std::path::Path) -> String {
+    let manifest = git_root.join("app/src-tauri/Cargo.toml");
+    if !manifest.is_file() {
+        return format!(
+            "tests not run (no {}) — pane test claims remain UNVERIFIED",
+            manifest.display()
+        );
+    }
+    // unique per invocation (process id is constant for the one app process → not unique)
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let log = std::env::temp_dir().join(format!("at-bridge-test-{}-{nonce}.log", std::process::id()));
+    let f = match std::fs::File::create(&log) {
+        Ok(f) => f,
+        Err(e) => return format!("tests not run ({e}) — UNVERIFIED"),
+    };
+    let ferr = match f.try_clone() {
+        Ok(c) => c,
+        Err(e) => return format!("tests not run ({e}) — UNVERIFIED"),
+    };
+    let mut child = match std::process::Command::new("cargo")
+        .args(["test", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--no-fail-fast")
+        .env("PATH", supervisor::harness_path())
+        .current_dir(git_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(f))
+        .stderr(std::process::Stdio::from(ferr))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return format!("tests not run ({e}) — cargo unavailable; pane test claims UNVERIFIED"),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&log);
+                    return "tests TIMED OUT (>240s, likely a cold compile) — UNVERIFIED; do NOT treat as pass or fail".into();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&log);
+                return format!("tests error ({e}) — UNVERIFIED");
+            }
+        }
+    };
+    let body = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    // bound the prompt — the tail carries each suite's "test result:" lines.
+    let lines: Vec<&str> = body.lines().collect();
+    let start = lines.len().saturating_sub(120);
+    // machine verdict from the EXIT STATUS so a failure (incl. a compile error that
+    // emits no "test result:" line) can never read as a pass via tail-interpretation.
+    let verdict = if status.success() {
+        "process exit: SUCCESS — all suites passed/compiled"
+    } else {
+        "process exit: FAILURE — at least one suite FAILED or did not compile; treat any pane 'tests pass' claim as CONTRADICTED"
+    };
+    format!(
+        "cmd: cargo test --manifest-path app/src-tauri/Cargo.toml --no-fail-fast\n{}\n{verdict}",
+        lines[start..].join("\n")
+    )
+}
+
+/// Build the fan-in prompt: the goal + each agent's (UNVERIFIED) self-report, each
+/// followed by its machine-collected GROUND TRUTH, plus ONE AUTHORITATIVE TEST block —
+/// and a ruleset (P0-C) forbidding the model from asserting any claim the truth/test
+/// blocks don't support, and from propagating a STALE-BASE pane's claims. Pure → unit-tested.
+fn build_synthesis_prompt(
+    goal: &str,
+    docs: &[(String, String)],
+    truth: &[PaneTruth],
+    tests: &str,
+) -> String {
     let mut s = String::from(
         "You are a team lead synthesizing the work of parallel AI coding agents into ONE \
          final document.\n\nThe shared goal was:\n",
     );
     s.push_str(goal.trim());
-    s.push_str("\n\nEach agent produced this document:\n\n");
-    for (pane, body) in docs {
-        s.push_str(&format!("===== BEGIN {pane} =====\n{body}\n===== END {pane} =====\n\n"));
-    }
     s.push_str(
-        "Synthesize these into a single coherent final document that fulfills the goal. \
-         Merge overlaps, resolve contradictions, keep the best of each. Output ONLY the \
-         final document as clean Markdown — no preamble, no commentary, no code fence.",
+        "\n\nEach agent produced the document below. Treat every agent document as an \
+         UNVERIFIED SELF-REPORT that may be stale or wrong. After each report is a \
+         machine-collected GROUND TRUTH block, and at the end is ONE AUTHORITATIVE TEST \
+         RESULTS block — these are the ONLY facts you may treat as established.\n\n",
+    );
+    for (pane, body) in docs {
+        s.push_str(&format!(
+            "===== BEGIN {pane} (self-report) =====\n{body}\n===== END {pane} =====\n"
+        ));
+        if let Some(t) = truth.iter().find(|t| &t.pane == pane) {
+            s.push_str(&format!(
+                "----- GROUND TRUTH for {} (machine-collected, AUTHORITATIVE) -----\n\
+                 worktree_found: {} | HEAD: {} | {}\n\
+                 diff --stat (vs merge-base):\n{}\n\
+                 status --porcelain:\n{}\n\
+                 ----------------------------------------------------------------\n\n",
+                t.pane,
+                t.worktree_found,
+                t.head,
+                t.base_vs_main,
+                if t.diff_stat.is_empty() { "(none)" } else { &t.diff_stat },
+                if t.status.is_empty() { "(clean)" } else { &t.status },
+            ));
+        } else {
+            s.push('\n');
+        }
+    }
+    s.push_str(&format!(
+        "===== AUTHORITATIVE TEST RESULTS (run by the synthesizer against the integration \
+         target, NOT pane-reported — use ONLY this for any test/build status) =====\n{tests}\n\
+         =====================================================================\n\n"
+    ));
+    s.push_str(
+        "Rules:\n\
+         (1) Mark a claim [VERIFIED] only if a GROUND TRUTH or the AUTHORITATIVE TEST block supports it.\n\
+         (2) A claim with no supporting evidence is [CLAIMED] — keep it, but never assert it as done/passing/blocking.\n\
+         (3) If a pane is stamped STALE BASE, treat ALL its file/test claims as [SUSPECT — stale tree] and do NOT propagate them as repo state.\n\
+         (4) Resolve conflicts using the GROUND TRUTH / TEST blocks, not by which prose sounds better; if evidence cannot settle it, mark [CONTRADICTED — needs human].\n\
+         (5) For ANY test or build status, cite ONLY the AUTHORITATIVE TEST RESULTS block; IGNORE pane-pasted test output.\n\
+         Structure the final document so VERIFIED, CLAIMED, and CONTRADICTED items are visibly separated. \
+         Output ONLY the final document as clean Markdown — no preamble, no commentary, no code fence.",
     );
     s
+}
+
+/// Write the run's `manifest.json` — the authoritative list of dispatched pane ids — so
+/// fan-in reads exactly these (P0-A id-set + P2-B: ignores off-convention/phantom `.md`).
+#[tauri::command]
+fn bridge_write_manifest(dir: String, panes: Vec<String>) -> Result<(), String> {
+    let path = PathBuf::from(&dir).join("manifest.json");
+    let body = serde_json::json!({ "panes": panes }).to_string();
+    std::fs::write(&path, body).map_err(|e| e.to_string())
 }
 
 /// Fan-in: read each pane's `<dir>/<pane>.md`, synthesize them (headless claude, same
 /// invocation discipline as `orchestrate`) into one final document, write `<dir>/final.md`,
 /// and return its path. Errs (dispatching nothing) if no agent outputs exist yet.
 #[tauri::command]
-async fn bridge_synthesize(dir: String, goal: String) -> Result<String, String> {
+async fn bridge_synthesize(
+    state: tauri::State<'_, AppState>,
+    dir: String,
+    goal: String,
+) -> Result<String, String> {
     if goal.trim().is_empty() {
         return Err("empty goal".into());
     }
     let dirp = PathBuf::from(&dir);
-    let entries = std::fs::read_dir(&dirp).map_err(|e| format!("no run dir: {e}"))?;
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
-        .filter(|p| p.file_name().and_then(|x| x.to_str()) != Some("final.md"))
-        .collect();
-    paths.sort(); // stable, pane-id order
+    // P2-B: prefer the manifest's authoritative dispatched-id set (ignores phantom /
+    // off-convention `.md` double-writes); fall back to the `*.md` glob (back-compat).
+    let manifest_ids: Option<Vec<String>> = std::fs::read_to_string(dirp.join("manifest.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("panes").and_then(|p| p.as_array()).map(|a| {
+                a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+            })
+        });
     let mut docs: Vec<(String, String)> = Vec::new();
-    for p in &paths {
-        if let Ok(body) = std::fs::read_to_string(p) {
-            if !body.trim().is_empty() {
-                let name = p.file_stem().and_then(|x| x.to_str()).unwrap_or("pane").to_string();
-                docs.push((name, body));
+    if let Some(ids) = &manifest_ids {
+        for id in ids {
+            if let Ok(body) = std::fs::read_to_string(dirp.join(format!("{id}.md"))) {
+                if !body.trim().is_empty() {
+                    docs.push((id.clone(), body));
+                }
+            }
+        }
+    } else {
+        let entries = std::fs::read_dir(&dirp).map_err(|e| format!("no run dir: {e}"))?;
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
+            .filter(|p| p.file_name().and_then(|x| x.to_str()) != Some("final.md"))
+            .collect();
+        paths.sort(); // stable, pane-id order
+        for p in &paths {
+            if let Ok(body) = std::fs::read_to_string(p) {
+                if !body.trim().is_empty() {
+                    let name = p.file_stem().and_then(|x| x.to_str()).unwrap_or("pane").to_string();
+                    docs.push((name, body));
+                }
             }
         }
     }
     if docs.is_empty() {
         return Err("no agent outputs found yet — let the agents finish writing their docs".into());
     }
-    let prompt = build_synthesis_prompt(&goal, &docs);
+    // P0-A: resolve each pane's worktree + a git_root from AppState.meta, cloned out
+    // (Send-safe) BEFORE the spawn_blocking truth-gather. Fall back to the run dir's
+    // git root (repo = <run-dir>/../.. since the dir is <repo>/bridge/<label>).
+    let (pane_wts, git_root): (Vec<(String, Option<PathBuf>)>, Option<PathBuf>) = {
+        let m = state.meta.lock().unwrap();
+        let wts = docs
+            .iter()
+            .map(|(id, _)| (id.clone(), m.get(id).and_then(|o| o.as_ref()).map(|(_g, w)| w.clone())))
+            .collect();
+        let gr = docs
+            .iter()
+            .find_map(|(id, _)| m.get(id).and_then(|o| o.as_ref()).map(|(g, _)| g.clone()))
+            .or_else(|| dirp.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
+        (wts, gr)
+    };
+    // Gather machine git-truth per pane + run the authoritative test ONCE (blocking →
+    // own thread), then build the ground-truthed P0-C prompt.
+    let goal_for_prompt = goal.clone();
+    let prompt = tauri::async_runtime::spawn_blocking(move || -> String {
+        let gr = git_root.unwrap_or_else(|| PathBuf::from("."));
+        let truth: Vec<PaneTruth> = pane_wts
+            .iter()
+            .map(|(id, wt)| match wt {
+                Some(w) => gather_pane_truth(&gr, id, w),
+                None => PaneTruth {
+                    pane: id.clone(),
+                    worktree_found: false,
+                    head: "—".into(),
+                    base_vs_main: "no live worktree in this session — claims UNVERIFIABLE".into(),
+                    diff_stat: "—".into(),
+                    status: "—".into(),
+                },
+            })
+            .collect();
+        let tests = run_authoritative_tests(&gr);
+        build_synthesis_prompt(&goal_for_prompt, &docs, &truth, &tests)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
     let raw = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let out = std::process::Command::new("claude")
@@ -1364,6 +1623,7 @@ pub fn run() {
             orchestrate,
             bridge_new_run,
             bridge_synthesize,
+            bridge_write_manifest,
             apply_update,
             set_max_concurrent,
             run_now,
@@ -1439,11 +1699,35 @@ mod orchestrate_tests {
             ("ws-p0".to_string(), "## Backend\nadd /health".to_string()),
             ("ws-p1".to_string(), "## Frontend\nwire button".to_string()),
         ];
-        let p = build_synthesis_prompt("write the PRD", &docs);
+        let truth = vec![
+            PaneTruth {
+                pane: "ws-p0".into(),
+                worktree_found: true,
+                head: "abc1234".into(),
+                base_vs_main: "STALE BASE — HEAD abc1234, 5 commits behind main def5678; treat as SUSPECT".into(),
+                diff_stat: " lib.rs | 10 +".into(),
+                status: " M lib.rs".into(),
+            },
+            PaneTruth {
+                pane: "ws-p1".into(),
+                worktree_found: true,
+                head: "def5678".into(),
+                base_vs_main: "base == current main (fresh)".into(),
+                diff_stat: " main.js | 3 +".into(),
+                status: String::new(),
+            },
+        ];
+        let p = build_synthesis_prompt("write the PRD", &docs, &truth, "test result: ok. 6 passed");
         assert!(p.contains("write the PRD"), "goal included");
         assert!(p.contains("add /health") && p.contains("wire button"), "every doc body included");
         assert!(p.contains("BEGIN ws-p0") && p.contains("BEGIN ws-p1"), "panes delimited by id");
         assert!(p.contains("ONLY the"), "demands only the final doc, no prose");
+        // P0-A/P0-C: ground-truth rendered + the verify ruleset present
+        assert!(p.contains("GROUND TRUTH for ws-p0"), "renders a per-pane truth block");
+        assert!(p.contains("STALE BASE"), "carries the stale-base stamp");
+        assert!(p.contains("AUTHORITATIVE TEST RESULTS") && p.contains("6 passed"), "injects the authoritative test block");
+        assert!(p.contains("[VERIFIED]") && p.contains("[SUSPECT"), "P0-C verify/suspect ruleset");
+        assert!(p.contains("UNVERIFIED SELF-REPORT"), "frames pane docs as unverified");
     }
 
     #[test]
