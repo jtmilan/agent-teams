@@ -163,6 +163,13 @@
           <span id="sp-target-meta" class="sp-target-meta"></span>
         </div>
         <label>Your reply<textarea id="sp-text" rows="4" placeholder="type your reply… (⌘↵ to Speak &amp; Send)"></textarea></label>
+        <div class="sp-dictate">
+          <button id="sp-mic" type="button" title="Push to talk — hold to dictate, release to transcribe into the reply" aria-label="Push to talk — hold to dictate">
+            <svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg>
+            <span id="sp-mic-label">Hold to talk</span>
+          </button>
+          <span id="sp-dictate-hint" class="sp-dictate-hint">Hold and speak — your words fill the reply above. You still review &amp; send.</span>
+        </div>
         <div class="modal-actions">
           <button id="sp-cancel">Cancel</button>
           <button id="sp-send" class="primary"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg> Speak &amp; Send</button>
