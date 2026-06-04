@@ -26,7 +26,8 @@
     "resources": {
       "../../core/hooks/state-writer.sh": "hooks/state-writer.sh",
       "../../core/hooks/claude-hooks.tmpl.json": "hooks/claude-hooks.tmpl.json",
-      "../../core/hooks/cursor-hooks.tmpl.json": "hooks/cursor-hooks.tmpl.json"
+      "../../core/hooks/cursor-hooks.tmpl.json": "hooks/cursor-hooks.tmpl.json",
+      "models/ggml-tiny.en.bin": "models/ggml-tiny.en.bin"
     },
     "icon": [
       "icons/32x32.png",
