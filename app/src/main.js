@@ -997,7 +997,8 @@ let bridgeGoal = ""; // goal carried from dispatch into result synthesis
 // 07-02 auto-synthesis: monitor the dispatched panes' <run>/<id>.md reports and fan-in
 // AUTOMATICALLY once they all SETTLE (non-empty + byte-size stable, or dead). Manual stays.
 let bridgeAuto = (localStorage.getItem("at_bridge_auto") !== "0"); // default ON
-let bridgeSynthFired = false; // one-shot guard (auto + manual share it)
+let bridgeSynthBusy = false;  // a synthesis is in flight (concurrency guard — auto + manual)
+let bridgeAutoFails = 0;      // consecutive AUTO synth failures (caps the auto-retry storm)
 let bridgePaneIds = [];       // dispatched ids being monitored
 let bridgeReadyPrev = {};     // id -> last-seen .md byte size (the size-stability check)
 let bridgeDispatchedAt = 0;   // ms; for the stuck-pane timeout fallback
@@ -1033,8 +1034,10 @@ function restoreBridgeRun() {
     // still settle); a restored run is not yet synthesized.
     bridgePaneIds = Array.isArray(saved.panes) ? saved.panes : [];
     bridgeDispatchedAt = saved.at || Date.now();
-    bridgeSynthFired = false;
     bridgeReadyPrev = {};
+    // NOTE: do NOT reset a concurrency guard here. synthesizeResults clears the live-run
+    // state (at_bridge_run / bridgeRunDir) BEFORE its await, so if a synth is in flight
+    // `saved` is already gone and we never reach this branch — no double-fire on reopen.
     note.textContent = bridgeAuto
       ? "A dispatch is in progress — auto-synthesizing when the agents finish."
       : "A dispatch is in progress. Click “Synthesize Results” once the agents finish writing.";
@@ -1190,7 +1193,7 @@ async function dispatchBridge() {
   }
   // 07-02: arm the readiness monitor for these panes (pollBridgeReady auto-fires synthesis).
   bridgePaneIds = dispatchedIds;
-  bridgeSynthFired = false;
+  bridgeAutoFails = 0;
   bridgeReadyPrev = {};
   bridgeDispatchedAt = Date.now();
   if (bridgeRunDir) {
@@ -1215,40 +1218,46 @@ async function dispatchBridge() {
 }
 
 // 07-02: poll the dispatched panes' fan-in reports; auto-fire synthesis ONCE when every
-// pane has SETTLED — non-empty AND byte-size stable since the last poll (so a half-written
-// .md never triggers early), OR dead (a corpse pane won't write, so it stops blocking).
-// Own ~2.5s timer; inert unless a dispatched run is live + not yet synthesized.
+// pane has SETTLED. A LIVE pane settles only when its report is COMPLETE (contains the
+// final "## BOUNDARIES" section — the agent finished writing, not just paused mid-output)
+// AND byte-size-stable since the last poll. A DEAD pane settles when it has no output or
+// its (truncated) output is size-stable. Own ~2.5s timer; inert unless a run is live + idle.
+const BRIDGE_STUCK_MS = 300000; // 5 min → stop auto-waiting, manual only
 async function pollBridgeReady() {
   try {
-    if (hasTauri() && bridgeRunDir && !bridgeSynthFired && bridgePaneIds.length) {
+    if (hasTauri() && bridgeRunDir && !bridgeSynthBusy && bridgePaneIds.length) {
       const rows = await invoke("bridge_ready", { dir: bridgeRunDir });
       const total = rows.length || bridgePaneIds.length;
-      let readyCount = 0;
+      let settledCount = 0;
       let allSettled = rows.length > 0;
       let anyOutput = false;
       for (const r of rows) {
         const stable = r.bytes > 0 && bridgeReadyPrev[r.id] === r.bytes;
-        if (r.bytes > 0) { readyCount++; anyOutput = true; }
-        if (!((r.bytes > 0 && stable) || r.dead)) allSettled = false;
+        if (r.bytes > 0) anyOutput = true;
+        const settled = r.dead
+          ? (r.bytes === 0 || stable)               // corpse: nothing, or a stable (non-truncating) doc
+          : (r.bytes > 0 && r.complete && stable);   // live: complete report + size-stable
+        if (settled) settledCount++; else allSettled = false;
       }
       bridgeReadyPrev = {};
       for (const r of rows) bridgeReadyPrev[r.id] = r.bytes;
-      const stuckTimeout = Date.now() - bridgeDispatchedAt > 300000;
+      const autoGaveUp = bridgeAutoFails >= 3;
+      const stuck = Date.now() - bridgeDispatchedAt > BRIDGE_STUCK_MS;
       const note = document.getElementById("br-note");
       if (allSettled && anyOutput) {
-        if (bridgeAuto) {
-          if (note) note.textContent = `All agents done (${readyCount}/${total}) — synthesizing…`;
+        if (bridgeAuto && !autoGaveUp) {
+          if (note) note.textContent = `All agents done (${settledCount}/${total}) — synthesizing…`;
           showToast("All agents done — synthesizing the final document…");
-          synthesizeResults(); // guarded one-shot
+          synthesizeResults(true); // auto; one-shot via bridgeSynthBusy
         } else if (note) {
-          note.textContent = `All agents done (${readyCount}/${total}). Click “Synthesize Results”.`;
+          note.textContent = `All agents done (${settledCount}/${total}). Click “Synthesize Results”.`;
         }
       } else if (note) {
-        note.textContent = stuckTimeout
-          ? `${readyCount}/${total} agents done; some are stuck — click “Synthesize Results” to fan in what's ready.`
-          : (bridgeAuto
-              ? `Agents done: ${readyCount}/${total} — auto-synthesizing when ready…`
-              : `Agents done: ${readyCount}/${total}.`);
+        note.textContent = stuck
+          ? `${settledCount}/${total} done; some agents are stuck — click “Synthesize Results” to fan in what's ready.`
+          : (bridgeAuto && !autoGaveUp
+              ? `Agents done: ${settledCount}/${total} — auto-synthesizing when ready…`
+              : `Agents done: ${settledCount}/${total}.`);
       }
     }
   } catch (_) {}
@@ -1256,28 +1265,41 @@ async function pollBridgeReady() {
 }
 
 // FAN-IN: read each agent's <runDir>/<pane>.md, synthesize one final document
-// (headless claude), save it, and open it.
-async function synthesizeResults() {
-  if (!bridgeRunDir) return;
-  if (bridgeSynthFired) return; // one-shot: auto-poll + manual click share this guard
-  bridgeSynthFired = true;
+// (headless claude), save it, open it. `auto` = fired by the readiness poll (capped) vs a
+// manual click (always allowed). bridgeSynthBusy prevents concurrent runs; the live-run
+// state is cleared BEFORE the (long) await so a modal reopen / next poll can't double-fire.
+async function synthesizeResults(auto = false) {
+  if (!bridgeRunDir || bridgeSynthBusy) return;
+  if (auto && bridgeAutoFails >= 3) return; // auto gave up after repeated failures; manual still works
+  bridgeSynthBusy = true;
+  const dir = bridgeRunDir;
+  const goal = bridgeGoal;
+  const panes = bridgePaneIds.slice();
+  // clear the live-run state NOW (before the tens-of-seconds await) so a reopen or the
+  // next 2.5s poll sees no live run and cannot start a SECOND concurrent synthesis.
+  bridgeRunDir = null;
+  bridgePaneIds = [];
+  try { localStorage.removeItem("at_bridge_run"); } catch (_) {}
   const err = document.getElementById("br-error");
   const btn = document.getElementById("br-collect");
   err.textContent = "";
   btn.disabled = true;
   btn.textContent = "Synthesizing…";
   try {
-    const path = await invoke("bridge_synthesize", { dir: bridgeRunDir, goal: bridgeGoal });
+    const path = await invoke("bridge_synthesize", { dir, goal });
     try { await invoke("open_external", { url: path }); } catch (_) {}
     showToast(`Final document: ${path}`);
-    try { localStorage.removeItem("at_bridge_run"); } catch (_) {}
-    bridgeRunDir = null;
-    bridgePaneIds = []; // stop the readiness monitor
+    bridgeAutoFails = 0;
     closeBridge();
   } catch (e) {
     err.textContent = "Result synthesis failed: " + String(e);
-    bridgeSynthFired = false; // failed → allow a retry (auto re-fires next poll, or manual)
+    if (auto) bridgeAutoFails++; // cap the auto-retry storm; manual is never capped
+    // restore the run so a retry (manual always; auto until the cap) can re-fire
+    bridgeRunDir = dir;
+    bridgePaneIds = panes;
+    try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir, goal, panes, at: bridgeDispatchedAt })); } catch (_) {}
   } finally {
+    bridgeSynthBusy = false;
     btn.disabled = false;
     btn.textContent = "Synthesize Results →";
   }

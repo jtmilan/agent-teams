@@ -1164,6 +1164,9 @@ fn bridge_write_manifest(dir: String, panes: Vec<String>) -> Result<(), String> 
 struct PaneReady {
     id: String,
     bytes: u64,
+    /// report contains the final mandated section ("## BOUNDARIES") → the agent finished
+    /// writing its whole report, not just paused mid-output (07-02 completion sentinel).
+    complete: bool,
     dead: bool,
 }
 
@@ -1183,13 +1186,14 @@ fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
     let mut sups = state.sups.lock().unwrap();
     let mut out = Vec::with_capacity(panes.len());
     for id in panes {
-        let bytes = std::fs::metadata(dirp.join(format!("{id}.md")))
-            .map(|m| m.len())
-            .unwrap_or(0);
+        // read once: byte size (size-stability) + the completion sentinel. Reports are KB.
+        let content = std::fs::read_to_string(dirp.join(format!("{id}.md"))).unwrap_or_default();
+        let bytes = content.len() as u64;
+        let complete = content.contains("## BOUNDARIES");
         // is_alive() polls the child (&mut self); absent from the registry ⇒
         // gone/never-live ⇒ treat as dead (it will never write).
         let dead = sups.get_mut(&id).map(|s| !s.is_alive()).unwrap_or(true);
-        out.push(PaneReady { id, bytes, dead });
+        out.push(PaneReady { id, bytes, complete, dead });
     }
     out
 }
