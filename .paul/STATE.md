@@ -28,7 +28,7 @@ Note: both Phase-05 features (05-02, 05-03) were APPLY'd by **6-pane Bridge runs
 
 ### Git State
 Branch: main (`611fa9a`). Merges: PR #1 (Phase 03+04-01), PR #2 (release/v0.1.0 → dca35f8), PR #3 (fix/gui-path-spawn → 869ad20), PR #4 (Phase 04 Team Orchestration; 403ee50 Bridge), PR #5 (Phase 05-01 HUD; bf8b8aa), PR #6 (UI design system; bdb1bcd), PR #7 (UI polish D/E/F + v0.1.2 bump), PR #8 (Bridge fan-in), PR #9 (Bridge output → workspace folder; 963d667), PR #10 (04-04 create-chat resume — BAD, reverted), PR #11 (revert #10; 280fd7f), PR #12 (per-pane harness 44e0603 + safety net a1879f5; merge 611fa9a). **0 open PRs.**
-Tags: **v0.1.0** (dca35f8) · **v0.1.1** (869ad20) · **v0.1.2** (4370265) · **v0.1.3** (8001b07) · **v0.1.4** (92d2300, Latest — cursor-resume parity, arm64 .dmg). Older demoted.
+Tags: v0.1.0–v0.1.4 (demoted) · **v0.2.0** (`0c868e5`, **Latest** — 🚢 milestone v1 complete: HUD+Scheduler+Voice; PR #28 bump; arm64 .dmg, GitHub Release; see `.paul/RELEASE-v0.2-SUMMARY.md`).
 Key commits: 618bd63 (bundle hooks + polish) · 16674b0 (GUI PATH fix) · 403ee50 (04-03 Bridge UI) · d837882 (05-01 HUD) · 44e0603 (per-pane harness) · a1879f5 (reopen safety net) · 611fa9a (main HEAD).
 Note: `gh` requires `env -u GITHUB_TOKEN`. ⚠️ `gh pr merge` can merge only the FIRST branch commit if later pushes raced — ALWAYS verify `git merge-base --is-ancestor <sha> origin/main` after a PR merge (PR #11 stranded 2 commits this way; recovered via PR #12). Direct `git push origin main` is blocked by the auto-mode classifier (PR-only workflow).
 
