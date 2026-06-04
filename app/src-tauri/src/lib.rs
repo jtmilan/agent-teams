@@ -891,26 +891,9 @@ async fn orchestrate(panes: Vec<PaneCtx>, goal: String) -> Result<Vec<Dispatch>,
     }
     let known: std::collections::HashSet<String> = panes.iter().map(|p| p.id.clone()).collect();
     let prompt = build_orchestration_prompt(&goal, &panes);
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-    let raw = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        // --no-session-persistence: a one-shot synthesizer must NOT leave a transcript
-        // that pollutes the conversations 04-02 resumes. Neutral cwd (HOME), injected
-        // PATH (D18), stdin nulled (else claude waits ~3s on stdin).
-        let out = std::process::Command::new("claude")
-            .args(["-p", "--output-format", "json", "--no-session-persistence"])
-            .arg(&prompt)
-            .env("PATH", supervisor::harness_path())
-            .current_dir(&home)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!(
-                "claude synthesis failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    // D43: time-boxed so a hung synthesizer can't wedge the orchestrate flow.
+    let raw = tauri::async_runtime::spawn_blocking(move || {
+        run_claude_capture(&prompt, std::time::Duration::from_secs(120))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1099,6 +1082,97 @@ fn run_authoritative_tests(git_root: &std::path::Path) -> String {
         "cmd: cargo test --manifest-path app/src-tauri/Cargo.toml --no-fail-fast\n{}\n{verdict}",
         lines[start..].join("\n")
     )
+}
+
+/// Run a child to completion capturing stdout, with a hard kill-timeout (D43).
+/// stdout and stderr go to SEPARATE temp files: callers parse stdout as a JSON
+/// envelope, so the child's stderr diagnostics must never interleave into it (the
+/// trap if this mirrored run_authoritative_tests, which clones ONE file into both).
+/// On timeout the child is killed and a typed Err returned; temps are removed on
+/// every exit path. The caller supplies a Command with its args/env/cwd already set.
+fn run_capture_cmd(
+    mut cmd: std::process::Command,
+    deadline: std::time::Duration,
+) -> Result<String, String> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem =
+        std::env::temp_dir().join(format!("at-claude-synth-{}-{nonce}", std::process::id()));
+    let out_path = stem.with_extension("out");
+    let err_path = stem.with_extension("err");
+    let cleanup = || {
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(&err_path);
+    };
+    let fout = match std::fs::File::create(&out_path) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("synthesis: temp create failed ({e})")),
+    };
+    let ferr = match std::fs::File::create(&err_path) {
+        Ok(f) => f,
+        Err(e) => {
+            cleanup();
+            return Err(format!("synthesis: temp create failed ({e})"));
+        }
+    };
+    let mut child = match cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(fout))
+        .stderr(std::process::Stdio::from(ferr))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            cleanup();
+            return Err(format!("synthesis failed to spawn: {e}"));
+        }
+    };
+    let at = std::time::Instant::now() + deadline;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= at {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    cleanup();
+                    return Err(format!(
+                        "synthesis TIMED OUT (>{}s) — killed; not a pass or fail",
+                        deadline.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(e) => {
+                cleanup();
+                return Err(format!("synthesis error: {e}"));
+            }
+        }
+    };
+    if !status.success() {
+        let tail = std::fs::read_to_string(&err_path).unwrap_or_default();
+        cleanup();
+        return Err(format!("claude synthesis failed: {tail}"));
+    }
+    let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
+    cleanup();
+    Ok(stdout)
+}
+
+/// Headless one-shot `claude -p` synthesizer with a kill-timeout (D43). Neutral cwd
+/// (HOME), injected PATH (D18), stdin nulled (else claude blocks ~3s on stdin).
+/// `--no-session-persistence`: a one-shot synthesizer must not leave a transcript
+/// that pollutes the conversations 04-02 resumes. Returns the raw JSON envelope.
+fn run_claude_capture(prompt: &str, deadline: std::time::Duration) -> Result<String, String> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+    let mut cmd = std::process::Command::new("claude");
+    cmd.args(["-p", "--output-format", "json", "--no-session-persistence"])
+        .arg(prompt)
+        .env("PATH", supervisor::harness_path())
+        .current_dir(&home);
+    run_capture_cmd(cmd, deadline)
 }
 
 /// Build the fan-in prompt: the goal + each agent's (UNVERIFIED) self-report, each
@@ -1304,23 +1378,10 @@ async fn bridge_synthesize(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-    let raw = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        let out = std::process::Command::new("claude")
-            .args(["-p", "--output-format", "json", "--no-session-persistence"])
-            .arg(&prompt)
-            .env("PATH", supervisor::harness_path())
-            .current_dir(&home)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!(
-                "claude synthesis failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    // D43: same kill-timeout as orchestrate — auto-synth (07-02) absorbs the Err
+    // (clears bridgeSynthBusy, counts the auto-fail cap), so a hang can't wedge it.
+    let raw = tauri::async_runtime::spawn_blocking(move || {
+        run_claude_capture(&prompt, std::time::Duration::from_secs(120))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -2029,5 +2090,53 @@ mod voice_tests {
         spawn_detached("/nonexistent/definitely-not-a-real-binary", &["x".to_string()]); // must not panic
         speak(String::new()); // no-op, returns ()
         speak("   ".to_string()); // whitespace → no-op
+    }
+}
+
+#[cfg(test)]
+mod synth_timeout_tests {
+    use super::*;
+    use std::time::Duration;
+
+    // D43 AC-1/AC-2: a child overrunning the deadline is killed + a typed TIMED OUT
+    // Err returned — a hung synthesizer can never wedge the caller.
+    #[test]
+    fn run_capture_cmd_times_out_and_kills() {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "sleep 30"]);
+        let e = run_capture_cmd(c, Duration::from_millis(300))
+            .expect_err("a 30s child under a 300ms deadline must time out");
+        assert!(e.contains("TIMED OUT"), "got: {e}");
+    }
+
+    // Happy path: stdout (the envelope the caller serde-parses) is returned verbatim.
+    #[test]
+    fn run_capture_cmd_returns_stdout_on_success() {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "printf '{\"result\":\"ok\"}'"]);
+        assert_eq!(run_capture_cmd(c, Duration::from_secs(10)).unwrap(), "{\"result\":\"ok\"}");
+    }
+
+    // Non-zero exit → Err carrying the stderr tail (never a false pass).
+    #[test]
+    fn run_capture_cmd_reports_failure_with_stderr_tail() {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "printf diagnostics >&2; exit 1"]);
+        let e = run_capture_cmd(c, Duration::from_secs(10)).expect_err("non-zero exit is an Err");
+        assert!(e.contains("claude synthesis failed"), "got: {e}");
+        assert!(e.contains("diagnostics"), "stderr tail surfaced: {e}");
+    }
+
+    // The two-temp-files contract: stderr must NOT interleave into the stdout the
+    // caller parses, even when the child writes both.
+    #[test]
+    fn run_capture_cmd_stdout_is_clean_when_child_also_writes_stderr() {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "printf noise >&2; printf '{\"result\":\"clean\"}'"]);
+        assert_eq!(
+            run_capture_cmd(c, Duration::from_secs(10)).unwrap(),
+            "{\"result\":\"clean\"}",
+            "stdout must not contain the stderr 'noise'"
+        );
     }
 }
