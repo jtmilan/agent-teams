@@ -6,16 +6,24 @@
 //! only.** Three tools + read-only resources project the ranked "who needs me"
 //! queue, the workspace list, and a single workspace's state.
 //!
-//! Mutations, the Unix-domain socket to the running app, loopback HTTP, and auth
-//! are **Phase B** and are intentionally absent here. The read path is
-//! app-independent: it reads `events.jsonl` straight off disk via
-//! [`agent_teams_core`], so it works whether or not the Tauri app is running
-//! (FR-7: app-down returns an honest superset of discovered workspaces).
+//! **Liveness (Phase A→B seam).** The queue tools/resources filter by the live
+//! set when the app is running: [`resolve_live`] reads the sibling live registry
+//! (`agent_teams_core::registry_path`) and passes `Some(&live)` to
+//! [`compute_queue`]. Registry absent ⇒ `None` ⇒ the app-down superset (FR-7).
+//! `list_workspaces` stays pure discovery (everything on disk), so it can disagree
+//! with the live queue by design — it is the app-down introspection tool.
+//!
+//! **Phase B is scaffolded, not active.** Mutation tools + a loopback-socket/auth
+//! skeleton live in [`phase_b`] behind `--features phase-b-mutations`, are **not
+//! wired** into the tool router, and perform no real I/O (no socket bind, no
+//! Keychain). Default builds are read-only. The Unix-domain socket to the running
+//! app, loopback HTTP, and auth are all Phase-B-incomplete.
 //!
 //! State dir resolution mirrors the `adapter` binary: `$AGENT_TEAMS_STATE_DIR`,
 //! else `~/Library/Application Support/agent-teams`.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
@@ -28,7 +36,13 @@ use rmcp::transport::stdio;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler, ServiceExt};
 use serde::{Deserialize, Serialize};
 
-use agent_teams_core::{compute_queue, get_workspace, list_workspaces, QueueRow};
+use agent_teams_core::{compute_queue, list_workspaces, read_registry, QueueRow};
+
+/// PHASE B — INCOMPLETE scaffold (mutation tool surface + loopback-socket/auth
+/// skeleton). Compiled only under `--features phase-b-mutations`, and even then
+/// **not wired** into the live tool router. See the module + p2.md.
+#[cfg(feature = "phase-b-mutations")]
+mod phase_b;
 
 /// Read-only MCP server. Holds the resolved state dir + the macro-generated
 /// tool router. `Clone` is cheap (a `PathBuf` + an `Arc`-backed router).
@@ -97,8 +111,9 @@ impl TeamServer {
             on-disk events and works whether or not the app is running."
     )]
     async fn team_get_queue(&self) -> Result<Json<QueueResult>, ErrorData> {
+        let live = resolve_live(&self.state_dir);
         Ok(Json(QueueResult {
-            queue: compute_queue(&self.state_dir, None),
+            queue: compute_queue(&self.state_dir, live.as_ref()),
         }))
     }
 
@@ -122,9 +137,11 @@ impl TeamServer {
         &self,
         Parameters(GetWorkspaceArgs { id }): Parameters<GetWorkspaceArgs>,
     ) -> Result<Json<WorkspaceResult>, ErrorData> {
-        Ok(Json(WorkspaceResult {
-            workspace: get_workspace(&self.state_dir, &id),
-        }))
+        let live = resolve_live(&self.state_dir);
+        let workspace = compute_queue(&self.state_dir, live.as_ref())
+            .into_iter()
+            .find(|row| row.id == id);
+        Ok(Json(WorkspaceResult { workspace }))
     }
 }
 
@@ -176,11 +193,16 @@ impl ServerHandler for TeamServer {
     ) -> Result<ReadResourceResult, ErrorData> {
         let uri = request.uri.as_str();
         let json = if uri == QUEUE_URI {
-            serde_json::to_string_pretty(&compute_queue(&self.state_dir, None))
+            let live = resolve_live(&self.state_dir);
+            serde_json::to_string_pretty(&compute_queue(&self.state_dir, live.as_ref()))
         } else if uri == WORKSPACES_URI {
             serde_json::to_string_pretty(&list_workspaces(&self.state_dir))
         } else if let Some(id) = uri.strip_prefix("team://workspace/") {
-            serde_json::to_string_pretty(&get_workspace(&self.state_dir, id))
+            let live = resolve_live(&self.state_dir);
+            let row = compute_queue(&self.state_dir, live.as_ref())
+                .into_iter()
+                .find(|r| r.id == id);
+            serde_json::to_string_pretty(&row)
         } else {
             return Err(ErrorData::resource_not_found(
                 format!("unknown resource uri: {uri}"),
@@ -200,6 +222,26 @@ impl ServerHandler for TeamServer {
             },
         ]))
     }
+}
+
+/// Resolve the live workspace-id filter from the sibling live registry that the
+/// app maintains (`agent_teams_core::registry_path` — the single source of truth
+/// for that path; the future app writer imports the same fn).
+///
+/// - **Registry present & parses** → `Some(set)`: the app is running and this is
+///   its live set. An empty set ⇒ "app up, nothing live" ⇒ empty queue. The
+///   registry's `app_pid` is carried for a future process-liveness check but is
+///   **not** verified in Phase A.
+/// - **Registry absent/invalid** → `None`: app-down ⇒ the read path falls back to
+///   the discovered superset (`compute_queue(.., None)`, FR-7), which may include
+///   stale workspaces.
+///
+/// Known Phase-A approximation: a *crashed* app leaves a stale registry, so this
+/// can momentarily trust a dead set; event-gating means only ids that still have
+/// `events.jsonl` rows ever surface. Precise app-liveness lands in Phase B (over
+/// the socket). **Sidecar-side only** — the app writes the registry; we read it.
+fn resolve_live(state_dir: &Path) -> Option<HashSet<String>> {
+    read_registry(state_dir).map(|reg| reg.live_ids())
 }
 
 /// `$AGENT_TEAMS_STATE_DIR`, else `~/Library/Application Support/agent-teams`
