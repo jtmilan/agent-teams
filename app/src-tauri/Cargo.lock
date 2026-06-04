@@ -85,6 +85,7 @@ dependencies = [
  "agent-teams-core",
  "cpal",
  "hound",
+ "libc",
  "serde",
  "serde_json",
  "state-adapter",

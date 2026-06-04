@@ -1664,6 +1664,18 @@ if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("jump-to-top", () => focusTop());
 }
 
+// 06-02 (MCP Phase B): `team_focus_workspace` over the socket → Rust raises the
+// window + emits "focus-workspace" with the workspace id → select THAT pane (not
+// the queue top, which is `jump-to-top`'s job). Distinct event so the two focus
+// paths don't fork. Payload is the id string. setActive (no-op on an unknown id)
+// makes that workspace's owner active and focuses the pane.
+if (tauriEvent && tauriEvent.listen) {
+  tauriEvent.listen("focus-workspace", (e) => {
+    const id = e && e.payload;
+    if (id) setActive(id);
+  });
+}
+
 // ---- dev self-updater: "Update Available" card + persistent sidebar pill ----
 // The backend (1s timer) emits `update-available` once per fresh dev build when
 // a dev-source pointer exists. We surface a card + a sidebar pill; the user
