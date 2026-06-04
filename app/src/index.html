@@ -21,6 +21,8 @@
       <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></symbol>
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
       <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9 22 2Z"/></symbol>
     </svg>
     <div id="app">
       <aside id="rail">
@@ -63,6 +65,7 @@
             <button id="close-btn" title="Close active session" aria-label="Close active session"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
             <button id="grid-btn" title="Grid / focus view (⌘G)">⊞ Grid</button>
             <button id="broadcast-btn" title="Broadcast typing to all panes (⌘⇧I)"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Broadcast</button>
+            <button id="speak-btn" title="Speak &amp; Send — reply to the agent at the top of who-needs-you (⌘⇧R)"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg> Speak</button>
             <button id="bridge-btn" title="Bridge — one goal → a tailored task per pane (⌘⇧O)"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg> Bridge</button>
             <button id="browser-btn" title="Browser (⌘B)"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg> Browser</button>
           </span>
@@ -144,6 +147,24 @@
           <button id="br-collect" class="primary hidden">Synthesize Results →</button>
         </div>
         <p id="br-error"></p>
+      </div>
+    </div>
+
+    <div id="speak" class="hidden">
+      <div class="modal-card">
+        <h2><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg> Speak &amp; Send</h2>
+        <p class="modal-sub">Reply to the agent at the top of “who needs you”. You author and send every reply — nothing is auto-generated or auto-sent.</p>
+        <div class="sp-target">
+          <span class="sp-target-label">Replying to</span>
+          <span id="sp-target-id" class="sp-target-id">—</span>
+          <span id="sp-target-meta" class="sp-target-meta"></span>
+        </div>
+        <label>Your reply<textarea id="sp-text" rows="4" placeholder="type your reply… (⌘↵ to Speak &amp; Send)"></textarea></label>
+        <div class="modal-actions">
+          <button id="sp-cancel">Cancel</button>
+          <button id="sp-send" class="primary"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg> Speak &amp; Send</button>
+        </div>
+        <p id="sp-error"></p>
       </div>
     </div>
 
