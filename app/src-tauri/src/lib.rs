@@ -1561,11 +1561,16 @@ fn speak(text: String) {
 //    auto-confirm risk).
 
 /// The \n-rule normalizer (pure → unit-tested). Mutation text MUST be exactly one
-/// line; this returns `text` with a single trailing `\n` appended (the
-/// `\n`-submits-TUI invariant). A trailing `\n`/`\r\n` the caller already added is
-/// collapsed to one. INTERIOR newlines are REJECTED (`Err`) — a multi-line payload
-/// could submit a second TUI line (e.g. sneak an extra "yes"), which is exactly the
-/// Model-A auto-confirm risk. Empty text is allowed (a bare Enter).
+/// line of LITERAL text; this returns `text` with a single trailing `\n` appended
+/// (the `\n`-submits-TUI invariant). A trailing `\n`/`\r\n` the caller already added
+/// is collapsed to one. INTERIOR newlines are REJECTED (`Err`) — a multi-line payload
+/// could submit a second TUI line (e.g. sneak an extra "yes"), the Model-A auto-confirm
+/// risk. Any other CONTROL character is also REJECTED: ESC (`\x1b`), Ctrl-C (`\x03`),
+/// backspace, tab, DEL, C1 controls, etc. drive the TUI (cursor/history/signals/
+/// completion) rather than delivering literal text, which would violate the Model-A
+/// "literal text only" invariant for a socket peer (security review A.4, D38). The
+/// trailing `\n` we append below is the ONLY control byte allowed to reach the PTY.
+/// Empty text is allowed (a bare Enter).
 fn normalize_input(text: &str) -> Result<String, &'static str> {
     // Strip a single trailing newline the caller may have included, then forbid any
     // remaining interior newline (CR or LF).
@@ -1573,6 +1578,10 @@ fn normalize_input(text: &str) -> Result<String, &'static str> {
     let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
     if trimmed.contains('\n') || trimmed.contains('\r') {
         return Err("interior newline rejected (input must be a single line)");
+    }
+    // Forbid every other control character — only literal text may reach the PTY.
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("control character rejected (input must be literal single-line text)");
     }
     Ok(format!("{trimmed}\n"))
 }
@@ -2451,6 +2460,21 @@ mod socket_seam_tests {
         assert!(normalize_input("a\r\nb").is_err());
         // trailing-only newline is fine (it's the submit), interior is not
         assert!(normalize_input("ok\n").is_ok());
+    }
+
+    #[test]
+    fn normalize_rejects_control_chars_only_literal_text_reaches_pty() {
+        // ESC / Ctrl-C / backspace / tab / DEL / C1 drive the TUI (cursor, history,
+        // signals, completion) rather than delivering literal text — rejected, or a
+        // socket peer could puppeteer the terminal (security review A.4, D38).
+        assert!(normalize_input("\x1b[A").is_err()); // ESC — arrow/history nav
+        assert!(normalize_input("\x03").is_err()); // Ctrl-C — SIGINT
+        assert!(normalize_input("oops\x08\x08").is_err()); // backspace edit
+        assert!(normalize_input("a\tb").is_err()); // tab — completion trigger
+        assert!(normalize_input("x\x7f").is_err()); // DEL
+        assert!(normalize_input("\u{0085}").is_err()); // C1 (NEL)
+        // the trailing \n we manage is still the ONLY control byte allowed through
+        assert_eq!(normalize_input("deploy now").unwrap(), "deploy now\n");
     }
 
     #[test]
