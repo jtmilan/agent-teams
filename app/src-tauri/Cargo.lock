@@ -61,6 +61,7 @@ name = "app"
 version = "0.2.0"
 dependencies = [
  "agent-teams-core",
+ "libc",
  "serde",
  "serde_json",
  "state-adapter",

@@ -218,6 +218,132 @@ pub fn read_registry(state_root: &Path) -> Option<LiveRegistry> {
     serde_json::from_str(&body).ok()
 }
 
+// ───────────────────── Phase-B mutation seam: shared SSOT (06-02) ───────────────
+//
+// The Unix-domain socket path + wire protocol + config live HERE (beside
+// `registry_path`) so the **app-side binder** (`app/src-tauri/src/lib.rs`) and the
+// **sidecar dialer** (`agent-teams-mcp`) serialize the EXACT SAME definition and
+// can never drift. Promoting these out of the sidecar's hand-defined copy is the
+// MUST-DO prerequisite the Phase-B skeleton doc-comments flag. These types are NOT
+// behind the `phase-b-mutations` feature: both crates always need the shape (only
+// the sidecar's *registered tools* stay feature-gated). No real I/O happens here —
+// this is pure path policy + serde + pure decision helpers, all unit-testable.
+
+/// Filename of the Unix-domain mutation socket — a SIBLING of `state_root`,
+/// alongside `agent-teams-live.json`. `state_root` is wiped on app startup, so
+/// durable IPC files live *beside* it.
+pub const SOCKET_FILE: &str = "agent-teams-mcp.sock";
+
+/// Filename of the MCP runtime config — a SIBLING of `state_root` (survives the
+/// startup wipe). Holds the capability gate. Absent OR malformed ⇒ SAFE defaults.
+pub const MCP_CONFIG_FILE: &str = "mcp-config.json";
+
+/// The mutation socket path: `<state_root>/../agent-teams-mcp.sock`. Mirrors
+/// [`registry_path`] EXACTLY so the `.sock` and `agent-teams-live.json` co-locate.
+/// `None` if `state_root` has no parent.
+pub fn socket_path(state_root: &Path) -> Option<PathBuf> {
+    state_root.parent().map(|parent| parent.join(SOCKET_FILE))
+}
+
+/// The MCP config path: `<state_root>/../mcp-config.json`. `None` if `state_root`
+/// has no parent.
+pub fn mcp_config_path(state_root: &Path) -> Option<PathBuf> {
+    state_root.parent().map(|parent| parent.join(MCP_CONFIG_FILE))
+}
+
+/// One newline-delimited JSON request the sidecar writes to the socket. Tagged by
+/// `op` so the on-wire JSON is exactly: `{"op":"send_input","id":..,"text":..}` and
+/// `{"op":"focus","id":..}`. One request per line; the app-side handler
+/// deserializes, routes, and replies a [`SocketResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SocketRequest {
+    /// Route the human's reply to a live workspace PTY. `text` is exactly one
+    /// line; the **app** appends the single trailing `\n` at the `send_input`
+    /// boundary (the `\n`-submits-TUI invariant). Interior newlines are REJECTED
+    /// (a second line could inject a second TUI submission — the Model-A risk).
+    SendInput { id: String, text: String },
+    /// Raise / jump to a workspace in the running app.
+    Focus { id: String },
+}
+
+/// The app's structured reply to a [`SocketRequest`] (one line of JSON). NEVER
+/// carries secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketResponse {
+    /// `true` iff the op was applied to the live app.
+    pub ok: bool,
+    /// Machine-readable code — one of [`response_code`].
+    pub code: String,
+    /// Human-readable detail (diagnostic only).
+    pub detail: String,
+}
+
+impl SocketResponse {
+    /// Construct an `ok` response with [`response_code::OK`].
+    pub fn ok(detail: impl Into<String>) -> Self {
+        Self { ok: true, code: response_code::OK.to_string(), detail: detail.into() }
+    }
+    /// Construct a failure response with a [`response_code`] string.
+    pub fn err(code: &str, detail: impl Into<String>) -> Self {
+        Self { ok: false, code: code.to_string(), detail: detail.into() }
+    }
+}
+
+/// The closed set of [`SocketResponse::code`] strings the app emits and the
+/// sidecar maps. Defined here so both panes agree on the exact strings.
+pub mod response_code {
+    /// Op applied successfully.
+    pub const OK: &str = "OK";
+    /// Target PTY failed the `is_alive()` gate (D30) — write rejected, not
+    /// silently dropped.
+    pub const DEAD_PANE: &str = "DEAD_PANE";
+    /// No such workspace id in the live set.
+    pub const UNKNOWN_WORKSPACE: &str = "UNKNOWN_WORKSPACE";
+    /// Peer-cred (euid) check failed — the caller is not the same local user.
+    pub const FORBIDDEN: &str = "FORBIDDEN";
+    /// `allow_mutations` is off — the capability gate denied the op.
+    pub const MUTATIONS_DISABLED: &str = "MUTATIONS_DISABLED";
+    /// The request line was not a valid [`SocketRequest`].
+    pub const BAD_REQUEST: &str = "BAD_REQUEST";
+}
+
+/// MCP runtime config (SIBLING of `state_root`). SAFE defaults: every capability
+/// OFF. The socket handler (app side) and the sidecar tools both honor
+/// `allow_mutations`; the **app side is the load-bearing enforcement** (a rogue
+/// client can dial the socket directly). HTTP/Keychain fields are deliberately
+/// absent in this socket-only PR (a later PR adds the loopback-HTTP transport).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpConfig {
+    /// Capability gate: are mutating ops (`send_input` / `focus`) permitted at
+    /// all? Default `false` — fail SAFE, never fail open.
+    #[serde(default)]
+    pub allow_mutations: bool,
+}
+
+// Written explicitly (not `#[derive(Default)]`) so the SAFE default — mutations OFF
+// — is auditable at a glance for the security review, and stays `false` even if a
+// future field's type default differs. Equivalent to the derive today; intentional.
+#[allow(clippy::derivable_impls)]
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self { allow_mutations: false }
+    }
+}
+
+/// Read + parse the MCP config, returning the SAFE default ([`McpConfig::default`],
+/// mutations OFF) when the file is absent, unreadable, or malformed. NEVER fails
+/// open: a parse error yields the locked-down config, not an enabled one.
+pub fn read_mcp_config(state_root: &Path) -> McpConfig {
+    let Some(path) = mcp_config_path(state_root) else {
+        return McpConfig::default();
+    };
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|body| serde_json::from_str(&body).ok())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +502,67 @@ mod tests {
         assert_eq!(back, reg);
         s.remove_registry();
         assert!(read_registry(s.path()).is_none());
+    }
+
+    // ───────────────── Phase-B mutation seam shared types (06-02) ───────────────
+
+    #[test]
+    fn socket_path_and_config_path_are_siblings_of_state_root() {
+        assert_eq!(
+            socket_path(Path::new("/var/app/agent-teams")),
+            Some(PathBuf::from("/var/app/agent-teams-mcp.sock"))
+        );
+        assert_eq!(
+            mcp_config_path(Path::new("/var/app/agent-teams")),
+            Some(PathBuf::from("/var/app/mcp-config.json"))
+        );
+        // No parent ⇒ no path (mirrors registry_path's None case; never panics).
+        assert_eq!(socket_path(Path::new("/")), None);
+        assert_eq!(mcp_config_path(Path::new("/")), None);
+    }
+
+    #[test]
+    fn socket_wire_protocol_serializes_to_the_exact_contract() {
+        // send_input → {"op":"send_input","id":..,"text":..}
+        let s = serde_json::to_string(&SocketRequest::SendInput {
+            id: "w1".into(),
+            text: "approve".into(),
+        })
+        .unwrap();
+        assert_eq!(s, r#"{"op":"send_input","id":"w1","text":"approve"}"#);
+        // focus → {"op":"focus","id":..}
+        let f = serde_json::to_string(&SocketRequest::Focus { id: "w1".into() }).unwrap();
+        assert_eq!(f, r#"{"op":"focus","id":"w1"}"#);
+        // round-trips
+        assert_eq!(
+            serde_json::from_str::<SocketRequest>(&s).unwrap(),
+            SocketRequest::SendInput { id: "w1".into(), text: "approve".into() }
+        );
+        // response constructors carry the canonical codes
+        assert_eq!(SocketResponse::ok("done").code, response_code::OK);
+        assert!(SocketResponse::ok("done").ok);
+        let e = SocketResponse::err(response_code::DEAD_PANE, "x");
+        assert_eq!(e.code, "DEAD_PANE");
+        assert!(!e.ok);
+    }
+
+    #[test]
+    fn mcp_config_defaults_to_mutations_off_and_fails_safe() {
+        let s = Scratch::new("mcp-config");
+        // Absent ⇒ SAFE default (mutations OFF), never fails open.
+        assert!(!read_mcp_config(s.path()).allow_mutations);
+        // Malformed ⇒ STILL the locked-down default, not enabled.
+        let p = mcp_config_path(s.path()).unwrap();
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).allow_mutations);
+        // Explicit false ⇒ off.
+        fs::write(&p, r#"{"allow_mutations":false}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).allow_mutations);
+        // Only an explicit true enables — and round-trips.
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        assert!(read_mcp_config(s.path()).allow_mutations);
+        // Missing field ⇒ serde default false (fail safe).
+        fs::write(&p, "{}").unwrap();
+        assert!(!read_mcp_config(s.path()).allow_mutations);
     }
 }

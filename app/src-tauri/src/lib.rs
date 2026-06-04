@@ -8,6 +8,10 @@ use agent_teams_core::{
     compute_queue, read_registry, registry_path, LiveRegistry, LiveWorkspace, QueueRow,
     LIVE_REGISTRY_SCHEMA,
 };
+// 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
+use agent_teams_core::{
+    read_mcp_config, response_code, socket_path, SocketRequest, SocketResponse,
+};
 use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
 use state_adapter::State as AdapterState;
@@ -631,18 +635,28 @@ fn open_external(url: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Send input bytes to a session's PTY (what the user types).
-#[tauri::command]
-fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result<(), String> {
+/// Write bytes to a workspace's live PTY — THE single gated write path. The D30
+/// `is_alive()` gate lives HERE so every caller (the webview `send_input` command
+/// AND the 06-02 MCP socket handler) inherits the SAME gate — no second is_alive
+/// check, no second write path. Errors: `"no such workspace"` (unknown id) /
+/// `"workspace is no longer alive"` (dead PTY) / the underlying write error.
+fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> {
     let mut m = state.sups.lock().unwrap();
-    let sup = m.get_mut(&id).ok_or("no such workspace")?;
+    let sup = m.get_mut(id).ok_or("no such workspace")?;
     // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
     // silently swallowing them — the caller surfaces the error rather than the input
-    // vanishing into a corpse. Mutation path; also the gate every MCP write inherits.
+    // vanishing into a corpse.
     if !sup.is_alive() {
         return Err("workspace is no longer alive".into());
     }
-    sup.write(data.as_bytes()).map_err(|e| e.to_string())
+    sup.write(data).map_err(|e| e.to_string())
+}
+
+/// Send input bytes to a session's PTY (what the user types). Thin wrapper over the
+/// shared gated [`write_to_pane`].
+#[tauri::command]
+fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result<(), String> {
+    write_to_pane(&state, &id, data.as_bytes())
 }
 
 /// Resize a session's PTY to match the UI terminal (rows/cols).
@@ -1525,6 +1539,240 @@ fn speak(text: String) {
     spawn_detached("/usr/bin/say", &say_args(&text));
 }
 
+// ════════════════ 06-02 phase-b socket seam [START] ════════════════
+// The net-new MCP→app mutation seam: the app BINDS a Unix-domain socket (sibling of
+// state_root); the MCP sidecar DIALS it. Same-user-only (peer euid), capability-
+// gated (mcp-config.json), routes to the EXISTING gated write/focus paths. The wire
+// protocol + path + config are the shared SSOT in `agent_teams_core`.
+//
+// SECURITY MODEL (cur2 HIGH items):
+//  - UDS same-user-only: every accepted connection's peer euid MUST equal the app's
+//    euid (`getpeereid` on macOS, NOT the Linux SO_PEERCRED). This is the LOAD-
+//    BEARING access control.
+//  - 0600 on the socket file is defense-in-depth ONLY. macOS does NOT reliably honor
+//    socket-file permissions at connect() time (unlike Linux), so the euid check —
+//    not the mode — is the real gate.
+//  - Capability gate: mcp-config.json `allow_mutations` re-checked HERE (the app is
+//    authoritative; a rogue client can dial directly past the sidecar's UX gate).
+//    Absent/malformed config ⇒ mutations OFF (fail safe, via `read_mcp_config`).
+//  - Model A: SendInput delivers the OPERATOR's text verbatim after the \n-normalize;
+//    it NEVER reads queue/approval state and has NO branch on "y"/"yes". Interior
+//    newlines are REJECTED (a second line could inject a second TUI submission — the
+//    auto-confirm risk).
+
+/// The \n-rule normalizer (pure → unit-tested). Mutation text MUST be exactly one
+/// line; this returns `text` with a single trailing `\n` appended (the
+/// `\n`-submits-TUI invariant). A trailing `\n`/`\r\n` the caller already added is
+/// collapsed to one. INTERIOR newlines are REJECTED (`Err`) — a multi-line payload
+/// could submit a second TUI line (e.g. sneak an extra "yes"), which is exactly the
+/// Model-A auto-confirm risk. Empty text is allowed (a bare Enter).
+fn normalize_input(text: &str) -> Result<String, &'static str> {
+    // Strip a single trailing newline the caller may have included, then forbid any
+    // remaining interior newline (CR or LF).
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("interior newline rejected (input must be a single line)");
+    }
+    Ok(format!("{trimmed}\n"))
+}
+
+/// Same-user peer-credential decision (pure → unit-tested). The connecting peer's
+/// euid MUST equal the app's euid. This is the load-bearing access control on the
+/// Unix-domain socket (analysis §4) — local, same-user only.
+fn peer_allowed(peer_euid: u32, our_euid: u32) -> bool {
+    peer_euid == our_euid
+}
+
+/// Capability-gate decision (pure → unit-tested). `Ok(())` iff mutations are allowed.
+fn mutation_gate(allow_mutations: bool) -> Result<(), ()> {
+    if allow_mutations {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// Read the connected peer's euid via `getpeereid` (macOS; NOT SO_PEERCRED). Returns
+/// `None` on any libc error (treated as a hard reject by the caller — fail closed).
+#[cfg(unix)]
+fn socket_peer_euid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: fd is a live, connected AF_UNIX stream socket (we just accepted it);
+    // getpeereid writes two out-params we own. Non-zero return ⇒ failure ⇒ None.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    if rc == 0 {
+        Some(euid as u32)
+    } else {
+        None
+    }
+}
+
+/// The app's own euid (`geteuid`) — the value the peer must match.
+#[cfg(unix)]
+fn our_euid() -> u32 {
+    // SAFETY: geteuid is always-succeeds, no args.
+    unsafe { libc::geteuid() as u32 }
+}
+
+/// Raise + focus the main window and tell the frontend to select a workspace by id
+/// (06-02). Distinct from `raise_and_jump` (which jumps to the queue TOP): this
+/// focuses a SPECIFIC id via the `focus-workspace` event → main.js `setActive(id)`.
+/// The id is validated against the live supervisor set BEFORE emitting, so an
+/// unknown id is a structured `UNKNOWN_WORKSPACE` rather than a silent no-op.
+fn focus_workspace_by_id(app: &tauri::AppHandle, id: &str) -> Result<(), &'static str> {
+    {
+        let st = app.state::<AppState>();
+        let m = st.sups.lock().unwrap();
+        if !m.contains_key(id) {
+            return Err(response_code::UNKNOWN_WORKSPACE);
+        }
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+    let _ = app.emit("focus-workspace", id.to_string());
+    Ok(())
+}
+
+/// Handle ONE already-authorized (peer euid checked) [`SocketRequest`] → a
+/// [`SocketResponse`]. Re-checks the capability gate (the app is authoritative).
+/// Routes `SendInput` through the EXISTING gated [`write_to_pane`] (inherits the D30
+/// is_alive gate) after the `\n`-normalize; routes `Focus` through
+/// [`focus_workspace_by_id`]. Never panics; every failure is a structured code.
+fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketResponse {
+    // Capability gate (authoritative; absent/malformed config ⇒ off, fail safe).
+    let allow = {
+        let st = app.state::<AppState>();
+        read_mcp_config(&st.state_root).allow_mutations
+    };
+    if mutation_gate(allow).is_err() {
+        return SocketResponse::err(
+            response_code::MUTATIONS_DISABLED,
+            "allow_mutations is false in mcp-config.json",
+        );
+    }
+    match req {
+        SocketRequest::SendInput { id, text } => {
+            // Model A: deliver the operator's text verbatim. The \n-normalizer is the
+            // only transform; it REJECTS interior newlines (no second-line injection).
+            let data = match normalize_input(&text) {
+                Ok(d) => d,
+                Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
+            };
+            let st = app.state::<AppState>();
+            match write_to_pane(&st, &id, data.as_bytes()) {
+                Ok(()) => SocketResponse::ok("input delivered"),
+                Err(e) if e == "no such workspace" => {
+                    SocketResponse::err(response_code::UNKNOWN_WORKSPACE, e)
+                }
+                Err(e) if e == "workspace is no longer alive" => {
+                    // D30 dead-pane gate rejected the write — NOT a silent vanish.
+                    SocketResponse::err(response_code::DEAD_PANE, e)
+                }
+                Err(e) => SocketResponse::err(response_code::BAD_REQUEST, e),
+            }
+        }
+        SocketRequest::Focus { id } => match focus_workspace_by_id(app, &id) {
+            Ok(()) => SocketResponse::ok("focused"),
+            Err(code) => SocketResponse::err(code, "no such workspace"),
+        },
+    }
+}
+
+/// Serve one accepted connection: check the peer euid, read ONE request line, route
+/// it, and reply ONE response line. A read timeout stops a connect-but-never-send
+/// peer from wedging the serial accept loop. Every error is contained to this
+/// connection (logged, never propagated to kill the listener).
+#[cfg(unix)]
+fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::UnixStream) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::Duration;
+
+    // Bound the read so a silent peer can't wedge the loop.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    // PEER-CRED (euid) — the load-bearing same-user gate. Fail closed on any error.
+    let resp = match socket_peer_euid(&stream) {
+        Some(peer) if peer_allowed(peer, our_euid()) => {
+            // Read exactly one request line, CAPPED at 64 KiB via `take` so a
+            // same-user client that never sends a newline can't grow app memory
+            // unbounded (low severity — euid-gated — but it's a net-new socket).
+            const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+            let mut reader = BufReader::new((&stream).take(MAX_REQUEST_BYTES));
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => SocketResponse::err(response_code::BAD_REQUEST, "empty request"),
+                Ok(_) => match serde_json::from_str::<SocketRequest>(line.trim_end()) {
+                    Ok(req) => handle_socket_request(app, req),
+                    Err(_) => SocketResponse::err(response_code::BAD_REQUEST, "malformed request"),
+                },
+                Err(_) => SocketResponse::err(response_code::BAD_REQUEST, "read failed/timeout"),
+            }
+        }
+        _ => SocketResponse::err(
+            response_code::FORBIDDEN,
+            "peer euid does not match the app (same-user only)",
+        ),
+    };
+
+    if let Ok(mut out) = serde_json::to_string(&resp) {
+        out.push('\n');
+        let _ = stream.write_all(out.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+/// Bind the Unix-domain mutation listener (sibling of state_root) and serve it on a
+/// DEDICATED std thread (the app has no tokio runtime in setup()). Removes a stale
+/// socket on bind, chmods 0600 (defense-in-depth; euid is the real gate). Bind
+/// failure is NON-FATAL — logged; reads keep working app-independently. One bad
+/// connection can never kill the listener (each is contained in `serve_socket_conn`).
+#[cfg(unix)]
+fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let Some(path) = socket_path(&state_root) else {
+        eprintln!("[agent-teams] mcp socket: no parent for state_root — listener disabled");
+        return;
+    };
+    // Remove a stale socket left by a prior run (bind fails on an existing path).
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!(
+                "[agent-teams] mcp socket: bind {} failed: {e} — mutations disabled (reads unaffected)",
+                path.display()
+            );
+            return;
+        }
+    };
+    // 0600 — defense-in-depth (NOT the access gate on macOS; euid is). Best-effort.
+    if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+        eprintln!("[agent-teams] mcp socket: chmod 0600 failed: {e} (euid check still enforced)");
+    }
+    eprintln!("[agent-teams] mcp socket listening at {}", path.display());
+
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            match conn {
+                Ok(stream) => serve_socket_conn(&app, stream),
+                Err(e) => {
+                    eprintln!("[agent-teams] mcp socket: accept error: {e} (continuing)");
+                }
+            }
+        }
+    });
+}
+// ════════════════ 06-02 phase-b socket seam [END] ════════════════
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1548,6 +1796,9 @@ pub fn run() {
             eprintln!("[agent-teams] hooks_dir = {}", hooks_dir.display());
             // clone for the HUD timer thread before state_root is moved into AppState
             let state_root_timer = state_root.clone();
+            // clone for the 06-02 MCP socket listener thread (same reason).
+            #[cfg(unix)]
+            let state_root_socket = state_root.clone();
             // (Re)initialize the live registry for THIS app instance (Phase A→B seam,
             // D37): stamp our pid + an EMPTY workspace set, which CLEARS any stale
             // entries a prior run left behind. Sibling of state_root, so it outlives the
@@ -1566,6 +1817,14 @@ pub fn run() {
                 runs_log: default_runs_path(),
                 live_registry_lock: Mutex::new(()),
             });
+
+            // ── 06-02 phase-b socket listener ──
+            // Bind the Unix-domain mutation socket (sibling of state_root) on a
+            // DEDICATED std thread, AFTER state is managed (the handler reads
+            // AppState via handle.state::<AppState>(), mirroring the HUD timer).
+            // Non-fatal on bind failure; same-user-(euid)-gated; capability-gated.
+            #[cfg(unix)]
+            spawn_socket_listener(app.handle().clone(), state_root_socket);
 
             // OS-global ⌘⇧J: raise the window + tell the frontend to jump to the
             // top of the queue (works even when the app is in the background).
@@ -2149,5 +2408,105 @@ mod synth_timeout_tests {
             "{\"result\":\"clean\"}",
             "stdout must not contain the stderr 'noise'"
         );
+    }
+}
+
+// ──────────────────── 06-02 phase-b socket seam tests ────────────────────
+// Pure-helper tests only. The live socket (bind/accept/dial), the real PTY
+// delivery, and a REAL foreign-euid reject are NOT headless-testable here
+// (socketpair is same-user; a real foreign uid needs a second process) — those go
+// to the human security review + GUI gate. See the SUMMARY's UNVERIFIED section.
+#[cfg(test)]
+mod socket_seam_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_appends_single_trailing_newline() {
+        // bare text gains exactly one \n
+        assert_eq!(normalize_input("approve").unwrap(), "approve\n");
+        // a caller-supplied trailing \n is collapsed to one (not doubled)
+        assert_eq!(normalize_input("approve\n").unwrap(), "approve\n");
+        // \r\n trailing is also collapsed to a single \n
+        assert_eq!(normalize_input("approve\r\n").unwrap(), "approve\n");
+        // empty text ⇒ a bare Enter
+        assert_eq!(normalize_input("").unwrap(), "\n");
+    }
+
+    #[test]
+    fn model_a_y_and_yes_are_just_operator_text_not_an_auto_approve() {
+        // "y"/"yes" are normalized EXACTLY like any other token — no special branch,
+        // no shortcut. That uniformity IS the Model-A invariant: the seam delivers
+        // the operator's literal text, it never synthesizes an approval.
+        assert_eq!(normalize_input("y").unwrap(), "y\n");
+        assert_eq!(normalize_input("yes").unwrap(), "yes\n");
+        assert_eq!(normalize_input("Approve PR #5").unwrap(), "Approve PR #5\n");
+    }
+
+    #[test]
+    fn normalize_rejects_interior_newlines_no_second_submission() {
+        // An interior newline could submit a SECOND TUI line (e.g. sneak an extra
+        // "yes" after the operator's first line) — the auto-confirm risk. Rejected.
+        assert!(normalize_input("first\nsecond").is_err());
+        assert!(normalize_input("yes\nyes").is_err());
+        assert!(normalize_input("a\r\nb").is_err());
+        // trailing-only newline is fine (it's the submit), interior is not
+        assert!(normalize_input("ok\n").is_ok());
+    }
+
+    #[test]
+    fn peer_allowed_only_when_euids_match() {
+        assert!(peer_allowed(501, 501));
+        assert!(!peer_allowed(0, 501)); // root peer is still a DIFFERENT user → reject
+        assert!(!peer_allowed(502, 501));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn getpeereid_on_a_socketpair_returns_our_euid_accept_path() {
+        // Exercise the security-critical syscall (`getpeereid`) on a REAL connected
+        // fd — a same-process socketpair. Same-user by construction, so this verifies
+        // the ACCEPT half: getpeereid succeeds and returns our euid ⇒ peer_allowed.
+        // The REJECT half (a foreign euid) is NOT reachable headless — it needs a
+        // second uid (human security review). See the SUMMARY's UNVERIFIED section.
+        use std::os::unix::net::UnixStream;
+        let (a, _b) = UnixStream::pair().expect("socketpair");
+        let peer = socket_peer_euid(&a).expect("getpeereid on a live fd");
+        assert_eq!(peer, our_euid());
+        assert!(peer_allowed(peer, our_euid()));
+    }
+
+    #[test]
+    fn mutation_gate_blocks_when_off_allows_when_on() {
+        assert!(mutation_gate(true).is_ok());
+        assert!(mutation_gate(false).is_err());
+    }
+
+    #[test]
+    fn config_default_is_locked_down_so_the_handler_denies() {
+        // The app-side gate reads `read_mcp_config(state_root).allow_mutations`;
+        // confirm the SAFE default (absent file) is OFF — so the handler returns
+        // MUTATIONS_DISABLED. (read_mcp_config fail-safe is unit-tested in core.)
+        let tmp = std::env::temp_dir().join(format!("at-seam-cfg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state_root = tmp.join("state");
+        let _ = std::fs::create_dir_all(&state_root);
+        assert!(!read_mcp_config(&state_root).allow_mutations);
+        assert!(mutation_gate(read_mcp_config(&state_root).allow_mutations).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn response_codes_round_trip_through_the_shared_contract() {
+        // The app emits these exact strings; the sidecar maps them. Lock the wire.
+        let r = SocketResponse::err(response_code::DEAD_PANE, "dead");
+        let s = serde_json::to_string(&r).unwrap();
+        let back: SocketResponse = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, r);
+        assert_eq!(back.code, "DEAD_PANE");
+        assert!(!back.ok);
+        // a request the sidecar would send parses on the app side
+        let req: SocketRequest =
+            serde_json::from_str(r#"{"op":"send_input","id":"w1","text":"y"}"#).unwrap();
+        assert_eq!(req, SocketRequest::SendInput { id: "w1".into(), text: "y".into() });
     }
 }
