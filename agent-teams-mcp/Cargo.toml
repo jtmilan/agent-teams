@@ -21,3 +21,11 @@ serde_json = "1"
 schemars = "1"
 anyhow = "1"
 agent-teams-core = { path = "../core/mcp", features = ["schema"] }
+
+[features]
+# PHASE B — INCOMPLETE. Compiles the stub mutation tool surface + the
+# loopback-socket/auth module SKELETON (`src/phase_b.rs`). NO live wiring (not
+# registered in the tool router), NO real socket bind, NO Keychain calls. For
+# type/skeleton review only — every entry point returns `PhaseBError::Incomplete`.
+# Default builds are read-only and do not compile this module.
+phase-b-mutations = []

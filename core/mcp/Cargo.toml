@@ -16,6 +16,10 @@ path = "src/lib.rs"
 # the corrected `turn_end`/`rate_limit` form (adapter.rs:151-159), with `since`.
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+# serde_json parses the sibling live registry (`agent-teams-live.json`). This is
+# NOT state-adapter (which stays zero-dep / hand-rolls its JSONL reader); this
+# crate already carries serde, so a real JSON parser is fine here.
+serde_json = "1"
 # Optional: derive `schemars::JsonSchema` on `QueueRow` so the MCP sidecar can
 # build a valid (object-root) tool outputSchema from the single shared type
 # instead of duplicating the row shape. Off by default — keeps this crate's

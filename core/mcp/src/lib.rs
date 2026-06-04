@@ -30,11 +30,11 @@
 //! queue exactly. This mirrors the app's `compute_queue(state_root, live)` shape
 //! so the eventual extraction is a drop-in.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
 use state_adapter::{AgentState, Harness, State, WaitingReason};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One row of the ranked "who needs me" queue, in wire form.
 ///
@@ -127,35 +127,141 @@ pub fn get_workspace(state_dir: &Path, id: &str) -> Option<QueueRow> {
         .find(|row| row.id == id)
 }
 
+// ───────────────────────────── live registry (Phase A→B seam) ──────────────────
+//
+// THE WORKSPACE.JSON-AT-SPAWN FORMAT. The future Tauri-app writer
+// (`app/src-tauri/src/lib.rs`, NOT edited by this lane) emits/maintains a single
+// **live registry** as it spawns/retires workspaces; the sidecar reads it to
+// learn the `live` set and pass `Some(&live)` to [`compute_queue`].
+//
+// **Placement — sibling of `state_root` (per analysis §5 / PRD §14).** Durable
+// files live next to `state_root`, not inside it, because the app wipes
+// `state_root` on startup (`lib.rs:753`). The path is defined in exactly ONE
+// place — [`registry_path`] — which the future writer MUST import so writer and
+// reader can never drift. Change the location here and both sides move together.
+//
+// **Presence is the app-up signal.** Registry present & parses ⇒ the app is (or
+// was) running and this is its live set — trust it (even an empty list ⇒ "app up,
+// nothing live"). Absent/invalid ⇒ app-down ⇒ caller falls back to the discovered
+// superset (FR-7). `app_pid` is carried for a *future* process-liveness refinement
+// (deferred to Phase B "liveness over the socket"); Phase A does NOT verify it.
+
+/// Filename of the live registry (sibling of `state_root`).
+pub const LIVE_REGISTRY_FILE: &str = "agent-teams-live.json";
+
+/// Current `schema` version of [`LiveRegistry`]. Bump on any breaking shape change.
+pub const LIVE_REGISTRY_SCHEMA: u32 = 1;
+
+/// One spawned workspace's entry in the [`LiveRegistry`]. Only `id` is required;
+/// the rest are forward-compat metadata a minimal writer may omit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LiveWorkspace {
+    /// Workspace id — the directory name under `state_root` (matches `QueueRow.id`).
+    pub id: String,
+    /// Child harness process id (for the deferred Phase-B process-liveness check).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// `"claude"` | `"cursor"` — the harness, if the writer records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Absolute repo/worktree path backing this workspace, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Spawn time (unix millis), if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_at: Option<u64>,
+}
+
+/// The live registry the app writes at spawn (sibling of `state_root`). Carries
+/// the live workspace set the sidecar filters on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LiveRegistry {
+    /// Format version. Readers should tolerate `schema > LIVE_REGISTRY_SCHEMA`
+    /// by treating unknown fields leniently (serde already ignores extras).
+    pub schema: u32,
+    /// PID of the Tauri app that owns this registry. Carried for a future
+    /// process-liveness check (Phase B); Phase A does NOT verify it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_pid: Option<u32>,
+    /// When the registry was last rewritten (unix millis), if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+    /// The currently-live workspaces.
+    #[serde(default)]
+    pub workspaces: Vec<LiveWorkspace>,
+}
+
+impl LiveRegistry {
+    /// The set of live workspace ids — what the sidecar filters [`compute_queue`] by.
+    pub fn live_ids(&self) -> HashSet<String> {
+        self.workspaces.iter().map(|w| w.id.clone()).collect()
+    }
+}
+
+/// The live-registry path: `<state_root>/../agent-teams-live.json` (sibling of
+/// `state_root`). `None` if `state_root` has no parent. **The single source of
+/// truth for this location** — the future app-side writer MUST use this function.
+pub fn registry_path(state_root: &Path) -> Option<PathBuf> {
+    state_root
+        .parent()
+        .map(|parent| parent.join(LIVE_REGISTRY_FILE))
+}
+
+/// Read + parse the live registry, or `None` if it is absent, unreadable, or
+/// malformed. `None` is the app-down signal: the caller should fall back to the
+/// discovered superset (`compute_queue(state_dir, None)`).
+pub fn read_registry(state_root: &Path) -> Option<LiveRegistry> {
+    let path = registry_path(state_root)?;
+    let body = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&body).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
 
-    /// A unique scratch state dir, cleaned at drop. No `notify`/serde needed —
-    /// we write the same fixed JSONL shape `state-writer.sh` emits.
-    struct Scratch(PathBuf);
+    /// A unique scratch dir, cleaned at drop. The state dir is *nested* under a
+    /// private root (`<root>/state`) so the live registry — a SIBLING of the
+    /// state dir (`<root>/agent-teams-live.json`) — is isolated per test rather
+    /// than colliding in the shared system temp dir. No `notify`/serde needed for
+    /// events — we write the same fixed JSONL shape `state-writer.sh` emits.
+    struct Scratch {
+        root: PathBuf,
+        state: PathBuf,
+    }
     impl Scratch {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("at-mcp-{}-{}", tag, std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Scratch(dir)
+            let root = std::env::temp_dir().join(format!("at-mcp-{}-{}", tag, std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let state = root.join("state");
+            fs::create_dir_all(&state).unwrap();
+            Scratch { root, state }
         }
         /// Write `<state>/<id>/events.jsonl` with a single event line.
         fn workspace(&self, id: &str, line: &str) {
-            let wsdir = self.0.join(id);
+            let wsdir = self.state.join(id);
             fs::create_dir_all(&wsdir).unwrap();
             fs::write(wsdir.join("events.jsonl"), format!("{line}\n")).unwrap();
         }
+        /// Write the live registry (sibling of the state dir) with raw JSON.
+        fn write_registry(&self, json: &str) {
+            fs::write(registry_path(&self.state).unwrap(), json).unwrap();
+        }
+        /// Remove the live registry (simulate app-down / no liveness info).
+        fn remove_registry(&self) {
+            let _ = fs::remove_file(registry_path(&self.state).unwrap());
+        }
         fn path(&self) -> &Path {
-            &self.0
+            &self.state
         }
     }
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
@@ -223,5 +329,52 @@ mod tests {
         s.workspace("aaa", r#"{"harness":"claude","event":"SessionStart","ts":1}"#);
         assert_eq!(list_workspaces(s.path()), vec!["aaa", "bbb"]);
         assert!(get_workspace(s.path(), "nope").is_none());
+    }
+
+    #[test]
+    fn registry_path_is_sibling_of_state_root() {
+        let p = registry_path(Path::new("/var/app/agent-teams")).unwrap();
+        assert_eq!(p, PathBuf::from("/var/app/agent-teams-live.json"));
+        // Root has no parent → None (never panics).
+        assert!(registry_path(Path::new("/")).is_none());
+    }
+
+    #[test]
+    fn read_registry_absent_is_none_present_parses_live_ids() {
+        let s = Scratch::new("registry");
+        // Absent → app-down signal.
+        assert!(read_registry(s.path()).is_none());
+        // A minimal writer may emit just {schema, workspaces:[{id}]}.
+        s.write_registry(
+            r#"{"schema":1,"app_pid":4242,"workspaces":[{"id":"alive","pid":5001,"harness":"claude"}]}"#,
+        );
+        let reg = read_registry(s.path()).expect("present registry parses");
+        assert_eq!(reg.schema, LIVE_REGISTRY_SCHEMA);
+        assert_eq!(reg.app_pid, Some(4242));
+        let ids = reg.live_ids();
+        assert!(ids.contains("alive"));
+        assert_eq!(ids.len(), 1);
+        // Malformed → None (lenient app-down fallback, never panics).
+        s.write_registry("{ not json");
+        assert!(read_registry(s.path()).is_none());
+    }
+
+    #[test]
+    fn registry_roundtrips_and_tolerates_unknown_fields() {
+        // Forward-compat: an extra field a newer writer adds is ignored.
+        let s = Scratch::new("registry-fwd");
+        s.write_registry(
+            r#"{"schema":2,"app_pid":1,"updated_at":99,"future_field":true,
+                "workspaces":[{"id":"w","repo":"/r","spawned_at":7,"extra":1}]}"#,
+        );
+        let reg = read_registry(s.path()).expect("parses despite extras + newer schema");
+        assert_eq!(reg.schema, 2);
+        assert_eq!(reg.workspaces[0].repo.as_deref(), Some("/r"));
+        // Serialize round-trips through the typed form.
+        let json = serde_json::to_string(&reg).unwrap();
+        let back: LiveRegistry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, reg);
+        s.remove_registry();
+        assert!(read_registry(s.path()).is_none());
     }
 }
