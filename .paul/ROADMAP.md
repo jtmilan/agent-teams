@@ -14,15 +14,21 @@ Derived from PRD §11 (pains → phases) + post-spike decomposition. The whole p
 
 **v0.1 done =** ≥3 concurrent pinned sessions, isolated worktrees, blocked-state surfaces <2s in one ranked queue across claude+cursor.
 
-## Milestone v1 — BridgeMind UX (in progress)
+## Milestone v1 — BridgeMind UX ✅ COMPLETE
 
 | Phase | Name | Delivers | Status |
 |---|---|---|---|
 | **03** | Workspaces + Browser/Capture | named **Workspaces** grouping PTY panes (two-section sidebar, create-N + Name, add-agent harness picker, group close, dormant reopen, click-to-focus) · right-side **Browser** iframe (localhost preview, tabs/recents, open-in-OS) · region **Capture** → Preview markup · ⇉ Broadcast (sync-input) | ✅ **Complete** 2026-06-02 (2/2 plans + verify-fixes; live-verified); branch `feat/agent-teams-workspaces-browser` |
 | **04** | **Team Orchestration** | **04-01** worktree scoping (git-root + sparse-checkout, kills full-repo bloat) + faster create · **04-02** persistent/resumable sessions (`claude --resume` on reopen) · **04-03** **agent-to-agent orchestrator** (talk to one bridge → synthesizes + dispatches per-pane tasks to claude/cursor; broadcast is the dumb primitive, this is the smart layer) | ✅ **Complete** 2026-06-03 (3/3 plans; core 17 + app 5 tests; mechanics proven headless) — **merged to main (PR #4)**. Follow-up: **04-04 cursor resume** (per-pane harness persistence + reopen safety net → cursor↔claude resume parity, GUI-verified; PR #11/#12, main `611fa9a`; D31–D32). |
-| **05** | HUD / Scheduler / Voice | **05-01** menubar HUD + notifications · **05-02** BYO Scheduler — **proactive admission cap** (D33; cap concurrent `working` agents + Session Run Log, NOT fragile 429 detection) · **05-03** BridgeVoice-style voice | 🟡 **In progress** (2/3) — 05-01 HUD ✅ (PR #5); **05-02 Scheduler ✅** (PR #20, APPLY'd via 6-pane Bridge, GUI-verified, D33); **05-03 Voice 📋 PLANNED** (PR #21, D35 whisper.cpp `tiny.en`; awaiting APPLY) |
+| **05** | HUD / Scheduler / Voice | **05-01** menubar HUD + notifications · **05-02** BYO Scheduler — **proactive admission cap** (D33) · **05-03** BridgeVoice (speak top-of-queue reply + inject) | ✅ **Complete** 2026-06-03 (3/3) — 05-01 HUD ✅ (PR #5); 05-02 Scheduler ✅ (PR #20, D33); **05-03 Voice ✅** (PR #24, D35; GUI-verified — audible speak + inject). 05-02/05-03 APPLY'd via 6-pane Bridge runs. |
 
-**Progress:** milestone v1 — 🟡 ~92% (Phase 03 ✅; Phase 04 ✅ PR #4; Phase 05 2/3 — HUD ✅ PR #5 + Scheduler ✅ PR #20; only Voice remains). **v2 started** — MCP Phase A read-only stdio sidecar landed (PR #22, `core/mcp` + `agent-teams-mcp`).
+**Progress:** milestone v1 — ✅ **100% COMPLETE** (Phase 03 ✅; 04 ✅ PR #4; 05 ✅ 3/3 — HUD + Scheduler + Voice). Next = 🚢 **v0.2 release** (`.paul/RELEASE-v0.2-PLAN.md`).
+
+## Milestone v2 — Protocol + surfaces (Phase 06, in progress)
+
+| Phase | Name | Delivers | Status |
+|---|---|---|---|
+| **06** | MCP / Context Router | read-only MCP sidecar (adapter-as-resource) → live-registry liveness → **Phase B** mutations (Unix socket + peer-cred + opt-in loopback HTTP + Keychain) → Context Router | 🟡 **In progress** — Phase A sidecar ✅ (PR #22) + live-registry/Phase-B scaffold ✅ (PR #25); **06-01** SSOT rewrite (D37) + **06-02** Phase B (D38) 📋 PLANNED (PR #26, await APPLY). Also queued: **05-04** live mic→whisper (D36). |
 
 ## Later milestones (not v0.1 — hold the line)
 
