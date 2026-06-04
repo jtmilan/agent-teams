@@ -72,4 +72,23 @@ The one narrow correction: `final.md` C-2 phrased the live-registry **writer** a
 5. Close c3's gap: stable identity in `apply_update` (lib.rs) — small follow-up, makes the cert TCC fix complete.
 6. Phase-B real impl + cur2 HIGH items — own phase, security-gated.
 
-**Status:** reunify complete (assessment only). No PRs opened — awaiting the land-now-vs-hold decision.
+**Status (at write):** reunify complete (assessment only). No PRs opened — awaiting the land-now-vs-hold decision.
+
+---
+
+## POST-LANDING (user chose "everything landable")
+
+All lanes staged as PRs (06-01 + cur0 combined) in throwaway worktrees off main, each verified before push.
+
+**MERGED → main `a71a6a7`** (integrated tree re-verified GREEN: app 19+6, mcp `--features phase-b-mutations` 9/9, node✓):
+- **PR #38** — c4 .paul v0.3 + 07-03/04/05 deferred plans (docs)
+- **PR #39** — c3 stable signing cert scripts
+- **PR #41** — c2 06-02 Phase-B inert skeleton (gate: no live wiring w/o cur2 HIGH items)
+- **PR #43** — reunify doc + STATE refresh
+
+**OPEN — held for GUI-gate (CO-DEPENDENT, verify TOGETHER):**
+- **PR #42** — 06-01 SSOT + live-registry writer + cur0 QE tests. Compile-verified (30 tests). Needs runtime GUI-verify that the app writes `agent-teams-live.json` at spawn/retire.
+- **PR #40** — c5 frontend debt. Needs GUI-verify of reload-reconcile + toasts.
+- ⚠️ #42 (backend emits `reason:null` + writes the registry) and #40 (frontend) were each verified ONLY in isolation. The end-to-end path (backend-null+writer → frontend render) has never run. **The GUI-gate must cover both merged together**, not #42 alone.
+
+Deferred follow-up: stable identity in `apply_update` (lib.rs) completes c3's cert TCC fix via the in-app updater.
