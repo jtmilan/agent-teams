@@ -36,4 +36,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 supervisor = { path = "../../core/supervisor" }
 state-adapter = { path = "../../core/state-adapter" }
+# D37: the SSOT queue projection — the app imports QueueRow + compute_queue from here
+# (deleting its own copies), becoming the second thin caller after the MCP sidecar.
+agent-teams-core = { path = "../../core/mcp" }
 
