@@ -50,7 +50,26 @@ sleep 1
 echo "==> installing -> $DEST"
 rm -rf "$DEST"
 ditto "$SRC" "$DEST"                       # bundle-correct copy (preserves perms/xattrs)
-codesign --force --deep -s - "$DEST"       # re-apply ad-hoc signature
+
+# Re-sign the installed copy. Prefer a STABLE self-signed identity over ad-hoc
+# ('-'): with a fixed cert the Designated Requirement pins the certificate + the
+# bundle id (both stable across rebuilds) instead of the cdhash, so the
+# Screen-Recording / microphone TCC grant SURVIVES every `tauri build` + update.
+# Ad-hoc re-hashes the bundle each build → cdhash churns → TCC forgets the grant.
+# Run `bash scripts/gen-signing-cert.sh` once to create the identity.
+# NOTE: --deep but deliberately NOT --options runtime — a hardened runtime without
+# capture entitlements would BLOCK the very mic/screen access we are preserving.
+SIGN_IDENTITY="${AGENT_TEAMS_SIGN_IDENTITY:-Agent Teams Dev}"
+if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
+  echo "==> signing with stable identity: \"$SIGN_IDENTITY\" (TCC grants persist across updates)"
+  codesign --force --deep -s "$SIGN_IDENTITY" "$DEST"
+else
+  echo "WARN: no \"$SIGN_IDENTITY\" code-signing identity found." >&2
+  echo "      Run \`bash scripts/gen-signing-cert.sh\` once so Screen-Recording / mic" >&2
+  echo "      TCC grants survive future updates. Falling back to ad-hoc for now" >&2
+  echo "      (grants will reset on each rebuild)." >&2
+  codesign --force --deep -s - "$DEST"     # ad-hoc fallback
+fi
 xattr -dr com.apple.quarantine "$DEST"     # clear Gatekeeper quarantine
 
 VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$DEST/Contents/Info.plist" 2>/dev/null || echo '?')"
