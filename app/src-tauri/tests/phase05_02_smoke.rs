@@ -15,9 +15,18 @@ fn ac1_dispatch_mints_a_run_directory_before_fanout() {
         "dispatchBridge must mint a run directory before sending pane work"
     );
     assert!(
-        js.contains("write your COMPLETE result as Markdown to this exact")
-            && js.contains("${bridgeRunDir}/${d.id}.md"),
+        js.contains("write your COMPLETE result as Markdown")
+            && js.contains("bridgeRunDir + '/' + d.id"),
         "each dispatched pane must receive an exact per-pane result path"
+    );
+    // 07-01: authoritative dispatched-id manifest + structured pane-report instruction
+    assert!(
+        js.contains(r#"invoke("bridge_write_manifest""#),
+        "dispatch must write the authoritative dispatched-id manifest (P2-B)"
+    );
+    assert!(
+        js.contains("## CONTRACT") && js.contains("## UNVERIFIED"),
+        "the pane-report instruction must require the structured verification sections (P2-A)"
     );
 }
 

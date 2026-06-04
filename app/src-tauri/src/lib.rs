@@ -983,12 +983,17 @@ fn gather_pane_truth(git_root: &std::path::Path, pane: &str, wt: &std::path::Pat
     let head = git_capture(wt, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
     let main = git_capture(git_root, &["rev-parse", "--short", "main"]).unwrap_or_default();
     let mb = git_capture(wt, &["merge-base", "HEAD", "main"]).unwrap_or_default();
+    // `behind` = commits on main the pane LACKS (HEAD..main). Freshness is behind-ness,
+    // NOT sha divergence: a pane that COMMITTED its own work on current main has head!=main
+    // yet behind==0 and is fresh. Stale = forked from an OLD main (behind>0).
     let behind = git_capture(wt, &["rev-list", "--count", "HEAD..main"]).unwrap_or_default();
-    let base_vs_main = if !main.is_empty() && head == main {
-        "base == current main (fresh)".into()
+    let base_vs_main = if main.is_empty() {
+        "base UNKNOWN — could not resolve the 'main' ref; do NOT assume fresh".into()
+    } else if behind == "0" {
+        format!("base is current — 0 commits behind main {main} (HEAD {head}) — fresh")
     } else {
         format!(
-            "STALE BASE — HEAD {head}, merge-base {mb}, {behind} commits behind main {main}; \
+            "STALE BASE — {behind} commits behind main {main} (HEAD {head}, merge-base {mb}); \
              treat this pane's file/test claims as SUSPECT (stale tree)"
         )
     };
@@ -1016,7 +1021,12 @@ fn run_authoritative_tests(git_root: &std::path::Path) -> String {
             manifest.display()
         );
     }
-    let log = std::env::temp_dir().join(format!("at-bridge-test-{}.log", std::process::id()));
+    // unique per invocation (process id is constant for the one app process → not unique)
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let log = std::env::temp_dir().join(format!("at-bridge-test-{}-{nonce}.log", std::process::id()));
     let f = match std::fs::File::create(&log) {
         Ok(f) => f,
         Err(e) => return format!("tests not run ({e}) — UNVERIFIED"),
@@ -1040,27 +1050,38 @@ fn run_authoritative_tests(git_root: &std::path::Path) -> String {
         Err(e) => return format!("tests not run ({e}) — cargo unavailable; pane test claims UNVERIFIED"),
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = std::fs::remove_file(&log);
                     return "tests TIMED OUT (>240s, likely a cold compile) — UNVERIFIED; do NOT treat as pass or fail".into();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
-            Err(e) => return format!("tests error ({e}) — UNVERIFIED"),
+            Err(e) => {
+                let _ = std::fs::remove_file(&log);
+                return format!("tests error ({e}) — UNVERIFIED");
+            }
         }
-    }
+    };
     let body = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
     // bound the prompt — the tail carries each suite's "test result:" lines.
     let lines: Vec<&str> = body.lines().collect();
     let start = lines.len().saturating_sub(120);
+    // machine verdict from the EXIT STATUS so a failure (incl. a compile error that
+    // emits no "test result:" line) can never read as a pass via tail-interpretation.
+    let verdict = if status.success() {
+        "process exit: SUCCESS — all suites passed/compiled"
+    } else {
+        "process exit: FAILURE — at least one suite FAILED or did not compile; treat any pane 'tests pass' claim as CONTRADICTED"
+    };
     format!(
-        "cmd: cargo test --manifest-path app/src-tauri/Cargo.toml --no-fail-fast\n{}",
+        "cmd: cargo test --manifest-path app/src-tauri/Cargo.toml --no-fail-fast\n{}\n{verdict}",
         lines[start..].join("\n")
     )
 }
