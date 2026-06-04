@@ -4,9 +4,13 @@
 //! calls: spawn a workspace, send input, read output, and read the ranked
 //! "who needs you" queue (from the Phase-01 state adapter).
 
+use agent_teams_core::{
+    compute_queue, read_registry, registry_path, LiveRegistry, LiveWorkspace, QueueRow,
+    LIVE_REGISTRY_SCHEMA,
+};
 use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
-use state_adapter::{Harness as AdapterHarness, State as AdapterState, WaitingReason};
+use state_adapter::State as AdapterState;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -30,6 +34,10 @@ struct AppState {
     pending: Mutex<VecDeque<PendingSpawn>>,
     // durable Session Run Log (sibling of state_root → survives the startup wipe).
     runs_log: PathBuf,
+    // Serializes the read-modify-write of the live registry (agent-teams-live.json):
+    // do_spawn runs on command threads AND the HUD admission tick, close on command
+    // threads — the lock stops a concurrent spawn/retire from dropping an entry (D37).
+    live_registry_lock: Mutex<()>,
 }
 
 /// One persisted worktree record (JSONL line in the registry file).
@@ -183,15 +191,6 @@ fn bundle_version(bundle: &std::path::Path) -> Option<String> {
     }
     let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!v.is_empty()).then_some(v)
-}
-
-#[derive(Serialize)]
-struct QueueRow {
-    id: String,
-    harness: String,
-    state: String,
-    reason: String,
-    needs_human: bool,
 }
 
 fn parse_harness(s: &str) -> Option<Harness> {
@@ -442,6 +441,20 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
             queued_ms: now.saturating_sub(ps.enqueued_at),
         },
     );
+
+    // Record this workspace in the live registry (Phase A→B seam, D37) so the MCP
+    // sidecar sees it in the live set. Reopen-safe: drop any prior entry for this id
+    // first. pid: None — no `Supervisor` accessor (core is out of scope for this lane).
+    live_registry_update(state, |ws| {
+        ws.retain(|w| w.id != ps.id);
+        ws.push(LiveWorkspace {
+            id: ps.id.clone(),
+            pid: None,
+            harness: Some(ps.harness.clone()),
+            repo: Some(ps.repo.clone()),
+            spawned_at: Some(now),
+        });
+    });
     Ok(())
 }
 
@@ -558,6 +571,9 @@ fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), Stri
         let _ = remove_worktree(&git_root, &id, &wt_root);
     }
     registry_remove(&state.worktree_registry, &id);
+    // Drop this workspace from the live registry (D37) — it is no longer live, so the
+    // sidecar must stop counting it in the app-up set.
+    live_registry_update(state.inner(), |ws| ws.retain(|w| w.id != id));
     let _ = std::fs::remove_dir_all(state.state_root.join(&id));
     Ok(())
 }
@@ -652,64 +668,63 @@ fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
     state.sups.lock().unwrap().keys().cloned().collect()
 }
 
-/// Compute the "who needs you" queue rows for the given live workspace ids.
-/// Shared by the `list_queue` command (frontend) AND the backend HUD timer (tray
-/// badge + notifications) so both read the SAME signal — the menubar stays correct
-/// even when the frontend isn't rendering (Plan 05-01). Only sessions LIVE in this
-/// process are included; stale event files from prior runs are ignored (D7).
-fn compute_queue(
-    state_root: &std::path::Path,
-    live: &std::collections::HashSet<String>,
-) -> Vec<QueueRow> {
-    current_states(&discover(state_root))
-        .into_iter()
-        .filter(|(id, _, _)| live.contains(id))
-        .map(|(id, h, st)| QueueRow {
-            id,
-            harness: match h {
-                AdapterHarness::Claude => "claude",
-                AdapterHarness::Cursor => "cursor",
-            }
-            .to_string(),
-            state: state_str(st.state).to_string(),
-            reason: reason_str(st.waiting_reason).to_string(),
-            needs_human: st.needs_human,
-        })
-        .collect()
-}
-
-/// Project a `State` to its canonical wire string (snake_case). Mirrors
-/// `adapter.rs` so `compute_queue` and the adapter binary agree.
-fn state_str(s: AdapterState) -> &'static str {
-    match s {
-        AdapterState::Idle => "idle",
-        AdapterState::Working => "working",
-        AdapterState::Waiting => "waiting",
-        AdapterState::Done => "done",
-        AdapterState::Error => "error",
-    }
-}
-
-/// Project a waiting reason to its canonical wire string — `turn_end`/`rate_limit`,
-/// NOT the off-spec `turnend`/`ratelimit` the old `format!("{:?}").to_lowercase()`
-/// emitted. Mirrors `adapter.rs` and the §5.7 wire contract.
-fn reason_str(r: Option<WaitingReason>) -> &'static str {
-    match r {
-        Some(WaitingReason::Approval) => "approval",
-        Some(WaitingReason::Question) => "question",
-        Some(WaitingReason::TurnEnd) => "turn_end",
-        Some(WaitingReason::RateLimit) => "rate_limit",
-        None => "-",
-    }
-}
-
-/// The ranked "who needs you" queue (frontend command). Thin wrapper over
-/// [`compute_queue`] — returns identical rows as before the 05-01 refactor.
+/// The ranked "who needs you" queue (frontend command). Thin wrapper over the
+/// single-source `agent_teams_core::compute_queue` (D37) — the app-local `QueueRow` +
+/// projection (`state_str`/`reason_str`) were DELETED; the app is now the SECOND thin
+/// caller of the SSOT crate (the MCP sidecar is the first). `Some(&live)` gives the
+/// app-up exact match: the SAME ranked rows / order / needs_human as before (ranking
+/// is still the one `state_adapter::rank`). The only wire deltas are `reason` now
+/// emitting `null` (was `"-"`) and the additive `since` (06-01 AC-2/AC-3).
 #[tauri::command]
 fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
     let live: std::collections::HashSet<String> =
         state.sups.lock().unwrap().keys().cloned().collect();
-    compute_queue(&state.state_root, &live)
+    compute_queue(&state.state_root, Some(&live))
+}
+
+// ───────────────────────── live registry writer (Phase A→B seam, D37) ──────────
+//
+// The app OWNS `agent-teams-live.json` — a SIBLING of state_root via the SSOT
+// `agent_teams_core::registry_path`, so the startup state-dir wipe spares it. The
+// MCP sidecar READS it to learn the live workspace set and pass `Some(&live)` to
+// `compute_queue`; presence is the "app-up" signal. We write through core's typed
+// `LiveRegistry`/`LiveWorkspace` so the wire format can never drift from the reader.
+// `pid` is recorded as `None` (the `Supervisor` exposes no pid accessor and core is
+// out of scope for this lane); the reader only consumes `id` (via `live_ids()`), and
+// `pid` is reserved for a future Phase-B process-liveness check.
+
+/// Overwrite the live registry (sibling of state_root) with `app_pid` + `workspaces`.
+/// Best-effort: a missing parent (`registry_path` → `None`) or an I/O error is
+/// swallowed so a spawn/retire is never failed on registry I/O. `updated_at` is
+/// stamped on every write; `schema` is the SSOT `LIVE_REGISTRY_SCHEMA`.
+fn live_registry_write(
+    state_root: &std::path::Path,
+    app_pid: Option<u32>,
+    workspaces: Vec<LiveWorkspace>,
+) {
+    let Some(path) = registry_path(state_root) else { return };
+    let reg = LiveRegistry {
+        schema: LIVE_REGISTRY_SCHEMA,
+        app_pid,
+        updated_at: Some(now_millis()),
+        workspaces,
+    };
+    if let Ok(json) = serde_json::to_string(&reg) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+/// Read-modify-write the live registry under `live_registry_lock` (do_spawn runs on
+/// command threads AND the HUD admission tick; close on command threads — serialize
+/// the RMW so a concurrent spawn/retire can't drop an entry). Preserves `app_pid`
+/// across rewrites; starts from an empty set if the registry is absent/unreadable.
+fn live_registry_update(state: &AppState, f: impl FnOnce(&mut Vec<LiveWorkspace>)) {
+    let _guard = state.live_registry_lock.lock().unwrap();
+    let existing = read_registry(&state.state_root);
+    let app_pid = existing.as_ref().and_then(|r| r.app_pid);
+    let mut workspaces = existing.map(|r| r.workspaces).unwrap_or_default();
+    f(&mut workspaces);
+    live_registry_write(&state.state_root, app_pid, workspaces);
 }
 
 fn default_state_root() -> PathBuf {
@@ -1461,6 +1476,11 @@ pub fn run() {
             eprintln!("[agent-teams] hooks_dir = {}", hooks_dir.display());
             // clone for the HUD timer thread before state_root is moved into AppState
             let state_root_timer = state_root.clone();
+            // (Re)initialize the live registry for THIS app instance (Phase A→B seam,
+            // D37): stamp our pid + an EMPTY workspace set, which CLEARS any stale
+            // entries a prior run left behind. Sibling of state_root, so it outlives the
+            // wipe above. Single-threaded here (timer/commands not yet running) → no lock.
+            live_registry_write(&state_root, Some(std::process::id()), Vec::new());
             app.manage(AppState {
                 sups: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
@@ -1472,6 +1492,7 @@ pub fn run() {
                 max_concurrent: Mutex::new(3),
                 pending: Mutex::new(VecDeque::new()),
                 runs_log: default_runs_path(),
+                live_registry_lock: Mutex::new(()),
             });
 
             // OS-global ⌘⇧J: raise the window + tell the frontend to jump to the
@@ -1563,7 +1584,7 @@ pub fn run() {
                         let g = st.sups.lock().unwrap();
                         g.keys().cloned().collect()
                     };
-                    let rows = compute_queue(&state_root_timer, &live);
+                    let rows = compute_queue(&state_root_timer, Some(&live));
                     let needs: Vec<&QueueRow> = rows.iter().filter(|r| r.needs_human).collect();
                     let count = needs.len();
 
@@ -1582,7 +1603,7 @@ pub fn run() {
                                     .notification()
                                     .builder()
                                     .title(format!("{} · {} needs you", r.harness, r.id))
-                                    .body(format!("waiting: {}", r.reason))
+                                    .body(format!("waiting: {}", r.reason.as_deref().unwrap_or("-")))
                                     .show();
                             }
                         }
@@ -1918,15 +1939,34 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn reason_and_state_projection_is_snake_case() {
-        // the turnend→turn_end fix: canonical wire strings, not Debug-lowercased
-        assert_eq!(reason_str(Some(WaitingReason::TurnEnd)), "turn_end");
-        assert_eq!(reason_str(Some(WaitingReason::RateLimit)), "rate_limit");
-        assert_eq!(reason_str(Some(WaitingReason::Approval)), "approval");
-        assert_eq!(reason_str(Some(WaitingReason::Question)), "question");
-        assert_eq!(reason_str(None), "-");
-        assert_eq!(state_str(AdapterState::Working), "working");
-        assert_eq!(state_str(AdapterState::Done), "done");
+    fn live_registry_startup_clears_stale_and_stamps_pid() {
+        // D37 writer: the startup write stamps THIS app's pid + an EMPTY workspace set,
+        // which must clear any stale entries a prior run left behind — and emit schema v1
+        // through the SSOT `LiveRegistry` form (read back via core's `read_registry`).
+        let root = std::env::temp_dir().join(format!("at-livereg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        // a prior run left a stale entry behind...
+        live_registry_write(
+            &state,
+            Some(111),
+            vec![LiveWorkspace {
+                id: "stale".into(),
+                pid: None,
+                harness: None,
+                repo: None,
+                spawned_at: None,
+            }],
+        );
+        // ...startup rewrites with our pid + an EMPTY set (the "clear stale" contract).
+        live_registry_write(&state, Some(999), Vec::new());
+        let reg = read_registry(&state).expect("startup registry parses");
+        assert_eq!(reg.schema, LIVE_REGISTRY_SCHEMA);
+        assert_eq!(reg.app_pid, Some(999));
+        assert!(reg.workspaces.is_empty(), "stale entries cleared at startup");
+        assert!(reg.updated_at.is_some(), "updated_at stamped on write");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
