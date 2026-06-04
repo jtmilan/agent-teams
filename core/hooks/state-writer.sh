@@ -16,6 +16,11 @@
 #     so for claude this script is a pure logger (emits {} = continue).
 #
 # A hook must never abort the agent: this script swallows errors and always exit 0.
+#
+# NO HARD python3 dependency: the millisecond timestamp uses pure `date` (so a
+# python3-less machine never silently writes ts=0); the two JSON steps prefer
+# python3 when present (unchanged behaviour) and fall back to `jq`, then to a safe
+# degrade (defer / empty payload) if neither is installed.
 
 HARNESS="${1:-unknown}"
 EVENT="${2:-unknown}"
@@ -25,18 +30,51 @@ PAYLOAD="$(cat 2>/dev/null)"
 STATE_DIR="${AGENT_TEAMS_STATE_DIR:-$HOME/Library/Application Support/agent-teams}/$WSID"
 mkdir -p "$STATE_DIR" 2>/dev/null
 LOG="$STATE_DIR/events.jsonl"
-TS="$(python3 -c 'import time;print(int(time.time()*1000))' 2>/dev/null || echo 0)"
+
+# --- millisecond timestamp, no interpreter ---
+# GNU date supports %3N (ms); BSD/macOS date prints the literal "3N" instead, so
+# detect a non-numeric result and fall back to seconds*1000 (still valid ms, just
+# .000 fraction). Pure-shell arithmetic — never 0 on any machine with `date`.
+TS="$(date +%s%3N 2>/dev/null)"
+case "$TS" in
+  ''|*[!0-9]*) TS="$(( $(date +%s 2>/dev/null || echo 0) * 1000 ))" ;;
+esac
+
+# Extract the shell command from a cursor payload (.command or .tool_input.command).
+# python3 (unchanged) -> jq -> "" (=> defer, the safe default).
+extract_cmd() {
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$1" | python3 -c 'import sys,json
+try:
+    d=json.load(sys.stdin)
+    print(d.get("command") or (d.get("tool_input") or {}).get("command","") or "")
+except Exception:
+    print("")' 2>/dev/null
+  elif command -v jq >/dev/null 2>&1; then
+    printf '%s' "$1" | jq -r '.command // .tool_input.command // ""' 2>/dev/null
+  fi
+}
+
+# Re-serialise the payload compact, or JSON-encode the first 500 chars on parse
+# failure. python3 (unchanged) -> jq -> "" (handled by the caller's fallback).
+compact_json() {
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$1" | python3 -c 'import sys,json
+data=sys.stdin.read()
+try:
+    print(json.dumps(json.loads(data)))
+except Exception:
+    print(json.dumps(data[:500]))' 2>/dev/null
+  elif command -v jq >/dev/null 2>&1; then
+    printf '%s' "$1" | jq -c . 2>/dev/null || printf '%s' "$1" | head -c 500 | jq -Rs . 2>/dev/null
+  fi
+}
 
 # --- policy: decide allow vs defer for cursor interceptions ---
 decision="na"
 case "$HARNESS:$EVENT" in
   cursor:beforeShellExecution|cursor:preToolUse)
-    CMD="$(printf '%s' "$PAYLOAD" | python3 -c 'import sys,json
-try:
-    d=json.load(sys.stdin)
-    print(d.get("command") or (d.get("tool_input") or {}).get("command","") or "")
-except Exception:
-    print("")' 2>/dev/null)"
+    CMD="$(extract_cmd "$PAYLOAD")"
     # allowlist: read-only / inspection commands auto-allow; all else defers to you
     if printf '%s' "$CMD" | grep -Eq '^[[:space:]]*(ls|cat|pwd|echo|grep|rg|find|head|tail|wc|which|stat|file|git (status|diff|log|show|branch))([[:space:]]|$)'; then
       decision="allow"
@@ -47,12 +85,7 @@ except Exception:
 esac
 
 # --- append the tagged event (payload re-serialised compact, or truncated on parse failure) ---
-PJSON="$(printf '%s' "$PAYLOAD" | python3 -c 'import sys,json
-data=sys.stdin.read()
-try:
-    print(json.dumps(json.loads(data)))
-except Exception:
-    print(json.dumps(data[:500]))' 2>/dev/null)"
+PJSON="$(compact_json "$PAYLOAD")"
 [ -z "$PJSON" ] && PJSON='""'
 
 printf '{"ts":%s,"harness":"%s","event":"%s","workspace_id":"%s","decision":"%s","payload":%s}\n' \
