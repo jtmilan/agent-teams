@@ -994,6 +994,13 @@ const bridgeEl = document.getElementById("bridge");
 let bridgePreview = []; // last synthesized [{id, task}]
 let bridgeRunDir = null; // fan-in dir for the last dispatch (<dir>/<pane>.md per agent)
 let bridgeGoal = ""; // goal carried from dispatch into result synthesis
+// 07-02 auto-synthesis: monitor the dispatched panes' <run>/<id>.md reports and fan-in
+// AUTOMATICALLY once they all SETTLE (non-empty + byte-size stable, or dead). Manual stays.
+let bridgeAuto = (localStorage.getItem("at_bridge_auto") !== "0"); // default ON
+let bridgeSynthFired = false; // one-shot guard (auto + manual share it)
+let bridgePaneIds = [];       // dispatched ids being monitored
+let bridgeReadyPrev = {};     // id -> last-seen .md byte size (the size-stability check)
+let bridgeDispatchedAt = 0;   // ms; for the stuck-pane timeout fallback
 
 // live panes of the active workspace (harness = the workspace default; per-pane
 // overrides aren't tracked in the model, so this is a best-effort hint).
@@ -1022,14 +1029,33 @@ function restoreBridgeRun() {
   if (saved && saved.dir) {
     bridgeRunDir = saved.dir;
     bridgeGoal = saved.goal || "";
-    note.textContent = "A previous dispatch is in progress. Click “Synthesize Results” once the agents finish writing — or enter a new goal to start over.";
+    // restore the monitor state so the readiness poll resumes (an in-flight run may
+    // still settle); a restored run is not yet synthesized.
+    bridgePaneIds = Array.isArray(saved.panes) ? saved.panes : [];
+    bridgeDispatchedAt = saved.at || Date.now();
+    bridgeSynthFired = false;
+    bridgeReadyPrev = {};
+    note.textContent = bridgeAuto
+      ? "A dispatch is in progress — auto-synthesizing when the agents finish."
+      : "A dispatch is in progress. Click “Synthesize Results” once the agents finish writing.";
     note.classList.remove("hidden");
     collect.classList.remove("hidden");
+    showBridgeAutoToggle(true);
   } else {
     bridgeRunDir = null;
+    bridgePaneIds = [];
     note.classList.add("hidden");
     collect.classList.add("hidden");
+    showBridgeAutoToggle(false);
   }
+}
+
+// show/hide + sync the "Auto-synthesize" toggle (only meaningful while a run is live)
+function showBridgeAutoToggle(show) {
+  const wrap = document.getElementById("br-auto-wrap");
+  const box = document.getElementById("br-auto");
+  if (box) box.checked = bridgeAuto;
+  if (wrap) wrap.classList.toggle("hidden", !show);
 }
 
 function openBridge() {
@@ -1162,25 +1188,79 @@ async function dispatchBridge() {
   if (bridgeRunDir && dispatchedIds.length) {
     invoke("bridge_write_manifest", { dir: bridgeRunDir, panes: dispatchedIds }).catch(() => {});
   }
+  // 07-02: arm the readiness monitor for these panes (pollBridgeReady auto-fires synthesis).
+  bridgePaneIds = dispatchedIds;
+  bridgeSynthFired = false;
+  bridgeReadyPrev = {};
+  bridgeDispatchedAt = Date.now();
+  if (bridgeRunDir) {
+    try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal, panes: dispatchedIds, at: bridgeDispatchedAt })); } catch (_) {}
+  }
   showToast(`Bridge dispatched to ${n} pane${n === 1 ? "" : "s"}`);
   // FAN-IN step: keep the modal open, swap Dispatch → Synthesize Results.
   document.getElementById("br-dispatch").classList.add("hidden");
   const note = document.getElementById("br-note");
   const collect = document.getElementById("br-collect");
   if (bridgeRunDir) {
-    note.textContent = `Dispatched to ${n} pane(s). When the agents finish writing their docs, click “Synthesize Results”.`;
+    note.textContent = bridgeAuto
+      ? `Dispatched to ${n} pane(s). Auto-synthesizing when they finish writing…`
+      : `Dispatched to ${n} pane(s). Click “Synthesize Results” once they finish writing.`;
     note.classList.remove("hidden");
     collect.classList.remove("hidden");
+    showBridgeAutoToggle(true);
   } else {
     // no run dir (e.g. headless) — nothing to fan in; behave like the old one-shot
     closeBridge();
   }
 }
 
+// 07-02: poll the dispatched panes' fan-in reports; auto-fire synthesis ONCE when every
+// pane has SETTLED — non-empty AND byte-size stable since the last poll (so a half-written
+// .md never triggers early), OR dead (a corpse pane won't write, so it stops blocking).
+// Own ~2.5s timer; inert unless a dispatched run is live + not yet synthesized.
+async function pollBridgeReady() {
+  try {
+    if (hasTauri() && bridgeRunDir && !bridgeSynthFired && bridgePaneIds.length) {
+      const rows = await invoke("bridge_ready", { dir: bridgeRunDir });
+      const total = rows.length || bridgePaneIds.length;
+      let readyCount = 0;
+      let allSettled = rows.length > 0;
+      let anyOutput = false;
+      for (const r of rows) {
+        const stable = r.bytes > 0 && bridgeReadyPrev[r.id] === r.bytes;
+        if (r.bytes > 0) { readyCount++; anyOutput = true; }
+        if (!((r.bytes > 0 && stable) || r.dead)) allSettled = false;
+      }
+      bridgeReadyPrev = {};
+      for (const r of rows) bridgeReadyPrev[r.id] = r.bytes;
+      const stuckTimeout = Date.now() - bridgeDispatchedAt > 300000;
+      const note = document.getElementById("br-note");
+      if (allSettled && anyOutput) {
+        if (bridgeAuto) {
+          if (note) note.textContent = `All agents done (${readyCount}/${total}) — synthesizing…`;
+          showToast("All agents done — synthesizing the final document…");
+          synthesizeResults(); // guarded one-shot
+        } else if (note) {
+          note.textContent = `All agents done (${readyCount}/${total}). Click “Synthesize Results”.`;
+        }
+      } else if (note) {
+        note.textContent = stuckTimeout
+          ? `${readyCount}/${total} agents done; some are stuck — click “Synthesize Results” to fan in what's ready.`
+          : (bridgeAuto
+              ? `Agents done: ${readyCount}/${total} — auto-synthesizing when ready…`
+              : `Agents done: ${readyCount}/${total}.`);
+      }
+    }
+  } catch (_) {}
+  setTimeout(pollBridgeReady, 2500);
+}
+
 // FAN-IN: read each agent's <runDir>/<pane>.md, synthesize one final document
 // (headless claude), save it, and open it.
 async function synthesizeResults() {
   if (!bridgeRunDir) return;
+  if (bridgeSynthFired) return; // one-shot: auto-poll + manual click share this guard
+  bridgeSynthFired = true;
   const err = document.getElementById("br-error");
   const btn = document.getElementById("br-collect");
   err.textContent = "";
@@ -1192,9 +1272,11 @@ async function synthesizeResults() {
     showToast(`Final document: ${path}`);
     try { localStorage.removeItem("at_bridge_run"); } catch (_) {}
     bridgeRunDir = null;
+    bridgePaneIds = []; // stop the readiness monitor
     closeBridge();
   } catch (e) {
     err.textContent = "Result synthesis failed: " + String(e);
+    bridgeSynthFired = false; // failed → allow a retry (auto re-fires next poll, or manual)
   } finally {
     btn.disabled = false;
     btn.textContent = "Synthesize Results →";
@@ -1211,6 +1293,16 @@ const brDispatchEl = document.getElementById("br-dispatch");
 if (brDispatchEl) brDispatchEl.onclick = () => dispatchBridge();
 const brCollectEl = document.getElementById("br-collect");
 if (brCollectEl) brCollectEl.onclick = () => synthesizeResults();
+// 07-02: Auto-synthesize toggle (default ON, persisted). Flipping ON mid-run lets the
+// next readiness poll auto-fire; OFF reverts to manual "Synthesize Results".
+const brAutoEl = document.getElementById("br-auto");
+if (brAutoEl) {
+  brAutoEl.checked = bridgeAuto;
+  brAutoEl.onchange = () => {
+    bridgeAuto = brAutoEl.checked;
+    try { localStorage.setItem("at_bridge_auto", bridgeAuto ? "1" : "0"); } catch (_) {}
+  };
+}
 
 // ---- Speak & Send (Plan 05-03): human replies to the top who-needs-you agent ----
 // Voice + reply: speak the human's text aloud, THEN deliver it to the agent at the
@@ -1421,3 +1513,4 @@ loadWorkspaces();
 setSchedMax(schedMax()); // push the persisted cap to the backend + render the surface
 pollOutput();
 pollQueue();
+pollBridgeReady(); // 07-02: auto-synthesize when a dispatched run's agents finish
