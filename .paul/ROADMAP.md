@@ -22,7 +22,13 @@ Derived from PRD §11 (pains → phases) + post-spike decomposition. The whole p
 | **04** | **Team Orchestration** | **04-01** worktree scoping (git-root + sparse-checkout, kills full-repo bloat) + faster create · **04-02** persistent/resumable sessions (`claude --resume` on reopen) · **04-03** **agent-to-agent orchestrator** (talk to one bridge → synthesizes + dispatches per-pane tasks to claude/cursor; broadcast is the dumb primitive, this is the smart layer) | ✅ **Complete** 2026-06-03 (3/3 plans; core 17 + app 5 tests; mechanics proven headless) — **merged to main (PR #4)**. Follow-up: **04-04 cursor resume** (per-pane harness persistence + reopen safety net → cursor↔claude resume parity, GUI-verified; PR #11/#12, main `611fa9a`; D31–D32). |
 | **05** | HUD / Scheduler / Voice | **05-01** menubar HUD + notifications · **05-02** BYO Scheduler — **proactive admission cap** (D33) · **05-03** BridgeVoice (speak top-of-queue reply + inject) | ✅ **Complete** 2026-06-03 (3/3) — 05-01 HUD ✅ (PR #5); 05-02 Scheduler ✅ (PR #20, D33); **05-03 Voice ✅** (PR #24, D35; GUI-verified — audible speak + inject). 05-02/05-03 APPLY'd via 6-pane Bridge runs. |
 
-**Progress:** milestone v1 — ✅ **100% COMPLETE** (Phase 03 ✅; 04 ✅ PR #4; 05 ✅ 3/3 — HUD + Scheduler + Voice). Next = 🚢 **v0.2 release** (`.paul/RELEASE-v0.2-PLAN.md`).
+**Progress:** milestone v1 — ✅ **100% COMPLETE** (Phase 03 ✅; 04 ✅ PR #4; 05 ✅ 3/3 — HUD + Scheduler + Voice). 🚢 **v0.2.0 SHIPPED** (`.paul/RELEASE-v0.2-SUMMARY.md`).
+
+## Phase 07 — Bridge hardening (quality, cross-cutting)
+
+| Plan | Delivers | Status |
+|---|---|---|
+| **07-01** | Ground-truth the Bridge fan-in synthesizer — stop `bridge_synthesize` laundering stale/false pane self-reports (manifest + git-truth/STALE-stamp + authoritative test + VERIFIED/CLAIMED/CONTRADICTED prompt + structured report). D39. | ✅ **Complete** (PR #31) — 7-agent investigation (`.paul/analysis/bridge-synthesis-improvements.md`) + adversarial review. DEFERRED: P0-B run-scoped worktrees, P1 two-wave integration (infeasible as drafted). |
 
 ## Milestone v2 — Protocol + surfaces (Phase 06, in progress)
 
