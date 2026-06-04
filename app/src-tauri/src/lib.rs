@@ -14,7 +14,7 @@ use state_adapter::State as AdapterState;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use supervisor::{add_worktree, remove_worktree, Harness, Supervisor, WorkspaceSpec};
+use supervisor::{add_worktree, freshen_worktree, remove_worktree, Harness, Supervisor, WorkspaceSpec};
 use tauri::{Emitter, Manager};
 
 struct AppState {
@@ -279,6 +279,10 @@ struct PendingSpawn {
     session_id: Option<String>,
     resume: bool,
     enqueued_at: u64,
+    /// 07-03 (D41): opt-in — freshen a REUSED worktree back to `main` at spawn (RC-2).
+    /// Default false: the normal reopen keeps uncommitted files (D19). Only a future
+    /// Bridge/reopen UI affordance sets it true; until then this is inert.
+    fresh_from_main: bool,
 }
 
 /// Result of a spawn request: did it queue (cap full) and, if so, its 1-based queue
@@ -371,6 +375,17 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
     // isolate in a (sparse-scoped) worktree; fall back to the folder itself if
     // it's not inside a git repo. On reopen this reuses an existing worktree dir.
     let wt = add_worktree(&repo_path, &ps.id).ok();
+    // 07-03 (D41): if requested, freshen a REUSED worktree back to `main` before the
+    // agent starts, so a Bridge pane never builds on a stale base (RC-2). No-op for a
+    // just-created tree (already at main). DESTRUCTIVE (reset --hard + clean -fd) —
+    // gated on the opt-in fresh_from_main (default false), so the normal reopen keeps
+    // uncommitted files (D19). Fail loud: never silently spawn on a stale base.
+    if ps.fresh_from_main {
+        if let Some(w) = wt.as_ref() {
+            freshen_worktree(w, "main")
+                .map_err(|e| format!("freshen worktree to main failed: {e}"))?;
+        }
+    }
     let cwd = wt
         .as_ref()
         .map(|w| w.cwd.clone())
@@ -505,6 +520,7 @@ fn spawn_workspace(
                     session_id,
                     resume: false,
                     enqueued_at: now_millis(),
+                    fresh_from_main: false,
                 });
             }
             let position = pend
@@ -526,6 +542,7 @@ fn spawn_workspace(
             session_id,
             resume: is_reopen,
             enqueued_at: now_millis(),
+            fresh_from_main: false,
         },
     )?;
     Ok(SpawnResult { queued: false, position: 0 })
