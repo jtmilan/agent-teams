@@ -41,6 +41,14 @@ let wsSeq = 0;
 // they just re-enter admission). Keyed by pane id → { id, wsId, harness, prompt,
 // enqueuedAt }. These never appear in the "who needs you" queue. ----
 const pending = {};
+// Panes the frontend KNOWS are dead — a send_input failed with "workspace is no
+// longer alive" / "no such workspace". The backend may still list a dead pane as
+// needs_human (it lingers in `sups`), so we track death frontend-side to light the
+// error dot (D30 UI half) and to stop re-targeting the corpse in Speak & Send.
+const deadPanes = new Set();
+// last list_queue poll, cached so we can re-render the rail synchronously (e.g. to
+// repaint a dot the instant a send fails, without waiting for the next 1s tick).
+let _lastQueue = [];
 // Identity-only ramp (muted, status-free): never collides with status colors
 // (--success green / --need amber / --danger red), so a workspace's identity dot
 // can't be mistaken for a live status signal. Status dots use --need/--muted in renderWorkspaces.
@@ -262,6 +270,7 @@ async function pollQueue() {
         invoke("list_queue"),
         invoke("list_workspaces"),
       ]);
+      _lastQueue = queue;
       renderRail(queue, all);
       renderWorkspaces(queue);
       renderScheduler(queue);
@@ -435,6 +444,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
   if (!ws) return null;
   const idx = ws.counter++;
   const id = `${wsId}-p${idx}`;
+  deadPanes.delete(id); // a reopen reuses this id (counter reset) — clear any stale death flag
   const harness = harnessOverride || ws.harness; // per-agent harness; ws.harness stays the default
   ws.sessionIds = ws.sessionIds || [];
   // Persist the harness PER PANE (not just the workspace default): a mixed
@@ -550,14 +560,19 @@ function renderWorkspaces(queue) {
   ul.replaceChildren();
   for (const wsId of Object.keys(workspaces)) {
     const ws = workspaces[wsId];
-    const needs = !ws.dormant && ws.paneIds.some((p) => needIds.has(p));
-    const errored = !ws.dormant && !needs && ws.paneIds.some((p) => errIds.has(p));
+    // A known-dead pane outranks needs-you: a corpse can't be replied to, so its
+    // terminal-red wins over amber (and the backend may still report it needs_human
+    // while it lingers in `sups`). Dead is a SEPARATE tier above the existing
+    // list_queue "error" state — both paint --danger, neither regresses the other.
+    const dead = !ws.dormant && ws.paneIds.some((p) => deadPanes.has(p));
+    const needs = !ws.dormant && !dead && ws.paneIds.some((p) => needIds.has(p));
+    const errored = !ws.dormant && !dead && !needs && ws.paneIds.some((p) => errIds.has(p));
     const li = document.createElement("li");
     li.className = "wsrow" + (wsId === activeWs ? " active" : "") + (ws.dormant ? " dormant" : "");
     const dot = document.createElement("span");
     dot.className = "ws-dot";
-    // dot precedence: dormant → muted, needs-you → amber, errored → red, else identity color
-    dot.style.background = ws.dormant ? "var(--muted)" : needs ? "var(--need)" : errored ? "var(--danger)" : ws.color;
+    // dot precedence: dormant → muted, dead/errored → red, needs-you → amber, else identity color
+    dot.style.background = ws.dormant ? "var(--muted)" : dead ? "var(--danger)" : needs ? "var(--need)" : errored ? "var(--danger)" : ws.color;
     const name = document.createElement("span");
     name.className = "ws-name";
     name.textContent = ws.name;
@@ -773,6 +788,7 @@ async function quickCreate() {
 // splice it out of its owning workspace (else relayout() crashes on a stale id).
 async function closeWorkspace(id) {
   if (!id) return;
+  deadPanes.delete(id); // closing clears the death flag (the id may be reused on reopen)
   const wsId = paneOwner(id);
   if (hasTauri()) { try { await invoke("close_workspace", { id }); } catch (_) {} }
   const s = sessions[id];
@@ -1181,6 +1197,98 @@ if (brDispatchEl) brDispatchEl.onclick = () => dispatchBridge();
 const brCollectEl = document.getElementById("br-collect");
 if (brCollectEl) brCollectEl.onclick = () => synthesizeResults();
 
+// ---- Speak & Send (Plan 05-03): human replies to the top who-needs-you agent ----
+// Voice + reply: speak the human's text aloud, THEN deliver it to the agent at the
+// top of the queue (same target as ⌘⇧J). Model-A (D9-D10 / AC-5): the human authors
+// EVERY reply and explicitly clicks Send — nothing is auto-generated or auto-sent.
+const speakEl = document.getElementById("speak");
+let speakTargetId = null; // locked at open so we reply to the agent the human SAW
+
+// the agent to reply to: top-of-queue needs_human (same as focusTop), skipping any
+// pane we already know is dead (the backend can keep listing a corpse as needs_human).
+function speakTopTarget(queue) {
+  const q = queue || [];
+  return q.find((r) => r.needs_human && !deadPanes.has(r.id)) || q.find((r) => !deadPanes.has(r.id)) || null;
+}
+
+async function openSpeak() {
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  let queue = [];
+  try { queue = await invoke("list_queue"); } catch (_) { queue = _lastQueue; }
+  const top = speakTopTarget(queue);
+  if (!top) { showToast("No agent needs a reply — nothing to send."); return; } // skip + clear toast
+  speakTargetId = top.id;
+  document.getElementById("sp-target-id").textContent = top.id;
+  const meta = document.getElementById("sp-target-meta");
+  // why it needs you (approval / question) — amber, the same signal as the queue
+  meta.textContent = top.needs_human ? (top.reason && top.reason !== "-" ? top.reason : "needs you") : (top.state || "");
+  document.getElementById("sp-error").textContent = "";
+  const ta = document.getElementById("sp-text");
+  ta.value = "";
+  speakEl.classList.remove("hidden");
+  requestAnimationFrame(() => ta.focus());
+}
+
+function closeSpeak() { speakEl.classList.add("hidden"); }
+
+// mark a pane dead → light its error dot NOW (don't wait for the 1s poll) and stop
+// re-targeting it. Re-renders the workspace list from the cached last poll.
+function markPaneDead(id) {
+  if (!id) return;
+  deadPanes.add(id);
+  renderWorkspaces(_lastQueue);
+}
+
+// Speak the reply aloud, THEN send it to the locked target. ONE line, single
+// trailing newline (send_input types raw into the agent's TUI where \n submits —
+// mirrors dispatchBridge). Voice is auxiliary: a speak() failure never blocks the
+// reply (and degrades to send-only before the backend `speak` command lands).
+async function sendSpeak() {
+  const err = document.getElementById("sp-error");
+  err.textContent = "";
+  if (!hasTauri()) { err.textContent = "Tauri API unavailable."; return; }
+  if (!speakTargetId) { showToast("No agent needs a reply — nothing to send."); closeSpeak(); return; }
+  const raw = document.getElementById("sp-text").value;
+  const reply = raw.replace(/\s*\n\s*/g, " ").trim(); // collapse newlines → one line
+  if (!reply) { err.textContent = "Type a reply first."; return; }
+  const target = speakTargetId;
+  const btn = document.getElementById("sp-send");
+  btn.disabled = true;
+  btn.textContent = "Speaking…"; // TTS can take a beat — mirror Bridge's busy label
+  try {
+    try { await invoke("speak", { text: reply }); } catch (_) {} // voice best-effort
+    await invoke("send_input", { id: target, data: reply + "\n" });
+    showToast(`Sent to ${target}`);
+    closeSpeak();
+  } catch (e) {
+    const msg = String(e);
+    // dead pane: backend returns "workspace is no longer alive" (planned) or "no such
+    // workspace" (current). Either way → skip + toast + light the error dot (D30).
+    if (/no longer alive|no such workspace|not alive/i.test(msg)) {
+      markPaneDead(target);
+      showToast("1 pane dead, skipped");
+      closeSpeak();
+    } else {
+      err.textContent = "Send failed: " + msg;
+    }
+  } finally {
+    btn.disabled = false;
+    btn.replaceChildren(svgIcon("i-send"), document.createTextNode(" Speak & Send")); // restore label + icon
+  }
+}
+
+const speakBtnEl = document.getElementById("speak-btn");
+if (speakBtnEl) speakBtnEl.onclick = () => openSpeak();
+const spCancelEl = document.getElementById("sp-cancel");
+if (spCancelEl) spCancelEl.onclick = () => closeSpeak();
+const spSendEl = document.getElementById("sp-send");
+if (spSendEl) spSendEl.onclick = () => sendSpeak();
+const spTextEl = document.getElementById("sp-text");
+// ⌘↵ / Ctrl+↵ in the textarea → Speak & Send (an explicit human action, not auto-send)
+if (spTextEl) spTextEl.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); sendSpeak(); }
+});
+
 // ---- hotkeys ----
 document.addEventListener("keydown", (e) => {
   if (e.metaKey && e.shiftKey && (e.key === "J" || e.key === "j")) {
@@ -1201,6 +1309,11 @@ document.addEventListener("keydown", (e) => {
   } else if (e.metaKey && e.shiftKey && (e.key === "O" || e.key === "o")) {
     e.preventDefault();
     openBridge();
+  } else if (e.metaKey && e.shiftKey && (e.key === "R" || e.key === "r")) {
+    e.preventDefault();
+    openSpeak();
+  } else if (e.key === "Escape" && !speakEl.classList.contains("hidden")) {
+    closeSpeak();
   } else if (e.key === "Escape" && !bridgeEl.classList.contains("hidden")) {
     closeBridge();
   } else if (e.key === "Escape" && !modal.classList.contains("hidden")) {

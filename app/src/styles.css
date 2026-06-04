@@ -254,7 +254,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 
 .hidden { display: none !important; }
-#modal, #bridge {
+#modal, #bridge, #speak {
   position: fixed; inset: 0; background: var(--scrim);
   display: flex; align-items: center; justify-content: center;
 }
@@ -299,13 +299,13 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 .count-tile:hover { border-color: var(--accent); }
 .count-tile.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-#browser-btn, #broadcast-btn, #bridge-btn {
+#browser-btn, #broadcast-btn, #bridge-btn, #speak-btn {
   background: var(--panel); color: var(--fg); border: 1px solid var(--line);
   border-radius: var(--r-2); padding: var(--s-2) var(--s-3); font-size: 12px; font-weight: var(--fw-medium);
   cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
   transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
-#browser-btn:hover, #broadcast-btn:hover, #bridge-btn:hover { border-color: var(--accent); }
+#browser-btn:hover, #broadcast-btn:hover, #bridge-btn:hover, #speak-btn:hover { border-color: var(--accent); }
 #browser-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 #broadcast-btn.active { background: var(--need); border-color: var(--need); color: var(--on-attention); }
 
@@ -414,13 +414,30 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 .br-task-id { font-family: var(--font-mono); font-size: 11px; line-height: 1.3; color: var(--accent); margin-bottom: 3px; }
 .br-task-text { font-size: 12px; color: var(--fg); line-height: 1.4; white-space: pre-wrap; }
 
+/* ---- Speak & Send overlay (Plan 05-03): human-authored reply to the top
+   who-needs-you agent. Model-A: nothing auto-generated, nothing auto-sent. ---- */
+#speak .modal-card { width: 460px; }
+#speak .modal-card h2 { display: inline-flex; align-items: center; gap: var(--s-2); }
+#sp-send { display: inline-flex; align-items: center; gap: 6px; }
+#sp-send .icon, #speak .modal-card h2 .icon { width: 15px; height: 15px; }
+#sp-error { color: var(--danger); font-size: 12px; line-height: 1.45; min-height: 16px; margin: var(--s-2) 0 0; }
+.sp-target {
+  display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap;
+  background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-3);
+  padding: var(--s-2) var(--s-3); margin-bottom: var(--s-3);
+}
+.sp-target-label { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.sp-target-id { font-family: var(--font-mono); font-size: 13px; line-height: 1.3; color: var(--fg); }
+/* the reason it needs you (approval / question) — amber ink, same signal as the queue */
+.sp-target-meta { font-size: 11px; line-height: 1.45; color: var(--need); }
+
 /* ---- entrance animations (entrance-only: .hidden display:none yanks the element
    on close, so exit can't animate; the keyframe replays each time the element
    re-enters the render tree). Killed by the reduced-motion block below. ---- */
 @keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes card-in { from { opacity: 0; transform: translateY(8px) scale(0.985); } to { opacity: 1; transform: none; } }
 @keyframes pane-in { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
-#modal, #bridge { animation: overlay-in var(--dur-base) var(--ease-standard); }
+#modal, #bridge, #speak { animation: overlay-in var(--dur-base) var(--ease-standard); }
 .modal-card { animation: card-in var(--dur-slow) var(--ease-emphasis); }
 #browser { animation: pane-in var(--dur-slow) var(--ease-emphasis); }
 

@@ -1089,6 +1089,54 @@ fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+// ---- Plan 05-03: Voice (BridgeVoice-style — speak the top-of-queue answer) ----
+// A single non-blocking `speak` command over macOS `/usr/bin/say`. Fire-and-forget:
+// it spawns detached and returns at once so a long utterance never blocks the UI,
+// and a spawn failure is swallowed (voice is an enhancement, never a hard dep). NO
+// new injection command — dispatching text to a pane stays on the existing
+// `send_input(id, data)` path (the \n-submits-TUI + D30 is_alive contract live there).
+
+/// Build the argv for `/usr/bin/say` to speak `text`. The text is passed as a SINGLE
+/// positional argument after `--` (end-of-options), so an agent's answer — even one
+/// starting with `-`, or containing `;` / `$(...)` / backticks / quotes — is spoken
+/// verbatim and can never be parsed as a `say` flag or reach a shell. Pure →
+/// unit-tested. (Verified: without `--`, `say "-rude"` mis-parses the leading dash.)
+fn say_args(text: &str) -> Vec<String> {
+    vec!["--".to_string(), text.to_string()]
+}
+
+/// Whether `text` is worth speaking — non-empty after trimming. Pure → unit-tested.
+/// Guards `speak` from launching `say` on blank input (empty text is a no-op).
+fn should_speak(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+/// Spawn a program DETACHED (fire-and-forget). Returns immediately — it NEVER
+/// `.wait()`s the child, so a long-running utterance can't block the caller — and
+/// swallows any spawn error (a missing binary must not surface). stdin/out/err are
+/// nulled so the child neither inherits nor blocks on the app's handles. The `Child`
+/// is dropped un-waited; the short-lived `say` process is reaped by the OS.
+fn spawn_detached(program: &str, args: &[String]) {
+    let _ = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Speak `text` aloud via macOS `/usr/bin/say`, NON-BLOCKING. Fire-and-forget:
+/// returns immediately even on failure (no `Result` — voice never errors the
+/// caller). Empty/whitespace text is a no-op. Text is passed as one positional arg
+/// after `--` (see `say_args`) → injection-/flag-proof.
+#[tauri::command]
+fn speak(text: String) {
+    if !should_speak(&text) {
+        return;
+    }
+    spawn_detached("/usr/bin/say", &say_args(&text));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1318,7 +1366,8 @@ pub fn run() {
             bridge_synthesize,
             apply_update,
             set_max_concurrent,
-            run_now
+            run_now,
+            speak
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1551,5 +1600,67 @@ mod scheduler_tests {
         assert_eq!(reason_str(None), "-");
         assert_eq!(state_str(AdapterState::Working), "working");
         assert_eq!(state_str(AdapterState::Done), "done");
+    }
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+    use std::time::Instant;
+
+    // AC-1 + AC-5: argv shape — text is ONE positional arg AFTER `--`, so a
+    // leading-dash answer is spoken (not parsed as a `say` flag) and shell
+    // metacharacters are inert (it's argv, never a shell command string).
+    #[test]
+    fn say_args_passes_text_as_one_positional_after_end_of_options() {
+        assert_eq!(say_args("hello world"), vec!["--".to_string(), "hello world".to_string()]);
+
+        // leading dash → still a single arg after `--`, never an option
+        let dash = say_args("-rude");
+        assert_eq!(dash, vec!["--".to_string(), "-rude".to_string()]);
+        assert_eq!(dash.len(), 2, "exactly the separator + the text, nothing else");
+
+        // shell metacharacters survive verbatim as a SINGLE trailing arg (no split,
+        // no shell) — `say` would speak them; nothing executes.
+        let inject = "hi; rm -rf / $(whoami) `id` \"q\" && echo pwned";
+        let a = say_args(inject);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0], "--");
+        assert_eq!(a[1], inject, "text passed through byte-for-byte as one argument");
+    }
+
+    // AC-4: empty / whitespace text is a no-op (speak never launches `say`).
+    #[test]
+    fn should_speak_is_false_for_blank_text() {
+        assert!(!should_speak(""));
+        assert!(!should_speak("   "));
+        assert!(!should_speak("\t\n "));
+        assert!(should_speak("hi"));
+        assert!(should_speak("  padded  "));
+    }
+
+    // AC-2: NON-BLOCKING — spawn_detached returns immediately even when the child
+    // runs long (`/bin/sleep 2`). We never `.wait()`, so the call must return in
+    // milliseconds, not seconds. This is the core contract of the voice command.
+    #[test]
+    fn spawn_detached_returns_immediately_for_a_long_child() {
+        let start = Instant::now();
+        spawn_detached("/bin/sleep", &["2".to_string()]);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_millis() < 1000,
+            "spawn_detached blocked {elapsed:?} — it must not wait on the child"
+        );
+    }
+
+    // AC-3 + AC-6: best-effort — a failed spawn (missing binary) is swallowed: no
+    // panic, no error surfaces. And `speak` on blank input is a silent no-op that
+    // returns `()` (never a Result → can't error the caller). Reaching `speak`
+    // here also confirms it compiles with the registered `(text: String)` signature.
+    #[test]
+    fn spawn_detached_swallows_failure_and_speak_blank_is_noop() {
+        spawn_detached("/nonexistent/definitely-not-a-real-binary", &["x".to_string()]); // must not panic
+        speak(String::new()); // no-op, returns ()
+        speak("   ".to_string()); // whitespace → no-op
     }
 }
