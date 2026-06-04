@@ -28,7 +28,12 @@ for arg in "$@"; do
   esac
 done
 
+MODEL_SRC="$REPO/app/src-tauri/models/ggml-tiny.en.bin"
+
 if [[ "$DO_BUILD" == "1" ]]; then
+  # Plan 05-04: fetch the ~74 MB ggml-tiny.en whisper model (gitignored, NOT committed).
+  echo "==> fetching whisper model (build-time, not committed)…"
+  bash "$REPO/scripts/fetch-whisper-model.sh"
   echo "==> building (bun tauri build)…"
   ( cd "$REPO/app" && bun tauri build )
 fi
@@ -37,6 +42,24 @@ if [[ ! -d "$SRC" ]]; then
   echo "ERROR: no built bundle at: $SRC" >&2
   echo "       run with --build, or run \`bun tauri build\` in app/ first." >&2
   exit 1
+fi
+
+# Plan 05-04: stage the model into the BUILD-OUTPUT bundle ($SRC) at the exact path the
+# app resolves at runtime (`resolve("models/ggml-tiny.en.bin", Resource)`). Staging into
+# $SRC (not just $DEST) is load-bearing for the D34 self-updater: `apply_update` dittos
+# $SRC (the dev-source pointer) over /Applications on "Update Now", so the model MUST live
+# in $SRC to survive a self-update — else dictation silently degrades after the first
+# in-app update. The model is gitignored + NOT a declared tauri.conf resource (AC-5: never
+# committed, and declaring it would make `cargo build` require it → break fresh-clone
+# green); `tauri build` therefore does NOT copy it, so we stage it here. The $SRC→$DEST
+# ditto below then carries it into /Applications too.
+if [[ -f "$MODEL_SRC" ]]; then
+  mkdir -p "$SRC/Contents/Resources/models"
+  ditto "$MODEL_SRC" "$SRC/Contents/Resources/models/ggml-tiny.en.bin"
+  echo "==> staged whisper model into build-output bundle (survives D34 self-update)"
+else
+  echo "WARN: $MODEL_SRC absent — run scripts/fetch-whisper-model.sh; dictation will" >&2
+  echo "      degrade (typed replies still work) until the model is present." >&2
 fi
 
 # Quit ALL running instances first — two instances would collide on the shared
@@ -49,7 +72,10 @@ sleep 1
 
 echo "==> installing -> $DEST"
 rm -rf "$DEST"
-ditto "$SRC" "$DEST"                       # bundle-correct copy (preserves perms/xattrs)
+ditto "$SRC" "$DEST"                       # bundle-correct copy (preserves perms/xattrs;
+                                           # carries the model staged into $SRC above).
+                                           # codesign --deep below covers the staged model
+                                           # + the unsigned whisper-cli externalBin.
 
 # Re-sign the installed copy. Prefer a STABLE self-signed identity over ad-hoc
 # ('-'): with a fixed cert the Designated Requirement pins the certificate + the
@@ -70,7 +96,9 @@ else
   echo "      (grants will reset on each rebuild)." >&2
   codesign --force --deep -s - "$DEST"     # ad-hoc fallback
 fi
-xattr -dr com.apple.quarantine "$DEST"     # clear Gatekeeper quarantine
+xattr -dr com.apple.quarantine "$DEST"     # clear Gatekeeper quarantine (recursive →
+                                           # also de-quarantines the unsigned whisper-cli
+                                           # externalBin under Contents/MacOS, D17/05-04)
 
 VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$DEST/Contents/Info.plist" 2>/dev/null || echo '?')"
 echo "==> installed v$VER"

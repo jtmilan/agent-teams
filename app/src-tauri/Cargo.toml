@@ -39,4 +39,10 @@ state-adapter = { path = "../../core/state-adapter" }
 # D37: the SSOT queue projection — the app imports QueueRow + compute_queue from here
 # (deleting its own copies), becoming the second thin caller after the MCP sidecar.
 agent-teams-core = { path = "../../core/mcp" }
+# Plan 05-04 (voice INPUT): in-app mic capture. cpal = raw CoreAudio input stream
+# (NOT a Tauri plugin → no capability entry; TCC is owned by the entitled app bundle,
+# the 05-03 lesson). hound writes the captured PCM to a WAV; afconvert (system bin)
+# downsamples to whisper's 16 kHz s16le (cpal+hound do NOT resample).
+cpal = "0.16"
+hound = "3.5"
 

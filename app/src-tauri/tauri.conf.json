@@ -22,6 +22,7 @@
   "bundle": {
     "active": true,
     "targets": ["app", "dmg"],
+    "externalBin": ["binaries/whisper-cli"],
     "resources": {
       "../../core/hooks/state-writer.sh": "hooks/state-writer.sh",
       "../../core/hooks/claude-hooks.tmpl.json": "hooks/claude-hooks.tmpl.json",
