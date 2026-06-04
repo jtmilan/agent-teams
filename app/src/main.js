@@ -1133,19 +1133,34 @@ async function dispatchBridge() {
     try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal })); } catch (_) {}
   }
   let n = 0;
+  const dispatchedIds = [];
   for (const d of bridgePreview) {
     if (!sessions[d.id]) continue;
     // append the write-instruction INLINE (no embedded newline): send_input types raw
-    // bytes into the agent's TUI where \n submits, so the whole prompt must be one line
+    // bytes into the agent's TUI where \n submits, so the whole prompt must be ONE line
     // with a single trailing newline — else the task submits early and the instruction
-    // lands as a separate message.
+    // lands as a separate message. (07-01 P2-A: single-quoted strings so the backticks
+    // in the template are literal markdown for the agent, never JS template delimiters.)
     let task = d.task;
     if (bridgeRunDir) {
-      task += `  —  When finished, write your COMPLETE result as Markdown to this exact `
-        + `path (create parent dirs, overwrite if it exists): ${bridgeRunDir}/${d.id}.md`;
+      task += '  —  When finished, write your COMPLETE result as Markdown to this EXACT path'
+        + ' (create parent dirs; overwrite; use EXACTLY this filename, invent no other): '
+        + bridgeRunDir + '/' + d.id + '.md . It MUST contain these H2 sections IN ORDER —'
+        + ' "## BASE": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`;'
+        + ' "## CHANGED": paste `git diff --stat $(git merge-base HEAD main)` and `git status --short`;'
+        + ' "## VERIFIED": for each check, the exact command and its verbatim tail output (never a result you did not run);'
+        + ' "## CONTRACT": every public symbol/command/event/type signature other panes depend on, exact, one per line;'
+        + ' "## UNVERIFIED": every claim you could NOT check and why (e.g. could not see a sibling worktree);'
+        + ' "## BOUNDARIES": the files you touched. An empty section is its heading plus "none".';
     }
     invoke("send_input", { id: d.id, data: task + "\n" });
+    dispatchedIds.push(d.id);
     n++;
+  }
+  // 07-01 P2-B: write the authoritative dispatched-id manifest so fan-in reads exactly
+  // these panes (ignores phantom / off-convention .md double-writes). Best-effort.
+  if (bridgeRunDir && dispatchedIds.length) {
+    invoke("bridge_write_manifest", { dir: bridgeRunDir, panes: dispatchedIds }).catch(() => {});
   }
   showToast(`Bridge dispatched to ${n} pane${n === 1 ? "" : "s"}`);
   // FAN-IN step: keep the modal open, swap Dispatch → Synthesize Results.
