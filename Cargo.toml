@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core/state-adapter", "core/supervisor"]
+members = ["core/state-adapter", "core/supervisor", "core/mcp", "agent-teams-mcp"]
 # app/ is the Tauri project — its own build (own target, own deps tree); it
 # depends on the core crates by path. Excluded so cargo doesn't absorb it.
 exclude = ["app"]
@@ -8,4 +8,6 @@ exclude = ["app"]
 # Agent Teams — cargo workspace.
 # core/state-adapter : Phase 01 — hook normalization + ranking + injection (dep-free)
 # core/supervisor    : Phase 02 — PTY session supervisor + git-worktree isolation
+# core/mcp           : Phase A  — serde-able QueueRow projection over state-adapter
+# agent-teams-mcp    : Phase A  — read-only MCP sidecar (rmcp, stdio) over core/mcp
 # app/src-tauri      : Phase 02 — Tauri shell (added in 02-02)

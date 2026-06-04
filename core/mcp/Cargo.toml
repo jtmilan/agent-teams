@@ -1,0 +1,28 @@
+[package]
+name = "agent-teams-core"
+version = "0.1.0"
+edition = "2021"
+description = "Agent Teams — serde-able queue projection over the zero-dep state-adapter (MCP Phase A; the future extraction target for app/src-tauri compute_queue)"
+
+[lib]
+name = "agent_teams_core"
+path = "src/lib.rs"
+
+# This crate is the home the PRD §14 / .paul/analysis/context-router-mcp.md
+# designate for the serde-able `QueueRow` + projection: `state-adapter` must
+# stay zero-dep, and `QueueRow: Serialize` cannot live there. Ranking stays
+# single-source — we call `state_adapter::watch::current_states` (→ `rank()`),
+# never a second comparator. Only the *wire projection* lives here, and it is
+# the corrected `turn_end`/`rate_limit` form (adapter.rs:151-159), with `since`.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# Optional: derive `schemars::JsonSchema` on `QueueRow` so the MCP sidecar can
+# build a valid (object-root) tool outputSchema from the single shared type
+# instead of duplicating the row shape. Off by default — keeps this crate's
+# default build lean; the bin enables it via `features = ["schema"]`.
+schemars = { version = "1", optional = true }
+state-adapter = { path = "../state-adapter" }
+
+[features]
+# Adds `JsonSchema` to the wire types (for MCP outputSchema generation).
+schema = ["dep:schemars"]
