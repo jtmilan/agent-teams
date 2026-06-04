@@ -171,6 +171,46 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 #hint { padding: var(--s-3) var(--s-4); font-size: 11px; line-height: 1.45; color: var(--muted); border-top: 1px solid var(--line); }
 
+/* ---- Scheduler section (Plan 05-02, D33): proactive admission cap ---- */
+/* SEPARATE from "who needs you" — queued spawns don't need the human, they need a
+   free working slot. Header carries live "Scheduler · {working}/{N}" + a cap stepper. */
+#sched-head {
+  position: sticky; top: 0; z-index: 1; background: var(--panel);
+  display: flex; align-items: center; justify-content: space-between;
+  padding: var(--s-3) var(--s-4);
+  font-size: 11px; font-weight: var(--fw-semibold); line-height: 1.4;
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--fg-secondary);
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+}
+.sched-head-actions { display: flex; align-items: center; gap: var(--s-1); }
+#sched-inc, #sched-dec {
+  background: transparent; color: var(--muted); border: 0; cursor: pointer;
+  padding: 2px var(--s-1); border-radius: var(--r-1);
+  display: inline-flex; align-items: center;
+  transition: color var(--dur-fast) var(--ease-standard);
+}
+#sched-inc:hover, #sched-dec:hover { color: var(--fg); }
+#scheduler { list-style: none; margin: 0; padding: var(--s-2); flex: 0 0 auto; max-height: 30vh; overflow-y: auto; }
+.schedrow {
+  display: grid; grid-template-columns: 9px 1fr auto; align-items: center; gap: var(--s-1) var(--s-2);
+  padding: var(--s-2) var(--s-3); border-radius: var(--r-3); margin-bottom: 2px;
+}
+/* identity/neutral dot — NEVER a status color (--need/--success/--danger), per WS_PALETTE
+   discipline: a queued item is parked, not a live signal. */
+.sched-dot { grid-row: 1; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.sched-id { grid-row: 1; grid-column: 2; font-family: var(--font-mono); font-size: 13px; line-height: 1.3; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sched-meta { grid-row: 2; grid-column: 2; font-size: 11px; line-height: 1.45; color: var(--muted); }
+.sched-run {
+  grid-row: 1 / span 2; grid-column: 3; align-self: center;
+  display: inline-flex; align-items: center; gap: 4px;
+  background: var(--bg); color: var(--fg-secondary); border: 1px solid var(--line);
+  border-radius: var(--r-2); padding: var(--s-1) var(--s-2); font-size: 11px; font-weight: var(--fw-medium);
+  cursor: pointer; white-space: nowrap;
+  transition: border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.sched-run:hover { border-color: var(--accent); color: var(--accent); }
+.sched-run .icon { width: 12px; height: 12px; }
+
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #topbar {
   padding: var(--s-2) var(--s-4); border-bottom: 1px solid var(--line);
