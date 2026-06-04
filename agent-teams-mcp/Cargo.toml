@@ -1,0 +1,23 @@
+[package]
+name = "agent-teams-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "Agent Teams — read-only MCP sidecar (rmcp, stdio): exposes the ranked queue + workspaces to your own MCP clients (PRD §14 Phase A)"
+
+[[bin]]
+name = "agent-teams-mcp"
+path = "src/main.rs"
+
+# Phase A is read-only + stdio only. tokio + serde + rmcp land here (never in
+# state-adapter). Mutation tools, the Unix-domain socket, HTTP, and auth are
+# Phase B — deliberately absent. rmcp pinned to current 1.x (see PRD §14).
+[dependencies]
+rmcp = { version = "1", features = ["server", "transport-io", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Must match the schemars rmcp 1.7 resolves (1.x) so the JsonSchema trait
+# unifies — the derive macro emits `schemars::` paths needing the crate linked.
+schemars = "1"
+anyhow = "1"
+agent-teams-core = { path = "../core/mcp", features = ["schema"] }
