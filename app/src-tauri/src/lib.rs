@@ -1445,10 +1445,21 @@ fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
     let dest = "/Applications/Agent Teams.app";
     let pid = std::process::id();
     // single-quote the paths (handles spaces); dev paths won't contain quotes.
+    // Re-sign with the STABLE self-signed identity "Agent Teams Dev" when present
+    // (matches scripts/install-app.sh), falling back to ad-hoc only if it's absent.
+    // A fixed cert pins the Designated Requirement to the certificate + bundle id
+    // (both stable across rebuilds) instead of the cdhash, so the Screen-Recording /
+    // microphone TCC grant SURVIVES an in-app update; ad-hoc re-hashes the bundle →
+    // cdhash churns → macOS forgets the grant. NOT --options runtime (would block
+    // the very mic/screen capture we are preserving). Completes the c3 cert fix.
     let script = format!(
         "while /bin/kill -0 {pid} 2>/dev/null; do /bin/sleep 0.3; done; \
          /usr/bin/ditto '{src}' '{dest}'; \
-         /usr/bin/codesign --force --deep -s - '{dest}'; \
+         if /usr/bin/security find-identity -p codesigning 2>/dev/null | /usr/bin/grep -qF '\"Agent Teams Dev\"'; then \
+           /usr/bin/codesign --force --deep -s 'Agent Teams Dev' '{dest}'; \
+         else \
+           /usr/bin/codesign --force --deep -s - '{dest}'; \
+         fi; \
          /usr/bin/xattr -dr com.apple.quarantine '{dest}'; \
          /usr/bin/open '{dest}'",
         pid = pid,
