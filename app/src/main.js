@@ -14,6 +14,19 @@ function invoke(cmd, args) {
   return f ? f(cmd, args) : Promise.reject(new Error("Tauri API unavailable"));
 }
 
+// Build an inline Lucide icon (<svg class="icon"><use href="#id"/></svg>) via DOM —
+// SVG needs its namespace + xlink for <use>, and this keeps icon markup off innerHTML.
+function svgIcon(symbolId) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(NS, "use");
+  use.setAttribute("href", "#" + symbolId);
+  svg.appendChild(use);
+  return svg;
+}
+
 const host = document.getElementById("terminal");
 const sessions = {}; // paneId -> { term, fit, el, consumed, lastRows, lastCols }
 let activeId = null; // active pane id
@@ -22,6 +35,12 @@ let activeId = null; // active pane id
 const workspaces = {}; // wsId -> { name, color, repo, harness, paneIds:[], counter, count, dormant }
 let activeWs = null;
 let wsSeq = 0;
+// ---- Scheduler (Plan 05-02, D33): panes the backend QUEUED instead of spawning
+// (over the max_concurrent cap). No PTY/xterm yet; they live here until the
+// `workspace-admitted` event attaches them. Transient — never persisted (on reopen
+// they just re-enter admission). Keyed by pane id → { id, wsId, harness, prompt,
+// enqueuedAt }. These never appear in the "who needs you" queue. ----
+const pending = {};
 // Identity-only ramp (muted, status-free): never collides with status colors
 // (--success green / --need amber / --danger red), so a workspace's identity dot
 // can't be mistaken for a live status signal. Status dots use --need/--muted in renderWorkspaces.
@@ -245,6 +264,7 @@ async function pollQueue() {
       ]);
       renderRail(queue, all);
       renderWorkspaces(queue);
+      renderScheduler(queue);
     } catch (_) {}
   }
   setTimeout(pollQueue, 1000);
@@ -294,6 +314,115 @@ async function focusTop() {
   } catch (_) {}
 }
 
+// ---- Scheduler (Plan 05-02, D33): proactive admission-cap surface ----
+// A SEPARATE rail section from "who needs you": queued spawns don't need the human,
+// they need a free working slot. The cap (max_concurrent) is the user's rate-limit
+// guardrail (pain #4); the backend gates SPAWNS against the live `working` count.
+const SCHED_MAX_DEFAULT = 3;
+
+function schedMax() {
+  const v = parseInt(localStorage.getItem("at_max_concurrent"), 10);
+  return Number.isFinite(v) && v >= 1 ? v : SCHED_MAX_DEFAULT;
+}
+
+// Persist + push the cap to the backend, then re-render. Clamp ≥1 (mirrors the
+// backend clamp); a missing `set_max_concurrent` command (backend not yet merged)
+// rejects harmlessly into the catch.
+function setSchedMax(n) {
+  const v = Math.max(1, n | 0);
+  localStorage.setItem("at_max_concurrent", String(v));
+  if (hasTauri()) invoke("set_max_concurrent", { n: v }).catch(() => {});
+  renderScheduler();
+}
+
+// compact "12s" / "4m" / "2h" since enqueue (re-evaluated every 1s poll tick)
+function elapsedLabel(ts) {
+  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  return `${Math.floor(s / 3600)}h`;
+}
+
+// Force-admit a queued pane immediately, bypassing the cap. The actual queued→live
+// transition still arrives via the `workspace-admitted` event (single code path).
+function runNow(id) {
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  invoke("run_now", { id }).catch((e) => showToast("run now failed: " + String(e)));
+}
+
+// `workspace-admitted` (D33): the backend created the PTY for a previously queued
+// spawn (a working slot freed, or "run now"). Transition queued → live: attach the
+// terminal, fold the pane into its workspace, and send any deferred initial prompt.
+function admitPending(id, harness) {
+  const rec = pending[id];
+  delete pending[id];
+  if (!rec) {
+    // reload-desync (D33 risk): the backend admitted a queued spawn but our
+    // transient `pending` map was wiped by a webview reload, so we have no
+    // record. Don't silently drop the now-live PTY — attach it best-effort so
+    // it isn't orphaned (its wsId/deferred-prompt are unrecoverable here).
+    ensureSession(id);
+    renderScheduler();
+    return;
+  }
+  const ws = workspaces[rec.wsId];
+  if (ws) {
+    ensureSession(id);
+    if (!ws.paneIds.includes(id)) ws.paneIds.push(id);
+    ws.count = ws.paneIds.length;
+    ws.dormant = false;
+    if (rec.prompt) setTimeout(() => invoke("send_input", { id, data: rec.prompt + "\n" }), 900);
+    persistWorkspaces();
+    renderWorkspaces();
+    // if its workspace is active, fold the freshly-live pane into the layout
+    if (activeWs === rec.wsId) { if (!activeId) { activeId = id; document.getElementById("active-label").textContent = `▸ ${id}`; } relayout(); }
+  } else {
+    ensureSession(id); // workspace closed while queued — best-effort: keep the PTY readable
+  }
+  renderScheduler();
+}
+
+// Render the Scheduler section: live "Scheduler · {working}/{N}" header + one row
+// per queued pane (position · harness · elapsed · "run now"). {working} comes from
+// list_queue (rows whose state === "working") — the SAME signal the backend caps on,
+// so label and admission never disagree. Queued panes have no live session, so they
+// never appear in list_queue, never double-count, and never enter the "who needs you"
+// queue. Hidden entirely when nothing is queued (the header still carries the cap).
+let _schedWorking = 0;
+function renderScheduler(queue) {
+  if (Array.isArray(queue)) _schedWorking = queue.filter((r) => r.state === "working").length;
+  const max = schedMax();
+  const label = document.getElementById("sched-label");
+  if (label) label.textContent = `Scheduler · ${_schedWorking}/${max}`;
+  const ul = document.getElementById("scheduler");
+  if (!ul) return;
+  const ids = Object.keys(pending);
+  ul.replaceChildren();
+  if (ids.length === 0) { ul.style.display = "none"; return; }
+  ul.style.display = "";
+  ids.forEach((id, i) => {
+    const rec = pending[id];
+    const li = document.createElement("li");
+    li.className = "schedrow";
+    const dot = document.createElement("span");
+    dot.className = "sched-dot";
+    const sid = document.createElement("span");
+    sid.className = "sched-id";
+    sid.textContent = id;
+    const meta = document.createElement("span");
+    meta.className = "sched-meta";
+    // live position (order in the pending list) over the stale enqueue-time position
+    meta.textContent = `#${i + 1} · ${rec.harness} · queued ${elapsedLabel(rec.enqueuedAt)}`;
+    const run = document.createElement("button");
+    run.className = "sched-run";
+    run.title = "Admit now — bypass the concurrency cap";
+    run.append(svgIcon("i-play"), document.createTextNode("run now"));
+    run.onclick = (e) => { e.stopPropagation(); runNow(id); };
+    li.append(dot, sid, meta, run);
+    ul.appendChild(li);
+  });
+}
+
 // ---- workspaces (frontend grouping of PTY panes) ----
 
 // Spawn one pane into a workspace. The pane id is machine-safe (derived from
@@ -323,8 +452,19 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
     ws.sessionIds[idx] = sessionId;
   }
   if (hasTauri()) {
-    try { await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume }); }
+    let res;
+    try { res = await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume }); }
     catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); return null; }
+    // Scheduler (D33): over the concurrency cap the backend creates NO PTY and
+    // returns { queued:true, position }. Park the pane in the Scheduler section
+    // (no xterm, NOT in ws.paneIds — it isn't live); the `workspace-admitted`
+    // event attaches it when a working slot frees. Backward-compatible: an older
+    // backend returning `()` → res is null → falsy `res.queued` → spawn as today.
+    if (res && res.queued) {
+      pending[id] = { id, wsId, harness, prompt: prompt || null, enqueuedAt: Date.now(), position: res.position };
+      renderScheduler();
+      return id;
+    }
   }
   ensureSession(id);
   ws.paneIds.push(id);
@@ -370,6 +510,10 @@ async function closeWorkspaceGroup(wsId) {
   const ws = workspaces[wsId];
   if (!ws) return;
   for (const id of [...ws.paneIds]) await closeWorkspace(id);
+  // drop any QUEUED (un-admitted) panes for this workspace — no PTY to close, but
+  // leaving them would orphan "run now" rows that could never attach.
+  for (const pid of Object.keys(pending)) if (pending[pid].wsId === wsId) delete pending[pid];
+  renderScheduler();
   delete workspaces[wsId];
   if (activeWs === wsId) {
     const next = Object.keys(workspaces).find((w) => !workspaces[w].dormant) || null;
@@ -1131,6 +1275,21 @@ if (wsCollapseEl) wsCollapseEl.onclick = () => {
   wsCollapseEl.textContent = collapsed ? "▸" : "▾";
 };
 
+// Scheduler cap stepper (±1, clamp ≥1) → set_max_concurrent + persist + re-render.
+const schedIncEl = document.getElementById("sched-inc");
+if (schedIncEl) schedIncEl.onclick = () => setSchedMax(schedMax() + 1);
+const schedDecEl = document.getElementById("sched-dec");
+if (schedDecEl) schedDecEl.onclick = () => setSchedMax(schedMax() - 1);
+
+// `workspace-admitted` (D33): a queued spawn got its PTY — attach its live terminal.
+if (tauriEvent && tauriEvent.listen) {
+  tauriEvent.listen("workspace-admitted", (e) => {
+    const p = (e && e.payload) || {};
+    if (p.id) admitPending(p.id, p.harness);
+  });
+}
+
 loadWorkspaces();
+setSchedMax(schedMax()); // push the persisted cap to the backend + render the surface
 pollOutput();
 pollQueue();

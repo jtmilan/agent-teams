@@ -6,8 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
-use state_adapter::Harness as AdapterHarness;
-use std::collections::HashMap;
+use state_adapter::{Harness as AdapterHarness, State as AdapterState, WaitingReason};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use supervisor::{add_worktree, remove_worktree, Harness, Supervisor, WorkspaceSpec};
@@ -23,6 +23,13 @@ struct AppState {
     // persistent record of live worktrees (sibling of state_root so it survives
     // the startup wipe) — lets us sweep orphans left by crashes/restarts.
     worktree_registry: PathBuf,
+    // Plan 05-02 scheduler (D33): proactive admission cap on the `working` signal.
+    // `max_concurrent` working agents may run at once; over-cap fresh spawns wait in
+    // `pending` (no PTY) and are auto-admitted by the HUD timer as slots free.
+    max_concurrent: Mutex<usize>,
+    pending: Mutex<VecDeque<PendingSpawn>>,
+    // durable Session Run Log (sibling of state_root → survives the startup wipe).
+    runs_log: PathBuf,
 }
 
 /// One persisted worktree record (JSONL line in the registry file).
@@ -249,24 +256,122 @@ fn cursor_chat_exists(cwd: &std::path::Path) -> bool {
     }
 }
 
-/// Create a worktree (best-effort) and spawn the harness in a PTY session.
-#[tauri::command]
-fn spawn_workspace(
-    state: tauri::State<AppState>,
+// ---- Plan 05-02: BYO Scheduler — proactive admission cap + Session Run Log (D33) ----
+// At most `max_concurrent` agents may be in state `working` at once. Fresh spawns
+// over the cap are QUEUED (no PTY yet) and auto-admitted by the 1s HUD timer as
+// working agents free a slot — avoiding rate-limit thrash (pain #4) WITHOUT any
+// reactive 429 detection. The cap is admission-only: it never suspends a live agent.
+
+/// Milliseconds since the Unix epoch (0 on a clock error — best-effort timestamp).
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// A spawn deferred by the admission cap: everything `do_spawn` needs to launch it
+/// later, plus when it entered the queue (drives `queued_ms`).
+#[derive(Clone)]
+struct PendingSpawn {
     id: String,
     harness: String,
     repo: String,
-    // Plan 04-02: stable conversation id (frontend-owned, persisted in localStorage)
-    // and whether this spawn is a reopen (resume) vs a fresh create. Optional so
-    // cursor (no settable id) and any older call site still work.
     session_id: Option<String>,
-    resume: Option<bool>,
-) -> Result<(), String> {
-    let h = parse_harness(&harness).ok_or("unknown harness")?;
-    let repo_path = PathBuf::from(&repo);
+    resume: bool,
+    enqueued_at: u64,
+}
+
+/// Result of a spawn request: did it queue (cap full) and, if so, its 1-based queue
+/// position. `{queued:false, position:0}` = spawned now. Backward-compatible — older
+/// callers that ignore the value (e.g. main.js) are unaffected.
+#[derive(Serialize)]
+struct SpawnResult {
+    queued: bool,
+    position: usize,
+}
+
+/// One Session Run Log record (a JSONL line in `runs.jsonl`). Durable substrate for
+/// the scheduler now (`queued_ms`) and session-history / the MCP Context-Router
+/// later. Timestamps are unix ms.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+struct RunRecord {
+    id: String,
+    harness: String,
+    enqueued_at: u64,
+    admitted_at: u64,
+    queued_ms: u64,
+}
+
+/// Serialize a [`RunRecord`] to its one-line JSONL form. Pure → unit-tested.
+fn run_log_line(r: &RunRecord) -> String {
+    serde_json::to_string(r).unwrap_or_default()
+}
+
+/// Append a run record to the log (best-effort: create+append, ignore I/O errors so
+/// the spawn path never fails on logging).
+fn append_run(path: &std::path::Path, r: &RunRecord) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}", run_log_line(r));
+    }
+}
+
+/// Read all run records (tolerant: skips blank/garbage lines). The reader half of
+/// the run-log contract — consumed by session-history / the MCP plan later.
+#[allow(dead_code)]
+fn read_runs(path: &std::path::Path) -> Vec<RunRecord> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<RunRecord>(l).ok())
+        .collect()
+}
+
+/// Run-log path — a SIBLING of state_root (mirrors `default_registry_path`) so the
+/// startup state-dir wipe (D7) never erases the history.
+fn default_runs_path() -> PathBuf {
+    let sr = default_state_root();
+    let name = sr
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agent-teams".to_string());
+    sr.parent()
+        .map(|p| p.join(format!("{name}-runs.jsonl")))
+        .unwrap_or_else(|| PathBuf::from("agent-teams-runs.jsonl"))
+}
+
+/// Pure admission decision: is there a free slot to admit one more working agent?
+/// `working < max`. Unit-tested like `compute_queue` (max is clamped ≥1 on set).
+fn admit_decision(working: usize, max: usize) -> bool {
+    working < max
+}
+
+/// Count sessions currently in `State::Working` that are also live in this process
+/// (D7: ignore stale event files from prior runs). Pure over a state_root + live set.
+fn working_count(
+    state_root: &std::path::Path,
+    live: &std::collections::HashSet<String>,
+) -> usize {
+    current_states(&discover(state_root))
+        .into_iter()
+        .filter(|(id, _, st)| live.contains(id) && st.state == AdapterState::Working)
+        .count()
+}
+
+/// Real spawn: create a (best-effort) worktree, launch the harness PTY, register the
+/// supervisor + worktree meta, and append a run-log record. The ONE spawn body —
+/// shared by the `spawn_workspace` command (under-cap path), the admission tick, and
+/// `run_now`. `ps.enqueued_at` vs now drives `queued_ms` (0 for an immediate spawn).
+fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
+    let h = parse_harness(&ps.harness).ok_or("unknown harness")?;
+    let repo_path = PathBuf::from(&ps.repo);
     // isolate in a (sparse-scoped) worktree; fall back to the folder itself if
     // it's not inside a git repo. On reopen this reuses an existing worktree dir.
-    let wt = add_worktree(&repo_path, &id).ok();
+    let wt = add_worktree(&repo_path, &ps.id).ok();
     let cwd = wt
         .as_ref()
         .map(|w| w.cwd.clone())
@@ -279,8 +384,8 @@ fn spawn_workspace(
     //           stays stable so the NEXT reopen can resume).
     //   cursor: no chat for this cwd → no `--continue` (fresh chat) instead of
     //           `cursor-agent --continue` hard-exiting.
-    let sess_id = session_id;
-    let mut do_resume = resume.unwrap_or(false);
+    let sess_id = ps.session_id.clone();
+    let mut do_resume = ps.resume;
     if do_resume {
         match h {
             Harness::Claude => {
@@ -299,7 +404,7 @@ fn spawn_workspace(
     }
 
     let spec = WorkspaceSpec {
-        id: id.clone(),
+        id: ps.id.clone(),
         harness: h,
         worktree: cwd,
         session_id: sess_id,
@@ -310,7 +415,7 @@ fn spawn_workspace(
         Err(e) => {
             // spawn failed — don't leak the worktree we just created
             if let Some(w) = &wt {
-                let _ = remove_worktree(&w.git_root, &id, &w.root);
+                let _ = remove_worktree(&w.git_root, &ps.id, &w.root);
             }
             return Err(e.to_string());
         }
@@ -319,11 +424,127 @@ fn spawn_workspace(
     // orphaned by a crash/restart. Only when a real worktree exists — never the
     // fallback, so we never sweep the user's actual repo.
     let wt_meta = wt.map(|w| {
-        registry_add(&state.worktree_registry, &id, &w.git_root, &w.root);
+        registry_add(&state.worktree_registry, &ps.id, &w.git_root, &w.root);
         (w.git_root, w.root)
     });
-    state.sups.lock().unwrap().insert(id.clone(), sup);
-    state.meta.lock().unwrap().insert(id, wt_meta);
+    state.sups.lock().unwrap().insert(ps.id.clone(), sup);
+    state.meta.lock().unwrap().insert(ps.id.clone(), wt_meta);
+
+    // Durable run-log record (best-effort; never fail the spawn on log I/O).
+    let now = now_millis();
+    append_run(
+        &state.runs_log,
+        &RunRecord {
+            id: ps.id.clone(),
+            harness: ps.harness.clone(),
+            enqueued_at: ps.enqueued_at,
+            admitted_at: now,
+            queued_ms: now.saturating_sub(ps.enqueued_at),
+        },
+    );
+    Ok(())
+}
+
+/// Spawn a workspace — or QUEUE it when the working-agent cap is already full (D33).
+/// Fresh creates over the cap are recorded as pending (no PTY yet) and auto-admitted
+/// by the HUD timer as slots free; reopens and under-cap creates spawn immediately
+/// exactly as before. Returns whether it queued (+ 1-based position).
+#[tauri::command]
+fn spawn_workspace(
+    state: tauri::State<AppState>,
+    id: String,
+    harness: String,
+    repo: String,
+    // Plan 04-02: stable conversation id (frontend-owned, persisted in localStorage)
+    // and whether this spawn is a reopen (resume) vs a fresh create. Optional so
+    // cursor (no settable id) and any older call site still work.
+    session_id: Option<String>,
+    resume: Option<bool>,
+) -> Result<SpawnResult, String> {
+    let is_reopen = resume.unwrap_or(false);
+    let already_live = state.sups.lock().unwrap().contains_key(&id);
+
+    // Admission gate (D33): only fresh creates (not reopen-of-live) are capped. At or
+    // over the cap → enqueue and return the queue position instead of spawning. A
+    // just-admitted agent emits SessionStart→Working, so the count holds tick-to-tick.
+    if !is_reopen && !already_live {
+        // Already queued? Don't spawn here AND don't re-enqueue — the timer owns
+        // admitting it. (Avoids the double-spawn when a re-submit of a pending id
+        // arrives while a slot happens to be free: the gate would fall through to
+        // do_spawn, then the timer would pop+spawn the same id a second time.)
+        {
+            let pend = state.pending.lock().unwrap();
+            if let Some(i) = pend.iter().position(|p| p.id == id) {
+                return Ok(SpawnResult { queued: true, position: i + 1 });
+            }
+        }
+        let live: std::collections::HashSet<String> =
+            state.sups.lock().unwrap().keys().cloned().collect();
+        let wc = working_count(&state.state_root, &live);
+        let max = *state.max_concurrent.lock().unwrap();
+        if !admit_decision(wc, max) {
+            let mut pend = state.pending.lock().unwrap();
+            if !pend.iter().any(|p| p.id == id) {
+                pend.push_back(PendingSpawn {
+                    id: id.clone(),
+                    harness,
+                    repo,
+                    session_id,
+                    resume: false,
+                    enqueued_at: now_millis(),
+                });
+            }
+            let position = pend
+                .iter()
+                .position(|p| p.id == id)
+                .map(|i| i + 1)
+                .unwrap_or_else(|| pend.len());
+            return Ok(SpawnResult { queued: true, position });
+        }
+    }
+
+    // Under the cap (or a reopen/re-attach) → spawn now exactly as today.
+    do_spawn(
+        state.inner(),
+        &PendingSpawn {
+            id,
+            harness,
+            repo,
+            session_id,
+            resume: is_reopen,
+            enqueued_at: now_millis(),
+        },
+    )?;
+    Ok(SpawnResult { queued: false, position: 0 })
+}
+
+/// Set the working-agent admission cap (Plan 05-02). Clamped to ≥1; returns the
+/// effective value so the frontend can reflect any clamp.
+#[tauri::command]
+fn set_max_concurrent(state: tauri::State<AppState>, n: usize) -> usize {
+    let clamped = n.max(1);
+    *state.max_concurrent.lock().unwrap() = clamped;
+    clamped
+}
+
+/// Force-admit a specific pending spawn NOW, bypassing the cap (the "run now"
+/// override). Errs if the id isn't currently pending.
+#[tauri::command]
+fn run_now(state: tauri::State<AppState>, app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let popped = {
+        let mut pend = state.pending.lock().unwrap();
+        let pos = pend
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or("no such pending workspace")?;
+        pend.remove(pos)
+    };
+    let ps = popped.ok_or("no such pending workspace")?;
+    do_spawn(state.inner(), &ps)?;
+    let _ = app.emit(
+        "workspace-admitted",
+        serde_json::json!({ "id": ps.id, "harness": ps.harness }),
+    );
     Ok(())
 }
 
@@ -399,6 +620,12 @@ fn open_external(url: String) -> Result<(), String> {
 fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result<(), String> {
     let mut m = state.sups.lock().unwrap();
     let sup = m.get_mut(&id).ok_or("no such workspace")?;
+    // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
+    // silently swallowing them — the caller surfaces the error rather than the input
+    // vanishing into a corpse. Mutation path; also the gate every MCP write inherits.
+    if !sup.is_alive() {
+        return Err("workspace is no longer alive".into());
+    }
     sup.write(data.as_bytes()).map_err(|e| e.to_string())
 }
 
@@ -444,14 +671,36 @@ fn compute_queue(
                 AdapterHarness::Cursor => "cursor",
             }
             .to_string(),
-            state: format!("{:?}", st.state).to_lowercase(),
-            reason: st
-                .waiting_reason
-                .map(|r| format!("{:?}", r).to_lowercase())
-                .unwrap_or_else(|| "-".to_string()),
+            state: state_str(st.state).to_string(),
+            reason: reason_str(st.waiting_reason).to_string(),
             needs_human: st.needs_human,
         })
         .collect()
+}
+
+/// Project a `State` to its canonical wire string (snake_case). Mirrors
+/// `adapter.rs` so `compute_queue` and the adapter binary agree.
+fn state_str(s: AdapterState) -> &'static str {
+    match s {
+        AdapterState::Idle => "idle",
+        AdapterState::Working => "working",
+        AdapterState::Waiting => "waiting",
+        AdapterState::Done => "done",
+        AdapterState::Error => "error",
+    }
+}
+
+/// Project a waiting reason to its canonical wire string — `turn_end`/`rate_limit`,
+/// NOT the off-spec `turnend`/`ratelimit` the old `format!("{:?}").to_lowercase()`
+/// emitted. Mirrors `adapter.rs` and the §5.7 wire contract.
+fn reason_str(r: Option<WaitingReason>) -> &'static str {
+    match r {
+        Some(WaitingReason::Approval) => "approval",
+        Some(WaitingReason::Question) => "question",
+        Some(WaitingReason::TurnEnd) => "turn_end",
+        Some(WaitingReason::RateLimit) => "rate_limit",
+        None => "-",
+    }
 }
 
 /// The ranked "who needs you" queue (frontend command). Thin wrapper over
@@ -869,6 +1118,11 @@ pub fn run() {
                 hooks_dir,
                 state_root,
                 worktree_registry,
+                // Plan 05-02 scheduler: default cap of 3 working agents; empty queue;
+                // run-log as a sibling of state_root (survives the startup wipe).
+                max_concurrent: Mutex::new(3),
+                pending: Mutex::new(VecDeque::new()),
+                runs_log: default_runs_path(),
             });
 
             // OS-global ⌘⇧J: raise the window + tell the frontend to jump to the
@@ -986,6 +1240,38 @@ pub fn run() {
                     }
                     prev = needs.iter().map(|r| r.id.clone()).collect();
 
+                    // ---- Plan 05-02 admission tick (D33) ----
+                    // Fill free working slots from the pending queue. Compute the
+                    // working count ONCE, then increment it per successful admit IN
+                    // THIS TICK: the just-spawned agent's SessionStart→Working hook may
+                    // not have landed yet, so the local count reserves the slot and
+                    // stops us draining the whole queue past the cap in one tick.
+                    // A spawn error drops that pending entry (logged), never blocks.
+                    {
+                        let st = timer_handle.state::<AppState>();
+                        let max = *st.max_concurrent.lock().unwrap();
+                        let live: std::collections::HashSet<String> =
+                            st.sups.lock().unwrap().keys().cloned().collect();
+                        let mut wc = working_count(&state_root_timer, &live);
+                        while admit_decision(wc, max) {
+                            let next = st.pending.lock().unwrap().pop_front();
+                            let Some(ps) = next else { break };
+                            match do_spawn(st.inner(), &ps) {
+                                Ok(()) => {
+                                    let _ = timer_handle.emit(
+                                        "workspace-admitted",
+                                        serde_json::json!({ "id": ps.id, "harness": ps.harness }),
+                                    );
+                                    wc += 1;
+                                }
+                                Err(e) => eprintln!(
+                                    "[agent-teams] admit failed for {}: {e} — dropped",
+                                    ps.id
+                                ),
+                            }
+                        }
+                    }
+
                     // dev self-updater: if a dev-source pointer exists and the
                     // target build is newer than us, surface it ONCE (edge-
                     // triggered on the target mtime) — emit `update-available`
@@ -1030,7 +1316,9 @@ pub fn run() {
             orchestrate,
             bridge_new_run,
             bridge_synthesize,
-            apply_update
+            apply_update,
+            set_max_concurrent,
+            run_now
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1162,5 +1450,106 @@ mod orchestrate_tests {
         assert!(parse_dispatch(&envelope("[{\"id\":\"ghost\",\"task\":\"y\"}]"), &known(&["a"])).is_err());
         // empty task filtered → zero kept → Err
         assert!(parse_dispatch(&envelope("[{\"id\":\"a\",\"task\":\"  \"}]"), &known(&["a"])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+
+    #[test]
+    fn admit_decision_boundaries() {
+        assert!(admit_decision(0, 3));
+        assert!(admit_decision(2, 3));
+        assert!(!admit_decision(3, 3), "at cap → no admit");
+        assert!(!admit_decision(4, 3), "over cap → no admit");
+        assert!(admit_decision(0, 1));
+        assert!(!admit_decision(1, 1));
+        assert!(!admit_decision(0, 0), "max 0 → never admit");
+    }
+
+    /// Write a minimal `events.jsonl` (state-writer.sh shape) that `current_states`
+    /// normalizes: claude UserPromptSubmit → Working, claude Stop → Done.
+    fn write_event(state_root: &std::path::Path, id: &str, harness: &str, event: &str) {
+        let dir = state_root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = format!("{{\"harness\":\"{harness}\",\"event\":\"{event}\",\"ts\":1}}\n");
+        std::fs::write(dir.join("events.jsonl"), line).unwrap();
+    }
+
+    #[test]
+    fn working_count_counts_only_live_working() {
+        let root = std::env::temp_dir().join(format!("at-wc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_event(&root, "w-work", "claude", "UserPromptSubmit"); // → Working, live
+        write_event(&root, "w-dead", "claude", "UserPromptSubmit"); // → Working, NOT live
+        write_event(&root, "w-done", "claude", "Stop"); // → Done, live
+        let live: std::collections::HashSet<String> = ["w-work", "w-done", "w-ghost"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(working_count(&root, &live), 1, "only w-work is Working AND live");
+        // missing root → 0, never panics
+        assert_eq!(
+            working_count(std::path::Path::new("/nonexistent/state-root"), &live),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_record_round_trips_and_read_is_tolerant() {
+        let rec = RunRecord {
+            id: "ws-p0".into(),
+            harness: "claude".into(),
+            enqueued_at: 1_000,
+            admitted_at: 3_500,
+            queued_ms: 2_500,
+        };
+        // pure line → parse back equals original
+        let back: RunRecord = serde_json::from_str(&run_log_line(&rec)).unwrap();
+        assert_eq!(back, rec);
+
+        // append + tolerant read: a garbage line between records is skipped
+        let path = std::env::temp_dir().join(format!("at-runs-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        append_run(&path, &rec);
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "not json at all").unwrap();
+        }
+        let rec2 = RunRecord {
+            id: "ws-p1".into(),
+            harness: "cursor".into(),
+            enqueued_at: 0,
+            admitted_at: 0,
+            queued_ms: 0,
+        };
+        append_run(&path, &rec2);
+        assert_eq!(read_runs(&path), vec![rec, rec2], "garbage skipped, order preserved");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn runs_log_is_a_sibling_of_state_root() {
+        let p = default_runs_path();
+        let sr = default_state_root();
+        assert_eq!(p.parent(), sr.parent(), "runs.jsonl must be a sibling of state_root");
+        assert_ne!(p, sr);
+        // not UNDER state_root → survives the startup wipe (AC-3)
+        assert!(!p.starts_with(&sr));
+    }
+
+    #[test]
+    fn reason_and_state_projection_is_snake_case() {
+        // the turnend→turn_end fix: canonical wire strings, not Debug-lowercased
+        assert_eq!(reason_str(Some(WaitingReason::TurnEnd)), "turn_end");
+        assert_eq!(reason_str(Some(WaitingReason::RateLimit)), "rate_limit");
+        assert_eq!(reason_str(Some(WaitingReason::Approval)), "approval");
+        assert_eq!(reason_str(Some(WaitingReason::Question)), "question");
+        assert_eq!(reason_str(None), "-");
+        assert_eq!(state_str(AdapterState::Working), "working");
+        assert_eq!(state_str(AdapterState::Done), "done");
     }
 }
