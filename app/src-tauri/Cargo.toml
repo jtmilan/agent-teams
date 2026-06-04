@@ -10,7 +10,7 @@ resolver = "2"
 
 [package]
 name = "app"
-version = "0.2.0"
+version = "0.3.0"
 description = "Agent Teams — desktop supervisor for parallel AI coding agents in isolated git worktrees, surfaced through one ranked who-needs-you queue."
 authors = ["Jeffry M <jtmilan@gmail.com>"]
 edition = "2021"
@@ -43,4 +43,10 @@ agent-teams-core = { path = "../../core/mcp" }
 # (euid) check on the Unix-domain mutation socket. macOS uses getpeereid (not the
 # Linux SO_PEERCRED). libc (not nix) keeps the dep surface minimal.
 libc = "0.2"
+# Plan 05-04 (voice INPUT): in-app mic capture. cpal = raw CoreAudio input stream
+# (NOT a Tauri plugin → no capability entry; TCC is owned by the entitled app bundle,
+# the 05-03 lesson). hound writes the captured PCM to a WAV; afconvert (system bin)
+# downsamples to whisper's 16 kHz s16le (cpal+hound do NOT resample).
+cpal = "0.16"
+hound = "3.5"
 

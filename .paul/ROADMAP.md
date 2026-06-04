@@ -35,7 +35,7 @@ Derived from PRD §11 (pains → phases) + post-spike decomposition. The whole p
 
 | Phase | Name | Delivers | Status |
 |---|---|---|---|
-| **06** | MCP / Context Router | read-only MCP sidecar (adapter-as-resource) → live-registry liveness → **Phase B** mutations (Unix socket + peer-cred + opt-in loopback HTTP + Keychain) → Context Router | 🟡 **In progress** — Phase A sidecar ✅ (PR #22) + live-registry/Phase-B scaffold ✅ (PR #25); **06-01** SSOT rewrite (D37) + **06-02** Phase B (D38) 📋 PLANNED (PR #26, await APPLY). Also queued: **05-04** live mic→whisper (D36). |
+| **06** | MCP / Context Router | read-only MCP sidecar (adapter-as-resource) → live-registry liveness → **Phase B** mutations (Unix socket + peer-cred + opt-in loopback HTTP + Keychain) → **Context Router** (orchestrate/broadcast/handoff as MCP tools) | 🟡 **In progress (1/3)** — Phase A sidecar ✅ (PR #22) + scaffold ✅ (PR #25); **06-01 SSOT rewrite + live-registry writer ✅ APPLY'd + GUI-verified** (D37, PR #42); **06-02 Phase B** (D38) — inert skeleton landed (PR #41), socket+euid impl in progress; **06-03 Context Router** (D44, the v2 headline) 📋 PLANNED, depends 06-02. Also queued: **05-04** live mic→whisper (D36). |
 
 ## Later milestones (not v0.1 — hold the line)
 

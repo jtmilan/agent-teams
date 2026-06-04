@@ -351,6 +351,59 @@ impl Supervisor {
     }
 }
 
+/// Reset a (reused) worktree's branch back to `target` and remove untracked files,
+/// so a Bridge pane never starts on a STALE base (07-03 / D41, RC-2). DESTRUCTIVE:
+/// `git reset --hard` + `git clean -fd` discard any uncommitted prior-run work in
+/// the worktree. The caller MUST gate this on an explicit opt-in — never the normal
+/// reopen path, which keeps uncommitted files (D19). The worktree's PATH, id, and
+/// branch are UNCHANGED (so cursor `md5(cwd)` + claude resume keys still resolve —
+/// Approach A: freshen the base in place, no identity churn).
+///
+/// `target` is pinned to a SHA first (a concurrent `main` move can't shift it
+/// mid-reset). No-op (Ok) when the worktree is already at that SHA — so calling it
+/// on a freshly-created worktree (already at `main`) does nothing destructive.
+pub fn freshen_worktree(wt: &Worktree, target: &str) -> std::io::Result<()> {
+    // pin target → SHA
+    let sha_out = git_out(&wt.root, &["rev-parse", "--verify", target])?;
+    if !sha_out.status.success() {
+        return Err(io_err(format!(
+            "freshen: cannot resolve '{target}': {}",
+            String::from_utf8_lossy(&sha_out.stderr)
+        )));
+    }
+    let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+
+    // already fresh? (a just-created worktree is at main) → no destructive op (AC-3)
+    let head_out = git_out(&wt.root, &["rev-parse", "HEAD"])?;
+    let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    if head_out.status.success() && head == sha {
+        return Ok(());
+    }
+
+    // discard ALL prior-run state: branch → pinned base, then remove untracked
+    let reset = git_out(&wt.root, &["reset", "--hard", &sha])?;
+    if !reset.status.success() {
+        return Err(io_err(format!(
+            "freshen: reset --hard failed: {}",
+            String::from_utf8_lossy(&reset.stderr)
+        )));
+    }
+    let clean = git_out(&wt.root, &["clean", "-fd"])?;
+    if !clean.status.success() {
+        return Err(io_err(format!(
+            "freshen: clean -fd failed: {}",
+            String::from_utf8_lossy(&clean.stderr)
+        )));
+    }
+    // keep a sparse worktree sparse (reset honors the cone, but reapply is the guard)
+    if let Ok(list) = git_out(&wt.root, &["sparse-checkout", "list"]) {
+        if list.status.success() && !list.stdout.is_empty() {
+            let _ = git_out(&wt.root, &["sparse-checkout", "reapply"]);
+        }
+    }
+    Ok(())
+}
+
 fn io_err<E: std::fmt::Display>(e: E) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
 }
@@ -391,5 +444,70 @@ mod tests {
     fn session_args_bash_never() {
         assert!(session_args(Harness::Bash, Some("abc"), false).is_empty());
         assert!(session_args(Harness::Bash, Some("abc"), true).is_empty());
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git").current_dir(dir).args(args).output().expect("git")
+    }
+
+    // 07-03 / D41: freshen_worktree resets a diverged + dirty worktree back to the
+    // pinned base (discarding committed-ahead work AND untracked files) while leaving
+    // the path/branch unchanged; and is a no-op when already at the target.
+    #[test]
+    fn freshen_worktree_resets_diverged_and_dirty_to_base() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let repo = std::env::temp_dir().join(format!("at-freshen-test-{nonce}"));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("base.txt"), "v1").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        let base_sha = String::from_utf8_lossy(&git(&repo, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        let wt = add_worktree(&repo, "freshen1").expect("add_worktree");
+        assert!(wt.branch.contains("freshen1"));
+
+        // diverge: commit an edit on the worktree branch, then leave it dirty
+        std::fs::write(wt.root.join("base.txt"), "v2-EDITED").unwrap();
+        std::fs::write(wt.root.join("committed-ahead.txt"), "ahead").unwrap();
+        git(&wt.root, &["add", "-A"]);
+        git(&wt.root, &["commit", "-q", "-m", "diverged"]);
+        std::fs::write(wt.root.join("untracked-dirty.txt"), "dirty").unwrap();
+        let diverged = String::from_utf8_lossy(&git(&wt.root, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        assert_ne!(diverged, base_sha, "precondition: worktree is ahead of base");
+
+        freshen_worktree(&wt, &base_sha).expect("freshen");
+
+        // back to base: HEAD == base, tracked file restored, BOTH ahead-commit file
+        // and untracked file gone — branch + path unchanged.
+        let head = String::from_utf8_lossy(&git(&wt.root, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        assert_eq!(head, base_sha, "HEAD reset to pinned base");
+        assert_eq!(std::fs::read_to_string(wt.root.join("base.txt")).unwrap(), "v1");
+        assert!(!wt.root.join("committed-ahead.txt").exists(), "ahead commit's file gone");
+        assert!(!wt.root.join("untracked-dirty.txt").exists(), "untracked cleaned");
+        let branch = String::from_utf8_lossy(&git(&wt.root, &["rev-parse", "--abbrev-ref", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        assert!(branch.contains("freshen1"), "branch unchanged: {branch}");
+
+        // idempotent no-op when already at target
+        freshen_worktree(&wt, &base_sha).expect("freshen no-op");
+        assert_eq!(std::fs::read_to_string(wt.root.join("base.txt")).unwrap(), "v1");
+
+        let _ = remove_worktree(&repo, "freshen1", &wt.root);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }
