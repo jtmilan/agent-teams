@@ -37,15 +37,23 @@ let activeWs = null;
 let wsSeq = 0;
 // ---- Scheduler (Plan 05-02, D33): panes the backend QUEUED instead of spawning
 // (over the max_concurrent cap). No PTY/xterm yet; they live here until the
-// `workspace-admitted` event attaches them. Transient — never persisted (on reopen
-// they just re-enter admission). Keyed by pane id → { id, wsId, harness, prompt,
-// enqueuedAt }. These never appear in the "who needs you" queue. ----
+// `workspace-admitted` event attaches them. Keyed by pane id → { id, wsId, harness,
+// prompt, enqueuedAt, position }. These never appear in the "who needs you" queue.
+// PERSISTED to localStorage (at_pending): a webview reload keeps the Rust backend (and
+// its queue) ALIVE but wipes this JS map, so without persistence a queued pane would
+// vanish from the Scheduler (row + "run now") and its admit event would land with no
+// record. Persist + restore so the row survives the reload, and reconcilePending()
+// adopts any pane the backend admitted while we were gone. (A FULL app restart kills
+// the backend queue; leftover entries can't re-admit — see reconcilePending note.) ----
 const pending = {};
-// Panes the frontend KNOWS are dead — a send_input failed with "workspace is no
-// longer alive" / "no such workspace". The backend may still list a dead pane as
-// needs_human (it lingers in `sups`), so we track death frontend-side to light the
-// error dot (D30 UI half) and to stop re-targeting the corpse in Speak & Send.
+// Panes the frontend KNOWS are dead — a send_input rejected with "workspace is no
+// longer alive" / "no such workspace" (lib.rs send_input). The backend may still list
+// a dead pane as needs_human (it lingers in `sups`), so we track death frontend-side to
+// light the error dot (D30) and stop re-targeting the corpse. DEAD_RE is the single
+// source of truth for that death-error match — shared by Speak&Send, broadcast, and
+// dispatch so the three callers can't drift.
 const deadPanes = new Set();
+const DEAD_RE = /no longer alive|no such workspace|not alive/i;
 // last list_queue poll, cached so we can re-render the rail synchronously (e.g. to
 // repaint a dot the instant a send fails, without waiting for the next 1s tick).
 let _lastQueue = [];
@@ -117,7 +125,11 @@ function ensureSession(id) {
     // broadcast mode: one keystroke → every pane in the active workspace
     // (tmux synchronize-panes / iTerm2 broadcast). Otherwise just this pane.
     if (broadcast) {
-      for (const pid of broadcastTargets()) invoke("send_input", { id: pid, data: d });
+      // a pane that died since the last keystroke rejects → mark it dead (D30) and
+      // surface ONE coalesced "N dead, skipped" toast; broadcastTargets drops it next.
+      for (const pid of broadcastTargets()) {
+        invoke("send_input", { id: pid, data: d }).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([pid]); });
+      }
     } else {
       invoke("send_input", { id, data: d });
     }
@@ -143,10 +155,13 @@ let gridMode = false;
 let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
 let broadcast = false; // type once → every pane in the active workspace
 
-// panes that receive broadcast input: the active workspace's live panes.
+// panes that receive broadcast input: the active workspace's live panes, MINUS any
+// known-dead corpse (D30) — typing into a dead PTY just errors, and its red dot
+// already signals death. A pane that dies mid-broadcast is caught by the send .catch
+// (noteDeadPanes) and drops out of this set on the next keystroke.
 function broadcastTargets() {
   const ws = activeWs ? workspaces[activeWs] : null;
-  return ws ? ws.paneIds.filter((id) => sessions[id]) : [];
+  return ws ? ws.paneIds.filter((id) => sessions[id] && !deadPanes.has(id)) : [];
 }
 
 // Select a tile as the active pane WITHOUT leaving grid — the active outline
@@ -271,6 +286,7 @@ async function pollQueue() {
         invoke("list_workspaces"),
       ]);
       _lastQueue = queue;
+      reconcilePending(all); // reload-reconcile: adopt panes admitted while we were gone
       renderRail(queue, all);
       renderWorkspaces(queue);
       renderScheduler(queue);
@@ -335,12 +351,19 @@ function schedMax() {
 }
 
 // Persist + push the cap to the backend, then re-render. Clamp ≥1 (mirrors the
-// backend clamp); a missing `set_max_concurrent` command (backend not yet merged)
-// rejects harmlessly into the catch.
-function setSchedMax(n) {
+// backend clamp). `surface` toasts a backend rejection — but only on a USER action
+// (the ± stepper), never the silent startup push, so a failed cap change can't leave
+// the label silently disagreeing with the backend's actual admission gate. The toast
+// is rare: set_max_concurrent (lib.rs) returns the clamped value and only rejects on
+// an IPC-layer error.
+function setSchedMax(n, surface = false) {
   const v = Math.max(1, n | 0);
   localStorage.setItem("at_max_concurrent", String(v));
-  if (hasTauri()) invoke("set_max_concurrent", { n: v }).catch(() => {});
+  if (hasTauri()) {
+    invoke("set_max_concurrent", { n: v }).catch((e) => {
+      if (surface) showToast("Couldn't set concurrency cap: " + String(e));
+    });
+  }
   renderScheduler();
 }
 
@@ -365,6 +388,7 @@ function runNow(id) {
 function admitPending(id, harness) {
   const rec = pending[id];
   delete pending[id];
+  persistPending(); // durable BEFORE any reload, so a reconcile can't re-admit + double-send
   if (!rec) {
     // reload-desync (D33 risk): the backend admitted a queued spawn but our
     // transient `pending` map was wiped by a webview reload, so we have no
@@ -472,6 +496,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
     // backend returning `()` → res is null → falsy `res.queued` → spawn as today.
     if (res && res.queued) {
       pending[id] = { id, wsId, harness, prompt: prompt || null, enqueuedAt: Date.now(), position: res.position };
+      persistPending(); // survive a webview reload (backend queue stays alive)
       renderScheduler();
       return id;
     }
@@ -523,6 +548,7 @@ async function closeWorkspaceGroup(wsId) {
   // drop any QUEUED (un-admitted) panes for this workspace — no PTY to close, but
   // leaving them would orphan "run now" rows that could never attach.
   for (const pid of Object.keys(pending)) if (pending[pid].wsId === wsId) delete pending[pid];
+  persistPending();
   renderScheduler();
   delete workspaces[wsId];
   if (activeWs === wsId) {
@@ -620,6 +646,43 @@ function loadWorkspaces() {
     workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], sessionIds: Array.isArray(d.sessionIds) ? d.sessionIds : [], harnesses: Array.isArray(d.harnesses) ? d.harnesses : [], counter: 0, count: d.count || 1, dormant: true };
   }
   renderWorkspaces();
+}
+
+// ---- Scheduler pending persistence (Plan 05-02 reload-reconcile) ----
+// Persist the whole queued-pane map (small + JSON-safe) so a webview reload doesn't
+// orphan a queued pane (its row + "run now") or strand its admit event.
+function persistPending() {
+  try { localStorage.setItem("at_pending", JSON.stringify(Object.values(pending))); } catch (_) {}
+}
+// Restore the queued-pane map on load. After a reload the Rust backend (and its queue)
+// is still alive, so these rows are real; reconcilePending() then sorts out any that
+// were admitted while we were gone.
+function loadPending() {
+  let recs = [];
+  try { recs = JSON.parse(localStorage.getItem("at_pending") || "[]"); } catch (_) { recs = []; }
+  if (!Array.isArray(recs)) recs = [];
+  for (const r of recs) { if (r && r.id) pending[r.id] = r; }
+  renderScheduler();
+}
+// Reload-reconcile: a restored `pending` entry may already have been ADMITTED by the
+// backend while the webview was reloading (its `workspace-admitted` event fired into
+// the void). Any pending id the backend now lists as a LIVE workspace was admitted →
+// adopt it via admitPending so it isn't stranded as a phantom "run now" row that can
+// never attach. Queued (un-admitted) panes have no PTY, so they never appear in
+// list_workspaces and are left as live Scheduler rows. Runs once per load.
+//   Known limit: a FULL app restart (not a reload) kills the backend queue, so a
+//   leftover entry is neither live (won't reconcile here) nor still-queued (its
+//   "run now" rejects "no such pending workspace"); it lingers until its workspace is
+//   closed (closeWorkspaceGroup drops it). In-scope reload is fully covered.
+let _pendingReconciled = false;
+function reconcilePending(all) {
+  if (_pendingReconciled || !Array.isArray(all)) return;
+  _pendingReconciled = true;
+  if (!Object.keys(pending).length) return;
+  const live = new Set(all);
+  for (const id of Object.keys(pending)) {
+    if (live.has(id)) admitPending(id, pending[id].harness);
+  }
 }
 
 // Reopen a dormant workspace in place (same wsId, no duplicate): respawn N panes,
@@ -1161,15 +1224,13 @@ async function dispatchBridge() {
   if (bridgeRunDir) {
     try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal })); } catch (_) {}
   }
-  let n = 0;
-  const dispatchedIds = [];
-  for (const d of bridgePreview) {
-    if (!sessions[d.id]) continue;
-    // append the write-instruction INLINE (no embedded newline): send_input types raw
-    // bytes into the agent's TUI where \n submits, so the whole prompt must be ONE line
-    // with a single trailing newline — else the task submits early and the instruction
-    // lands as a separate message. (07-01 P2-A: single-quoted strings so the backticks
-    // in the template are literal markdown for the agent, never JS template delimiters.)
+  // Build a pane's full prompt: its task + (when we have a run dir) the fan-in
+  // write-instruction. Appended INLINE (no embedded newline): send_input types raw
+  // bytes into the agent's TUI where \n submits, so the whole prompt must be ONE line
+  // with a single trailing newline — else the task submits early and the instruction
+  // lands as a separate message. (07-01 P2-A: single-quoted strings so the backticks
+  // in the template are literal markdown for the agent, never JS template delimiters.)
+  const buildTask = (d) => {
     let task = d.task;
     if (bridgeRunDir) {
       task += '  —  When finished, write your COMPLETE result as Markdown to this EXACT path'
@@ -1182,9 +1243,37 @@ async function dispatchBridge() {
         + ' "## UNVERIFIED": every claim you could NOT check and why (e.g. could not see a sibling worktree);'
         + ' "## BOUNDARIES": the files you touched. An empty section is its heading plus "none".';
     }
-    invoke("send_input", { id: d.id, data: task + "\n" });
-    dispatchedIds.push(d.id);
-    n++;
+    return task;
+  };
+  // Skip panes with no live session (never spawned / closed) and KNOWN-dead corpses
+  // (D30) — typing into a dead PTY just errors, and a corpse never writes its fan-in
+  // report, so it must not enter the manifest/monitor either. Count the corpses.
+  let dead = 0;
+  const liveTargets = [];
+  for (const d of bridgePreview) {
+    if (!sessions[d.id]) continue;
+    if (deadPanes.has(d.id)) { dead++; continue; }
+    liveTargets.push(d);
+  }
+  // await each send (order preserved) so a pane that dies ON dispatch is caught and
+  // skipped from fan-in, not silently swallowed by a fire-and-forget invoke.
+  const sent = await Promise.all(liveTargets.map((d) =>
+    invoke("send_input", { id: d.id, data: buildTask(d) + "\n" })
+      .then(() => ({ id: d.id, ok: true }))
+      .catch((e) => ({ id: d.id, ok: !DEAD_RE.test(String(e)) }))));
+  const dispatchedIds = [];
+  const newlyDead = [];
+  for (const r of sent) (r.ok ? dispatchedIds : newlyDead).push(r.id);
+  for (const id of newlyDead) deadPanes.add(id);
+  if (newlyDead.length) renderWorkspaces(_lastQueue);
+  dead += newlyDead.length;
+  const n = dispatchedIds.length;
+  // every target was a corpse → nothing dispatched: tell the user and tear down the
+  // (now pointless) fan-in run so the monitor/synthesis don't wait on nobody.
+  if (n === 0) {
+    showToast(dead ? `${dead} pane${dead === 1 ? "" : "s"} dead, skipped — nothing dispatched` : "No live panes to dispatch.");
+    if (bridgeRunDir) { bridgeRunDir = null; try { localStorage.removeItem("at_bridge_run"); } catch (_) {} }
+    return;
   }
   // 07-01 P2-B: write the authoritative dispatched-id manifest so fan-in reads exactly
   // these panes (ignores phantom / off-convention .md double-writes). Best-effort.
@@ -1199,7 +1288,7 @@ async function dispatchBridge() {
   if (bridgeRunDir) {
     try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal, panes: dispatchedIds, at: bridgeDispatchedAt })); } catch (_) {}
   }
-  showToast(`Bridge dispatched to ${n} pane${n === 1 ? "" : "s"}`);
+  showToast(`Bridge dispatched to ${n} pane${n === 1 ? "" : "s"}` + (dead ? ` · ${dead} dead, skipped` : ""));
   // FAN-IN step: keep the modal open, swap Dispatch → Synthesize Results.
   document.getElementById("br-dispatch").classList.add("hidden");
   const note = document.getElementById("br-note");
@@ -1368,6 +1457,26 @@ function markPaneDead(id) {
   renderWorkspaces(_lastQueue);
 }
 
+// Mark NEWLY-dead panes (light the D30 red dot, stop re-targeting) and surface ONE
+// coalesced "N panes dead, skipped" toast — DEBOUNCED so a burst of broadcast
+// keystrokes hitting several corpses yields a single toast, not one per keystroke.
+// Already-dead ids are ignored (they're filtered out before the send, so they never
+// re-trigger). Used by broadcast; dispatch counts its own (discrete) and toasts inline.
+let _deadToastTimer = null;
+let _deadToastIds = new Set();
+function noteDeadPanes(ids) {
+  let added = false;
+  for (const id of ids) { if (id && !deadPanes.has(id)) { deadPanes.add(id); _deadToastIds.add(id); added = true; } }
+  if (!added) return;
+  renderWorkspaces(_lastQueue);
+  clearTimeout(_deadToastTimer);
+  _deadToastTimer = setTimeout(() => {
+    const n = _deadToastIds.size;
+    _deadToastIds = new Set();
+    if (n > 0) showToast(`${n} pane${n === 1 ? "" : "s"} dead, skipped`);
+  }, 400);
+}
+
 // Speak the reply aloud, THEN send it to the locked target. ONE line, single
 // trailing newline (send_input types raw into the agent's TUI where \n submits —
 // mirrors dispatchBridge). Voice is auxiliary: a speak() failure never blocks the
@@ -1519,9 +1628,9 @@ if (wsCollapseEl) wsCollapseEl.onclick = () => {
 
 // Scheduler cap stepper (±1, clamp ≥1) → set_max_concurrent + persist + re-render.
 const schedIncEl = document.getElementById("sched-inc");
-if (schedIncEl) schedIncEl.onclick = () => setSchedMax(schedMax() + 1);
+if (schedIncEl) schedIncEl.onclick = () => setSchedMax(schedMax() + 1, true);
 const schedDecEl = document.getElementById("sched-dec");
-if (schedDecEl) schedDecEl.onclick = () => setSchedMax(schedMax() - 1);
+if (schedDecEl) schedDecEl.onclick = () => setSchedMax(schedMax() - 1, true);
 
 // `workspace-admitted` (D33): a queued spawn got its PTY — attach its live terminal.
 if (tauriEvent && tauriEvent.listen) {
@@ -1532,7 +1641,8 @@ if (tauriEvent && tauriEvent.listen) {
 }
 
 loadWorkspaces();
-setSchedMax(schedMax()); // push the persisted cap to the backend + render the surface
+loadPending(); // restore queued Scheduler rows so a webview reload doesn't orphan them
+setSchedMax(schedMax()); // push the persisted cap to the backend + render the surface (silent: not a user action)
 pollOutput();
 pollQueue();
 pollBridgeReady(); // 07-02: auto-synthesize when a dispatched run's agents finish
