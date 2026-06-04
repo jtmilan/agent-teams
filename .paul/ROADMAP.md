@@ -28,7 +28,8 @@ Derived from PRD §11 (pains → phases) + post-spike decomposition. The whole p
 
 | Plan | Delivers | Status |
 |---|---|---|
-| **07-01** | Ground-truth the Bridge fan-in synthesizer — stop `bridge_synthesize` laundering stale/false pane self-reports (manifest + git-truth/STALE-stamp + authoritative test + VERIFIED/CLAIMED/CONTRADICTED prompt + structured report). D39. | ✅ **Complete** (PR #31) — 7-agent investigation (`.paul/analysis/bridge-synthesis-improvements.md`) + adversarial review. DEFERRED: P0-B run-scoped worktrees, P1 two-wave integration (infeasible as drafted). |
+| **07-01** | Ground-truth the Bridge fan-in synthesizer — stop `bridge_synthesize` laundering stale/false pane self-reports (manifest + git-truth/STALE-stamp + authoritative test + VERIFIED/CLAIMED/CONTRADICTED prompt + structured report). D39. | ✅ **Complete** (PR #31) — 7-agent investigation (`.paul/analysis/bridge-synthesis-improvements.md`) + adversarial review; GUI-verified by canary run. DEFERRED: P0-B run-scoped worktrees, P1 two-wave integration (infeasible as drafted). |
+| **07-02** | Bridge **auto-synthesis** — monitor dispatched agents (`bridge_ready` + `pollBridgeReady`), auto-fire fan-in ONCE when reports complete (`## BOUNDARIES` sentinel) + size-stable; Auto toggle, retry cap, stuck-timeout. D40. | ✅ **Complete** (PR #33) — adversarial review caught 4 real bugs (double-fire + 3) pre-merge. |
 
 ## Milestone v2 — Protocol + surfaces (Phase 06, in progress)
 
