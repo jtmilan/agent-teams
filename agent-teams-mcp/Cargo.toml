@@ -23,9 +23,11 @@ anyhow = "1"
 agent-teams-core = { path = "../core/mcp", features = ["schema"] }
 
 [features]
-# PHASE B — INCOMPLETE. Compiles the stub mutation tool surface + the
-# loopback-socket/auth module SKELETON (`src/phase_b.rs`). NO live wiring (not
-# registered in the tool router), NO real socket bind, NO Keychain calls. For
-# type/skeleton review only — every entry point returns `PhaseBError::Incomplete`.
-# Default builds are read-only and do not compile this module.
+# PHASE B — INCOMPLETE. Compiles the skeleton module tree under `src/phase_b/`
+# (`socket` — Unix seam + wire protocol, `auth` — Keychain Bearer + Origin/Host,
+# `mutations` — team_send_input/team_focus_workspace) rooted at `src/phase_b.rs`.
+# NO live wiring (not registered in the tool router), NO real socket bind, NO
+# Keychain calls, NO HTTP. For type/skeleton review only — every behavioral entry
+# point returns `PhaseBError::Incomplete`. Default builds are read-only and do not
+# compile this module.
 phase-b-mutations = []
