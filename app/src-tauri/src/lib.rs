@@ -1156,6 +1156,48 @@ fn bridge_write_manifest(dir: String, panes: Vec<String>) -> Result<(), String> 
     std::fs::write(&path, body).map_err(|e| e.to_string())
 }
 
+/// Readiness of a dispatched pane's fan-in report (Plan 07-02): the byte size of its
+/// `<dir>/<id>.md` (0 = not written yet / empty) + whether its PTY is still alive. The
+/// frontend polls this to auto-synthesize once every pane has SETTLED (non-empty +
+/// size-stable, or dead). Best-effort: a missing file → bytes 0, never an error.
+#[derive(Serialize)]
+struct PaneReady {
+    id: String,
+    bytes: u64,
+    /// report contains the final mandated section ("## BOUNDARIES") → the agent finished
+    /// writing its whole report, not just paused mid-output (07-02 completion sentinel).
+    complete: bool,
+    dead: bool,
+}
+
+#[tauri::command]
+fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
+    let dirp = PathBuf::from(&dir);
+    // manifest is the authoritative dispatched-id set (07-01 P2-B); none → empty.
+    let panes: Vec<String> = std::fs::read_to_string(dirp.join("manifest.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("panes").and_then(|p| p.as_array()).map(|a| {
+                a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+            })
+        })
+        .unwrap_or_default();
+    let mut sups = state.sups.lock().unwrap();
+    let mut out = Vec::with_capacity(panes.len());
+    for id in panes {
+        // read once: byte size (size-stability) + the completion sentinel. Reports are KB.
+        let content = std::fs::read_to_string(dirp.join(format!("{id}.md"))).unwrap_or_default();
+        let bytes = content.len() as u64;
+        let complete = content.contains("## BOUNDARIES");
+        // is_alive() polls the child (&mut self); absent from the registry ⇒
+        // gone/never-live ⇒ treat as dead (it will never write).
+        let dead = sups.get_mut(&id).map(|s| !s.is_alive()).unwrap_or(true);
+        out.push(PaneReady { id, bytes, complete, dead });
+    }
+    out
+}
+
 /// Fan-in: read each pane's `<dir>/<pane>.md`, synthesize them (headless claude, same
 /// invocation discipline as `orchestrate`) into one final document, write `<dir>/final.md`,
 /// and return its path. Errs (dispatching nothing) if no agent outputs exist yet.
@@ -1624,6 +1666,7 @@ pub fn run() {
             bridge_new_run,
             bridge_synthesize,
             bridge_write_manifest,
+            bridge_ready,
             apply_update,
             set_max_concurrent,
             run_now,
