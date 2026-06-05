@@ -3456,6 +3456,35 @@ mod orchestrate_tests {
     }
 
     #[test]
+    fn prompt_blank_focus_collapses_to_placeholder() {
+        // a present-but-whitespace focus must collapse to the placeholder via the
+        // .filter(|f| !f.is_empty()) arm on the Some path (same as None). Only ONE
+        // pane, blank focus → the placeholder can come only from that collapse.
+        let panes = vec![ctx("ws-p0", "claude", Some("   "))];
+        let p = build_orchestration_prompt("ship it", &panes);
+        assert!(p.contains("(no specific focus)"), "blank focus → placeholder");
+    }
+
+    #[test]
+    fn parse_dispatch_errs_on_malformed_inner_array_and_bad_result() {
+        // brackets present (extract_json_array returns Some) but the interior is invalid
+        // JSON → the inner from_str Err, NOT the earlier extract-None branch.
+        assert!(
+            parse_dispatch(&envelope("[{id: bad,}]"), &known(&["a"])).is_err(),
+            "malformed inner array → Err (dispatch nothing)"
+        );
+        // an envelope that parses but has no STRING .result → the .result ok_or Err.
+        assert!(
+            parse_dispatch(&serde_json::json!({ "type": "result" }).to_string(), &known(&["a"])).is_err(),
+            "missing .result → Err"
+        );
+        assert!(
+            parse_dispatch(&serde_json::json!({ "result": 7 }).to_string(), &known(&["a"])).is_err(),
+            ".result not a string → Err"
+        );
+    }
+
+    #[test]
     fn prompt_asks_for_wave_classification() {
         // 07-04 AC-1: the orchestrator must be told to tag each pane code|verify.
         let panes = vec![ctx("ws-p0", "claude", Some("backend")), ctx("ws-p1", "claude", Some("QE"))];
