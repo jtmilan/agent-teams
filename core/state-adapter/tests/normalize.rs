@@ -30,6 +30,63 @@ fn cursor_defer_is_a_block_allow_is_not() {
     assert!(s.needs_human);
 }
 
+// PROPERTY test (crate is dependency-free → hand-rolled deterministic LCG): over many
+// generated item-sets, rank must (1) be a permutation — never drop or duplicate an
+// item, and (2) partition needs_human=true strictly before needs_human=false (the core
+// who-needs-me invariant). The example tests pin ONE input; this exercises the
+// comparator across arbitrary mixes the examples never hit.
+#[test]
+fn rank_is_a_permutation_and_partitions_needs_human() {
+    let reasons = [
+        None,
+        Some(WaitingReason::Approval),
+        Some(WaitingReason::Question),
+        Some(WaitingReason::TurnEnd),
+        Some(WaitingReason::RateLimit),
+    ];
+    let states = [State::Idle, State::Working, State::Waiting, State::Done, State::Error];
+
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let rng = |s: &mut u64| -> u32 {
+        *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*s >> 33) as u32
+    };
+
+    for _trial in 0..256 {
+        let n = (rng(&mut seed) % 9) as usize; // 0..=8 items, incl. the empty set
+        let items: Vec<(usize, AgentState)> = (0..n)
+            .map(|i| {
+                let st = AgentState {
+                    state: states[(rng(&mut seed) as usize) % states.len()],
+                    waiting_reason: reasons[(rng(&mut seed) as usize) % reasons.len()],
+                    needs_human: rng(&mut seed) % 2 == 0,
+                    since: (rng(&mut seed) % 1000) as u64,
+                };
+                (i, st)
+            })
+            .collect();
+
+        let ranked = rank(&items);
+
+        // (1) permutation — same key multiset, nothing dropped or duplicated.
+        let mut in_keys: Vec<usize> = items.iter().map(|(k, _)| *k).collect();
+        let mut out_keys: Vec<usize> = ranked.iter().map(|(k, _)| *k).collect();
+        in_keys.sort_unstable();
+        out_keys.sort_unstable();
+        assert_eq!(in_keys, out_keys, "rank must be a permutation (trial n={n})");
+
+        // (2) partition — once a non-needs_human row appears, no needs_human row follows.
+        let mut seen_non_needs = false;
+        for (_, st) in &ranked {
+            if st.needs_human {
+                assert!(!seen_non_needs, "a needs_human row ranked AFTER a non-needs_human one");
+            } else {
+                seen_non_needs = true;
+            }
+        }
+    }
+}
+
 #[test]
 fn cursor_lifecycle() {
     assert_eq!(
