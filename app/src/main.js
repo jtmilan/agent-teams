@@ -57,6 +57,10 @@ const DEAD_RE = /no longer alive|no such workspace|not alive/i;
 // last list_queue poll, cached so we can re-render the rail synchronously (e.g. to
 // repaint a dot the instant a send fails, without waiting for the next 1s tick).
 let _lastQueue = [];
+// last list_workspaces poll, cached alongside _lastQueue so the alt-view board (09-03
+// Tier A) can re-render synchronously on toggle-open from the same data the rail uses
+// (queue rows ∪ workspace extras) without an extra backend round-trip.
+let _lastAll = [];
 // Identity-only ramp (muted, status-free): never collides with status colors
 // (--success green / --need amber / --danger red), so a workspace's identity dot
 // can't be mistaken for a live status signal. Status dots use --need/--muted in renderWorkspaces.
@@ -286,10 +290,12 @@ async function pollQueue() {
         invoke("list_workspaces"),
       ]);
       _lastQueue = queue;
+      _lastAll = all;
       reconcilePending(all); // reload-reconcile: adopt panes admitted while we were gone
       renderRail(queue, all);
       renderWorkspaces(queue);
       renderScheduler(queue);
+      renderBoard(queue, all); // 09-03 Tier A: no-op while the board is closed; auto-moves cards on state change (≤1s tick → AC-3 ≤2s)
     } catch (_) {}
   }
   setTimeout(pollQueue, 1000);
@@ -338,6 +344,483 @@ async function focusTop() {
     if (top) setActive(top.id);
   } catch (_) {}
 }
+
+// ──────────────────── 09-03 Tier A alt-view board (AC-2/AC-3/AC-6) ───────────────
+//
+// Model A: the board REFLECTS agent state, it never SETS it. Columns are the adapter
+// state machine; cards are auto-placed from the SAME ranked `list_queue` the Queue
+// uses (no second ranking — AC-2). The Queue rail stays the default/primary surface;
+// the board is an opt-in overlay over #main reached from the rail-head toggle (AC-6).
+// ⌘⇧J is untouched. Cross-column drag is a NO-OP; only intra-column reorder (a
+// session-only priority nudge) is allowed (AC-3).
+//
+// === BOARD PURE (testable; no module globals — sliced + evaled by the JS test harness) START ===
+// Left→right by attention: blocked first, then live, scheduled, idle, terminal, unknown.
+const BOARD_COLS = ["Needs you", "Working", "Scheduled", "Idle", "Done", "Error", "Starting"];
+
+// Total mapping QueueRow → column. needs_human is checked BEFORE state; rate_limit is
+// "Scheduled" (scheduler-owned, NOT "Needs you" — D33); anything else (incl. the
+// synthetic "starting" extras and any unknown state) falls to "Starting". Never throws.
+function columnFor(row) {
+  if (row && row.needs_human === true) return "Needs you";
+  switch (row && row.state) {
+    case "working": return "Working";
+    case "idle": return "Idle";
+    case "done": return "Done";
+    case "error": return "Error";
+  }
+  if (row && row.reason === "rate_limit") return "Scheduled";
+  return "Starting";
+}
+
+// The FULL per-workspace row set, exactly like renderRail: ranked list_queue rows ∪
+// list_workspaces ids the queue didn't carry (idle/done/just-spawned), as synthetic
+// "starting" rows. PRESERVES list_queue order (the rows come first, in rank order), so
+// bucketing in array order yields in-column order == list_queue order for free.
+function boardRows(queue, all) {
+  const seen = new Set((queue || []).map((r) => r.id));
+  const extra = (all || [])
+    .filter((id) => !seen.has(id))
+    .map((id) => ({ id, harness: "", state: "starting", reason: "-", needs_human: false }));
+  return [...(queue || []), ...extra];
+}
+
+// Bucket rows into columns, PRESERVING array order per bucket (⇒ in-column order ==
+// list_queue order). NO .sort() — single-source rank is already baked into the input
+// order. A column name columnFor() returns that isn't in `cols` falls to the last col.
+function bucketByColumn(rows, cols) {
+  const buckets = {};
+  for (const c of cols) buckets[c] = [];
+  for (const r of rows || []) {
+    const name = columnFor(r);
+    const c = buckets[name] ? name : cols[cols.length - 1];
+    buckets[c].push(r.id);
+  }
+  return buckets;
+}
+
+// Apply a session-local manual order on top of the rank-ordered bucket. Rebuilt via
+// filter/indexOf — NOT a comparator .sort() (the "no second ranking" invariant is
+// literal). Ids in `overrideIds` (still present in the bucket) lead in override order;
+// the rest follow in their original rank order. Empty/absent override ⇒ rank order.
+function applyOrder(bucketIds, overrideIds) {
+  if (!overrideIds || overrideIds.length === 0) return (bucketIds || []).slice();
+  const inBucket = new Set(bucketIds);
+  const ordered = overrideIds.filter((id) => inBucket.has(id));
+  const orderedSet = new Set(ordered);
+  const rest = (bucketIds || []).filter((id) => !orderedSet.has(id));
+  return [...ordered, ...rest];
+}
+
+// Compute a column's new id order after a drop. INTRA-column only: a cross-column drop
+// (sourceCol !== targetCol) returns null — a NO-OP, no reorder, no state change (Model
+// A; durable cross-column placement is the Task-model line, NOT crossed in Tier A).
+// Pure: returns the new array, never touches the backend.
+function boardReorder(colIds, sourceCol, targetCol, draggedId, beforeId) {
+  if (sourceCol !== targetCol) return null; // cross-column = no-op
+  const without = (colIds || []).filter((id) => id !== draggedId);
+  if (beforeId == null) { without.push(draggedId); return without; }
+  const idx = without.indexOf(beforeId);
+  if (idx < 0) { without.push(draggedId); return without; }
+  without.splice(idx, 0, draggedId);
+  return without;
+}
+// === BOARD PURE END ===
+
+let boardOpen = false;
+// Session-only intra-column reorder overrides: column → manually-ordered ids. NON-
+// DURABLE (lives only in memory; durable order would need the persisted Task model —
+// the Tier B line we do NOT cross here). RESETS a row's slot when its column changes.
+const boardOrder = {};
+// Per-id last column, to detect a state change → drop that id's manual override so the
+// machine reclaims its rank position (AC-3 auto-move).
+const boardStateSig = {};
+
+// On a state change, evict the moved id from every manual order so it falls back to its
+// rank position in the new column (the override is non-durable, by design).
+function reconcileBoardOverrides(rows) {
+  for (const r of rows) {
+    const col = columnFor(r);
+    const prev = boardStateSig[r.id];
+    if (prev !== undefined && prev !== col) {
+      for (const c of Object.keys(boardOrder)) {
+        const i = boardOrder[c].indexOf(r.id);
+        if (i >= 0) boardOrder[c].splice(i, 1);
+      }
+    }
+    boardStateSig[r.id] = col;
+  }
+}
+
+// Identity color from the muted WS_PALETTE (status-free), keyed by the pane's owning
+// workspace (`${wsId}-p${idx}` → wsId) so every pane of a workspace shares its color.
+function paletteColor(id) {
+  const base = String(id).replace(/-p\d+$/, "");
+  let h = 0;
+  for (let i = 0; i < base.length; i++) h = (h * 31 + base.charCodeAt(i)) | 0;
+  return WS_PALETTE[Math.abs(h) % WS_PALETTE.length];
+}
+
+// Build the board overlay once (absolute over #main; the Queue rail stays visible →
+// Queue remains primary). Lazily created so it costs nothing until first opened.
+function ensureBoardOverlay() {
+  let overlay = document.getElementById("board-overlay");
+  if (overlay) return overlay;
+  overlay = document.createElement("div");
+  overlay.id = "board-overlay";
+  overlay.className = "hidden";
+  const head = document.createElement("div");
+  head.className = "board-head";
+  const title = document.createElement("span");
+  title.className = "board-title";
+  title.textContent = "Board — state machine (read-only · reflects state)";
+  const close = document.createElement("button");
+  close.className = "board-close";
+  close.title = "Back to Queue";
+  close.setAttribute("aria-label", "Close board");
+  close.appendChild(svgIcon("i-x"));
+  close.onclick = () => closeBoard();
+  head.append(title, close);
+  const cols = document.createElement("div");
+  cols.className = "board-cols";
+  overlay.append(head, cols);
+  const main = document.getElementById("main");
+  if (main) main.appendChild(overlay);
+  return overlay;
+}
+
+function openBoard() {
+  ensureBoardOverlay().classList.remove("hidden");
+  boardOpen = true;
+  syncBoardToggle();
+  renderBoard(_lastQueue, _lastAll);
+}
+function closeBoard() {
+  const o = document.getElementById("board-overlay");
+  if (o) o.classList.add("hidden");
+  boardOpen = false;
+  syncBoardToggle();
+}
+
+// Render the columns + cards. Called every 1s poll tick (no-op while closed): on a real
+// state change the card auto-moves to its new column within ≤2s (AC-3). Drag wiring is
+// intra-column reorder only; cross-column drops are dropped by boardReorder (no-op).
+function renderBoard(queue, all) {
+  const overlay = document.getElementById("board-overlay");
+  if (!overlay || !boardOpen) return;
+  const rows = boardRows(queue || _lastQueue, all || _lastAll);
+  reconcileBoardOverrides(rows);
+  const buckets = bucketByColumn(rows, BOARD_COLS);
+  const byId = {};
+  for (const r of rows) byId[r.id] = r;
+  const wrap = overlay.querySelector(".board-cols");
+  wrap.replaceChildren();
+  for (const colName of BOARD_COLS) {
+    const ids = applyOrder(buckets[colName], boardOrder[colName]);
+    const col = document.createElement("div");
+    col.className = "board-col" + (colName === "Needs you" ? " board-col-need" : "");
+    col.dataset.col = colName;
+    const ch = document.createElement("div");
+    ch.className = "board-col-head";
+    const cl = document.createElement("span");
+    cl.className = "board-col-name";
+    cl.textContent = colName;
+    const cc = document.createElement("span");
+    cc.className = "board-col-count";
+    cc.textContent = String(ids.length);
+    ch.append(cl, cc);
+    col.appendChild(ch);
+    const list = document.createElement("div");
+    list.className = "board-card-list";
+    // column is a drop target; the drop computes the new order (intra-column only).
+    col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("drag-over"); });
+    col.addEventListener("dragleave", () => col.classList.remove("drag-over"));
+    col.addEventListener("drop", (e) => {
+      e.preventDefault();
+      col.classList.remove("drag-over");
+      onBoardDrop(colName, e);
+    });
+    for (const id of ids) {
+      list.appendChild(renderBoardCard(byId[id], colName));
+    }
+    col.appendChild(list);
+    wrap.appendChild(col);
+  }
+}
+
+function renderBoardCard(row, colName) {
+  const card = document.createElement("div");
+  card.className = "board-card" + (row.id === activeId ? " active" : "") + (colName === "Needs you" ? " need" : "");
+  card.draggable = true;
+  card.dataset.id = row.id;
+  card.dataset.col = colName;
+  const dot = document.createElement("span");
+  dot.className = "board-card-dot";
+  dot.style.background = paletteColor(row.id);
+  const id = document.createElement("span");
+  id.className = "board-card-id";
+  id.textContent = row.id;
+  const meta = document.createElement("span");
+  meta.className = "board-card-meta";
+  const m = `${row.harness || ""} ${row.state || ""}`.trim() + (row.reason && row.reason !== "-" ? ` · ${row.reason}` : "");
+  meta.textContent = m;
+  card.append(dot, id, meta);
+  card.onclick = () => setActive(row.id);
+  card.addEventListener("dragstart", (e) => {
+    card.classList.add("dragging");
+    try {
+      e.dataTransfer.setData("text/at-id", row.id);
+      e.dataTransfer.setData("text/at-col", colName);
+      e.dataTransfer.effectAllowed = "move";
+    } catch (_) {}
+  });
+  card.addEventListener("dragend", () => card.classList.remove("dragging"));
+  return card;
+}
+
+// Handle a drop on a column: cross-column = NO-OP (boardReorder returns null → no
+// backend call, no column change). Intra-column = recompute + persist the session-only
+// override, then re-render. The drop target id is the card the pointer is over.
+function onBoardDrop(targetCol, e) {
+  let draggedId = "", sourceCol = "";
+  try {
+    draggedId = e.dataTransfer.getData("text/at-id");
+    sourceCol = e.dataTransfer.getData("text/at-col");
+  } catch (_) {}
+  if (!draggedId) return;
+  const overCard = e.target && e.target.closest ? e.target.closest(".board-card") : null;
+  const beforeId = overCard && overCard.dataset.id !== draggedId ? overCard.dataset.id : null;
+  const current = applyOrder(bucketByColumn(boardRows(_lastQueue, _lastAll), BOARD_COLS)[targetCol], boardOrder[targetCol]);
+  const next = boardReorder(current, sourceCol, targetCol, draggedId, beforeId);
+  if (next == null) return; // cross-column drop: no-op (Model A)
+  boardOrder[targetCol] = next;
+  renderBoard(_lastQueue, _lastAll);
+}
+
+// Queue/Board segmented toggle in the rail head. Queue is the DEFAULT active state;
+// "Board" opens the overlay, "Queue" closes it. ⌘⇧J is NOT shadowed (no keybind here).
+function syncBoardToggle() {
+  const q = document.getElementById("view-queue");
+  const b = document.getElementById("view-board");
+  if (q) { q.classList.toggle("active", !boardOpen); q.setAttribute("aria-pressed", String(!boardOpen)); }
+  if (b) { b.classList.toggle("active", boardOpen); b.setAttribute("aria-pressed", String(boardOpen)); }
+}
+
+(function mountBoardToggle() {
+  const rail = document.getElementById("rail");
+  const queue = document.getElementById("queue");
+  if (!rail || !queue) return;
+  const strip = document.createElement("div");
+  strip.className = "view-toggle-strip";
+  const seg = document.createElement("span");
+  seg.className = "view-toggle";
+  seg.setAttribute("role", "group");
+  seg.setAttribute("aria-label", "Queue or Board view");
+  const q = document.createElement("button");
+  q.id = "view-queue";
+  q.className = "view-seg active";
+  q.textContent = "Queue";
+  q.title = "Ranked queue (default)";
+  q.setAttribute("aria-pressed", "true");
+  q.onclick = () => closeBoard();
+  const b = document.createElement("button");
+  b.id = "view-board";
+  b.className = "view-seg";
+  b.textContent = "Board";
+  b.title = "Alt-view board — agents by state (read-only)";
+  b.setAttribute("aria-pressed", "false");
+  b.onclick = () => openBoard();
+  seg.append(q, b);
+  strip.appendChild(seg);
+  // own row between the rail head and the queue list (not squeezed into rail-head).
+  rail.insertBefore(strip, queue);
+})();
+
+// ──────────────────── 09-04 Slice 1 read-only diff viewer (AC-5) ─────────────────
+//
+// A "Diff" button in the #main topbar opens a read-only unified-diff overlay for the
+// ACTIVE pane, via the three read-only Tauri commands (diff_changed_files /
+// diff_unified / diff_read_file). Display only — no editor, no save, no write path.
+
+// Classify one unified-diff line for token-based coloring (added/removed/context, plus
+// meta/hunk headers). `+++`/`---` are file headers (meta), not add/remove content.
+function diffLineClass(line) {
+  if (line.startsWith("+++") || line.startsWith("---")) return "diff-meta";
+  if (line.startsWith("@@")) return "diff-hunk";
+  if (line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("new file") || line.startsWith("deleted file") || line.startsWith("rename ") || line.startsWith("similarity ")) return "diff-meta";
+  const c = line.charAt(0);
+  if (c === "+") return "diff-added";
+  if (c === "-") return "diff-removed";
+  return "diff-context";
+}
+
+function renderUnifiedDiff(text) {
+  const body = document.createElement("div");
+  body.className = "diff-body";
+  if (!text || !text.trim()) {
+    const empty = document.createElement("div");
+    empty.className = "diff-empty";
+    empty.textContent = "No uncommitted changes in this worktree.";
+    body.appendChild(empty);
+    return body;
+  }
+  for (const line of text.split("\n")) {
+    const row = document.createElement("div");
+    row.className = "diff-line " + diffLineClass(line);
+    row.textContent = line === "" ? " " : line;
+    body.appendChild(row);
+  }
+  return body;
+}
+
+function ensureDiffOverlay() {
+  let overlay = document.getElementById("diff-overlay");
+  if (overlay) return overlay;
+  overlay = document.createElement("div");
+  overlay.id = "diff-overlay";
+  overlay.className = "hidden";
+  const head = document.createElement("div");
+  head.className = "diff-head";
+  const title = document.createElement("span");
+  title.className = "diff-title";
+  title.id = "diff-title";
+  title.textContent = "Diff";
+  const close = document.createElement("button");
+  close.className = "diff-close";
+  close.title = "Close diff";
+  close.setAttribute("aria-label", "Close diff");
+  close.appendChild(svgIcon("i-x"));
+  close.onclick = () => closeDiff();
+  head.append(title, close);
+  const files = document.createElement("div");
+  files.className = "diff-files";
+  files.id = "diff-files";
+  const body = document.createElement("div");
+  body.className = "diff-scroll";
+  body.id = "diff-scroll";
+  overlay.append(head, files, body);
+  const main = document.getElementById("main");
+  if (main) main.appendChild(overlay);
+  return overlay;
+}
+
+// Current diff session: the pane id + the unified-diff text, so the file strip can
+// toggle between the unified diff and a single file's full contents (the latter via
+// the guarded diff_read_file — which also makes UNTRACKED new files, absent from
+// `git diff`, viewable in full).
+let _diffSession = { id: null, diffText: "" };
+
+async function openDiff() {
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  const id = activeId;
+  if (!id) { showToast("No active session — select an agent first."); return; }
+  const overlay = ensureDiffOverlay();
+  document.getElementById("diff-title").textContent = `Diff · ${id}`;
+  const filesEl = document.getElementById("diff-files");
+  const scrollEl = document.getElementById("diff-scroll");
+  filesEl.replaceChildren();
+  scrollEl.replaceChildren();
+  overlay.classList.remove("hidden");
+  try {
+    const [files, diff] = await Promise.all([
+      invoke("diff_changed_files", { id }),
+      invoke("diff_unified", { id }),
+    ]);
+    _diffSession = { id, diffText: diff };
+    // "Diff" reset chip → the unified diff (default view); file chips → that file's
+    // full contents. Untracked (`?`) files aren't in `git diff`, so viewing them is
+    // the only way to see their content — the guarded read makes that safe.
+    const diffChip = document.createElement("button");
+    diffChip.className = "diff-file-chip diff-reset active";
+    diffChip.textContent = "Unified diff";
+    diffChip.onclick = () => { selectChip(diffChip); showUnifiedDiff(); };
+    filesEl.appendChild(diffChip);
+    const count = document.createElement("span");
+    count.className = "diff-files-count";
+    count.textContent = files.length === 0 ? "no changed files" : `${files.length} changed · click to view`;
+    filesEl.appendChild(count);
+    for (const f of files) {
+      const chip = document.createElement("button");
+      chip.className = "diff-file-chip";
+      const untracked = (f.status || "").includes("?");
+      const st = document.createElement("span");
+      st.className = "diff-file-st st-" + (f.status || "").replace(/[^A-Za-z?]/g, "").toLowerCase();
+      st.textContent = f.status || "·";
+      const nm = document.createElement("span");
+      nm.className = "diff-file-name";
+      nm.textContent = f.path;
+      chip.append(st, nm);
+      chip.onclick = () => { selectChip(chip); showFileContents(f.path, untracked); };
+      filesEl.appendChild(chip);
+    }
+    showUnifiedDiff();
+  } catch (e) {
+    const err = document.createElement("div");
+    err.className = "diff-empty";
+    err.textContent = "Diff unavailable: " + String(e);
+    scrollEl.appendChild(err);
+  }
+}
+
+// single-select the active chip in the file strip
+function selectChip(active) {
+  const filesEl = document.getElementById("diff-files");
+  if (!filesEl) return;
+  for (const c of filesEl.querySelectorAll(".diff-file-chip")) c.classList.toggle("active", c === active);
+}
+
+function showUnifiedDiff() {
+  const scrollEl = document.getElementById("diff-scroll");
+  scrollEl.replaceChildren(renderUnifiedDiff(_diffSession.diffText));
+}
+
+// Read ONE file's full contents (read-only, containment-guarded) and show it — for an
+// untracked file the whole thing is new, so render it added; otherwise as context.
+async function showFileContents(relPath, untracked) {
+  const scrollEl = document.getElementById("diff-scroll");
+  scrollEl.replaceChildren();
+  try {
+    const text = await invoke("diff_read_file", { id: _diffSession.id, relPath });
+    const body = document.createElement("div");
+    body.className = "diff-body";
+    const head = document.createElement("div");
+    head.className = "diff-line diff-meta";
+    head.textContent = `▸ ${relPath}${untracked ? "  (untracked — full file)" : "  (full file)"}`;
+    body.appendChild(head);
+    const cls = untracked ? "diff-added" : "diff-context";
+    for (const line of String(text).split("\n")) {
+      const row = document.createElement("div");
+      row.className = "diff-line " + cls;
+      row.textContent = (untracked ? "+" : " ") + (line === "" ? "" : line);
+      body.appendChild(row);
+    }
+    scrollEl.appendChild(body);
+  } catch (e) {
+    const err = document.createElement("div");
+    err.className = "diff-empty";
+    err.textContent = "Couldn't read file: " + String(e);
+    scrollEl.appendChild(err);
+  }
+}
+function closeDiff() {
+  const o = document.getElementById("diff-overlay");
+  if (o) o.classList.add("hidden");
+}
+
+(function mountDiffButton() {
+  const actions = document.querySelector("#topbar .topbar-actions");
+  if (!actions) return;
+  const btn = document.createElement("button");
+  btn.id = "diff-btn";
+  btn.title = "Diff — read-only git diff for the active agent's worktree";
+  const ic = svgIcon("i-external");
+  btn.append(ic, document.createTextNode(" Diff"));
+  btn.onclick = () => openDiff();
+  // place it before the Browser button so the primary actions stay leftmost.
+  const browser = document.getElementById("browser-btn");
+  if (browser) actions.insertBefore(btn, browser);
+  else actions.appendChild(btn);
+})();
 
 // ---- Scheduler (Plan 05-02, D33): proactive admission-cap surface ----
 // A SEPARATE rail section from "who needs you": queued spawns don't need the human,
@@ -2114,6 +2597,10 @@ document.addEventListener("keydown", (e) => {
   } else if (e.metaKey && e.shiftKey && (e.key === "R" || e.key === "r")) {
     e.preventDefault();
     openSpeak();
+  } else if (e.key === "Escape" && !document.getElementById("diff-overlay")?.classList.contains("hidden") && document.getElementById("diff-overlay")) {
+    closeDiff();
+  } else if (e.key === "Escape" && boardOpen) {
+    closeBoard();
   } else if (e.key === "Escape" && settingsEl && !settingsEl.classList.contains("hidden")) {
     closeSettings();
   } else if (e.key === "Escape" && !speakEl.classList.contains("hidden")) {
