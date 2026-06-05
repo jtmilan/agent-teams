@@ -105,6 +105,33 @@ fn worktree_reused_when_dir_exists() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+// The repo-ROOT reuse cell (empty subpath → cwd == root). worktree_reused_when_dir_exists
+// covers only the subfolder case; this pins the empty-subpath reuse branch.
+#[test]
+fn worktree_reused_at_repo_root_empty_subpath() {
+    let repo = std::env::temp_dir().join(format!("at-sup-rootreuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("ROOT.md"), "root").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+
+    // first call → repo-root worktree (no sparse subpath, so cwd == root)
+    let first = add_worktree(&repo, "wsrootreuse").unwrap();
+    assert_eq!(first.cwd, first.root, "repo-root target → cwd is the worktree root");
+    std::fs::write(first.cwd.join("scratch.txt"), "wip").unwrap();
+
+    // second call (reopen) reuses the SAME worktree via the empty-subpath branch
+    let second = add_worktree(&repo, "wsrootreuse").unwrap();
+    assert_eq!(second.root, first.root, "reuse keeps the same worktree root");
+    assert_eq!(second.cwd, second.root, "empty-subpath reuse → cwd == root");
+    assert!(second.cwd.join("scratch.txt").exists(), "uncommitted work preserved on reuse");
+
+    remove_worktree(&second.git_root, "wsrootreuse", &second.root).unwrap();
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
 #[test]
 fn spawn_injects_dev_path() {
     // GUI apps get a minimal PATH; the supervisor must inject Homebrew/.local so
