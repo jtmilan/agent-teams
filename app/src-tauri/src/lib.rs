@@ -355,7 +355,12 @@ fn run_log_line(r: &RunRecord) -> String {
 fn append_run(path: &std::path::Path, r: &RunRecord) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{}", run_log_line(r));
+        // ONE write_all of the full line+newline → atomic under O_APPEND for a
+        // sub-PIPE_BUF record, so two concurrent admits (the 1s timer thread vs a
+        // command thread — both reach do_spawn lock-free) can't interleave into a
+        // corrupt unparseable line that read_runs would silently drop. `writeln!`
+        // emits the payload and the '\n' as two separate write() syscalls.
+        let _ = f.write_all(format!("{}\n", run_log_line(r)).as_bytes());
     }
 }
 
@@ -371,6 +376,22 @@ fn read_runs(path: &std::path::Path) -> Vec<RunRecord> {
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| serde_json::from_str::<RunRecord>(l).ok())
         .collect()
+}
+
+/// Read the Bridge manifest's authoritative dispatched-id set (07-01 P2-B) from
+/// `<dir>/manifest.json`. `None` = absent OR unparseable OR `panes` missing/not-an-
+/// array; callers choose how to treat None (bridge_ready → empty rows; bridge_synthesize
+/// → `*.md` glob fallback). Non-string `panes` entries are dropped. SSOT for the parse
+/// the two readers previously duplicated inline.
+fn read_manifest_panes(dir: &std::path::Path) -> Option<Vec<String>> {
+    std::fs::read_to_string(dir.join("manifest.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("panes").and_then(|p| p.as_array()).map(|a| {
+                a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+            })
+        })
 }
 
 /// Run-log path — a SIBLING of state_root (mirrors `default_registry_path`) so the
@@ -1403,9 +1424,15 @@ fn build_synthesis_prompt(
 /// fan-in reads exactly these (P0-A id-set + P2-B: ignores off-convention/phantom `.md`).
 #[tauri::command]
 fn bridge_write_manifest(dir: String, panes: Vec<String>) -> Result<(), String> {
-    let path = PathBuf::from(&dir).join("manifest.json");
+    let dirp = PathBuf::from(&dir);
+    let path = dirp.join("manifest.json");
+    let tmp = dirp.join("manifest.json.tmp");
     let body = serde_json::json!({ "panes": panes }).to_string();
-    std::fs::write(&path, body).map_err(|e| e.to_string())
+    // Atomic replace: a concurrent bridge_ready reader (2.5s poll) racing a two-wave
+    // verify-pane manifest rewrite must never observe a truncated file. Write a temp
+    // then rename over it (atomic on the same filesystem; one writer per run dir).
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
 /// Readiness of a dispatched pane's fan-in report (Plan 07-02): the byte size of its
@@ -1426,15 +1453,7 @@ struct PaneReady {
 fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
     let dirp = PathBuf::from(&dir);
     // manifest is the authoritative dispatched-id set (07-01 P2-B); none → empty.
-    let panes: Vec<String> = std::fs::read_to_string(dirp.join("manifest.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("panes").and_then(|p| p.as_array()).map(|a| {
-                a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
-            })
-        })
-        .unwrap_or_default();
+    let panes: Vec<String> = read_manifest_panes(&dirp).unwrap_or_default();
     let mut sups = state.sups.lock().unwrap();
     let mut out = Vec::with_capacity(panes.len());
     for id in panes {
@@ -1465,14 +1484,7 @@ async fn bridge_synthesize(
     let dirp = PathBuf::from(&dir);
     // P2-B: prefer the manifest's authoritative dispatched-id set (ignores phantom /
     // off-convention `.md` double-writes); fall back to the `*.md` glob (back-compat).
-    let manifest_ids: Option<Vec<String>> = std::fs::read_to_string(dirp.join("manifest.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("panes").and_then(|p| p.as_array()).map(|a| {
-                a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
-            })
-        });
+    let manifest_ids: Option<Vec<String>> = read_manifest_panes(&dirp);
     let mut docs: Vec<(String, String)> = Vec::new();
     if let Some(ids) = &manifest_ids {
         for id in ids {
@@ -4112,6 +4124,35 @@ mod synth_timeout_tests {
             run_capture_cmd(c, Duration::from_secs(10)).unwrap(),
             "{\"result\":\"clean\"}",
             "stdout must not contain the stderr 'noise'"
+        );
+    }
+
+    #[test]
+    fn read_manifest_panes_distinguishes_absent_corrupt_present() {
+        fn dir_with(tag: &str, manifest: Option<&str>) -> std::path::PathBuf {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let d = std::env::temp_dir().join(format!("at-manifest-{tag}-{nonce}"));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            if let Some(m) = manifest {
+                std::fs::write(d.join("manifest.json"), m).unwrap();
+            }
+            d
+        }
+        // absent / unparseable / no-panes-key / panes-not-array → None (bridge_synthesize
+        // globs, bridge_ready → empty), DISTINCT from present-but-empty → Some(vec![]).
+        assert_eq!(read_manifest_panes(&dir_with("absent", None)), None);
+        assert_eq!(read_manifest_panes(&dir_with("bad", Some("{ not json"))), None);
+        assert_eq!(read_manifest_panes(&dir_with("nokey", Some(r#"{"x":1}"#))), None);
+        assert_eq!(read_manifest_panes(&dir_with("notarr", Some(r#"{"panes":"a"}"#))), None);
+        assert_eq!(read_manifest_panes(&dir_with("empty", Some(r#"{"panes":[]}"#))), Some(vec![]));
+        // non-string entries are dropped
+        assert_eq!(
+            read_manifest_panes(&dir_with("mixed", Some(r#"{"panes":["a",2,"b"]}"#))),
+            Some(vec!["a".to_string(), "b".to_string()])
         );
     }
 }
