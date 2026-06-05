@@ -25,15 +25,20 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
-    AnnotateAble, ListResourcesResult, PaginatedRequestParams, RawResource,
-    ReadResourceRequestParams, ReadResourceResult, ResourceContents, ServerCapabilities, ServerInfo,
+    AnnotateAble, GetPromptRequestParams, GetPromptResult, ListPromptsResult, ListResourcesResult,
+    PaginatedRequestParams, PromptMessage, PromptMessageRole, RawResource, ReadResourceRequestParams,
+    ReadResourceResult, ResourceContents, ServerCapabilities, ServerInfo,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::stdio;
-use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler, ServiceExt};
+use rmcp::{
+    prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router, ErrorData, ServerHandler,
+    ServiceExt,
+};
 use serde::{Deserialize, Serialize};
 
 use agent_teams_core::{compute_queue, list_workspaces, read_registry, QueueRow};
@@ -53,6 +58,10 @@ struct TeamServer {
     // see through the macro + derived `Clone`, hence the allow.
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
+    // Read by the `#[prompt_handler]`-generated dispatch (same macro/Clone lint blind
+    // spot as `tool_router`).
+    #[allow(dead_code)]
+    prompt_router: PromptRouter<Self>,
 }
 
 /// URI of the read-only queue resource.
@@ -108,6 +117,7 @@ impl TeamServer {
         Self {
             state_dir,
             tool_router: router,
+            prompt_router: Self::prompt_router(),
         }
     }
 
@@ -153,6 +163,58 @@ impl TeamServer {
         Ok(Json(WorkspaceResult { workspace }))
     }
 }
+
+// ───────────── Developer-guide prompt (Phase 13 / D52) ──────────────────────────
+//
+// A static, no-argument MCP prompt that teaches a client how to drive the `team_*`
+// surface. Closes the `prompts/list` gap (the sidecar advertised tools + resources
+// but had no prompts capability). Read-only metadata: no new tool, no write path, no
+// second ranker. VERIFY via a live stdio `initialize`→`prompts/list`→`prompts/get`
+// probe — a macro-registration no-op cannot be caught by unit tests
+// ([[mcp-tool-handler-router-bug]], cb999a3).
+#[prompt_router]
+impl TeamServer {
+    #[prompt(
+        name = "agent_teams_developer_guide",
+        description = "How to drive the Agent Teams MCP surface: the read tools, the \
+            ranked-queue semantics, the app-up vs app-down read path, the resources, \
+            and the allow_mutations / Model-A gate for the Phase-B mutation tools."
+    )]
+    async fn agent_teams_developer_guide(&self) -> GetPromptResult {
+        GetPromptResult::new(vec![PromptMessage::new_text(
+            PromptMessageRole::User,
+            DEVELOPER_GUIDE,
+        )])
+    }
+}
+
+/// The static text returned by the `agent_teams_developer_guide` prompt. Terse +
+/// structural (names + semantics) so it lives next to the surface it documents — a
+/// tool change is in the same file as its doc.
+const DEVELOPER_GUIDE: &str = "\
+Agent Teams MCP — developer guide.\n\n\
+THE WEDGE: one ranked 'who needs me' queue across your Claude + Cursor agent panes — the same \
+order the app's global hotkey (Cmd+Shift+J) jumps to. Terminals cannot model agent state; this \
+surface exposes it.\n\n\
+READ TOOLS (all read-only; work whether or not the app is running):\n\
+- team_get_queue -> the ranked queue. Rows: {id, harness, state, reason, needs_human, since}. \
+Order: needs_human (approval/question) first, then turn_end > rate_limit, tie-broken by longest \
+wait (smallest 'since').\n\
+- list_workspaces -> all discovered workspace ids (any dir with an events.jsonl), sorted. Pure \
+on-disk discovery; it can disagree with the live queue by design (the app-down introspection tool).\n\
+- get_workspace {id} -> that workspace's current queue row, or null.\n\n\
+RESOURCES (mirror the tools): team://queue, team://workspaces, team://workspace/{id}.\n\n\
+APP-UP vs APP-DOWN: when the Agent Teams app is running, team_get_queue / get_workspace reflect the \
+LIVE set; when it is down they fall back to the discovered on-disk superset (which may include stale \
+workspaces). list_workspaces is ALWAYS pure discovery.\n\n\
+MUTATIONS ARE GATED + MODEL A: the mutating / Context-Router tools (team_send_input, \
+team_focus_workspace, team_orchestrate, team_broadcast, team_handoff) require BOTH the app running \
+AND allow_mutations=true in mcp-config.json (a sibling of the state dir); they are absent by default. \
+Model A: this server NEVER auto-approves an agent's pending prompt — it only delivers the operator's \
+text, verbatim, one line.\n\n\
+NAMING: native names only. There are NO BridgeMCP-style compat aliases (e.g. no list_agents) — a \
+workspace is an ephemeral PTY session, not a persisted agent/persona, so such an alias would be a \
+semantic lie.";
 
 // ───────────── Phase-B mutation tools (06-02) — feature-gated, gate-checked ──────
 //
@@ -368,6 +430,7 @@ impl TeamServer {
 }
 
 #[tool_handler(router = self.tool_router)]
+#[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for TeamServer {
     fn get_info(&self) -> ServerInfo {
         // `ServerInfo` is `#[non_exhaustive]` — start from default, then set the
@@ -376,6 +439,7 @@ impl ServerHandler for TeamServer {
         info.capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
+            .enable_prompts()
             .build();
         // Base (Phase-A) instructions; the mutation note is appended only when the
         // Phase-B tools are actually registered (feature on), so the advertised
@@ -384,7 +448,8 @@ impl ServerHandler for TeamServer {
         let mut instructions = String::from(
             "Read-only Agent Teams state. Tools: team_get_queue, list_workspaces, \
              get_workspace. Resources: team://queue (ranked queue), team://workspaces \
-             (id list), team://workspace/{id} (one row).",
+             (id list), team://workspace/{id} (one row). Prompt: \
+             agent_teams_developer_guide (how to drive this surface).",
         );
         #[cfg(feature = "phase-b-mutations")]
         instructions.push_str(
