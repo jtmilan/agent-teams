@@ -4026,6 +4026,87 @@ mod integration_tests {
     }
 
     #[test]
+    fn fold_conflict_attributes_only_panes_that_touched_the_file() {
+        // Conflict attribution names ONLY the panes that touched the conflicting file —
+        // a folded-but-untouching pane (p2) must be EXCLUDED from conflicts[0].panes.
+        // (Dropping the contributor filter would wrongly attribute p2; the existing
+        // co-written test is a no-op there since both panes touch the same file.)
+        let root = fixture();
+        branch_edit(&root, "p1", "a.txt", "alpha\nADDED-BY-P1\n"); // clean
+        branch_edit(&root, "p2", "b.txt", "beta\nADDED-BY-P2\n"); // clean, disjoint file
+        branch_edit(&root, "p3", "a.txt", "alpha\nP3-DIFFERENT\n"); // conflicts p1 on a.txt
+        let (_accum, conflicts, _skipped) = fold(&root, &["p1", "p2", "p3"]);
+        assert_eq!(conflicts.len(), 1, "one conflicting file: {conflicts:?}");
+        assert_eq!(conflicts[0].file, "a.txt");
+        let mut panes = conflicts[0].panes.clone();
+        panes.sort();
+        assert_eq!(
+            panes,
+            vec!["p1".to_string(), "p3".to_string()],
+            "only the touchers named; the folded-but-untouching p2 excluded"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_integration_target_degrades_to_none_on_every_bad_marker() {
+        // None → fall back to the 07-01 main target (the no-regression path). Pin all 5
+        // branches, incl. the stale/swept-worktree guard (path no longer a dir → None).
+        let run = std::env::temp_dir().join(format!("at-integ-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&run);
+        std::fs::create_dir_all(&run).unwrap();
+        let marker = integration_marker_path(&run);
+
+        assert!(read_integration_target(&run).is_none(), "(1) absent marker → None");
+        std::fs::write(&marker, "not json").unwrap();
+        assert!(read_integration_target(&run).is_none(), "(2) unparseable JSON → None");
+        std::fs::write(&marker, r#"{"other":1}"#).unwrap();
+        assert!(read_integration_target(&run).is_none(), "(3) missing worktree key → None");
+        std::fs::write(&marker, r#"{"worktree":"/no/such/dir/xyz123"}"#).unwrap();
+        assert!(read_integration_target(&run).is_none(), "(4) non-dir worktree → None");
+
+        let d = run.join("integ-wt");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&marker, serde_json::json!({ "worktree": &d }).to_string()).unwrap();
+        assert_eq!(read_integration_target(&run), Some(d.clone()), "(5) existing dir → Some");
+
+        let _ = std::fs::remove_dir_all(&run);
+    }
+
+    // Like branch_edit but commits TWO files on the pane branch in one commit (for the
+    // multi-file-conflict case — avoids touching the shared fixture).
+    fn branch_edit_two(root: &Path, pane: &str, f1: &str, c1: &str, f2: &str, c2: &str) {
+        git(root, &["checkout", "-q", "-B", &format!("agent-teams/{pane}"), "main"]);
+        std::fs::write(root.join(f1), c1).unwrap();
+        std::fs::write(root.join(f2), c2).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", &format!("bridge:run:{pane}")]);
+        git(root, &["checkout", "-q", "main"]);
+    }
+
+    #[test]
+    fn fold_reports_a_conflict_per_cowritten_file() {
+        // The conflict-collection loop emits ONE Conflict per conflicted file. Existing
+        // tests have exactly one conflicted file; this folds two panes conflicting on TWO
+        // files → assert TWO attributed Conflict entries (catches a collapse-to-first-line
+        // regression + proves per-file attribution runs more than once).
+        let root = fixture();
+        branch_edit_two(&root, "p3", "x.txt", "x1\nP3-X\nx3\n", "y.txt", "y1\nP3-Y\ny3\n");
+        branch_edit_two(&root, "p4", "x.txt", "x1\nP4-X\nx3\n", "y.txt", "y1\nP4-Y\ny3\n");
+        let (_accum, conflicts, _skipped) = fold(&root, &["p3", "p4"]);
+        assert_eq!(conflicts.len(), 2, "one Conflict per conflicted file: {conflicts:?}");
+        let mut files: Vec<String> = conflicts.iter().map(|c| c.file.clone()).collect();
+        files.sort();
+        assert_eq!(files, vec!["x.txt".to_string(), "y.txt".to_string()]);
+        for c in &conflicts {
+            let mut panes = c.panes.clone();
+            panes.sort();
+            assert_eq!(panes, vec!["p3".to_string(), "p4".to_string()], "both writers per file");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fold_skips_pane_with_no_bridge_commit() {
         // AC-6: a pane whose branch == main (it never committed) is SKIPPED with a typed
         // reason, not folded as an empty change.
