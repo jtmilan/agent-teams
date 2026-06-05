@@ -52,6 +52,7 @@ use serde::{Deserialize, Serialize};
 /// caller-supplied ids). `links` key **by note-id** (rename-safe: a retitled note
 /// keeps its edges); backlinks are DERIVED (scanned), never stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Note {
     /// Server-minted, e.g. `mem_<unix_ms>_<pid>_<counter>`.
     pub id: String,
@@ -81,6 +82,7 @@ pub struct NotePatch {
 
 /// A `suggest_connections` candidate + why it scored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Suggestion {
     pub note: Note,
     pub score: u32,

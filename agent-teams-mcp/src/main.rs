@@ -49,6 +49,11 @@ use agent_teams_core::{compute_queue, list_workspaces, read_registry, QueueRow};
 #[cfg(feature = "phase-b-mutations")]
 mod phase_b;
 
+/// PHASE 10 — Mem-1 BridgeMemory note tools (ungated, inert-first). Compiled only
+/// under `--features memory-notes`; a separate `memory_tool_router` merged in `new()`.
+#[cfg(feature = "memory-notes")]
+mod memory;
+
 /// Read-only MCP server. Holds the resolved state dir + the macro-generated
 /// tool router. `Clone` is cheap (a `PathBuf` + an `Arc`-backed router).
 #[derive(Clone)]
@@ -114,6 +119,8 @@ impl TeamServer {
         let mut router = Self::tool_router();
         #[cfg(feature = "phase-b-mutations")]
         router.merge(Self::mutation_tool_router());
+        #[cfg(feature = "memory-notes")]
+        router.merge(Self::memory_tool_router());
         Self {
             state_dir,
             tool_router: router,
@@ -464,6 +471,13 @@ impl ServerHandler for TeamServer {
         );
         #[cfg(not(feature = "phase-b-mutations"))]
         instructions.push_str(" Phase A: no mutations.");
+        #[cfg(feature = "memory-notes")]
+        instructions.push_str(
+            " Memory tools (Phase 10, UNGATED local file I/O for pain #3 / context loss — \
+             no app required, no allow_mutations gate): create_memory, search_memories, \
+             find_backlinks, suggest_connections, get_memory, list_memories, update_memory, \
+             delete_memory.",
+        );
         info.instructions = Some(instructions);
         info
     }

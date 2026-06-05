@@ -26,6 +26,7 @@ name = "agent-teams-mcp"
 version = "0.1.0"
 dependencies = [
  "agent-teams-core",
+ "agent-teams-memory",
  "anyhow",
  "rmcp",
  "schemars",
@@ -38,6 +39,7 @@ dependencies = [
 name = "agent-teams-memory"
 version = "0.1.0"
 dependencies = [
+ "schemars",
  "serde",
  "serde_json",
 ]
