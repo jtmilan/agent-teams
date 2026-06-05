@@ -1312,6 +1312,18 @@ fn diff_read_file(
 /// --manifest-path. Output goes to a temp file (no pipe deadlock); on timeout / missing
 /// toolchain → "tests not run — UNVERIFIED", NEVER treated as pass. Caller runs this inside
 /// spawn_blocking (first run is a cold compile).
+/// The machine verdict line from the test process's EXIT STATUS — a failure (incl.
+/// a compile error that emits no "test result:" line) can never read as a pass via
+/// tail-interpretation. Extracted as an SSOT so the never-false-pass invariant is
+/// unit-testable without a cold cargo compile.
+fn verdict_from_exit(success: bool) -> &'static str {
+    if success {
+        "process exit: SUCCESS — all suites passed/compiled"
+    } else {
+        "process exit: FAILURE — at least one suite FAILED or did not compile; treat any pane 'tests pass' claim as CONTRADICTED"
+    }
+}
+
 fn run_authoritative_tests(target: &std::path::Path) -> String {
     let git_root = target;
     let manifest = git_root.join("app/src-tauri/Cargo.toml");
@@ -1333,7 +1345,10 @@ fn run_authoritative_tests(target: &std::path::Path) -> String {
     };
     let ferr = match f.try_clone() {
         Ok(c) => c,
-        Err(e) => return format!("tests not run ({e}) — UNVERIFIED"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&log);
+            return format!("tests not run ({e}) — UNVERIFIED");
+        }
     };
     let mut child = match std::process::Command::new("cargo")
         .args(["test", "--manifest-path"])
@@ -1347,7 +1362,10 @@ fn run_authoritative_tests(target: &std::path::Path) -> String {
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return format!("tests not run ({e}) — cargo unavailable; pane test claims UNVERIFIED"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&log);
+            return format!("tests not run ({e}) — cargo unavailable; pane test claims UNVERIFIED");
+        }
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
     let status = loop {
@@ -1375,11 +1393,7 @@ fn run_authoritative_tests(target: &std::path::Path) -> String {
     let start = lines.len().saturating_sub(120);
     // machine verdict from the EXIT STATUS so a failure (incl. a compile error that
     // emits no "test result:" line) can never read as a pass via tail-interpretation.
-    let verdict = if status.success() {
-        "process exit: SUCCESS — all suites passed/compiled"
-    } else {
-        "process exit: FAILURE — at least one suite FAILED or did not compile; treat any pane 'tests pass' claim as CONTRADICTED"
-    };
+    let verdict = verdict_from_exit(status.success());
     format!(
         "cmd: cargo test --manifest-path app/src-tauri/Cargo.toml --no-fail-fast\n{}\n{verdict}",
         lines[start..].join("\n")
@@ -4367,6 +4381,18 @@ mod synth_timeout_tests {
             "{\"result\":\"clean\"}",
             "stdout must not contain the stderr 'noise'"
         );
+    }
+
+    #[test]
+    fn verdict_from_exit_never_false_passes() {
+        // The never-false-pass gate (the comment at run_authoritative_tests warns
+        // against tail-interpretation): a non-success exit — incl. a non-compiling
+        // tree that emits no "test result:" line — must read as CONTRADICTED, NEVER
+        // as a pass.
+        assert!(verdict_from_exit(true).contains("SUCCESS"));
+        assert!(verdict_from_exit(false).contains("FAILURE"));
+        assert!(verdict_from_exit(false).contains("CONTRADICTED"));
+        assert!(!verdict_from_exit(false).contains("SUCCESS"));
     }
 }
 
