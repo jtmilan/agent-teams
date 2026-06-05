@@ -4316,7 +4316,7 @@ mod socket_seam_tests {
         // The dispatch:false branch builds a Mapping payload from the synthesized
         // rows. Assert the payload shape the host inspects (built the same way
         // socket_orchestrate does, without needing an AppHandle / live PTY).
-        let mapping = vec![
+        let mapping = [
             Dispatch { id: "a".into(), task: "do A".into(), wave: Wave::Code },
             Dispatch { id: "b".into(), task: "do B".into(), wave: Wave::Code },
         ];

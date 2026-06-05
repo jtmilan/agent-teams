@@ -405,7 +405,7 @@ pub fn freshen_worktree(wt: &Worktree, target: &str) -> std::io::Result<()> {
 }
 
 fn io_err<E: std::fmt::Display>(e: E) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+    std::io::Error::other(e.to_string())
 }
 
 #[cfg(test)]

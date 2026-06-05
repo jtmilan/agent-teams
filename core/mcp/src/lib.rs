@@ -106,7 +106,7 @@ fn project(id: String, harness: Harness, st: AgentState) -> QueueRow {
 pub fn compute_queue(state_dir: &Path, live: Option<&HashSet<String>>) -> Vec<QueueRow> {
     current_states(&discover(state_dir))
         .into_iter()
-        .filter(|(id, _, _)| live.map_or(true, |set| set.contains(id)))
+        .filter(|(id, _, _)| live.is_none_or(|set| set.contains(id)))
         .map(|(id, h, st)| project(id, h, st))
         .collect()
 }
