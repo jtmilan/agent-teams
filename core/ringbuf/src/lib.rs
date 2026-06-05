@@ -264,4 +264,61 @@ mod tests {
         assert_eq!(rb.snapshot(), b"z");
         assert_eq!(rb.total_written(), 3);
     }
+
+    /// Boundary: a push of EXACTLY `cap` bytes hits the `bytes.len() >= cap`
+    /// branch with `==` and retains the whole push (the existing tail-only test
+    /// only covers the strictly-larger case).
+    #[test]
+    fn push_exactly_cap_fills_window() {
+        let mut rb = RingBuffer::new(4);
+        rb.push(b"abcd"); // len == cap
+        assert_eq!(rb.snapshot(), b"abcd");
+        assert_eq!(rb.len(), 4);
+        assert_eq!(rb.total_written(), 4);
+        assert_eq!(rb.base_offset(), 0);
+        // one more byte now evicts the oldest
+        rb.push(b"e");
+        assert_eq!(rb.snapshot(), b"bcde");
+        assert_eq!(rb.base_offset(), 1);
+    }
+
+    /// Sweep the window invariants after EVERY push of a varied sequence
+    /// (empty push, within-cap, over-cap): `len <= cap`, `total_written` exact,
+    /// `base_offset == total_written - len`, and `snapshot().len() == len()`.
+    #[test]
+    fn window_invariants_hold_across_many_pushes() {
+        let mut rb = RingBuffer::new(16);
+        let chunks: [&[u8]; 7] = [
+            b"a",
+            b"bcde",
+            b"",
+            b"fghijklmno",
+            b"pqrstuvwxyz0123456789", // 21 bytes > cap → tail-only path
+            b"!",
+            b"xy",
+        ];
+        let mut expected_total: u64 = 0;
+        for c in chunks {
+            rb.push(c);
+            expected_total += c.len() as u64;
+            assert!(rb.len() <= rb.capacity(), "len exceeded capacity");
+            assert_eq!(rb.total_written(), expected_total);
+            assert_eq!(rb.base_offset(), rb.total_written() - rb.len() as u64);
+            assert_eq!(rb.snapshot().len(), rb.len(), "snapshot len != len()");
+        }
+    }
+
+    /// Force the VecDeque's internal ring to wrap (pops then extends) so
+    /// `as_slices()` returns a non-empty (head, tail) split, and assert
+    /// `snapshot` reassembles the two slices in the correct logical order.
+    #[test]
+    fn snapshot_correct_when_deque_wraps_internally() {
+        let mut rb = RingBuffer::new(6);
+        rb.push(b"abcdef"); // full, contiguous
+        rb.push(b"gh"); // evict a,b → "cdefgh"; internal buffer now wraps
+        rb.push(b"ij"); // evict c,d → "efghij"
+        assert_eq!(rb.snapshot(), b"efghij");
+        assert_eq!(rb.snapshot_lossy(), "efghij");
+        assert_eq!(rb.len(), 6);
+    }
 }
