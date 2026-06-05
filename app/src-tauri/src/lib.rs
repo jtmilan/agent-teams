@@ -3848,8 +3848,8 @@ mod socket_seam_tests {
         // D23 fail-safe: dispatch:false (preview) ⇒ ZERO writes, regardless of how
         // many tasks the synthesizer produced — the host inspects, then confirms.
         let mapping = vec![
-            Dispatch { id: "a".into(), task: "do A".into() },
-            Dispatch { id: "b".into(), task: "do B".into() },
+            Dispatch { id: "a".into(), task: "do A".into(), wave: Wave::Code },
+            Dispatch { id: "b".into(), task: "do B".into(), wave: Wave::Code },
         ];
         assert!(
             dispatch_plan(false, &mapping).is_empty(),
@@ -3928,8 +3928,8 @@ mod socket_seam_tests {
         // rows. Assert the payload shape the host inspects (built the same way
         // socket_orchestrate does, without needing an AppHandle / live PTY).
         let mapping = vec![
-            Dispatch { id: "a".into(), task: "do A".into() },
-            Dispatch { id: "b".into(), task: "do B".into() },
+            Dispatch { id: "a".into(), task: "do A".into(), wave: Wave::Code },
+            Dispatch { id: "b".into(), task: "do B".into(), wave: Wave::Code },
         ];
         let tasks: Vec<DispatchEntry> = mapping
             .iter()
