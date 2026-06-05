@@ -643,7 +643,12 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   display: inline-flex; align-items: center; gap: var(--s-1);
   background: var(--elevated); border: 1px solid var(--line); border-radius: var(--r-2);
   padding: 2px var(--s-2); font-size: 11px; font-family: var(--font-mono);
+  color: var(--fg-secondary); cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard);
 }
+.diff-file-chip:hover { border-color: var(--line-strong); }
+.diff-file-chip.active { border-color: var(--accent); background: var(--overlay); }
+.diff-reset { font-family: var(--font-ui); font-weight: var(--fw-medium); }
 .diff-file-st { font-weight: var(--fw-semibold); color: var(--muted); min-width: 1.4em; text-align: center; }
 .diff-file-st.st-m { color: var(--warning); }
 .diff-file-st.st-a { color: var(--success); }
@@ -670,5 +675,5 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 #diff-btn:hover { border-color: var(--accent); }
 
 @media (prefers-reduced-motion: reduce) {
-  .view-seg, .board-card, .board-close, .diff-close, #diff-btn { transition: none; }
+  .view-seg, .board-card, .board-close, .diff-close, #diff-btn, .diff-file-chip { transition: none; }
 }

@@ -704,6 +704,12 @@ function ensureDiffOverlay() {
   return overlay;
 }
 
+// Current diff session: the pane id + the unified-diff text, so the file strip can
+// toggle between the unified diff and a single file's full contents (the latter via
+// the guarded diff_read_file — which also makes UNTRACKED new files, absent from
+// `git diff`, viewable in full).
+let _diffSession = { id: null, diffText: "" };
+
 async function openDiff() {
   if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
   const id = activeId;
@@ -720,13 +726,23 @@ async function openDiff() {
       invoke("diff_changed_files", { id }),
       invoke("diff_unified", { id }),
     ]);
+    _diffSession = { id, diffText: diff };
+    // "Diff" reset chip → the unified diff (default view); file chips → that file's
+    // full contents. Untracked (`?`) files aren't in `git diff`, so viewing them is
+    // the only way to see their content — the guarded read makes that safe.
+    const diffChip = document.createElement("button");
+    diffChip.className = "diff-file-chip diff-reset active";
+    diffChip.textContent = "Unified diff";
+    diffChip.onclick = () => { selectChip(diffChip); showUnifiedDiff(); };
+    filesEl.appendChild(diffChip);
     const count = document.createElement("span");
     count.className = "diff-files-count";
-    count.textContent = files.length === 0 ? "no changed files" : `${files.length} changed file${files.length === 1 ? "" : "s"}`;
+    count.textContent = files.length === 0 ? "no changed files" : `${files.length} changed · click to view`;
     filesEl.appendChild(count);
     for (const f of files) {
-      const chip = document.createElement("span");
+      const chip = document.createElement("button");
       chip.className = "diff-file-chip";
+      const untracked = (f.status || "").includes("?");
       const st = document.createElement("span");
       st.className = "diff-file-st st-" + (f.status || "").replace(/[^A-Za-z?]/g, "").toLowerCase();
       st.textContent = f.status || "·";
@@ -734,13 +750,55 @@ async function openDiff() {
       nm.className = "diff-file-name";
       nm.textContent = f.path;
       chip.append(st, nm);
+      chip.onclick = () => { selectChip(chip); showFileContents(f.path, untracked); };
       filesEl.appendChild(chip);
     }
-    scrollEl.appendChild(renderUnifiedDiff(diff));
+    showUnifiedDiff();
   } catch (e) {
     const err = document.createElement("div");
     err.className = "diff-empty";
     err.textContent = "Diff unavailable: " + String(e);
+    scrollEl.appendChild(err);
+  }
+}
+
+// single-select the active chip in the file strip
+function selectChip(active) {
+  const filesEl = document.getElementById("diff-files");
+  if (!filesEl) return;
+  for (const c of filesEl.querySelectorAll(".diff-file-chip")) c.classList.toggle("active", c === active);
+}
+
+function showUnifiedDiff() {
+  const scrollEl = document.getElementById("diff-scroll");
+  scrollEl.replaceChildren(renderUnifiedDiff(_diffSession.diffText));
+}
+
+// Read ONE file's full contents (read-only, containment-guarded) and show it — for an
+// untracked file the whole thing is new, so render it added; otherwise as context.
+async function showFileContents(relPath, untracked) {
+  const scrollEl = document.getElementById("diff-scroll");
+  scrollEl.replaceChildren();
+  try {
+    const text = await invoke("diff_read_file", { id: _diffSession.id, relPath });
+    const body = document.createElement("div");
+    body.className = "diff-body";
+    const head = document.createElement("div");
+    head.className = "diff-line diff-meta";
+    head.textContent = `▸ ${relPath}${untracked ? "  (untracked — full file)" : "  (full file)"}`;
+    body.appendChild(head);
+    const cls = untracked ? "diff-added" : "diff-context";
+    for (const line of String(text).split("\n")) {
+      const row = document.createElement("div");
+      row.className = "diff-line " + cls;
+      row.textContent = (untracked ? "+" : " ") + (line === "" ? "" : line);
+      body.appendChild(row);
+    }
+    scrollEl.appendChild(body);
+  } catch (e) {
+    const err = document.createElement("div");
+    err.className = "diff-empty";
+    err.textContent = "Couldn't read file: " + String(e);
     scrollEl.appendChild(err);
   }
 }
