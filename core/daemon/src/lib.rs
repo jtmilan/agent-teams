@@ -1,3 +1,37 @@
-//! stub — Phase 08 detached daemon (D45). Pre-seed only; the `daemon-core` lane
-//! replaces this with the real PTY-owning daemon (launchd/fork wiring stubbed
-//! `todo!()` per PARALLEL-LANES-PREP). Empty so the workspace member compiles.
+//! Agent Teams — detached daemon **skeleton** (Phase 08 Sub-build 1).
+//!
+//! This crate is the LAUNCH-AGNOSTIC skeleton of the detached daemon that will
+//! eventually own the PTY-backed agent sessions and survive the GUI app's
+//! lifecycle (`.paul/phases/08-daemon/08-01-PLAN.md`). It deliberately contains
+//! only **decision logic** and **trait / placeholder surfaces** — it owns NO PTY
+//! master fd and NO socket server, and `launch` is a *gated stub*. Those land in
+//! later sub-builds (Sub-build 2 = the `sups` PTY migration; the socket server +
+//! streaming after).
+//!
+//! ## The one invariant this skeleton already enforces
+//!
+//! **Idle = ZERO LIVE PANES, NOT "no GUI attached"** (AC-4 / hard-problem #2).
+//! Quitting the GUI while an agent still runs must NOT shut the daemon down — only
+//! a sustained *zero-live-pane* window past the grace does. [`lifecycle`] is that
+//! decision, as a pure function with no internal clock.
+//!
+//! ## SSOT
+//!
+//! The durable IPC/registry path policy lives ONCE, in `agent-teams-core`
+//! (`core/mcp`): [`agent_teams_core::socket_path`] /
+//! [`agent_teams_core::registry_path`] / [`agent_teams_core::LiveRegistry`]. This
+//! crate REUSES them by path-dep and never redefines them. The ONLY new path code
+//! is the daemon's own run-state file in [`runstate`], which *mirrors*
+//! `registry_path` (sibling-of-`state_root`) so the two can never drift.
+//!
+//! ## Module map
+//!
+//! * [`lifecycle`] — pure idle-shutdown decision (AC-4 core).
+//! * [`runstate`] — the daemon's durable run-state file (sibling of `state_root`).
+//! * [`launch`]    — the launch-mechanism trait + two GATED `todo!()` impls.
+//! * [`sups`]      — the live-pane map placeholder whose `len()` feeds [`lifecycle`].
+
+pub mod launch;
+pub mod lifecycle;
+pub mod runstate;
+pub mod sups;
