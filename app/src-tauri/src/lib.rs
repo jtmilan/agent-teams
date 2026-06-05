@@ -4428,4 +4428,28 @@ mod http_token_tests {
 
         let _ = std::fs::remove_dir_all(sr.parent().unwrap());
     }
+
+    // The TCP same-user boundary's linchpin: an absent/empty token file must
+    // authorize NO ONE over HTTP. read_http_token fails closed on a missing file
+    // (→ 401), and an empty (trimmed) token never matches a Bearer.
+    #[test]
+    fn read_http_token_fails_closed_on_missing_and_empty() {
+        let sr = tmp_state_root("failclosed");
+        let path = http_token_path(&sr).unwrap();
+
+        // (1) absent token file → read_http_token errors (serve_http_request → 401).
+        let _ = std::fs::remove_file(&path);
+        assert!(read_http_token(&sr).is_err(), "an absent token file must fail closed");
+
+        // (2) empty / whitespace token → trims to "" → bearer_token_matches rejects it.
+        std::fs::write(&path, "   \n").unwrap();
+        let tok = read_http_token(&sr).expect("an empty token file still reads (as \"\")");
+        assert_eq!(tok, "", "whitespace-only token trims to empty");
+        assert!(
+            !bearer_token_matches(Some("Bearer anything"), &tok),
+            "an empty token must authorize no one over HTTP"
+        );
+
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
 }
