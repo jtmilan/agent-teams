@@ -1,0 +1,9 @@
+[package]
+name = "agent-teams-task"
+version = "0.1.0"
+edition = "2021"
+description = "Agent Teams — persisted Task model (pre-seed stub; filled in by the agent-teams/task-model lane)"
+
+[lib]
+name = "agent_teams_task"
+path = "src/lib.rs"
