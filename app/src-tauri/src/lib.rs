@@ -392,6 +392,31 @@ fn admit_decision(working: usize, max: usize) -> bool {
     working < max
 }
 
+/// The per-tick admission loop (D33): while under the concurrency cap, pull the next
+/// pending spawn and admit it. `working` is the live working count at tick start; it is
+/// incremented ONLY when `spawn` SUCCEEDS — a failed spawn does NOT consume a slot, so
+/// the next pending is tried — which keeps the timer from draining the queue past the
+/// cap before the just-admitted agents' Working hooks land (the anti-rate-limit-thrash
+/// reservation). Returns the number admitted. Generic over the item + the spawn action
+/// so the reservation/retry logic is unit-testable without a live PTY. Behavior-identical
+/// to the prior inline loop.
+fn admit_pending<T>(
+    mut working: usize,
+    max: usize,
+    mut next: impl FnMut() -> Option<T>,
+    mut spawn: impl FnMut(&T) -> Result<(), String>,
+) -> usize {
+    let mut admitted = 0;
+    while admit_decision(working, max) {
+        let Some(item) = next() else { break };
+        if spawn(&item).is_ok() {
+            admitted += 1;
+            working += 1;
+        }
+    }
+    admitted
+}
+
 /// Count sessions currently in `State::Working` that are also live in this process
 /// (D7: ignore stale event files from prior runs). Pure over a state_root + live set.
 fn working_count(
@@ -3315,24 +3340,28 @@ pub fn run() {
                         let max = *st.max_concurrent.lock().unwrap();
                         let live: std::collections::HashSet<String> =
                             st.sups.lock().unwrap().keys().cloned().collect();
-                        let mut wc = working_count(&state_root_timer, &live);
-                        while admit_decision(wc, max) {
-                            let next = st.pending.lock().unwrap().pop_front();
-                            let Some(ps) = next else { break };
-                            match do_spawn(st.inner(), &ps) {
-                                Ok(()) => {
-                                    let _ = timer_handle.emit(
-                                        "workspace-admitted",
-                                        serde_json::json!({ "id": ps.id, "harness": ps.harness }),
-                                    );
-                                    wc += 1;
+                        let wc = working_count(&state_root_timer, &live);
+                        let _ = admit_pending(
+                            wc,
+                            max,
+                            || st.pending.lock().unwrap().pop_front(),
+                            |ps: &PendingSpawn| {
+                                let r = do_spawn(st.inner(), ps);
+                                match &r {
+                                    Ok(()) => {
+                                        let _ = timer_handle.emit(
+                                            "workspace-admitted",
+                                            serde_json::json!({ "id": ps.id, "harness": ps.harness }),
+                                        );
+                                    }
+                                    Err(e) => eprintln!(
+                                        "[agent-teams] admit failed for {}: {e} — dropped",
+                                        ps.id
+                                    ),
                                 }
-                                Err(e) => eprintln!(
-                                    "[agent-teams] admit failed for {}: {e} — dropped",
-                                    ps.id
-                                ),
-                            }
-                        }
+                                r
+                            },
+                        );
                     }
 
                     // dev self-updater: if a dev-source pointer exists and the
@@ -3770,6 +3799,44 @@ mod scheduler_tests {
         assert!(admit_decision(0, 1));
         assert!(!admit_decision(1, 1));
         assert!(!admit_decision(0, 0), "max 0 → never admit");
+    }
+
+    #[test]
+    fn admit_pending_reserves_per_success_and_retries_on_failure() {
+        // The per-tick reservation: at most (max - working) SUCCESSFUL admits, and a
+        // failed spawn does NOT consume a slot (it retries the next). Mock next/spawn —
+        // no PTY. Pins the D33 anti-thrash composition the isolated admit_decision test misses.
+
+        // working=2, max=3, 5 pending → exactly 1 (the single free slot, NOT the whole queue).
+        let mut a = 0u32;
+        assert_eq!(
+            admit_pending(2, 3, || if a < 5 { a += 1; Some(a) } else { None }, |_| Ok(())),
+            1,
+            "only the one free slot is admitted, not the whole pending queue"
+        );
+        // at cap (working==max) → 0 admits (next never pulled).
+        let mut b = 0u32;
+        assert_eq!(admit_pending(3, 3, || { b += 1; Some(b) }, |_| Ok(())), 0);
+        // queue shorter than free slots: working=0, max=3, only 2 pending → 2.
+        let mut c = 0u32;
+        assert_eq!(admit_pending(0, 3, || if c < 2 { c += 1; Some(c) } else { None }, |_| Ok(())), 2);
+        // a failed spawn does NOT consume a slot — it retries to fill the cap:
+        // working=0, max=2, 4 pending, the FIRST spawn fails → still admits 2.
+        let mut d = 0u32;
+        let mut calls = 0u32;
+        assert_eq!(
+            admit_pending(
+                0,
+                2,
+                || if d < 4 { d += 1; Some(d) } else { None },
+                |_| {
+                    calls += 1;
+                    if calls == 1 { Err("boom".into()) } else { Ok(()) }
+                }
+            ),
+            2,
+            "a failed spawn does not consume a slot — retries to fill the cap"
+        );
     }
 
     /// Write a minimal `events.jsonl` (state-writer.sh shape) that `current_states`
