@@ -87,6 +87,46 @@ fn rank_is_a_permutation_and_partitions_needs_human() {
     }
 }
 
+// PROPERTY/fuzz: arbitrary event strings × harness × decision must never panic, must
+// keep needs_human consistent with the reason, and an UNRECOGNIZED event must NEVER
+// produce a needs_human block (no false-positive queue signal — D9). The matrix test
+// pins a fixed alphabet; this fuzzes random strings.
+#[test]
+fn normalize_never_panics_and_never_false_blocks_on_arbitrary_events() {
+    // every recognized event token (any harness) — a generated string equal to one of
+    // these is exempt from the "must not block" assertion (it's a real event).
+    let known = [
+        "Notification", "PermissionRequest", "Stop", "StopFailure", "SubagentStop",
+        "PermissionDenied", "beforeShellExecution", "beforeMCPExecution", "preToolUse",
+        "stop", "sessionStart", "resource_exhausted", "afterShellExecution",
+    ];
+    let harnesses = [Harness::Claude, Harness::Cursor];
+    let decisions = [None, Some(Decision::Allow), Some(Decision::Defer)];
+
+    let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+    let rng = |s: &mut u64| -> u32 {
+        *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*s >> 33) as u32
+    };
+
+    for _ in 0..512 {
+        let len = (rng(&mut seed) % 12) as usize;
+        let ev_str: String = (0..len)
+            .map(|_| (b'a' + (rng(&mut seed) % 26) as u8) as char)
+            .collect();
+        let h = harnesses[(rng(&mut seed) as usize) % harnesses.len()];
+        let d = decisions[(rng(&mut seed) as usize) % decisions.len()];
+
+        let s = normalize(&ev(h, &ev_str, d)); // must not panic
+        // internal consistency: needs_human is exactly needs_human(reason).
+        assert_eq!(s.needs_human, needs_human(s.waiting_reason), "inconsistent needs_human for {ev_str:?}");
+        // an unrecognized event must never light the who-needs-you queue.
+        if !known.contains(&ev_str.as_str()) {
+            assert!(!s.needs_human, "unrecognized event {ev_str:?} must not false-block");
+        }
+    }
+}
+
 #[test]
 fn cursor_lifecycle() {
     assert_eq!(
