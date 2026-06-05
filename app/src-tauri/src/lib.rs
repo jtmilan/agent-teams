@@ -1880,12 +1880,21 @@ fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
     let pid = std::process::id();
     // single-quote the paths (handles spaces); dev paths won't contain quotes.
     // Re-sign with the STABLE self-signed identity "Agent Teams Dev" when present
-    // (matches scripts/install-app.sh), falling back to ad-hoc only if it's absent.
-    // A fixed cert pins the Designated Requirement to the certificate + bundle id
-    // (both stable across rebuilds) instead of the cdhash, so the Screen-Recording /
-    // microphone TCC grant SURVIVES an in-app update; ad-hoc re-hashes the bundle →
-    // cdhash churns → macOS forgets the grant. NOT --options runtime (would block
-    // the very mic/screen capture we are preserving). Completes the c3 cert fix.
+    // (matches scripts/install-app.sh; provisioned by scripts/ensure-dev-cert.sh),
+    // falling back to ad-hoc only if it's absent. A fixed cert pins the Designated
+    // Requirement to the certificate leaf + bundle id (both stable across rebuilds)
+    // instead of the cdhash, so the Screen-Recording / microphone TCC grant SURVIVES
+    // an in-app update; ad-hoc re-hashes the bundle → cdhash churns → macOS forgets
+    // the grant. NOT --options runtime (would block the very mic/screen capture we
+    // are preserving). Completes the c3 cert fix.
+    //
+    // ONE-TIME MIGRATION CHURN: a build that was previously installed ad-hoc and is
+    // now re-signed with "Agent Teams Dev" for the first time changes the cdhash
+    // ONCE, so TCC drops the mic grant on exactly that single migration update (the
+    // user re-grants once). Every subsequent update keeps the same identity → same
+    // leaf hash → same DR → the grant is preserved. The churn is the cost of moving
+    // off ad-hoc, paid a single time; the ad-hoc fallback below stays as the safety
+    // net so the app is never left unsigned/dead when no identity exists.
     let script = format!(
         "while /bin/kill -0 {pid} 2>/dev/null; do /bin/sleep 0.3; done; \
          /usr/bin/ditto '{src}' '{dest}'; \
