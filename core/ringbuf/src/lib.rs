@@ -321,4 +321,30 @@ mod tests {
         assert_eq!(rb.snapshot_lossy(), "efghij");
         assert_eq!(rb.len(), 6);
     }
+
+    /// PROPERTY (dep-free deterministic LCG): drive ~512 random pushes through several
+    /// small capacities and assert the window invariants after EVERY push — a far wider
+    /// wraparound exercise than the fixed-chunk sweep above.
+    #[test]
+    fn invariants_hold_over_randomized_push_sequences() {
+        let mut seed: u64 = 0xC2B2_AE3D_27D4_EB4F;
+        let rng = |s: &mut u64| -> u32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (*s >> 33) as u32
+        };
+        for cap in [1usize, 2, 3, 7, 16] {
+            let mut rb = RingBuffer::new(cap);
+            let mut expected_total: u64 = 0;
+            for _ in 0..512 {
+                let len = (rng(&mut seed) % 10) as usize; // 0..9 bytes, incl. > cap
+                let bytes: Vec<u8> = (0..len).map(|_| (rng(&mut seed) & 0xff) as u8).collect();
+                rb.push(&bytes);
+                expected_total += len as u64;
+                assert!(rb.len() <= rb.capacity(), "len exceeded cap");
+                assert_eq!(rb.total_written(), expected_total, "total_written drifted");
+                assert_eq!(rb.base_offset(), rb.total_written() - rb.len() as u64, "base_offset relation");
+                assert_eq!(rb.snapshot().len(), rb.len(), "snapshot len != len()");
+            }
+        }
+    }
 }
