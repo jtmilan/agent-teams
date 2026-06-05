@@ -120,3 +120,42 @@ fn ranking_needs_human_then_reason_then_wait() {
         vec!["approval_old", "approval_new", "question", "turn_end", "working"]
     );
 }
+
+// Pin each behaviorally-meaningful claude event→state arm directly (the in-crate
+// matrix test only asserts the needs_human==needs_human(reason) tautology, which
+// holds for ANY mapping — so a remap of these arms would silently corrupt the queue).
+
+#[test]
+fn claude_notification_is_a_question_block() {
+    // the SOLE producer of WaitingReason::Question — a needs_human signal.
+    let s = normalize(&ev(Harness::Claude, "Notification", None));
+    assert_eq!(s.state, State::Waiting);
+    assert_eq!(s.waiting_reason, Some(WaitingReason::Question));
+    assert!(s.needs_human, "Notification = claude soft needs-input signal");
+}
+
+#[test]
+fn claude_stop_failure_is_error_not_done() {
+    // the SOLE producer of State::Error — distinct from a clean Stop→Done.
+    let s = normalize(&ev(Harness::Claude, "StopFailure", None));
+    assert_eq!(s.state, State::Error);
+    assert_eq!(s.waiting_reason, None);
+    assert!(!s.needs_human, "an error is not a human block");
+}
+
+#[test]
+fn claude_subagent_stop_stays_working_not_turn_end() {
+    // a distinct arm — must NOT be mis-mapped to Done/TurnEnd like the sibling "Stop".
+    let s = normalize(&ev(Harness::Claude, "SubagentStop", None));
+    assert_eq!(s.state, State::Working);
+    assert_eq!(s.waiting_reason, None);
+    assert!(!s.needs_human);
+}
+
+#[test]
+fn claude_permission_denied_resumes_working_not_a_block() {
+    // 'denied' explicitly does NOT block (distinct from PermissionRequest→Approval).
+    let s = normalize(&ev(Harness::Claude, "PermissionDenied", None));
+    assert_eq!(s.state, State::Working);
+    assert!(!s.needs_human, "a denied permission resumes work, it does not block");
+}
