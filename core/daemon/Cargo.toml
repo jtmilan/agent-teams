@@ -2,8 +2,22 @@
 name = "agent-teams-daemon"
 version = "0.1.0"
 edition = "2021"
-description = "Agent Teams — Phase 08 detached daemon (pre-seed stub; the launch-agnostic skeleton is filled in by the agent-teams/daemon-core lane)"
+description = "Agent Teams — detached daemon skeleton (Phase 08 Sub-build 1): launch-agnostic lifecycle DECISION LOGIC + trait/placeholder surfaces. Owns NO PTY and NO socket yet (later sub-builds)."
 
 [lib]
 name = "agent_teams_daemon"
 path = "src/lib.rs"
+
+[[bin]]
+name = "agent-teams-daemon"
+path = "src/main.rs"
+
+# SSOT: reuse core/mcp's `socket_path` / `registry_path` / `LiveRegistry` by PATH
+# DEP — never redefine them here. Adding this dep is NOT "editing core/mcp"; this
+# crate touches no file under core/mcp/. The only NEW path code lives in
+# `runstate.rs` (`DAEMON_RUNSTATE_FILE` + `daemon_runstate_path`), mirroring
+# `agent_teams_core::registry_path`.
+[dependencies]
+agent-teams-core = { path = "../mcp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1163,6 +1163,145 @@ fn gather_pane_truth(git_root: &std::path::Path, pane: &str, wt: &std::path::Pat
     }
 }
 
+// ───────────────────────── read-only diff viewer (09-04 Slice 1, AC-5) ─────────
+//
+// Three READ-ONLY commands over an agent's git worktree: the changed-file list, the
+// unified `git diff`, and a single file's contents. They REUSE `git_capture` (the
+// same read-only `git -C <wt> …` runner `gather_pane_truth` uses) and add NO new write
+// path — `write_to_pane`'s `is_alive` gate (D30) stays the sole PTY write and is not
+// touched here. The worktree is resolved from `AppState.meta` (the `.1` element; `.0`
+// is the parent git_root) exactly like the Bridge truth-gather. `diff_read_file` takes
+// an UNTRUSTED relpath from the frontend, so it runs through a canonicalizing
+// containment guard that rejects absolute paths, `..` traversal, and symlinks that
+// escape the tree.
+
+/// One changed file in a worktree: the porcelain status code (`M`/`A`/`D`/`R`/`??`…)
+/// and the path, for the diff viewer's file list.
+#[derive(Serialize)]
+struct ChangedFile {
+    path: String,
+    status: String,
+}
+
+/// The git args for the changed-file list — a read-only `status --porcelain`. Pulled
+/// into a fn so the read-only-form test can assert the exact wire.
+fn changed_files_args() -> [&'static str; 2] {
+    ["status", "--porcelain"]
+}
+
+/// The git args for the unified diff — a read-only `diff`. Pulled into a fn so the
+/// read-only-form test can assert the exact wire.
+fn unified_diff_args() -> [&'static str; 1] {
+    ["diff"]
+}
+
+/// True iff `args[0]` is a read-only git subcommand. The diff viewer must NEVER shell
+/// a mutating git form (commit/add/checkout/reset/apply/…); the test pins this. Test-
+/// only predicate (the real commands hard-code the read-only `…_args()` forms).
+#[cfg(test)]
+fn is_readonly_git(args: &[&str]) -> bool {
+    matches!(
+        args.first().copied(),
+        Some("status" | "diff" | "show" | "log" | "rev-parse" | "ls-files" | "cat-file")
+    )
+}
+
+/// Parse `git status --porcelain` output into `{status,path}` rows. Bytes 0–1 are the
+/// two ASCII status chars, byte 2 is a space, byte 3.. is the path (ASCII status →
+/// slicing on byte 3 never splits a UTF-8 path). Lines too short to carry a path are
+/// skipped. Pure — unit-testable without git.
+fn parse_porcelain(out: &str) -> Vec<ChangedFile> {
+    out.lines()
+        .filter(|l| l.len() > 3)
+        .map(|l| ChangedFile {
+            status: l[..2].trim().to_string(),
+            path: l[3..].to_string(),
+        })
+        .collect()
+}
+
+/// Look up a pane's `(git_root, worktree_root)` in the meta map. Pure (no AppState /
+/// no lock) so the unknown-id error path is unit-testable. `Some(None)` = the pane ran
+/// in the folder directly (not a git repo → no worktree); `None` = unknown id. Both
+/// are clean `Err`s — the diff commands NEVER panic on a missing/absent id.
+fn worktree_from_meta(
+    meta: &HashMap<String, Option<(PathBuf, PathBuf)>>,
+    id: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    match meta.get(id) {
+        Some(Some((git_root, wt))) => Ok((git_root.clone(), wt.clone())),
+        Some(None) => Err("workspace has no git worktree (ran in folder directly)".into()),
+        None => Err("no such workspace".into()),
+    }
+}
+
+/// Resolve an UNTRUSTED frontend relpath against the worktree root and verify it stays
+/// UNDER it. Rejects absolute paths up front; `canonicalize` resolves `..` and symlinks
+/// so the final `Path::starts_with` (COMPONENT-wise — a sibling `…/wt-evil` cannot
+/// masquerade as being under `…/wt` the way a string-prefix check would let it) is the
+/// real containment gate. Both sides are canonicalized so a tmp/symlinked root (e.g.
+/// macOS `/var`→`/private/var`) still matches. Pure: no git, no AppState — testable on
+/// a tempdir.
+fn contain_in_worktree(worktree_root: &std::path::Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = std::path::Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err("path must be relative to the worktree".into());
+    }
+    let root = worktree_root
+        .canonicalize()
+        .map_err(|e| format!("worktree not accessible: {e}"))?;
+    let canon = root
+        .join(rel_path)
+        .canonicalize()
+        .map_err(|e| format!("path not accessible: {e}"))?;
+    if !canon.starts_with(&root) {
+        return Err("path escapes the worktree".into());
+    }
+    Ok(canon)
+}
+
+/// READ-ONLY: the changed-file list for a pane's worktree (`git status --porcelain`).
+#[tauri::command]
+fn diff_changed_files(
+    state: tauri::State<AppState>,
+    id: String,
+) -> Result<Vec<ChangedFile>, String> {
+    let (_git_root, wt) = {
+        let m = state.meta.lock().unwrap();
+        worktree_from_meta(&m, &id)?
+    };
+    let out = git_capture(&wt, &changed_files_args())
+        .ok_or_else(|| "git status failed (worktree missing or not a repo)".to_string())?;
+    Ok(parse_porcelain(&out))
+}
+
+/// READ-ONLY: the unified `git diff` for a pane's worktree.
+#[tauri::command]
+fn diff_unified(state: tauri::State<AppState>, id: String) -> Result<String, String> {
+    let (_git_root, wt) = {
+        let m = state.meta.lock().unwrap();
+        worktree_from_meta(&m, &id)?
+    };
+    git_capture(&wt, &unified_diff_args())
+        .ok_or_else(|| "git diff failed (worktree missing or not a repo)".to_string())
+}
+
+/// READ-ONLY: a single file's contents from a pane's worktree, guarded so an untrusted
+/// relpath cannot escape the worktree (`contain_in_worktree`). No write path.
+#[tauri::command]
+fn diff_read_file(
+    state: tauri::State<AppState>,
+    id: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let (_git_root, wt) = {
+        let m = state.meta.lock().unwrap();
+        worktree_from_meta(&m, &id)?
+    };
+    let safe = contain_in_worktree(&wt, &rel_path)?;
+    std::fs::read_to_string(&safe).map_err(|e| e.to_string())
+}
+
 /// Run the integration suite ONCE, time-boxed (Plan 07-01 / P0-A; retargeted in 07-04).
 /// `target` is the tree to test: in 07-01 that was the run-dir's git root (= main HEAD,
 /// which can only REFUTE stale false-negatives, not confirm new pane work); in 07-04, when
@@ -3389,6 +3528,11 @@ pub fn run() {
             start_dictation,
             stop_dictation,
             transcribe,
+            // 09-04 Slice 1 read-only diff viewer (AC-5). PLAIN entries (not in the
+            // cfg(unix) mcp_http block) — they run on every platform.
+            diff_changed_files,
+            diff_unified,
+            diff_read_file,
             // 06-02 Phase-B HTTP transport (DRAFT — security review). cfg(unix) like
             // the listener; the frontend settings surface consumes these.
             #[cfg(unix)]
@@ -3402,6 +3546,94 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod diff_viewer_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    // AC-5: the changed-file list + unified diff shell ONLY read-only git forms — no
+    // mutating subcommand can sneak into the diff viewer's git wire.
+    #[test]
+    fn changed_files_and_diff_use_readonly_git_forms() {
+        assert_eq!(changed_files_args(), ["status", "--porcelain"]);
+        assert_eq!(unified_diff_args(), ["diff"]);
+        assert!(is_readonly_git(&changed_files_args()));
+        assert!(is_readonly_git(&unified_diff_args()));
+        // write forms are rejected — a guard against a careless future edit.
+        assert!(!is_readonly_git(&["commit", "-m", "x"]));
+        assert!(!is_readonly_git(&["add", "."]));
+        assert!(!is_readonly_git(&["checkout", "main"]));
+        assert!(!is_readonly_git(&["reset", "--hard"]));
+        assert!(!is_readonly_git(&["apply", "p.patch"]));
+        assert!(!is_readonly_git(&[]));
+    }
+
+    // None / absent id → clean Err, never a panic (per the AC: "None / absent id →
+    // clean Err"). `Some(None)` (ran in folder, no worktree) is also an Err.
+    #[test]
+    fn diff_command_errors_on_unknown_pane_id() {
+        let mut meta: HashMap<String, Option<(PathBuf, PathBuf)>> = HashMap::new();
+        meta.insert(
+            "known".into(),
+            Some((PathBuf::from("/g"), PathBuf::from("/g/wt"))),
+        );
+        meta.insert("no-wt".into(), None);
+        assert!(worktree_from_meta(&meta, "unknown").is_err());
+        assert!(worktree_from_meta(&meta, "no-wt").is_err());
+        let ok = worktree_from_meta(&meta, "known").unwrap();
+        assert_eq!(ok.1, PathBuf::from("/g/wt"));
+    }
+
+    // The containment guard: a relpath that resolves inside the worktree is accepted;
+    // `..` traversal, absolute paths, and deep escapes are rejected. canonicalize
+    // requires the targets to exist, so we materialize a real file inside and a real
+    // escape target as a sibling of the worktree root.
+    #[test]
+    fn diff_read_path_stays_inside_worktree() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("at-diff-guard-{}-{nonce}", std::process::id()));
+        let wt = base.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("inside.txt"), "hi").unwrap();
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::write(wt.join("sub").join("nested.txt"), "deep").unwrap();
+        // a real escape target that is a SIBLING of the worktree root (the classic
+        // `wt-evil` prefix trap a string check would wave through).
+        std::fs::write(base.join("escape.txt"), "secret").unwrap();
+
+        // inside (incl. nested) → ok and lands under the canonical root
+        let root = wt.canonicalize().unwrap();
+        assert!(contain_in_worktree(&wt, "inside.txt").unwrap().starts_with(&root));
+        assert!(contain_in_worktree(&wt, "sub/nested.txt").unwrap().starts_with(&root));
+        // `..` escape, absolute, and deep traversal → rejected
+        assert!(contain_in_worktree(&wt, "../escape.txt").is_err());
+        assert!(contain_in_worktree(&wt, "/etc/hosts").is_err());
+        assert!(contain_in_worktree(&wt, "../../etc/hosts").is_err());
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // parse_porcelain maps each status line to {status,path} and drops path-less lines.
+    #[test]
+    fn parse_porcelain_splits_status_and_path() {
+        let out = " M src/main.js\n?? new.txt\nA  added.rs\n";
+        let rows = parse_porcelain(out);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].status, "M");
+        assert_eq!(rows[0].path, "src/main.js");
+        assert_eq!(rows[1].status, "??");
+        assert_eq!(rows[1].path, "new.txt");
+        assert_eq!(rows[2].status, "A");
+        assert_eq!(rows[2].path, "added.rs");
+        // a clean worktree (empty status) → no rows
+        assert!(parse_porcelain("").is_empty());
+    }
 }
 
 #[cfg(test)]

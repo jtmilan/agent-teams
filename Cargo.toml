@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core/state-adapter", "core/supervisor", "core/mcp", "agent-teams-mcp", "core/daemon", "core/task"]
+members = ["core/state-adapter", "core/supervisor", "core/mcp", "agent-teams-mcp", "core/daemon", "core/task", "core/ringbuf"]
 # app/ is the Tauri project — its own build (own target, own deps tree); it
 # depends on the core crates by path. Excluded so cargo doesn't absorb it.
 exclude = ["app"]
