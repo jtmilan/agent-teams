@@ -35,6 +35,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-teams-memory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agent-teams-ringbuf"
 version = "0.1.0"
 
