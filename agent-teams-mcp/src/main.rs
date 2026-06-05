@@ -25,15 +25,20 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
-    AnnotateAble, ListResourcesResult, PaginatedRequestParams, RawResource,
-    ReadResourceRequestParams, ReadResourceResult, ResourceContents, ServerCapabilities, ServerInfo,
+    AnnotateAble, GetPromptRequestParams, GetPromptResult, ListPromptsResult, ListResourcesResult,
+    PaginatedRequestParams, PromptMessage, PromptMessageRole, RawResource, ReadResourceRequestParams,
+    ReadResourceResult, ResourceContents, ServerCapabilities, ServerInfo,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::stdio;
-use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler, ServiceExt};
+use rmcp::{
+    prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router, ErrorData, ServerHandler,
+    ServiceExt,
+};
 use serde::{Deserialize, Serialize};
 
 use agent_teams_core::{compute_queue, list_workspaces, read_registry, QueueRow};
@@ -44,6 +49,11 @@ use agent_teams_core::{compute_queue, list_workspaces, read_registry, QueueRow};
 #[cfg(feature = "phase-b-mutations")]
 mod phase_b;
 
+/// PHASE 10 — Mem-1 BridgeMemory note tools (ungated, inert-first). Compiled only
+/// under `--features memory-notes`; a separate `memory_tool_router` merged in `new()`.
+#[cfg(feature = "memory-notes")]
+mod memory;
+
 /// Read-only MCP server. Holds the resolved state dir + the macro-generated
 /// tool router. `Clone` is cheap (a `PathBuf` + an `Arc`-backed router).
 #[derive(Clone)]
@@ -53,6 +63,10 @@ struct TeamServer {
     // see through the macro + derived `Clone`, hence the allow.
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
+    // Read by the `#[prompt_handler]`-generated dispatch (same macro/Clone lint blind
+    // spot as `tool_router`).
+    #[allow(dead_code)]
+    prompt_router: PromptRouter<Self>,
 }
 
 /// URI of the read-only queue resource.
@@ -105,9 +119,12 @@ impl TeamServer {
         let mut router = Self::tool_router();
         #[cfg(feature = "phase-b-mutations")]
         router.merge(Self::mutation_tool_router());
+        #[cfg(feature = "memory-notes")]
+        router.merge(Self::memory_tool_router());
         Self {
             state_dir,
             tool_router: router,
+            prompt_router: Self::prompt_router(),
         }
     }
 
@@ -153,6 +170,58 @@ impl TeamServer {
         Ok(Json(WorkspaceResult { workspace }))
     }
 }
+
+// ───────────── Developer-guide prompt (Phase 13 / D52) ──────────────────────────
+//
+// A static, no-argument MCP prompt that teaches a client how to drive the `team_*`
+// surface. Closes the `prompts/list` gap (the sidecar advertised tools + resources
+// but had no prompts capability). Read-only metadata: no new tool, no write path, no
+// second ranker. VERIFY via a live stdio `initialize`→`prompts/list`→`prompts/get`
+// probe — a macro-registration no-op cannot be caught by unit tests
+// ([[mcp-tool-handler-router-bug]], cb999a3).
+#[prompt_router]
+impl TeamServer {
+    #[prompt(
+        name = "agent_teams_developer_guide",
+        description = "How to drive the Agent Teams MCP surface: the read tools, the \
+            ranked-queue semantics, the app-up vs app-down read path, the resources, \
+            and the allow_mutations / Model-A gate for the Phase-B mutation tools."
+    )]
+    async fn agent_teams_developer_guide(&self) -> GetPromptResult {
+        GetPromptResult::new(vec![PromptMessage::new_text(
+            PromptMessageRole::User,
+            DEVELOPER_GUIDE,
+        )])
+    }
+}
+
+/// The static text returned by the `agent_teams_developer_guide` prompt. Terse +
+/// structural (names + semantics) so it lives next to the surface it documents — a
+/// tool change is in the same file as its doc.
+const DEVELOPER_GUIDE: &str = "\
+Agent Teams MCP — developer guide.\n\n\
+THE WEDGE: one ranked 'who needs me' queue across your Claude + Cursor agent panes — the same \
+order the app's global hotkey (Cmd+Shift+J) jumps to. Terminals cannot model agent state; this \
+surface exposes it.\n\n\
+READ TOOLS (all read-only; work whether or not the app is running):\n\
+- team_get_queue -> the ranked queue. Rows: {id, harness, state, reason, needs_human, since}. \
+Order: needs_human (approval/question) first, then turn_end > rate_limit, tie-broken by longest \
+wait (smallest 'since').\n\
+- list_workspaces -> all discovered workspace ids (any dir with an events.jsonl), sorted. Pure \
+on-disk discovery; it can disagree with the live queue by design (the app-down introspection tool).\n\
+- get_workspace {id} -> that workspace's current queue row, or null.\n\n\
+RESOURCES (mirror the tools): team://queue, team://workspaces, team://workspace/{id}.\n\n\
+APP-UP vs APP-DOWN: when the Agent Teams app is running, team_get_queue / get_workspace reflect the \
+LIVE set; when it is down they fall back to the discovered on-disk superset (which may include stale \
+workspaces). list_workspaces is ALWAYS pure discovery.\n\n\
+MUTATIONS ARE GATED + MODEL A: the mutating / Context-Router tools (team_send_input, \
+team_focus_workspace, team_orchestrate, team_broadcast, team_handoff) require BOTH the app running \
+AND allow_mutations=true in mcp-config.json (a sibling of the state dir); they are absent by default. \
+Model A: this server NEVER auto-approves an agent's pending prompt — it only delivers the operator's \
+text, verbatim, one line.\n\n\
+NAMING: native names only. There are NO BridgeMCP-style compat aliases (e.g. no list_agents) — a \
+workspace is an ephemeral PTY session, not a persisted agent/persona, so such an alias would be a \
+semantic lie.";
 
 // ───────────── Phase-B mutation tools (06-02) — feature-gated, gate-checked ──────
 //
@@ -368,6 +437,7 @@ impl TeamServer {
 }
 
 #[tool_handler(router = self.tool_router)]
+#[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for TeamServer {
     fn get_info(&self) -> ServerInfo {
         // `ServerInfo` is `#[non_exhaustive]` — start from default, then set the
@@ -376,6 +446,7 @@ impl ServerHandler for TeamServer {
         info.capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
+            .enable_prompts()
             .build();
         // Base (Phase-A) instructions; the mutation note is appended only when the
         // Phase-B tools are actually registered (feature on), so the advertised
@@ -384,7 +455,8 @@ impl ServerHandler for TeamServer {
         let mut instructions = String::from(
             "Read-only Agent Teams state. Tools: team_get_queue, list_workspaces, \
              get_workspace. Resources: team://queue (ranked queue), team://workspaces \
-             (id list), team://workspace/{id} (one row).",
+             (id list), team://workspace/{id} (one row). Prompt: \
+             agent_teams_developer_guide (how to drive this surface).",
         );
         #[cfg(feature = "phase-b-mutations")]
         instructions.push_str(
@@ -399,6 +471,13 @@ impl ServerHandler for TeamServer {
         );
         #[cfg(not(feature = "phase-b-mutations"))]
         instructions.push_str(" Phase A: no mutations.");
+        #[cfg(feature = "memory-notes")]
+        instructions.push_str(
+            " Memory tools (Phase 10, UNGATED local file I/O for pain #3 / context loss — \
+             no app required, no allow_mutations gate): create_memory, search_memories, \
+             find_backlinks, suggest_connections, get_memory, list_memories, update_memory, \
+             delete_memory; get_memory_graph (Phase 11 read-only {nodes,edges} projection).",
+        );
         info.instructions = Some(instructions);
         info
     }
@@ -501,4 +580,65 @@ async fn main() -> anyhow::Result<()> {
     let service = server.serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+// The SHIPPED mutation path is run_mutation / run_router_op (the registered #[tool]
+// methods route through them inline). The existing tests in phase_b/mutations.rs cover
+// the free team_* wrappers (NOT on this path) + map_reply. These drive the registered
+// path's capability gate directly: the SAFE-default refusal (config absent ⇒ mutations
+// off) must reject BEFORE dialing, and an enabled gate must let the dial through.
+#[cfg(all(test, feature = "phase-b-mutations"))]
+mod gate_tests {
+    use super::*;
+    use phase_b::socket::SocketRequest;
+
+    /// A unique temp state dir; the mutation socket + mcp-config.json are its siblings.
+    fn scratch(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("at-mcp-gate-{tag}-{nonce}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn run_mutation_refuses_before_dialing_when_disabled() {
+        // no mcp-config.json → allow_mutations defaults FALSE → refuse at the gate,
+        // never dialing (so the message is MUTATIONS_DISABLED, NOT APP_NOT_RUNNING).
+        let srv = TeamServer::new(scratch("off"));
+        let Err(err) = srv.run_mutation(SocketRequest::Focus { id: "w".into() }).await else {
+            panic!("disabled mutations must be refused");
+        };
+        assert!(err.message.contains("MUTATIONS_DISABLED"), "got: {}", err.message);
+        assert!(!err.message.contains("APP_NOT_RUNNING"), "must not have dialed: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn run_mutation_passes_gate_when_enabled_then_app_not_running() {
+        // allow_mutations=true + no live app → past the gate, dials, app-down. Proves the
+        // gate did NOT short-circuit (no MUTATIONS_DISABLED) and surfaces APP_NOT_RUNNING.
+        let state = scratch("on");
+        let cfg = agent_teams_core::mcp_config_path(&state).expect("config path");
+        std::fs::write(&cfg, r#"{"allow_mutations":true}"#).unwrap();
+        let srv = TeamServer::new(state);
+        let Err(err) = srv.run_mutation(SocketRequest::Focus { id: "w".into() }).await else {
+            panic!("no live app → app-not-running");
+        };
+        assert!(!err.message.contains("MUTATIONS_DISABLED"), "gate must let it through: {}", err.message);
+        assert!(err.message.contains("APP_NOT_RUNNING"), "got: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn run_router_op_refuses_before_dialing_when_disabled() {
+        // the Context Router path (orchestrate/broadcast/handoff) shares the same gate.
+        let srv = TeamServer::new(scratch("router-off"));
+        let Err(err) = srv.run_router_op(SocketRequest::Focus { id: "w".into() }).await else {
+            panic!("disabled mutations must be refused on the router path too");
+        };
+        assert!(err.message.contains("MUTATIONS_DISABLED"), "got: {}", err.message);
+    }
 }

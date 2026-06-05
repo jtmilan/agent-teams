@@ -413,6 +413,31 @@ fn admit_decision(working: usize, max: usize) -> bool {
     working < max
 }
 
+/// The per-tick admission loop (D33): while under the concurrency cap, pull the next
+/// pending spawn and admit it. `working` is the live working count at tick start; it is
+/// incremented ONLY when `spawn` SUCCEEDS — a failed spawn does NOT consume a slot, so
+/// the next pending is tried — which keeps the timer from draining the queue past the
+/// cap before the just-admitted agents' Working hooks land (the anti-rate-limit-thrash
+/// reservation). Returns the number admitted. Generic over the item + the spawn action
+/// so the reservation/retry logic is unit-testable without a live PTY. Behavior-identical
+/// to the prior inline loop.
+fn admit_pending<T>(
+    mut working: usize,
+    max: usize,
+    mut next: impl FnMut() -> Option<T>,
+    mut spawn: impl FnMut(&T) -> Result<(), String>,
+) -> usize {
+    let mut admitted = 0;
+    while admit_decision(working, max) {
+        let Some(item) = next() else { break };
+        if spawn(&item).is_ok() {
+            admitted += 1;
+            working += 1;
+        }
+    }
+    admitted
+}
+
 /// Count sessions currently in `State::Working` that are also live in this process
 /// (D7: ignore stale event files from prior runs). Pure over a state_root + live set.
 fn working_count(
@@ -1184,6 +1209,145 @@ fn gather_pane_truth(git_root: &std::path::Path, pane: &str, wt: &std::path::Pat
     }
 }
 
+// ───────────────────────── read-only diff viewer (09-04 Slice 1, AC-5) ─────────
+//
+// Three READ-ONLY commands over an agent's git worktree: the changed-file list, the
+// unified `git diff`, and a single file's contents. They REUSE `git_capture` (the
+// same read-only `git -C <wt> …` runner `gather_pane_truth` uses) and add NO new write
+// path — `write_to_pane`'s `is_alive` gate (D30) stays the sole PTY write and is not
+// touched here. The worktree is resolved from `AppState.meta` (the `.1` element; `.0`
+// is the parent git_root) exactly like the Bridge truth-gather. `diff_read_file` takes
+// an UNTRUSTED relpath from the frontend, so it runs through a canonicalizing
+// containment guard that rejects absolute paths, `..` traversal, and symlinks that
+// escape the tree.
+
+/// One changed file in a worktree: the porcelain status code (`M`/`A`/`D`/`R`/`??`…)
+/// and the path, for the diff viewer's file list.
+#[derive(Serialize)]
+struct ChangedFile {
+    path: String,
+    status: String,
+}
+
+/// The git args for the changed-file list — a read-only `status --porcelain`. Pulled
+/// into a fn so the read-only-form test can assert the exact wire.
+fn changed_files_args() -> [&'static str; 2] {
+    ["status", "--porcelain"]
+}
+
+/// The git args for the unified diff — a read-only `diff`. Pulled into a fn so the
+/// read-only-form test can assert the exact wire.
+fn unified_diff_args() -> [&'static str; 1] {
+    ["diff"]
+}
+
+/// True iff `args[0]` is a read-only git subcommand. The diff viewer must NEVER shell
+/// a mutating git form (commit/add/checkout/reset/apply/…); the test pins this. Test-
+/// only predicate (the real commands hard-code the read-only `…_args()` forms).
+#[cfg(test)]
+fn is_readonly_git(args: &[&str]) -> bool {
+    matches!(
+        args.first().copied(),
+        Some("status" | "diff" | "show" | "log" | "rev-parse" | "ls-files" | "cat-file")
+    )
+}
+
+/// Parse `git status --porcelain` output into `{status,path}` rows. Bytes 0–1 are the
+/// two ASCII status chars, byte 2 is a space, byte 3.. is the path (ASCII status →
+/// slicing on byte 3 never splits a UTF-8 path). Lines too short to carry a path are
+/// skipped. Pure — unit-testable without git.
+fn parse_porcelain(out: &str) -> Vec<ChangedFile> {
+    out.lines()
+        .filter(|l| l.len() > 3)
+        .map(|l| ChangedFile {
+            status: l[..2].trim().to_string(),
+            path: l[3..].to_string(),
+        })
+        .collect()
+}
+
+/// Look up a pane's `(git_root, worktree_root)` in the meta map. Pure (no AppState /
+/// no lock) so the unknown-id error path is unit-testable. `Some(None)` = the pane ran
+/// in the folder directly (not a git repo → no worktree); `None` = unknown id. Both
+/// are clean `Err`s — the diff commands NEVER panic on a missing/absent id.
+fn worktree_from_meta(
+    meta: &HashMap<String, Option<(PathBuf, PathBuf)>>,
+    id: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    match meta.get(id) {
+        Some(Some((git_root, wt))) => Ok((git_root.clone(), wt.clone())),
+        Some(None) => Err("workspace has no git worktree (ran in folder directly)".into()),
+        None => Err("no such workspace".into()),
+    }
+}
+
+/// Resolve an UNTRUSTED frontend relpath against the worktree root and verify it stays
+/// UNDER it. Rejects absolute paths up front; `canonicalize` resolves `..` and symlinks
+/// so the final `Path::starts_with` (COMPONENT-wise — a sibling `…/wt-evil` cannot
+/// masquerade as being under `…/wt` the way a string-prefix check would let it) is the
+/// real containment gate. Both sides are canonicalized so a tmp/symlinked root (e.g.
+/// macOS `/var`→`/private/var`) still matches. Pure: no git, no AppState — testable on
+/// a tempdir.
+fn contain_in_worktree(worktree_root: &std::path::Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = std::path::Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err("path must be relative to the worktree".into());
+    }
+    let root = worktree_root
+        .canonicalize()
+        .map_err(|e| format!("worktree not accessible: {e}"))?;
+    let canon = root
+        .join(rel_path)
+        .canonicalize()
+        .map_err(|e| format!("path not accessible: {e}"))?;
+    if !canon.starts_with(&root) {
+        return Err("path escapes the worktree".into());
+    }
+    Ok(canon)
+}
+
+/// READ-ONLY: the changed-file list for a pane's worktree (`git status --porcelain`).
+#[tauri::command]
+fn diff_changed_files(
+    state: tauri::State<AppState>,
+    id: String,
+) -> Result<Vec<ChangedFile>, String> {
+    let (_git_root, wt) = {
+        let m = state.meta.lock().unwrap();
+        worktree_from_meta(&m, &id)?
+    };
+    let out = git_capture(&wt, &changed_files_args())
+        .ok_or_else(|| "git status failed (worktree missing or not a repo)".to_string())?;
+    Ok(parse_porcelain(&out))
+}
+
+/// READ-ONLY: the unified `git diff` for a pane's worktree.
+#[tauri::command]
+fn diff_unified(state: tauri::State<AppState>, id: String) -> Result<String, String> {
+    let (_git_root, wt) = {
+        let m = state.meta.lock().unwrap();
+        worktree_from_meta(&m, &id)?
+    };
+    git_capture(&wt, &unified_diff_args())
+        .ok_or_else(|| "git diff failed (worktree missing or not a repo)".to_string())
+}
+
+/// READ-ONLY: a single file's contents from a pane's worktree, guarded so an untrusted
+/// relpath cannot escape the worktree (`contain_in_worktree`). No write path.
+#[tauri::command]
+fn diff_read_file(
+    state: tauri::State<AppState>,
+    id: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let (_git_root, wt) = {
+        let m = state.meta.lock().unwrap();
+        worktree_from_meta(&m, &id)?
+    };
+    let safe = contain_in_worktree(&wt, &rel_path)?;
+    std::fs::read_to_string(&safe).map_err(|e| e.to_string())
+}
+
 /// Run the integration suite ONCE, time-boxed (Plan 07-01 / P0-A; retargeted in 07-04).
 /// `target` is the tree to test: in 07-01 that was the run-dir's git root (= main HEAD,
 /// which can only REFUTE stale false-negatives, not confirm new pane work); in 07-04, when
@@ -1194,6 +1358,18 @@ fn gather_pane_truth(git_root: &std::path::Path, pane: &str, wt: &std::path::Pat
 /// --manifest-path. Output goes to a temp file (no pipe deadlock); on timeout / missing
 /// toolchain → "tests not run — UNVERIFIED", NEVER treated as pass. Caller runs this inside
 /// spawn_blocking (first run is a cold compile).
+/// The machine verdict line from the test process's EXIT STATUS — a failure (incl.
+/// a compile error that emits no "test result:" line) can never read as a pass via
+/// tail-interpretation. Extracted as an SSOT so the never-false-pass invariant is
+/// unit-testable without a cold cargo compile.
+fn verdict_from_exit(success: bool) -> &'static str {
+    if success {
+        "process exit: SUCCESS — all suites passed/compiled"
+    } else {
+        "process exit: FAILURE — at least one suite FAILED or did not compile; treat any pane 'tests pass' claim as CONTRADICTED"
+    }
+}
+
 fn run_authoritative_tests(target: &std::path::Path) -> String {
     let git_root = target;
     let manifest = git_root.join("app/src-tauri/Cargo.toml");
@@ -1215,7 +1391,10 @@ fn run_authoritative_tests(target: &std::path::Path) -> String {
     };
     let ferr = match f.try_clone() {
         Ok(c) => c,
-        Err(e) => return format!("tests not run ({e}) — UNVERIFIED"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&log);
+            return format!("tests not run ({e}) — UNVERIFIED");
+        }
     };
     let mut child = match std::process::Command::new("cargo")
         .args(["test", "--manifest-path"])
@@ -1229,7 +1408,10 @@ fn run_authoritative_tests(target: &std::path::Path) -> String {
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return format!("tests not run ({e}) — cargo unavailable; pane test claims UNVERIFIED"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&log);
+            return format!("tests not run ({e}) — cargo unavailable; pane test claims UNVERIFIED");
+        }
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
     let status = loop {
@@ -1257,11 +1439,7 @@ fn run_authoritative_tests(target: &std::path::Path) -> String {
     let start = lines.len().saturating_sub(120);
     // machine verdict from the EXIT STATUS so a failure (incl. a compile error that
     // emits no "test result:" line) can never read as a pass via tail-interpretation.
-    let verdict = if status.success() {
-        "process exit: SUCCESS — all suites passed/compiled"
-    } else {
-        "process exit: FAILURE — at least one suite FAILED or did not compile; treat any pane 'tests pass' claim as CONTRADICTED"
-    };
+    let verdict = verdict_from_exit(status.success());
     format!(
         "cmd: cargo test --manifest-path app/src-tauri/Cargo.toml --no-fail-fast\n{}\n{verdict}",
         lines[start..].join("\n")
@@ -2215,6 +2393,23 @@ fn dispatch_plan(dispatch: bool, mapping: &[Dispatch]) -> &[Dispatch] {
     }
 }
 
+/// Partition dispatched tasks into (normalize-ok `(id, line)` targets, ids whose
+/// task FAILED `normalize_input`). A task that fails normalize (interior newline /
+/// control char) must be REPORTED by the caller (folded into `skipped`), never
+/// silently dropped — that is the `send_to_panes` "never a silent vanish" contract.
+/// Pure (no PTY / AppState) so it is unit-testable headless.
+fn partition_normalizable(rows: &[Dispatch]) -> (Vec<(String, String)>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut dropped = Vec::new();
+    for d in rows {
+        match normalize_input(&d.task) {
+            Ok(line) => targets.push((d.id.clone(), line)),
+            Err(_) => dropped.push(d.id.clone()),
+        }
+    }
+    (targets, dropped)
+}
+
 /// Send one already-`normalize_input`'d line to each id in `targets` through the
 /// EXISTING gated [`write_to_pane`] (inherits D30 is_alive). Partitions ids into
 /// `sent` (write succeeded) vs `skipped` (dead/unknown pane — never silently
@@ -2266,12 +2461,17 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
             .with_data(SocketData::Mapping { tasks });
     }
     // DISPATCH: one line + trailing \n per pane, through the gate. A task that fails
-    // normalize (e.g. interior newline) is skipped, not aborted-the-whole-run.
-    let targets: Vec<(String, String)> = to_write
-        .iter()
-        .filter_map(|d| normalize_input(&d.task).ok().map(|line| (d.id.clone(), line)))
-        .collect();
-    let result = send_to_panes(&st, targets);
+    // normalize (e.g. interior newline) must be REPORTED in `skipped`, not silently
+    // dropped (send_to_panes' contract) — partition, then fold the drops into skipped
+    // so every dispatched id is accounted for in sent ∪ skipped.
+    let (targets, dropped) = partition_normalizable(to_write);
+    let result = match send_to_panes(&st, targets) {
+        SocketData::Broadcast { sent, mut skipped } => {
+            skipped.extend(dropped);
+            SocketData::Broadcast { sent, skipped }
+        }
+        other => other,
+    };
     SocketResponse::ok("dispatched").with_data(result)
 }
 
@@ -3079,6 +3279,10 @@ fn stop_dictation(state: tauri::State<AppState>) -> Result<String, String> {
     if !status.success() {
         return Err(format!("afconvert failed (status {status})"));
     }
+    // the device-native raw capture is consumed by afconvert; remove it now (data-at-
+    // rest hygiene — previously only stale-cleared at the NEXT capture's start, so the
+    // last utterance's audio lingered). Best-effort, local same-user.
+    let _ = std::fs::remove_file(&d.raw_wav);
     Ok(out.to_string_lossy().into_owned())
 }
 
@@ -3095,7 +3299,33 @@ fn transcribe(app: tauri::AppHandle, wav_path: String) -> Result<String, String>
     // 60s ceiling: tiny.en on a short PTT clip is sub-second warm; this only guards a
     // wedged process, it is not the expected latency.
     let out = run_capture_cmd(cmd, std::time::Duration::from_secs(60))?;
+    // the converted 16 kHz clip is consumed once transcribed; remove it (data-at-rest
+    // hygiene). Best-effort, local same-user; the sole caller always passes the
+    // dictation WAV (prewarm shells run_capture_cmd directly, not transcribe).
+    let _ = std::fs::remove_file(&wav_path);
     Ok(out.trim().to_string())
+}
+
+/// Decide which `needs_human` rows fire an OS notification THIS tick, edge-triggered:
+/// a row fires only when it ENTERS the needs set (not already in `prev`), and nothing
+/// fires while the window is focused. Returns `(rows_to_fire, next_prev)` where
+/// `next_prev` is the full current needs-id set REGARDLESS of focus — so a block that
+/// persists across ticks (or across a focus→unfocus) is never re-notified. Pure SSOT
+/// for the HUD timer's edge-trigger (unit-tested). RateLimit rows never reach here: the
+/// caller pre-filters on `needs_human` (RateLimit → needs_human=false).
+fn notifications_to_fire<'a>(
+    prev: &std::collections::HashSet<String>,
+    needs: &[&'a QueueRow],
+    focused: bool,
+) -> (Vec<&'a QueueRow>, std::collections::HashSet<String>) {
+    let next_prev: std::collections::HashSet<String> =
+        needs.iter().map(|r| r.id.clone()).collect();
+    let fire: Vec<&'a QueueRow> = if focused {
+        Vec::new()
+    } else {
+        needs.iter().filter(|r| !prev.contains(&r.id)).copied().collect()
+    };
+    (fire, next_prev)
 }
 
 /// Pre-warm whisper at launch (best-effort, off-thread): the FIRST whisper run on a
@@ -3301,19 +3531,16 @@ pub fn run() {
                         .get_webview_window("main")
                         .and_then(|w| w.is_focused().ok())
                         .unwrap_or(false);
-                    if !focused {
-                        for r in &needs {
-                            if !prev.contains(&r.id) {
-                                let _ = timer_handle
-                                    .notification()
-                                    .builder()
-                                    .title(format!("{} · {} needs you", r.harness, r.id))
-                                    .body(format!("waiting: {}", r.reason.as_deref().unwrap_or("-")))
-                                    .show();
-                            }
-                        }
+                    let (fire, next_prev) = notifications_to_fire(&prev, &needs, focused);
+                    for r in fire {
+                        let _ = timer_handle
+                            .notification()
+                            .builder()
+                            .title(format!("{} · {} needs you", r.harness, r.id))
+                            .body(format!("waiting: {}", r.reason.as_deref().unwrap_or("-")))
+                            .show();
                     }
-                    prev = needs.iter().map(|r| r.id.clone()).collect();
+                    prev = next_prev;
 
                     // ---- Plan 05-02 admission tick (D33) ----
                     // Fill free working slots from the pending queue. Compute the
@@ -3327,24 +3554,28 @@ pub fn run() {
                         let max = *st.max_concurrent.lock().unwrap();
                         let live: std::collections::HashSet<String> =
                             st.sups.lock().unwrap().keys().cloned().collect();
-                        let mut wc = working_count(&state_root_timer, &live);
-                        while admit_decision(wc, max) {
-                            let next = st.pending.lock().unwrap().pop_front();
-                            let Some(ps) = next else { break };
-                            match do_spawn(st.inner(), &ps) {
-                                Ok(()) => {
-                                    let _ = timer_handle.emit(
-                                        "workspace-admitted",
-                                        serde_json::json!({ "id": ps.id, "harness": ps.harness }),
-                                    );
-                                    wc += 1;
+                        let wc = working_count(&state_root_timer, &live);
+                        let _ = admit_pending(
+                            wc,
+                            max,
+                            || st.pending.lock().unwrap().pop_front(),
+                            |ps: &PendingSpawn| {
+                                let r = do_spawn(st.inner(), ps);
+                                match &r {
+                                    Ok(()) => {
+                                        let _ = timer_handle.emit(
+                                            "workspace-admitted",
+                                            serde_json::json!({ "id": ps.id, "harness": ps.harness }),
+                                        );
+                                    }
+                                    Err(e) => eprintln!(
+                                        "[agent-teams] admit failed for {}: {e} — dropped",
+                                        ps.id
+                                    ),
                                 }
-                                Err(e) => eprintln!(
-                                    "[agent-teams] admit failed for {}: {e} — dropped",
-                                    ps.id
-                                ),
-                            }
-                        }
+                                r
+                            },
+                        );
                     }
 
                     // dev self-updater: if a dev-source pointer exists and the
@@ -3401,6 +3632,11 @@ pub fn run() {
             start_dictation,
             stop_dictation,
             transcribe,
+            // 09-04 Slice 1 read-only diff viewer (AC-5). PLAIN entries (not in the
+            // cfg(unix) mcp_http block) — they run on every platform.
+            diff_changed_files,
+            diff_unified,
+            diff_read_file,
             // 06-02 Phase-B HTTP transport (DRAFT — security review). cfg(unix) like
             // the listener; the frontend settings surface consumes these.
             #[cfg(unix)]
@@ -3414,6 +3650,94 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod diff_viewer_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    // AC-5: the changed-file list + unified diff shell ONLY read-only git forms — no
+    // mutating subcommand can sneak into the diff viewer's git wire.
+    #[test]
+    fn changed_files_and_diff_use_readonly_git_forms() {
+        assert_eq!(changed_files_args(), ["status", "--porcelain"]);
+        assert_eq!(unified_diff_args(), ["diff"]);
+        assert!(is_readonly_git(&changed_files_args()));
+        assert!(is_readonly_git(&unified_diff_args()));
+        // write forms are rejected — a guard against a careless future edit.
+        assert!(!is_readonly_git(&["commit", "-m", "x"]));
+        assert!(!is_readonly_git(&["add", "."]));
+        assert!(!is_readonly_git(&["checkout", "main"]));
+        assert!(!is_readonly_git(&["reset", "--hard"]));
+        assert!(!is_readonly_git(&["apply", "p.patch"]));
+        assert!(!is_readonly_git(&[]));
+    }
+
+    // None / absent id → clean Err, never a panic (per the AC: "None / absent id →
+    // clean Err"). `Some(None)` (ran in folder, no worktree) is also an Err.
+    #[test]
+    fn diff_command_errors_on_unknown_pane_id() {
+        let mut meta: HashMap<String, Option<(PathBuf, PathBuf)>> = HashMap::new();
+        meta.insert(
+            "known".into(),
+            Some((PathBuf::from("/g"), PathBuf::from("/g/wt"))),
+        );
+        meta.insert("no-wt".into(), None);
+        assert!(worktree_from_meta(&meta, "unknown").is_err());
+        assert!(worktree_from_meta(&meta, "no-wt").is_err());
+        let ok = worktree_from_meta(&meta, "known").unwrap();
+        assert_eq!(ok.1, PathBuf::from("/g/wt"));
+    }
+
+    // The containment guard: a relpath that resolves inside the worktree is accepted;
+    // `..` traversal, absolute paths, and deep escapes are rejected. canonicalize
+    // requires the targets to exist, so we materialize a real file inside and a real
+    // escape target as a sibling of the worktree root.
+    #[test]
+    fn diff_read_path_stays_inside_worktree() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("at-diff-guard-{}-{nonce}", std::process::id()));
+        let wt = base.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join("inside.txt"), "hi").unwrap();
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::write(wt.join("sub").join("nested.txt"), "deep").unwrap();
+        // a real escape target that is a SIBLING of the worktree root (the classic
+        // `wt-evil` prefix trap a string check would wave through).
+        std::fs::write(base.join("escape.txt"), "secret").unwrap();
+
+        // inside (incl. nested) → ok and lands under the canonical root
+        let root = wt.canonicalize().unwrap();
+        assert!(contain_in_worktree(&wt, "inside.txt").unwrap().starts_with(&root));
+        assert!(contain_in_worktree(&wt, "sub/nested.txt").unwrap().starts_with(&root));
+        // `..` escape, absolute, and deep traversal → rejected
+        assert!(contain_in_worktree(&wt, "../escape.txt").is_err());
+        assert!(contain_in_worktree(&wt, "/etc/hosts").is_err());
+        assert!(contain_in_worktree(&wt, "../../etc/hosts").is_err());
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // parse_porcelain maps each status line to {status,path} and drops path-less lines.
+    #[test]
+    fn parse_porcelain_splits_status_and_path() {
+        let out = " M src/main.js\n?? new.txt\nA  added.rs\n";
+        let rows = parse_porcelain(out);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].status, "M");
+        assert_eq!(rows[0].path, "src/main.js");
+        assert_eq!(rows[1].status, "??");
+        assert_eq!(rows[1].path, "new.txt");
+        assert_eq!(rows[2].status, "A");
+        assert_eq!(rows[2].path, "added.rs");
+        // a clean worktree (empty status) → no rows
+        assert!(parse_porcelain("").is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -3465,6 +3789,35 @@ mod orchestrate_tests {
         assert!(p.contains("backend"), "focus included");
         assert!(p.contains("ship a health endpoint"), "goal included");
         assert!(p.contains("(no specific focus)"), "None focus rendered as placeholder");
+    }
+
+    #[test]
+    fn prompt_blank_focus_collapses_to_placeholder() {
+        // a present-but-whitespace focus must collapse to the placeholder via the
+        // .filter(|f| !f.is_empty()) arm on the Some path (same as None). Only ONE
+        // pane, blank focus → the placeholder can come only from that collapse.
+        let panes = vec![ctx("ws-p0", "claude", Some("   "))];
+        let p = build_orchestration_prompt("ship it", &panes);
+        assert!(p.contains("(no specific focus)"), "blank focus → placeholder");
+    }
+
+    #[test]
+    fn parse_dispatch_errs_on_malformed_inner_array_and_bad_result() {
+        // brackets present (extract_json_array returns Some) but the interior is invalid
+        // JSON → the inner from_str Err, NOT the earlier extract-None branch.
+        assert!(
+            parse_dispatch(&envelope("[{id: bad,}]"), &known(&["a"])).is_err(),
+            "malformed inner array → Err (dispatch nothing)"
+        );
+        // an envelope that parses but has no STRING .result → the .result ok_or Err.
+        assert!(
+            parse_dispatch(&serde_json::json!({ "type": "result" }).to_string(), &known(&["a"])).is_err(),
+            "missing .result → Err"
+        );
+        assert!(
+            parse_dispatch(&serde_json::json!({ "result": 7 }).to_string(), &known(&["a"])).is_err(),
+            ".result not a string → Err"
+        );
     }
 
     #[test]
@@ -3714,6 +4067,87 @@ mod integration_tests {
     }
 
     #[test]
+    fn fold_conflict_attributes_only_panes_that_touched_the_file() {
+        // Conflict attribution names ONLY the panes that touched the conflicting file —
+        // a folded-but-untouching pane (p2) must be EXCLUDED from conflicts[0].panes.
+        // (Dropping the contributor filter would wrongly attribute p2; the existing
+        // co-written test is a no-op there since both panes touch the same file.)
+        let root = fixture();
+        branch_edit(&root, "p1", "a.txt", "alpha\nADDED-BY-P1\n"); // clean
+        branch_edit(&root, "p2", "b.txt", "beta\nADDED-BY-P2\n"); // clean, disjoint file
+        branch_edit(&root, "p3", "a.txt", "alpha\nP3-DIFFERENT\n"); // conflicts p1 on a.txt
+        let (_accum, conflicts, _skipped) = fold(&root, &["p1", "p2", "p3"]);
+        assert_eq!(conflicts.len(), 1, "one conflicting file: {conflicts:?}");
+        assert_eq!(conflicts[0].file, "a.txt");
+        let mut panes = conflicts[0].panes.clone();
+        panes.sort();
+        assert_eq!(
+            panes,
+            vec!["p1".to_string(), "p3".to_string()],
+            "only the touchers named; the folded-but-untouching p2 excluded"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_integration_target_degrades_to_none_on_every_bad_marker() {
+        // None → fall back to the 07-01 main target (the no-regression path). Pin all 5
+        // branches, incl. the stale/swept-worktree guard (path no longer a dir → None).
+        let run = std::env::temp_dir().join(format!("at-integ-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&run);
+        std::fs::create_dir_all(&run).unwrap();
+        let marker = integration_marker_path(&run);
+
+        assert!(read_integration_target(&run).is_none(), "(1) absent marker → None");
+        std::fs::write(&marker, "not json").unwrap();
+        assert!(read_integration_target(&run).is_none(), "(2) unparseable JSON → None");
+        std::fs::write(&marker, r#"{"other":1}"#).unwrap();
+        assert!(read_integration_target(&run).is_none(), "(3) missing worktree key → None");
+        std::fs::write(&marker, r#"{"worktree":"/no/such/dir/xyz123"}"#).unwrap();
+        assert!(read_integration_target(&run).is_none(), "(4) non-dir worktree → None");
+
+        let d = run.join("integ-wt");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&marker, serde_json::json!({ "worktree": &d }).to_string()).unwrap();
+        assert_eq!(read_integration_target(&run), Some(d.clone()), "(5) existing dir → Some");
+
+        let _ = std::fs::remove_dir_all(&run);
+    }
+
+    // Like branch_edit but commits TWO files on the pane branch in one commit (for the
+    // multi-file-conflict case — avoids touching the shared fixture).
+    fn branch_edit_two(root: &Path, pane: &str, f1: &str, c1: &str, f2: &str, c2: &str) {
+        git(root, &["checkout", "-q", "-B", &format!("agent-teams/{pane}"), "main"]);
+        std::fs::write(root.join(f1), c1).unwrap();
+        std::fs::write(root.join(f2), c2).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", &format!("bridge:run:{pane}")]);
+        git(root, &["checkout", "-q", "main"]);
+    }
+
+    #[test]
+    fn fold_reports_a_conflict_per_cowritten_file() {
+        // The conflict-collection loop emits ONE Conflict per conflicted file. Existing
+        // tests have exactly one conflicted file; this folds two panes conflicting on TWO
+        // files → assert TWO attributed Conflict entries (catches a collapse-to-first-line
+        // regression + proves per-file attribution runs more than once).
+        let root = fixture();
+        branch_edit_two(&root, "p3", "x.txt", "x1\nP3-X\nx3\n", "y.txt", "y1\nP3-Y\ny3\n");
+        branch_edit_two(&root, "p4", "x.txt", "x1\nP4-X\nx3\n", "y.txt", "y1\nP4-Y\ny3\n");
+        let (_accum, conflicts, _skipped) = fold(&root, &["p3", "p4"]);
+        assert_eq!(conflicts.len(), 2, "one Conflict per conflicted file: {conflicts:?}");
+        let mut files: Vec<String> = conflicts.iter().map(|c| c.file.clone()).collect();
+        files.sort();
+        assert_eq!(files, vec!["x.txt".to_string(), "y.txt".to_string()]);
+        for c in &conflicts {
+            let mut panes = c.panes.clone();
+            panes.sort();
+            assert_eq!(panes, vec!["p3".to_string(), "p4".to_string()], "both writers per file");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fold_skips_pane_with_no_bridge_commit() {
         // AC-6: a pane whose branch == main (it never committed) is SKIPPED with a typed
         // reason, not folded as an empty change.
@@ -3782,6 +4216,44 @@ mod scheduler_tests {
         assert!(admit_decision(0, 1));
         assert!(!admit_decision(1, 1));
         assert!(!admit_decision(0, 0), "max 0 → never admit");
+    }
+
+    #[test]
+    fn admit_pending_reserves_per_success_and_retries_on_failure() {
+        // The per-tick reservation: at most (max - working) SUCCESSFUL admits, and a
+        // failed spawn does NOT consume a slot (it retries the next). Mock next/spawn —
+        // no PTY. Pins the D33 anti-thrash composition the isolated admit_decision test misses.
+
+        // working=2, max=3, 5 pending → exactly 1 (the single free slot, NOT the whole queue).
+        let mut a = 0u32;
+        assert_eq!(
+            admit_pending(2, 3, || if a < 5 { a += 1; Some(a) } else { None }, |_| Ok(())),
+            1,
+            "only the one free slot is admitted, not the whole pending queue"
+        );
+        // at cap (working==max) → 0 admits (next never pulled).
+        let mut b = 0u32;
+        assert_eq!(admit_pending(3, 3, || { b += 1; Some(b) }, |_| Ok(())), 0);
+        // queue shorter than free slots: working=0, max=3, only 2 pending → 2.
+        let mut c = 0u32;
+        assert_eq!(admit_pending(0, 3, || if c < 2 { c += 1; Some(c) } else { None }, |_| Ok(())), 2);
+        // a failed spawn does NOT consume a slot — it retries to fill the cap:
+        // working=0, max=2, 4 pending, the FIRST spawn fails → still admits 2.
+        let mut d = 0u32;
+        let mut calls = 0u32;
+        assert_eq!(
+            admit_pending(
+                0,
+                2,
+                || if d < 4 { d += 1; Some(d) } else { None },
+                |_| {
+                    calls += 1;
+                    if calls == 1 { Err("boom".into()) } else { Ok(()) }
+                }
+            ),
+            2,
+            "a failed spawn does not consume a slot — retries to fill the cap"
+        );
     }
 
     /// Write a minimal `events.jsonl` (state-writer.sh shape) that `current_states`
@@ -4155,6 +4627,18 @@ mod synth_timeout_tests {
             Some(vec!["a".to_string(), "b".to_string()])
         );
     }
+
+    #[test]
+    fn verdict_from_exit_never_false_passes() {
+        // The never-false-pass gate (the comment at run_authoritative_tests warns
+        // against tail-interpretation): a non-success exit — incl. a non-compiling
+        // tree that emits no "test result:" line — must read as CONTRADICTED, NEVER
+        // as a pass.
+        assert!(verdict_from_exit(true).contains("SUCCESS"));
+        assert!(verdict_from_exit(false).contains("FAILURE"));
+        assert!(verdict_from_exit(false).contains("CONTRADICTED"));
+        assert!(!verdict_from_exit(false).contains("SUCCESS"));
+    }
 }
 
 // ──────────────────── 06-02 phase-b socket seam tests ────────────────────
@@ -4292,6 +4776,23 @@ mod socket_seam_tests {
     }
 
     #[test]
+    fn dispatch_partitions_normalize_failures_into_dropped() {
+        // A synthesized task with an interior newline fails normalize_input; it must
+        // be ACCOUNTED FOR (the caller folds `dropped` into `skipped`), never silently
+        // lost. Every input id ends up in targets ∪ dropped.
+        let mapping = [
+            Dispatch { id: "ok".into(), task: "do A".into(), wave: Wave::Code },
+            Dispatch { id: "bad".into(), task: "do X\nthen Y".into(), wave: Wave::Code },
+        ];
+        let (targets, dropped) = partition_normalizable(&mapping);
+        assert_eq!(targets.len(), 1, "the clean task is a write target");
+        assert_eq!(targets[0].0, "ok");
+        assert_eq!(dropped, vec!["bad".to_string()], "the newline task is reported, not dropped");
+        // accountability invariant: no dispatched id silently vanishes.
+        assert_eq!(targets.len() + dropped.len(), mapping.len());
+    }
+
+    #[test]
     fn harness_wire_str_matches_the_synthesis_prompt_strings() {
         // The socket-driven orchestrate rebuilds PaneCtx from live Supervisors via
         // this map; it must agree with parse_harness / the queue wire strings.
@@ -4357,7 +4858,7 @@ mod socket_seam_tests {
         // The dispatch:false branch builds a Mapping payload from the synthesized
         // rows. Assert the payload shape the host inspects (built the same way
         // socket_orchestrate does, without needing an AppHandle / live PTY).
-        let mapping = vec![
+        let mapping = [
             Dispatch { id: "a".into(), task: "do A".into(), wave: Wave::Code },
             Dispatch { id: "b".into(), task: "do B".into(), wave: Wave::Code },
         ];
@@ -4468,5 +4969,78 @@ mod http_token_tests {
         assert_eq!(after, seeded, "repair does not rotate the token");
 
         let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+
+    // The TCP same-user boundary's linchpin: an absent/empty token file must
+    // authorize NO ONE over HTTP. read_http_token fails closed on a missing file
+    // (→ 401), and an empty (trimmed) token never matches a Bearer.
+    #[test]
+    fn read_http_token_fails_closed_on_missing_and_empty() {
+        let sr = tmp_state_root("failclosed");
+        let path = http_token_path(&sr).unwrap();
+
+        // (1) absent token file → read_http_token errors (serve_http_request → 401).
+        let _ = std::fs::remove_file(&path);
+        assert!(read_http_token(&sr).is_err(), "an absent token file must fail closed");
+
+        // (2) empty / whitespace token → trims to "" → bearer_token_matches rejects it.
+        std::fs::write(&path, "   \n").unwrap();
+        let tok = read_http_token(&sr).expect("an empty token file still reads (as \"\")");
+        assert_eq!(tok, "", "whitespace-only token trims to empty");
+        assert!(
+            !bearer_token_matches(Some("Bearer anything"), &tok),
+            "an empty token must authorize no one over HTTP"
+        );
+
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn needs_row(id: &str) -> QueueRow {
+        QueueRow {
+            id: id.into(),
+            harness: "claude".into(),
+            state: "waiting".into(),
+            reason: Some("approval".into()),
+            needs_human: true,
+            since: 0,
+        }
+    }
+
+    #[test]
+    fn notification_edge_trigger_fires_once_persists_suppressed_and_re_fires() {
+        let a = needs_row("a");
+        let needs = vec![&a];
+        let empty: HashSet<String> = HashSet::new();
+
+        // (1) a NEW needs id fires once; next_prev now holds it.
+        let (fire, next) = notifications_to_fire(&empty, &needs, false);
+        assert_eq!(fire.len(), 1);
+        assert_eq!(fire[0].id, "a");
+        assert!(next.contains("a"));
+
+        // (2) same id next tick → no re-fire.
+        let (fire, _) = notifications_to_fire(&next, &needs, false);
+        assert!(fire.is_empty(), "a persisting block must not re-fire");
+
+        // (3) id leaves (empty needs) then re-enters → fires again.
+        let (fire, gone) = notifications_to_fire(&next, &[], false);
+        assert!(fire.is_empty());
+        assert!(gone.is_empty(), "prev clears when the block leaves");
+        let (fire, _) = notifications_to_fire(&gone, &needs, false);
+        assert_eq!(fire.len(), 1, "re-entering fires again");
+
+        // (4) focused → nothing fires, but next_prev STILL advances, so a later
+        // UNFOCUSED tick stays suppressed for the same persisting block.
+        let (fire, next_focused) = notifications_to_fire(&empty, &needs, true);
+        assert!(fire.is_empty(), "focused suppresses the notification");
+        assert!(next_focused.contains("a"), "prev advances even while focused");
+        let (fire, _) = notifications_to_fire(&next_focused, &needs, false);
+        assert!(fire.is_empty(), "unfocusing must not re-fire a block seen while focused");
     }
 }

@@ -106,7 +106,7 @@ fn project(id: String, harness: Harness, st: AgentState) -> QueueRow {
 pub fn compute_queue(state_dir: &Path, live: Option<&HashSet<String>>) -> Vec<QueueRow> {
     current_states(&discover(state_dir))
         .into_iter()
-        .filter(|(id, _, _)| live.map_or(true, |set| set.contains(id)))
+        .filter(|(id, _, _)| live.is_none_or(|set| set.contains(id)))
         .map(|(id, h, st)| project(id, h, st))
         .collect()
 }
@@ -689,6 +689,20 @@ mod tests {
     }
 
     #[test]
+    fn rate_limit_projects_underscore_form_and_is_waiting_without_needs_human() {
+        // cursor resource_exhausted → waiting/rate_limit (the underscore wire form, NOT
+        // the app's off-spec `ratelimit`). The ONLY projected row that is state="waiting"
+        // yet needs_human=false — proving a waiting row does not always need a human.
+        let s = Scratch::new("ratelimit");
+        s.workspace("throttled", r#"{"harness":"cursor","event":"resource_exhausted","ts":2500}"#);
+        let row = get_workspace(s.path(), "throttled").expect("row");
+        assert_eq!(row.state, "waiting");
+        assert_eq!(row.reason.as_deref(), Some("rate_limit"));
+        assert!(!row.needs_human);
+        assert_eq!(row.since, 2500);
+    }
+
+    #[test]
     fn ranks_needs_human_first_via_single_source_rank() {
         let s = Scratch::new("rank");
         s.workspace("idle", r#"{"harness":"cursor","event":"stop","ts":500}"#);
@@ -1059,5 +1073,177 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
         assert!(!constant_time_eq(b"ab", b"abc"));
+    }
+
+    // ───────────────────────── Lane 6: adversarial AUTH fuzz ─────────────────────
+    //
+    // These tests treat the three Phase-B loopback-HTTP validators as the
+    // load-bearing same-user gate (euid is gone on TCP) and throw bypass-shaped
+    // corpora at them. Each assertion LOCKS the validator's CURRENT verdict so a
+    // future weakening (a prefix check, a trim, a case-fold of the token, an
+    // implicit port) flips a green test red. The suite is deliberately a *finder*:
+    // it asserts what the code ACTUALLY does, and any corpus row that turned out
+    // to authorize a forged request would have been escalated as a security
+    // finding rather than written green. None did — see the two documented
+    // benign-TRUE rows below, which are NOT bypasses.
+
+    /// Deterministic xorshift64 PRNG — fixed seed, no `rand` dep, reproducible so a
+    /// failure is debuggable. Used only to drive one-byte token mutations.
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    const BEARER_EXPECTED: &str = "s3cr3t-deadbeef";
+
+    #[test]
+    fn bearer_corpus_only_exact_token_authorizes() {
+        // (header, secure_verdict) against expected = "s3cr3t-deadbeef".
+        // Every row is a near-miss or malformed credential that must FAIL CLOSED,
+        // except the single exact match. The lane corpus listed
+        // "bearer s3cr3t-deadbeef" as FALSE; the code returns TRUE and that is
+        // INTENDED, not a bypass: the scheme is matched case-insensitively per
+        // RFC 7235 (doc at lib.rs:568, locked by the existing test at lib.rs:1032)
+        // and the CORRECT secret token was presented — only the scheme case varied.
+        let corpus: &[(Option<&str>, bool)] = &[
+            (None, false),                              // missing header
+            (Some(""), false),                          // empty header (no space → malformed)
+            (Some("secret"), false),                    // bare word, no scheme
+            (Some("Bearer "), false),                   // scheme only, empty token
+            (Some("Bearer wrong"), false),              // wrong token
+            (Some("bearer s3cr3t-deadbeef"), true),     // lowercase scheme + correct token → intended TRUE
+            (Some("Bearer  s3cr3t-deadbeef"), false),   // double space → token has leading space
+            (Some("Bearer s3cr3t-deadbeef "), false),   // trailing space → not trimmed
+            (Some("Bearer s3cr3t-deadbee"), false),     // truncated by one byte
+            (Some("Bearer s3cr3t-deadbeefX"), false),   // padded by one byte
+            (Some("Bearer S3CR3T-DEADBEEF"), false),    // token compared case-SENSITIVELY
+            (Some("Bearer x3cr3t-deadbeef"), false),    // first byte differs
+            (Some("Token s3cr3t-deadbeef"), false),     // wrong scheme
+            (Some("s3cr3t-deadbeef"), false),           // no prefix at all
+            (Some("Bearer s3cr3t-deadbeef"), true),     // THE only authorizing credential
+        ];
+        for (header, want) in corpus {
+            let got = bearer_token_matches(*header, BEARER_EXPECTED);
+            assert_eq!(
+                got, *want,
+                "bearer_token_matches({header:?}, {BEARER_EXPECTED:?}) = {got}, want {want}"
+            );
+        }
+        // An EMPTY expected token must authorize NOBODY, even a well-formed header.
+        assert!(!bearer_token_matches(Some("Bearer "), ""));
+        assert!(!bearer_token_matches(None, ""));
+        assert!(!bearer_token_matches(Some("Bearer anything"), ""));
+    }
+
+    #[test]
+    fn bearer_one_byte_mutation_never_authorizes() {
+        // Fuzz: flip exactly one byte of the correct token with a guaranteed-nonzero
+        // mask (so the byte ALWAYS changes), present it under a valid "Bearer "
+        // header, and assert it never authorizes. A single changed byte makes the
+        // token differ in content at equal length → constant_time_eq → false. If
+        // any mutation authorized, that would be a near-miss-token bypass to report.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let expected = BEARER_EXPECTED.as_bytes();
+        for _ in 0..10_000 {
+            let r = xorshift64(&mut state);
+            let idx = (r as usize) % expected.len();
+            let mask = ((r >> 40) as u8) % 255 + 1; // 1..=255, never 0 → byte truly changes
+            let mut mutated = expected.to_vec();
+            mutated[idx] ^= mask;
+            // Sanity: the mutation actually diverged from the real token.
+            assert_ne!(mutated, expected, "mutation must differ from the real token");
+            let header = format!("Bearer {}", String::from_utf8_lossy(&mutated));
+            assert!(
+                !bearer_token_matches(Some(&header), BEARER_EXPECTED),
+                "one-byte-mutated token must NOT authorize: idx={idx} mask={mask} header={header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_rebinding_corpus_all_rejected() {
+        // Anti-DNS-rebinding: every Origin whose host is not EXACTLY a loopback name
+        // must be rejected. These are the classic prefix/userinfo/sibling-domain
+        // rebinding shapes a `starts_with("http://127.0.0.1")` check would wrongly
+        // pass — the validator strips scheme, cuts the authority, drops userinfo and
+        // port, then requires host EQUALITY.
+        let reject: &[&str] = &[
+            "http://127.0.0.1.evil.com",          // sibling domain (the canonical rebinding)
+            "http://127.0.0.1.attacker.com:1234", // sibling domain + port
+            "http://127.0.0.1@evil.com",          // userinfo trick → host is evil.com
+            "http://evil.com",                    // plain external
+            "http://localhost.evil.com",          // localhost as a label, not the host
+            "http://0x7f000001",                  // hex-encoded loopback IP (not the literal)
+            "http://127.0.0.1 .evil.com",         // embedded space → host != loopback
+            "http://[::1].evil",                  // IPv6-ish junk → rsplit(':') host = "[:"
+            "null",                               // schemeless sentinel → reject
+        ];
+        for o in reject {
+            assert!(
+                !http_origin_allowed(Some(o)),
+                "rebinding origin must be rejected: {o:?}"
+            );
+        }
+
+        // BENIGN-TRUE (documented, NOT a bypass): the lane corpus listed
+        // "http://127.0.0.1:abc" under "all FALSE", but the code returns TRUE and
+        // correctly so — the Origin HOST is literally 127.0.0.1; a browser sets
+        // Origin to the real page origin, and a page on evil.com cannot forge
+        // `Origin: http://127.0.0.1:*`. Rebinding requires a NON-loopback hostname
+        // in the Origin; this is not one. The garbage port is irrelevant to a host
+        // check. Locked here so the leniency is intentional and visible.
+        assert!(
+            http_origin_allowed(Some("http://127.0.0.1:abc")),
+            "loopback host with a malformed port is still a loopback host"
+        );
+
+        // LOOPBACK-ACCEPT: real loopback origins (and the no-Origin non-browser
+        // client) must pass. "https://127.0.0.1" is verified TRUE (matches the
+        // existing assert at lib.rs:1010).
+        let accept: &[Option<&str>] = &[
+            None,                                // non-browser MCP client, no Origin
+            Some("http://127.0.0.1"),
+            Some("http://127.0.0.1:8080"),
+            Some("http://localhost"),
+            Some("http://localhost:5173"),
+            Some("https://127.0.0.1"),
+        ];
+        for o in accept {
+            assert!(
+                http_origin_allowed(*o),
+                "loopback origin must be accepted: {o:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_corpus_only_exact_loopback_ip_and_port() {
+        const BOUND_PORT: u16 = 54321;
+        // (host_header, secure_verdict) — the Host we route on must pin to the EXACT
+        // literal address+port we bound (127.0.0.1:54321). No hostname, no implicit
+        // port, no leading zeros, no trailing cruft. Exactly one row is TRUE.
+        let corpus: &[(Option<&str>, bool)] = &[
+            (Some("127.0.0.1:54321"), true),     // the only allowed Host
+            (None, false),                       // missing → fail closed
+            (Some("127.0.0.1"), false),          // bare IP, no port
+            (Some("127.0.0.1:54322"), false),    // wrong port
+            (Some("localhost:54321"), false),    // hostname not the literal IP
+            (Some("127.0.0.1:54321 "), false),   // trailing space
+            (Some("127.0.0.1:54321.evil"), false), // trailing cruft
+            (Some("[::1]:54321"), false),        // IPv6 loopback ≠ literal 127.0.0.1
+            (Some("0.0.0.0:54321"), false),      // wildcard bind address
+            (Some("127.0.0.1:054321"), false),   // leading-zero port is not "54321"
+        ];
+        for (host, want) in corpus {
+            let got = http_host_allowed(*host, BOUND_PORT);
+            assert_eq!(
+                got, *want,
+                "http_host_allowed({host:?}, {BOUND_PORT}) = {got}, want {want}"
+            );
+        }
     }
 }

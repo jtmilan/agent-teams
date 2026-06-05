@@ -33,6 +33,13 @@ fn worktree_add_then_remove() {
     // repo-root target → cwd is the worktree root (no sparse subpath)
     assert_eq!(wt.cwd, wt.root);
     assert_eq!(wt.git_root, std::fs::canonicalize(&repo).unwrap_or(repo.clone()));
+    // the repo-root worktree must MATERIALIZE the committed tree (a bare `git checkout`
+    // repopulates the --no-checkout worktree) — guards against a future change shipping
+    // empty repo-root panes, which the dir/path asserts above would not catch.
+    assert!(
+        wt.cwd.join("README.md").exists(),
+        "repo-root worktree must materialize tracked files"
+    );
 
     remove_worktree(&wt.git_root, "wsx", &wt.root).unwrap();
     assert!(!wt.root.exists(), "worktree removed");
@@ -95,6 +102,33 @@ fn worktree_reused_when_dir_exists() {
     assert!(second.cwd.join("scratch.txt").exists(), "uncommitted work preserved on reuse");
 
     remove_worktree(&second.git_root, "wsreuse", &second.root).unwrap();
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+// The repo-ROOT reuse cell (empty subpath → cwd == root). worktree_reused_when_dir_exists
+// covers only the subfolder case; this pins the empty-subpath reuse branch.
+#[test]
+fn worktree_reused_at_repo_root_empty_subpath() {
+    let repo = std::env::temp_dir().join(format!("at-sup-rootreuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("ROOT.md"), "root").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+
+    // first call → repo-root worktree (no sparse subpath, so cwd == root)
+    let first = add_worktree(&repo, "wsrootreuse").unwrap();
+    assert_eq!(first.cwd, first.root, "repo-root target → cwd is the worktree root");
+    std::fs::write(first.cwd.join("scratch.txt"), "wip").unwrap();
+
+    // second call (reopen) reuses the SAME worktree via the empty-subpath branch
+    let second = add_worktree(&repo, "wsrootreuse").unwrap();
+    assert_eq!(second.root, first.root, "reuse keeps the same worktree root");
+    assert_eq!(second.cwd, second.root, "empty-subpath reuse → cwd == root");
+    assert!(second.cwd.join("scratch.txt").exists(), "uncommitted work preserved on reuse");
+
+    remove_worktree(&second.git_root, "wsrootreuse", &second.root).unwrap();
     let _ = std::fs::remove_dir_all(&repo);
 }
 
@@ -167,4 +201,32 @@ fn pty_io_roundtrip_and_lifecycle() {
 
     sup.kill();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Sound-guard regression: a PLAIN (non-worktree) dir squatting the worktree path
+// must NOT be "reused". The old guard (root.exists() && is-inside-work-tree, which is
+// true for ANY dir under the main checkout) returned a Worktree rooted at the MAIN
+// checkout → a pane editing main. add_worktree must fail loud instead.
+#[test]
+fn add_worktree_rejects_a_plain_dir_squatting_the_path() {
+    let repo = std::env::temp_dir().join(format!("at-sup-squat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("README.md"), "x").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+
+    // a plain dir (no .git, not a registered worktree) squatting the worktree path
+    let squat = repo.join(".agent-teams-worktrees").join("wsx");
+    std::fs::create_dir_all(&squat).unwrap();
+    std::fs::write(squat.join("junk.txt"), "not a worktree").unwrap();
+
+    let r = add_worktree(&repo, "wsx");
+    assert!(
+        r.is_err(),
+        "must reject a plain squatting dir, not mis-reuse it (the old guard returned a main-rooted worktree)"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
 }

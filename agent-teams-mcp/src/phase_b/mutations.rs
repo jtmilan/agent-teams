@@ -295,6 +295,25 @@ mod tests {
     }
 
     #[test]
+    fn mutation_error_message_covers_every_arm() {
+        use MutationError::*;
+        // Each SPECIFIC arm yields a distinctive substring the generic
+        // "rejected by the app: {code}" fallback never contains — so an arm
+        // reorder/drop or a constant drift that fell through to the generic arm
+        // is caught (the existing test only checks AppNotRunning + MUTATIONS_DISABLED).
+        assert!(mutation_error_message(&AppNotRunning).contains("not running"));
+        assert!(mutation_error_message(&Rejected(response_code::DEAD_PANE.to_string())).contains("no longer alive"));
+        assert!(mutation_error_message(&Rejected(response_code::UNKNOWN_WORKSPACE.to_string())).contains("no such workspace"));
+        assert!(mutation_error_message(&Rejected(response_code::MUTATIONS_DISABLED.to_string())).contains("mutations are off"));
+        assert!(mutation_error_message(&Rejected(response_code::FORBIDDEN.to_string())).contains("euid"));
+        // an UNRECOGNIZED code falls through to the generic arm (echoing the code).
+        let g = mutation_error_message(&Rejected("WAT_UNKNOWN".to_string()));
+        assert!(g.contains("rejected by the app") && g.contains("WAT_UNKNOWN"));
+        // Incomplete carries its &'static str verbatim.
+        assert!(mutation_error_message(&Incomplete("scaffolded")).contains("scaffolded"));
+    }
+
+    #[test]
     fn tool_surface_and_codes_are_stable() {
         assert_eq!(MUTATION_TOOLS, &["team_send_input", "team_focus_workspace"]);
         assert_eq!(APP_NOT_RUNNING, "APP_NOT_RUNNING");

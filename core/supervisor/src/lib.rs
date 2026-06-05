@@ -164,17 +164,37 @@ pub fn add_worktree(selected: &Path, id: &str) -> std::io::Result<Worktree> {
     // startup dirty-sweep kept, or a same-session reopen — don't re-`worktree add`
     // (which would error "already exists" → caller falls back to the raw repo dir →
     // wrong cwd → resume keys the wrong conversation). Recompute cwd and return.
-    if root.exists()
-        && git_out(&root, &["rev-parse", "--is-inside-work-tree"])
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    {
-        let cwd = if subpath.as_os_str().is_empty() {
-            root.clone()
-        } else {
-            root.join(&subpath)
-        };
-        return Ok(Worktree { cwd, root, git_root, branch });
+    if root.exists() {
+        // Reuse ONLY a GENUINE worktree rooted exactly at `root`. `--is-inside-work-tree`
+        // is `true` for ANY dir under the main checkout, so a plain (non-worktree) dir
+        // squatting at this path would be wrongly "reused" → a Worktree rooted at the
+        // MAIN checkout (a pane then editing main = the multi-session-collision hazard).
+        // The sound check: a real linked worktree's `--show-toplevel` IS `root`; a plain
+        // subdir's resolves to the main git_root. Canonicalize both (macOS /var symlink).
+        let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let is_genuine_worktree = git_out(&root, &["rev-parse", "--show-toplevel"])
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()))
+            .and_then(|tl| std::fs::canonicalize(&tl).ok())
+            .map(|tl| tl == canon_root)
+            .unwrap_or(false);
+        if is_genuine_worktree {
+            let cwd = if subpath.as_os_str().is_empty() {
+                root.clone()
+            } else {
+                root.join(&subpath)
+            };
+            return Ok(Worktree { cwd, root, git_root, branch });
+        }
+        // The path exists but is NOT a genuine worktree (a plain dir squatting it). Fail
+        // LOUD rather than silently returning a main-rooted Worktree, and rather than
+        // letting `git worktree add` below error opaquely. The operator removes the dir
+        // or picks another id.
+        return Err(io_err(format!(
+            "worktree path occupied by a non-worktree dir: {} (remove it or use another id)",
+            root.display()
+        )));
     }
 
     if let Some(parent) = root.parent() {
@@ -373,11 +393,19 @@ pub fn freshen_worktree(wt: &Worktree, target: &str) -> std::io::Result<()> {
     }
     let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
 
-    // already fresh? (a just-created worktree is at main) → no destructive op (AC-3)
+    // already fresh? (a just-created worktree is at main) → no destructive op (AC-3).
+    // HEAD == sha is NOT sufficient: a reused worktree can sit AT the target SHA yet
+    // be DIRTY (uncommitted tracked edits + untracked files, never committed → HEAD
+    // never moved off the base). The contract is to discard exactly that prior-run
+    // state, so only short-circuit when `git status --porcelain` is also empty;
+    // otherwise fall through to the destructive reset + clean below.
     let head_out = git_out(&wt.root, &["rev-parse", "HEAD"])?;
     let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
     if head_out.status.success() && head == sha {
-        return Ok(());
+        let status = git_out(&wt.root, &["status", "--porcelain"])?;
+        if status.status.success() && status.stdout.is_empty() {
+            return Ok(());
+        }
     }
 
     // discard ALL prior-run state: branch → pinned base, then remove untracked
@@ -405,7 +433,7 @@ pub fn freshen_worktree(wt: &Worktree, target: &str) -> std::io::Result<()> {
 }
 
 fn io_err<E: std::fmt::Display>(e: E) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+    std::io::Error::other(e.to_string())
 }
 
 #[cfg(test)]
@@ -508,6 +536,54 @@ mod tests {
         assert_eq!(std::fs::read_to_string(wt.root.join("base.txt")).unwrap(), "v1");
 
         let _ = remove_worktree(&repo, "freshen1", &wt.root);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    // 07-03 / D41 regression guard: a REUSED worktree can sit AT the target SHA yet
+    // be dirty (uncommitted tracked edit + untracked file, never committed → HEAD
+    // never moved off the base). freshen MUST still discard that — the head==sha
+    // early-return is gated on a clean `git status --porcelain`, not HEAD alone.
+    #[test]
+    fn freshen_worktree_cleans_dirty_tree_at_target_sha() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let repo = std::env::temp_dir().join(format!("at-freshen-dirty-{nonce}"));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("base.txt"), "v1").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        let base_sha = String::from_utf8_lossy(&git(&repo, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        let wt = add_worktree(&repo, "freshen2").expect("add_worktree");
+
+        // dirty WITHOUT committing → HEAD stays at base_sha (the dangerous reuse state)
+        std::fs::write(wt.root.join("base.txt"), "UNCOMMITTED").unwrap();
+        std::fs::write(wt.root.join("untracked2.txt"), "wip").unwrap();
+        let head = String::from_utf8_lossy(&git(&wt.root, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        assert_eq!(head, base_sha, "precondition: worktree HEAD is AT the target SHA");
+
+        freshen_worktree(&wt, &base_sha).expect("freshen");
+
+        // dirty-at-target must be CLEANED, not skipped by the head==sha early return
+        assert_eq!(
+            std::fs::read_to_string(wt.root.join("base.txt")).unwrap(),
+            "v1",
+            "uncommitted tracked edit discarded"
+        );
+        assert!(!wt.root.join("untracked2.txt").exists(), "untracked file cleaned");
+
+        let _ = remove_worktree(&repo, "freshen2", &wt.root);
         let _ = std::fs::remove_dir_all(&repo);
     }
 }
