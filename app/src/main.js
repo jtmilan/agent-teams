@@ -1065,6 +1065,16 @@ let bridgeAutoFails = 0;      // consecutive AUTO synth failures (caps the auto-
 let bridgePaneIds = [];       // dispatched ids being monitored
 let bridgeReadyPrev = {};     // id -> last-seen .md byte size (the size-stability check)
 let bridgeDispatchedAt = 0;   // ms; for the stuck-pane timeout fallback
+// 07-04 two-wave lifecycle (default OFF → byte-for-byte the single-wave 07-01/07-02 path):
+// when ON, only CODE-wave panes dispatch first (with a commit barrier); once they settle the
+// frontend assembles a 3-way-merged integration tree and THEN dispatches the held VERIFY-wave
+// panes pointed at that assembled tree (so QE stops guessing siblings' uncommitted APIs, RC-3).
+let bridgeTwoWave = (localStorage.getItem("at_bridge_twowave") === "1"); // default OFF
+let bridgeVerifyPending = [];  // held verify-wave [{id,task}] awaiting code-wave assembly
+let bridgeVerifyDispatched = false; // wave-2 already fired for this run (at-most-once)
+let bridgeIntegPath = null;    // abs path of the assembled integration worktree (when ok)
+let bridgeAssembling = false;  // assembly in flight (concurrency guard for the wave-1→2 step)
+let bridgeCodePaneIds = [];    // the wave-1 code pane ids (used to assemble the integ tree)
 
 // live panes of the active workspace (harness = the workspace default; per-pane
 // overrides aren't tracked in the model, so this is a best-effort hint).
@@ -1098,6 +1108,16 @@ function restoreBridgeRun() {
     bridgePaneIds = Array.isArray(saved.panes) ? saved.panes : [];
     bridgeDispatchedAt = saved.at || Date.now();
     bridgeReadyPrev = {};
+    // 07-04: restore the two-wave state so a code wave still in flight resumes its
+    // assemble→verify chain (an empty saved.verify means the verify wave already fired).
+    if (saved.twoWave) {
+      bridgeVerifyPending = Array.isArray(saved.verify) ? saved.verify : [];
+      bridgeCodePaneIds = bridgeVerifyPending.length ? bridgePaneIds.slice() : bridgeCodePaneIds;
+      bridgeVerifyDispatched = bridgeVerifyPending.length === 0;
+    } else {
+      bridgeVerifyPending = [];
+      bridgeVerifyDispatched = false;
+    }
     // NOTE: do NOT reset a concurrency guard here. synthesizeResults clears the live-run
     // state (at_bridge_run / bridgeRunDir) BEFORE its await, so if a synth is in flight
     // `saved` is already gone and we never reach this branch — no double-fire on reopen.
@@ -1122,6 +1142,13 @@ function showBridgeAutoToggle(show) {
   const box = document.getElementById("br-auto");
   if (box) box.checked = bridgeAuto;
   if (wrap) wrap.classList.toggle("hidden", !show);
+  // the two-wave toggle is a PRE-dispatch choice (it changes how the dispatch fans out),
+  // so it is shown BEFORE a run starts and hidden once one is live (mirrors br-auto's
+  // inverse visibility). Keep its checkbox synced to the persisted preference.
+  const twWrap = document.getElementById("br-twowave-wrap");
+  const twBox = document.getElementById("br-twowave");
+  if (twBox) twBox.checked = bridgeTwoWave;
+  if (twWrap) twWrap.classList.toggle("hidden", show);
 }
 
 function openBridge() {
@@ -1230,6 +1257,14 @@ async function dispatchBridge() {
   // with a single trailing newline — else the task submits early and the instruction
   // lands as a separate message. (07-01 P2-A: single-quoted strings so the backticks
   // in the template are literal markdown for the agent, never JS template delimiters.)
+  // 07-04: two-wave needs a run dir (panes commit + assemble against it). OFF or no run
+  // dir → byte-for-byte the single-wave 07-01/07-02 path (no commit barrier, dispatch ALL
+  // panes now, synth vs main). A pane's wave defaults to "code" (back-compat).
+  const twoWave = bridgeTwoWave && !!bridgeRunDir;
+  const isVerify = (d) => twoWave && d.wave === "verify";
+  // 07-04 AC-2 commit barrier: a CODE-wave pane (two-wave only) commits its owned files on
+  // its branch after writing <pane>.md, so the work EXISTS as a commit a sibling can read
+  // via the assembled integration tree (an uncommitted working tree is invisible cross-pane).
   const buildTask = (d) => {
     let task = d.task;
     if (bridgeRunDir) {
@@ -1242,19 +1277,31 @@ async function dispatchBridge() {
         + ' "## CONTRACT": every public symbol/command/event/type signature other panes depend on, exact, one per line;'
         + ' "## UNVERIFIED": every claim you could NOT check and why (e.g. could not see a sibling worktree);'
         + ' "## BOUNDARIES": the files you touched. An empty section is its heading plus "none".';
+      if (twoWave && d.wave !== "verify") {
+        task += '  THEN commit your owned files on your branch so siblings can assemble them:'
+          + ' run `git add -A && git commit -m ' + "'bridge:" + bridgeRunLabel() + ':' + d.id + "'`"
+          + ' (a commit is required — uncommitted work is invisible to the other panes).';
+      }
     }
     return task;
   };
   // Skip panes with no live session (never spawned / closed) and KNOWN-dead corpses
   // (D30) — typing into a dead PTY just errors, and a corpse never writes its fan-in
   // report, so it must not enter the manifest/monitor either. Count the corpses.
+  // 07-04 two-wave: VERIFY panes are NOT dispatched in this first pass — they wait until
+  // the code wave commits and bridge_assemble_integration builds the tree (dispatchVerifyWave).
   let dead = 0;
   const liveTargets = [];
+  const heldVerify = [];
   for (const d of bridgePreview) {
     if (!sessions[d.id]) continue;
     if (deadPanes.has(d.id)) { dead++; continue; }
+    if (isVerify(d)) { heldVerify.push(d); continue; }
     liveTargets.push(d);
   }
+  bridgeVerifyPending = heldVerify;
+  bridgeVerifyDispatched = false;
+  bridgeIntegPath = null;
   // await each send (order preserved) so a pane that dies ON dispatch is caught and
   // skipped from fan-in, not silently swallowed by a fire-and-forget invoke.
   const sent = await Promise.all(liveTargets.map((d) =>
@@ -1268,35 +1315,44 @@ async function dispatchBridge() {
   if (newlyDead.length) renderWorkspaces(_lastQueue);
   dead += newlyDead.length;
   const n = dispatchedIds.length;
-  // every target was a corpse → nothing dispatched: tell the user and tear down the
-  // (now pointless) fan-in run so the monitor/synthesis don't wait on nobody.
+  // every wave-1 target was a corpse → nothing dispatched: tell the user and tear down the
+  // (now pointless) fan-in run so the monitor/synthesis don't wait on nobody. (In two-wave
+  // mode this means no live CODE pane — there is nothing to assemble for the verify wave.)
   if (n === 0) {
-    showToast(dead ? `${dead} pane${dead === 1 ? "" : "s"} dead, skipped — nothing dispatched` : "No live panes to dispatch.");
+    showToast(dead ? `${dead} pane${dead === 1 ? "" : "s"} dead, skipped — nothing dispatched` : (twoWave ? "No live code panes to dispatch (two-wave needs ≥1 code pane)." : "No live panes to dispatch."));
     if (bridgeRunDir) { bridgeRunDir = null; try { localStorage.removeItem("at_bridge_run"); } catch (_) {} }
+    bridgeVerifyPending = [];
     return;
   }
   // 07-01 P2-B: write the authoritative dispatched-id manifest so fan-in reads exactly
-  // these panes (ignores phantom / off-convention .md double-writes). Best-effort.
+  // these panes (ignores phantom / off-convention .md double-writes). Best-effort. In
+  // two-wave mode this is the CODE wave only; the verify wave's ids are appended when it
+  // dispatches (dispatchVerifyWave) so fan-in still synthesizes every report.
   if (bridgeRunDir && dispatchedIds.length) {
     invoke("bridge_write_manifest", { dir: bridgeRunDir, panes: dispatchedIds }).catch(() => {});
   }
-  // 07-02: arm the readiness monitor for these panes (pollBridgeReady auto-fires synthesis).
+  // 07-02: arm the readiness monitor for these panes (pollBridgeReady auto-fires synthesis,
+  // OR — in two-wave mode — assembly + the verify wave, then synthesis).
   bridgePaneIds = dispatchedIds;
+  bridgeCodePaneIds = twoWave ? dispatchedIds.slice() : [];
   bridgeAutoFails = 0;
   bridgeReadyPrev = {};
   bridgeDispatchedAt = Date.now();
   if (bridgeRunDir) {
-    try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal, panes: dispatchedIds, at: bridgeDispatchedAt })); } catch (_) {}
+    try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal, panes: dispatchedIds, at: bridgeDispatchedAt, twoWave, verify: bridgeVerifyPending })); } catch (_) {}
   }
-  showToast(`Bridge dispatched to ${n} pane${n === 1 ? "" : "s"}` + (dead ? ` · ${dead} dead, skipped` : ""));
+  const vN = bridgeVerifyPending.length;
+  showToast(`Bridge dispatched to ${n} ${twoWave ? "code " : ""}pane${n === 1 ? "" : "s"}` + (twoWave && vN ? ` · ${vN} verify pane${vN === 1 ? "" : "s"} held for assembly` : "") + (dead ? ` · ${dead} dead, skipped` : ""));
   // FAN-IN step: keep the modal open, swap Dispatch → Synthesize Results.
   document.getElementById("br-dispatch").classList.add("hidden");
   const note = document.getElementById("br-note");
   const collect = document.getElementById("br-collect");
   if (bridgeRunDir) {
-    note.textContent = bridgeAuto
-      ? `Dispatched to ${n} pane(s). Auto-synthesizing when they finish writing…`
-      : `Dispatched to ${n} pane(s). Click “Synthesize Results” once they finish writing.`;
+    note.textContent = twoWave
+      ? `Wave 1: dispatched ${n} code pane(s)` + (vN ? ` (${vN} verify held)` : "") + `. Assembling + dispatching verify when they commit…`
+      : (bridgeAuto
+          ? `Dispatched to ${n} pane(s). Auto-synthesizing when they finish writing…`
+          : `Dispatched to ${n} pane(s). Click “Synthesize Results” once they finish writing.`);
     note.classList.remove("hidden");
     collect.classList.remove("hidden");
     showBridgeAutoToggle(true);
@@ -1304,6 +1360,91 @@ async function dispatchBridge() {
     // no run dir (e.g. headless) — nothing to fan in; behave like the old one-shot
     closeBridge();
   }
+}
+
+// 07-04 wave-1 → wave-2 bridge: the code wave has committed; assemble its branches into ONE
+// integration worktree via a real 3-way merge (bridge_assemble_integration), surface any
+// co-written-file conflicts (visible, never silently dropped — the whole point), then
+// dispatch the held VERIFY-wave panes pointed at the ASSEMBLED tree's absolute path so a QE
+// pane greps the real merged code instead of guessing a sibling's uncommitted API (RC-3).
+//
+// NOTE on cwd: a verify pane is an already-LIVE PTY whose cwd was frozen at spawn (the same
+// constraint that deferred per-run worktrees in 07-01), so we cannot RELOCATE it into the
+// integration worktree. Instead we point it there via TASK TEXT (absolute paths to grep /
+// `cargo test --manifest-path <integ>/...`) — faithful to AC-4's intent (verify reads the
+// assembled tree) without touching send_input/spawn. The live end-to-end behavior is the
+// plan's blocking human-verify checkpoint; this wiring is unit/compile-verified + human-gated.
+async function assembleAndDispatchVerify() {
+  if (bridgeAssembling || bridgeVerifyDispatched || !bridgeRunDir) return;
+  bridgeAssembling = true;
+  const dir = bridgeRunDir;
+  const goal = bridgeGoal;
+  const codePanes = bridgeCodePaneIds.slice();
+  const verify = bridgeVerifyPending.slice();
+  const note = document.getElementById("br-note");
+  if (note) note.textContent = "Wave 1 committed — assembling the integration tree (3-way merge)…";
+  let res = null;
+  try {
+    res = await invoke("bridge_assemble_integration", { dir, codePanes });
+  } catch (e) {
+    if (note) note.textContent = "Integration assembly failed: " + String(e) + " — falling back to single-wave synthesis.";
+  }
+  bridgeVerifyDispatched = true; // at-most-once regardless of outcome
+  // surface conflicts LOUDLY (visible, human-resolvable) — never silently merged.
+  const conflicts = (res && Array.isArray(res.conflicts)) ? res.conflicts : [];
+  if (conflicts.length) {
+    const summary = conflicts.map((c) => `${c.file} (${(c.panes || []).join(", ")})`).join("; ");
+    showToast(`Integration conflicts — resolve manually: ${summary}`);
+  }
+  bridgeIntegPath = (res && res.ok && res.worktree) ? res.worktree : null;
+  // dispatch the held verify panes. When we have an assembled tree, point each at its
+  // absolute path; otherwise (assembly degraded) verify still runs but against its own tree.
+  const liveVerify = verify.filter((d) => sessions[d.id] && !deadPanes.has(d.id));
+  const buildVerifyTask = (d) => {
+    let task = d.task;
+    if (bridgeIntegPath) {
+      task += '  —  IMPORTANT: the team\'s committed wave-1 code is assembled at this absolute path: '
+        + bridgeIntegPath + ' . Read the REAL source there (e.g. grep ' + bridgeIntegPath
+        + ' and run `cargo test --manifest-path ' + bridgeIntegPath + '/app/src-tauri/Cargo.toml`)'
+        + ' — do NOT guess sibling signatures; verify against that tree.';
+    }
+    if (conflicts.length) {
+      const cs = conflicts.map((c) => c.file).join(", ");
+      task += '  NOTE: these files had unresolved 3-way merge conflicts and were NOT integrated: '
+        + cs + ' — flag them as needing human resolution, do not assume their merged state.';
+    }
+    task += '  —  When finished, write your COMPLETE result as Markdown to this EXACT path'
+      + ' (create parent dirs; overwrite; use EXACTLY this filename, invent no other): '
+      + dir + '/' + d.id + '.md . It MUST contain these H2 sections IN ORDER —'
+      + ' "## BASE": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`;'
+      + ' "## CHANGED": paste `git diff --stat $(git merge-base HEAD main)` and `git status --short`;'
+      + ' "## VERIFIED": for each check, the exact command and its verbatim tail output (never a result you did not run);'
+      + ' "## CONTRACT": every public symbol/command/event/type signature other panes depend on, exact, one per line;'
+      + ' "## UNVERIFIED": every claim you could NOT check and why;'
+      + ' "## BOUNDARIES": the files you touched. An empty section is its heading plus "none".';
+    return task;
+  };
+  const sent = await Promise.all(liveVerify.map((d) =>
+    invoke("send_input", { id: d.id, data: buildVerifyTask(d) + "\n" })
+      .then(() => ({ id: d.id, ok: true }))
+      .catch((e) => ({ id: d.id, ok: !DEAD_RE.test(String(e)) }))));
+  const verifyIds = [];
+  for (const r of sent) { if (r.ok) verifyIds.push(r.id); else deadPanes.add(r.id); }
+  // the manifest + monitor must now include BOTH waves so synthesis fans in every report.
+  const allIds = bridgeCodePaneIds.concat(verifyIds);
+  invoke("bridge_write_manifest", { dir, panes: allIds }).catch(() => {});
+  bridgePaneIds = allIds;
+  bridgeVerifyPending = [];
+  bridgeReadyPrev = {};
+  bridgeDispatchedAt = Date.now(); // reset the stuck-timer for the verify wave
+  try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir, goal, panes: allIds, at: bridgeDispatchedAt, twoWave: true, verify: [] })); } catch (_) {}
+  if (note) {
+    const okMsg = bridgeIntegPath ? "assembled" : "assembly degraded (single-wave fallback)";
+    note.textContent = `Wave 2: dispatched ${verifyIds.length} verify pane(s) against the ${okMsg} tree`
+      + (conflicts.length ? ` · ${conflicts.length} conflict(s) flagged` : "") + ". Synthesizing when they finish…";
+  }
+  showToast(`Wave 2 dispatched to ${verifyIds.length} verify pane(s)` + (bridgeIntegPath ? " (assembled tree)" : " (assembly degraded)"));
+  bridgeAssembling = false;
 }
 
 // 07-02: poll the dispatched panes' fan-in reports; auto-fire synthesis ONCE when every
@@ -1314,7 +1455,7 @@ async function dispatchBridge() {
 const BRIDGE_STUCK_MS = 300000; // 5 min → stop auto-waiting, manual only
 async function pollBridgeReady() {
   try {
-    if (hasTauri() && bridgeRunDir && !bridgeSynthBusy && bridgePaneIds.length) {
+    if (hasTauri() && bridgeRunDir && !bridgeSynthBusy && !bridgeAssembling && bridgePaneIds.length) {
       const rows = await invoke("bridge_ready", { dir: bridgeRunDir });
       const total = rows.length || bridgePaneIds.length;
       let settledCount = 0;
@@ -1333,6 +1474,16 @@ async function pollBridgeReady() {
       const autoGaveUp = bridgeAutoFails >= 3;
       const stuck = Date.now() - bridgeDispatchedAt > BRIDGE_STUCK_MS;
       const note = document.getElementById("br-note");
+      // 07-04 two-wave: when the CODE wave has settled and we have not yet dispatched the
+      // VERIFY wave, assemble the integration tree + dispatch verify INSTEAD of synthesizing.
+      // The verify panes then write their own reports and the NEXT settle (all panes done)
+      // proceeds to synthesis — now retargeted at the assembled tree (AC-5). Gated on Auto
+      // (the auto path drives the chain) so it can't fire while a manual run is paused.
+      if (allSettled && anyOutput && bridgeTwoWave && bridgeVerifyPending.length && !bridgeVerifyDispatched && bridgeAuto && !autoGaveUp) {
+        assembleAndDispatchVerify();
+        setTimeout(pollBridgeReady, 2500);
+        return;
+      }
       if (allSettled && anyOutput) {
         if (bridgeAuto && !autoGaveUp) {
           if (note) note.textContent = `All agents done (${settledCount}/${total}) — synthesizing…`;
@@ -1379,6 +1530,11 @@ async function synthesizeResults(auto = false) {
     try { await invoke("open_external", { url: path }); } catch (_) {}
     showToast(`Final document: ${path}`);
     bridgeAutoFails = 0;
+    // 07-04: this run is finished — clear two-wave state so the next run starts clean.
+    bridgeVerifyPending = [];
+    bridgeVerifyDispatched = false;
+    bridgeCodePaneIds = [];
+    bridgeIntegPath = null;
     closeBridge();
   } catch (e) {
     err.textContent = "Result synthesis failed: " + String(e);
@@ -1412,6 +1568,16 @@ if (brAutoEl) {
   brAutoEl.onchange = () => {
     bridgeAuto = brAutoEl.checked;
     try { localStorage.setItem("at_bridge_auto", bridgeAuto ? "1" : "0"); } catch (_) {}
+  };
+}
+// 07-04: Two-wave toggle (default OFF, persisted). A PRE-dispatch choice — OFF is the
+// single-wave 07-01/07-02 path byte-for-byte (no commit barrier, dispatch all, synth vs main).
+const brTwoWaveEl = document.getElementById("br-twowave");
+if (brTwoWaveEl) {
+  brTwoWaveEl.checked = bridgeTwoWave;
+  brTwoWaveEl.onchange = () => {
+    bridgeTwoWave = brTwoWaveEl.checked;
+    try { localStorage.setItem("at_bridge_twowave", bridgeTwoWave ? "1" : "0"); } catch (_) {}
   };
 }
 

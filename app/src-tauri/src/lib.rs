@@ -862,11 +862,28 @@ struct PaneCtx {
     focus: Option<String>,
 }
 
+/// Which wave a dispatched pane belongs to (Plan 07-04, two-wave Bridge lifecycle).
+/// `Code` panes write + COMMIT their owned files in wave 1; `Verify` panes (QE / tests /
+/// review / security / coordination) wait until wave 1 is committed and assembled into a
+/// real integration tree, then read THAT (so they stop guessing siblings' uncommitted APIs
+/// — RC-3). Defaults to `Code` so a missing field (the 07-01/07-02 single-wave envelope, or
+/// an orchestrator that didn't emit one) parses back-compatibly.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+enum Wave {
+    #[default]
+    Code,
+    Verify,
+}
+
 /// A synthesized per-pane task to dispatch.
 #[derive(Serialize, Deserialize)]
 struct Dispatch {
     id: String,
     task: String,
+    /// 07-04 two-wave classification; missing in older envelopes → `Code` (back-compat).
+    #[serde(default)]
+    wave: Wave,
 }
 
 /// Build the synthesis prompt: enumerate the team's panes (+focus) + the goal and
@@ -888,9 +905,12 @@ fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx]) -> String {
     s.push_str(&format!("\nGoal: {goal}\n\n"));
     s.push_str(
         "Assign each pane ONE specific, self-contained task toward the goal, respecting \
-         each pane's focus. Cover the goal across the team without overlap. Output ONLY a \
-         JSON array, no prose and no code fence:\n\
-         [{\"id\":\"<pane id>\",\"task\":\"<imperative task for that pane>\"}]\n",
+         each pane's focus. Cover the goal across the team without overlap. Also classify \
+         each pane into a WAVE: \"verify\" for panes whose focus is QE / testing / review / \
+         security / coordination (they check or integrate others' work), \"code\" for panes \
+         that write production code. When in doubt use \"code\". Output ONLY a JSON array, \
+         no prose and no code fence:\n\
+         [{\"id\":\"<pane id>\",\"task\":\"<imperative task for that pane>\",\"wave\":\"code|verify\"}]\n",
     );
     s
 }
@@ -1066,12 +1086,18 @@ fn gather_pane_truth(git_root: &std::path::Path, pane: &str, wt: &std::path::Pat
     }
 }
 
-/// Run the integration suite ONCE against the real repo (the run-dir's git root = main
-/// HEAD), time-boxed (Plan 07-01 / P0-A). The `app` crate is a cargo workspace `exclude`,
-/// so `cargo test -p app` errors — MUST use --manifest-path. Output goes to a temp file
-/// (no pipe deadlock); on timeout / missing toolchain → "tests not run — UNVERIFIED",
-/// NEVER treated as pass. Caller runs this inside spawn_blocking (first run is a cold compile).
-fn run_authoritative_tests(git_root: &std::path::Path) -> String {
+/// Run the integration suite ONCE, time-boxed (Plan 07-01 / P0-A; retargeted in 07-04).
+/// `target` is the tree to test: in 07-01 that was the run-dir's git root (= main HEAD,
+/// which can only REFUTE stale false-negatives, not confirm new pane work); in 07-04, when
+/// a two-wave integration worktree exists for the run, `bridge_synthesize` passes THAT path
+/// so the test runs against the ASSEMBLED code and can CONFIRM the merged work (AC-5).
+/// Absent an integration tree it falls back to the git root, exactly as 07-01.
+/// The `app` crate is a cargo workspace `exclude`, so `cargo test -p app` errors — MUST use
+/// --manifest-path. Output goes to a temp file (no pipe deadlock); on timeout / missing
+/// toolchain → "tests not run — UNVERIFIED", NEVER treated as pass. Caller runs this inside
+/// spawn_blocking (first run is a cold compile).
+fn run_authoritative_tests(target: &std::path::Path) -> String {
+    let git_root = target;
     let manifest = git_root.join("app/src-tauri/Cargo.toml");
     if !manifest.is_file() {
         return format!(
@@ -1414,6 +1440,10 @@ async fn bridge_synthesize(
             .or_else(|| dirp.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
         (wts, gr)
     };
+    // 07-04 AC-5: if the two-wave assembly materialized an integration worktree for this
+    // run, retarget the authoritative test at the ASSEMBLED tree (so it can CONFIRM the
+    // merged pane work, not only refute stale claims against bare main). Absent → main.
+    let integ_target = read_integration_target(&dirp);
     // Gather machine git-truth per pane + run the authoritative test ONCE (blocking →
     // own thread), then build the ground-truthed P0-C prompt.
     let goal_for_prompt = goal.clone();
@@ -1433,7 +1463,9 @@ async fn bridge_synthesize(
                 },
             })
             .collect();
-        let tests = run_authoritative_tests(&gr);
+        // AC-5: prefer the assembled integration tree; else fall back to main (07-01).
+        let test_target = integ_target.as_deref().unwrap_or(&gr);
+        let tests = run_authoritative_tests(test_target);
         build_synthesis_prompt(&goal_for_prompt, &docs, &truth, &tests)
     })
     .await
@@ -1457,6 +1489,348 @@ async fn bridge_synthesize(
     let final_path = dirp.join("final.md");
     std::fs::write(&final_path, result).map_err(|e| e.to_string())?;
     Ok(final_path.to_string_lossy().to_string())
+}
+
+// ============================ 07-04: two-wave integration ============================
+// Fold each wave-1 code pane's COMMITTED branch into ONE integration tree via a REAL
+// 3-way merge (`git merge-tree --write-tree`), so wave-2 verify panes (and the 07-01
+// authoritative test) read the actual assembled code instead of guessing siblings'
+// uncommitted APIs (RC-3, the say_args fabrication class). A co-written file surfaces a
+// LOUD conflict (reported file + the two contributing panes) — it is NEVER silently
+// last-writer-wins-overwritten the way `git checkout <branch> -- <paths>` would.
+
+/// One reported conflict: a file two panes both touched in a way 3-way merge can't resolve.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct Conflict {
+    file: String,
+    /// the panes that contributed the conflicting edits (the current fold pane + every
+    /// already-folded pane whose change set touched `file`).
+    panes: Vec<String>,
+}
+
+/// A code pane skipped from the auto-merge, with the reason (no bridge commit / conflict /
+/// error) — surfaced so the human sees exactly what did NOT get integrated.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct Skipped {
+    pane: String,
+    why: String,
+}
+
+/// Result of assembling the code-pane branches into the integration worktree.
+#[derive(Serialize, Clone, Debug, Default)]
+struct IntegrationResult {
+    /// abs path of the materialized integration worktree, when one was produced.
+    worktree: Option<String>,
+    conflicts: Vec<Conflict>,
+    skipped: Vec<Skipped>,
+    /// true iff an integration worktree was materialized (even WITH reported conflicts —
+    /// the cleanly-merged panes are still assembled; the conflicting ones are skipped, not
+    /// dropped silently). false = nothing assembled (version gate / no committed panes /
+    /// git error); the Bridge then degrades to the 07-01 main-target flow.
+    ok: bool,
+    /// a human-readable status line (e.g. the version-gate fallback reason) for the UI.
+    note: String,
+}
+
+/// Parse `git --version` ("git version 2.45.2") into (major, minor). None on any shape
+/// we don't recognize — the caller treats that as "cannot confirm ≥2.38" and gates off.
+fn parse_git_minor(s: &str) -> Option<(u32, u32)> {
+    let v = s.split_whitespace().nth(2)?; // "2.45.2"
+    let mut it = v.split('.');
+    let major: u32 = it.next()?.parse().ok()?;
+    let minor: u32 = it.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// `git merge-tree --write-tree` (the real 3-way merge) needs ≥2.38. Returns true when the
+/// installed git supports it. This env is 2.45.2; a packaged user box may differ → fall back.
+fn git_supports_merge_tree(git_root: &std::path::Path) -> bool {
+    git_capture(git_root, &["--version"])
+        .and_then(|v| parse_git_minor(&v))
+        .map(|(maj, min)| maj > 2 || (maj == 2 && min >= 38))
+        .unwrap_or(false)
+}
+
+/// One code pane to fold in: its label-id and its committed branch `agent-teams/<id>`.
+struct FoldPane {
+    pane: String,
+    branch: String,
+}
+
+/// The pure, testable core of the assembly: iteratively 3-way-merge each pane branch into a
+/// running accumulator, starting from `base` (pinned `main` SHA). Returns the final merged
+/// COMMIT oid (or `base` when nothing merged), the conflicts, and the skips. Operates purely
+/// on the object DB (no worktree) via `git -C git_root`.
+///
+/// ⚠️ THE LANDMINE (verified empirically before wiring): `git merge-tree --write-tree`
+/// takes COMMIT-ISH args, NOT tree-ish. Each fold emits a TREE oid; the next fold's "side 1"
+/// must be a COMMIT, so after every fold we wrap the tree with `git commit-tree` to get a
+/// commit-ish accumulator. The `--merge-base` is ALWAYS the pinned `base` (the common
+/// ancestor of every pane = main), never the accumulator (using the accumulator as base
+/// would swallow the previous pane's change). Verified sequence:
+///   T=$(git merge-tree --write-tree --name-only --merge-base=$MAIN <accum|$MAIN> <branch>)
+///   C=$(git commit-tree $T -p <accum|$MAIN> -m bridge-integ-<pane>)   # wrap before next fold
+/// exit 0 = clean (whole stdout = tree oid); exit 1 = conflict (line 1 = tree oid, then the
+/// conflicted file paths until the first blank line); exit >1 = a real git error (skip, not
+/// a conflict). A conflicting pane is SKIPPED from the auto-merge (never overwritten); the
+/// human resolves it. Contributors are derived from a precomputed touched-files map.
+fn fold_pane_branches(
+    git_root: &std::path::Path,
+    base: &str,
+    panes: &[FoldPane],
+) -> (String, Vec<Conflict>, Vec<Skipped>) {
+    let mut conflicts: Vec<Conflict> = Vec::new();
+    let mut skipped: Vec<Skipped> = Vec::new();
+    // pane -> set of files it changed vs base (for attributing a conflict to BOTH writers).
+    let mut touched: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    // accumulator commit-ish; starts at the pinned base (main), and only advances over
+    // panes that merged cleanly.
+    let mut accum = base.to_string();
+    // panes folded cleanly SO FAR — the other side of any later conflict in a shared file.
+    let mut folded: Vec<String> = Vec::new();
+
+    for fp in panes {
+        // a pane with no commit beyond base has nothing to assemble.
+        let count = git_capture(git_root, &["rev-list", "--count", &format!("{base}..{}", fp.branch)])
+            .unwrap_or_default();
+        if count == "0" || count.is_empty() {
+            skipped.push(Skipped { pane: fp.pane.clone(), why: "no bridge commit on its branch".into() });
+            continue;
+        }
+        // record the files this pane changed vs base (for conflict attribution).
+        let files: std::collections::HashSet<String> =
+            git_capture(git_root, &["diff", "--name-only", &format!("{base}..{}", fp.branch)])
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.to_string())
+                .collect();
+        touched.insert(fp.pane.clone(), files.clone());
+
+        // THE FOLD — see the landmine note above. base is ALWAYS the pinned ancestor.
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(git_root)
+            .args(["merge-tree", "--write-tree", "--name-only"])
+            .arg(format!("--merge-base={base}"))
+            .arg(&accum)
+            .arg(&fp.branch)
+            .env("PATH", supervisor::harness_path())
+            .output();
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                skipped.push(Skipped { pane: fp.pane.clone(), why: format!("merge-tree spawn failed: {e}") });
+                continue;
+            }
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let code = out.status.code().unwrap_or(-1);
+        let tree = stdout.lines().next().unwrap_or("").trim().to_string();
+        match code {
+            0 => {
+                // clean: whole stdout is the merged tree oid → wrap in a commit so the
+                // NEXT fold gets a commit-ish accumulator (the landmine fix).
+                if tree.is_empty() {
+                    skipped.push(Skipped { pane: fp.pane.clone(), why: "merge-tree produced no tree oid".into() });
+                    continue;
+                }
+                let wrapped = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(git_root)
+                    .args(["commit-tree", &tree, "-p", &accum, "-m", &format!("bridge-integ-{}", fp.pane)])
+                    .env("PATH", supervisor::harness_path())
+                    .output();
+                match wrapped {
+                    Ok(w) if w.status.success() => {
+                        accum = String::from_utf8_lossy(&w.stdout).trim().to_string();
+                        folded.push(fp.pane.clone());
+                    }
+                    Ok(w) => skipped.push(Skipped {
+                        pane: fp.pane.clone(),
+                        why: format!("commit-tree failed: {}", String::from_utf8_lossy(&w.stderr).trim()),
+                    }),
+                    Err(e) => skipped.push(Skipped { pane: fp.pane.clone(), why: format!("commit-tree spawn failed: {e}") }),
+                }
+            }
+            1 => {
+                // conflict: line 1 is the (best-effort) merged tree oid; lines after it,
+                // up to the first blank, are the conflicted file paths (--name-only,
+                // deduped). DO NOT advance the accumulator — skip this pane (never
+                // overwrite a co-writer). Attribute each file to this pane + every
+                // already-folded pane that also touched it.
+                for f in stdout.lines().skip(1).take_while(|l| !l.trim().is_empty()) {
+                    let file = f.trim().to_string();
+                    if file.is_empty() { continue; }
+                    let mut contributors: Vec<String> = folded
+                        .iter()
+                        .filter(|p| touched.get(*p).map(|s| s.contains(&file)).unwrap_or(false))
+                        .cloned()
+                        .collect();
+                    contributors.push(fp.pane.clone());
+                    conflicts.push(Conflict { file, panes: contributors });
+                }
+                skipped.push(Skipped {
+                    pane: fp.pane.clone(),
+                    why: "3-way merge conflict — left for human resolution, not auto-merged".into(),
+                });
+            }
+            _ => {
+                // exit >1 (or no code) = a real git error (bad object/args), NOT a conflict.
+                skipped.push(Skipped {
+                    pane: fp.pane.clone(),
+                    why: format!("merge-tree error (exit {code}): {}", String::from_utf8_lossy(&out.stderr).trim()),
+                });
+            }
+        }
+    }
+    (accum, conflicts, skipped)
+}
+
+/// Path to the run's integration marker — written by `bridge_assemble_integration` when an
+/// integration worktree is materialized; read by `bridge_synthesize` (AC-5) and the
+/// frontend (wave-2 dispatch).
+fn integration_marker_path(run_dir: &std::path::Path) -> PathBuf {
+    run_dir.join("integration.json")
+}
+
+/// Read the run's integration worktree path from its marker, if one exists and the dir is
+/// still present. None → fall back to main-target (07-01), exactly the no-regression path.
+fn read_integration_target(run_dir: &std::path::Path) -> Option<PathBuf> {
+    let body = std::fs::read_to_string(integration_marker_path(run_dir)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let p = v.get("worktree").and_then(|w| w.as_str())?;
+    let path = PathBuf::from(p);
+    path.is_dir().then_some(path)
+}
+
+/// Sweep EVERY prior `bridge-integ-*` integration worktree under
+/// `<git_root>/.agent-teams-worktrees/` (each is a full checkout → they must not accumulate
+/// across runs; the per-run label is unique so removing only this run's would never reclaim
+/// a previous run's). The dir name == worktree id == branch `agent-teams/<name>`, so
+/// `remove_worktree` works directly. Best-effort: a busy/locked tree is left, never errors.
+fn gc_stale_integrations(git_root: &std::path::Path) {
+    let wt_parent = git_root.join(".agent-teams-worktrees");
+    let entries = match std::fs::read_dir(&wt_parent) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.starts_with("bridge-integ-") {
+            let _ = remove_worktree(git_root, &name, &ent.path());
+        }
+    }
+}
+
+/// 07-04 AC-3/AC-6: assemble the wave-1 code panes' COMMITTED branches into one integration
+/// worktree via a real 3-way merge, surfacing (never silently overwriting) co-written-file
+/// conflicts. `code_panes` are the wave-1 pane ids the frontend dispatched (from the
+/// manifest, filtered to wave=Code). Returns a typed result; on the version gate / no
+/// committed panes / git error it returns ok=false so the Bridge degrades to the 07-01
+/// main-target flow with the failure surfaced — it never ships a silently-merged tree.
+#[tauri::command]
+async fn bridge_assemble_integration(
+    state: tauri::State<'_, AppState>,
+    dir: String,
+    code_panes: Vec<String>,
+) -> Result<IntegrationResult, String> {
+    let dirp = PathBuf::from(&dir);
+    // resolve git_root from any live pane's meta, else the run dir's repo (<repo>/bridge/<label>).
+    let git_root: PathBuf = {
+        let m = state.meta.lock().unwrap();
+        code_panes
+            .iter()
+            .find_map(|id| m.get(id).and_then(|o| o.as_ref()).map(|(g, _)| g.clone()))
+            .or_else(|| dirp.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()))
+            .ok_or("cannot resolve a git root for the run")?
+    };
+    let label = dirp
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "run".into());
+    let integ_id = format!("bridge-integ-{}", sanitize_run_label(&label));
+    let panes = code_panes.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || -> IntegrationResult {
+        // version gate (AC-6): merge-tree --write-tree needs git ≥2.38.
+        if !git_supports_merge_tree(&git_root) {
+            return IntegrationResult {
+                note: "merge-tree unsupported (git <2.38); two-wave integration disabled — degraded to single-wave (main target)".into(),
+                ..Default::default()
+            };
+        }
+        // pin main → SHA once (a concurrent `main` move can't shift the merge base mid-fold).
+        let base = match git_capture(&git_root, &["rev-parse", "main"]) {
+            Some(s) if !s.is_empty() => s,
+            _ => {
+                return IntegrationResult {
+                    note: "cannot resolve 'main' ref — two-wave disabled, degraded to single-wave".into(),
+                    ..Default::default()
+                }
+            }
+        };
+        let fold_panes: Vec<FoldPane> = panes
+            .iter()
+            .map(|id| FoldPane { pane: id.clone(), branch: format!("agent-teams/{id}") })
+            .collect();
+        let (accum, conflicts, skipped) = fold_pane_branches(&git_root, &base, &fold_panes);
+
+        // nothing merged cleanly (accum still == base) → no tree to assemble. Surface the
+        // conflicts/skips but ok=false (degrade to main target).
+        if accum == base {
+            return IntegrationResult {
+                worktree: None,
+                conflicts,
+                skipped,
+                ok: false,
+                note: "no code pane assembled (all skipped/conflicting); degraded to single-wave (main target)".into(),
+            };
+        }
+
+        // GC ALL prior integration worktrees (this run's, for idempotent re-assembly, AND
+        // every PREVIOUS run's — each is a full checkout, so they must not accumulate across
+        // runs; plan Task-2 "leaving the integration worktree behind un-GC'd across runs").
+        gc_stale_integrations(&git_root);
+        // mint a fresh one forked from main and reset it onto the merged commit (materialize).
+        match add_worktree(&git_root, &integ_id) {
+            Ok(wt) => {
+                // wt.root is at main; hard-reset onto the assembled commit (materialize the tree).
+                if git_capture(&wt.root, &["reset", "--hard", &accum]).is_none() {
+                    let _ = remove_worktree(&git_root, &integ_id, &wt.root);
+                    return IntegrationResult {
+                        conflicts,
+                        skipped,
+                        note: "could not materialize the merged tree (reset failed) — degraded to single-wave".into(),
+                        ..Default::default()
+                    };
+                }
+                let wt_path = wt.root.to_string_lossy().to_string();
+                IntegrationResult {
+                    worktree: Some(wt_path),
+                    conflicts,
+                    skipped,
+                    ok: true,
+                    note: String::new(),
+                }
+            }
+            Err(e) => IntegrationResult {
+                conflicts,
+                skipped,
+                note: format!("could not create the integration worktree ({e}) — degraded to single-wave"),
+                ..Default::default()
+            },
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // persist the integration marker so bridge_synthesize (AC-5) + the frontend can find it.
+    if let Some(wt) = &result.worktree {
+        let body = serde_json::json!({ "worktree": wt }).to_string();
+        let _ = std::fs::write(integration_marker_path(&dirp), body);
+    }
+    Ok(result)
 }
 
 /// Raise + focus the main window and tell the frontend to jump to the top of the
@@ -2627,6 +3001,7 @@ pub fn run() {
             bridge_new_run,
             bridge_synthesize,
             bridge_write_manifest,
+            bridge_assemble_integration,
             bridge_ready,
             apply_update,
             set_max_concurrent,
@@ -2689,6 +3064,43 @@ mod orchestrate_tests {
         assert!(p.contains("backend"), "focus included");
         assert!(p.contains("ship a health endpoint"), "goal included");
         assert!(p.contains("(no specific focus)"), "None focus rendered as placeholder");
+    }
+
+    #[test]
+    fn prompt_asks_for_wave_classification() {
+        // 07-04 AC-1: the orchestrator must be told to tag each pane code|verify.
+        let panes = vec![ctx("ws-p0", "claude", Some("backend")), ctx("ws-p1", "claude", Some("QE"))];
+        let p = build_orchestration_prompt("ship it", &panes);
+        assert!(p.contains("\"wave\""), "JSON schema includes a wave field");
+        assert!(p.contains("code|verify"), "enumerates the two wave values");
+        assert!(p.contains("QE") && p.contains("review"), "names the verify-focus heuristics");
+    }
+
+    #[test]
+    fn parse_reads_wave_and_defaults_to_code() {
+        // 07-04 AC-1: wave parsed when present; missing → Code (back-compat with the
+        // 07-01/07-02 {id,task} envelope — a single-wave run must still dispatch).
+        let env = envelope(
+            "[{\"id\":\"a\",\"task\":\"write x\",\"wave\":\"code\"},\
+              {\"id\":\"b\",\"task\":\"test x\",\"wave\":\"verify\"},\
+              {\"id\":\"c\",\"task\":\"do y\"}]",
+        );
+        let d = parse_dispatch(&env, &known(&["a", "b", "c"])).unwrap();
+        assert_eq!(d.len(), 3);
+        assert_eq!(d[0].wave, Wave::Code);
+        assert_eq!(d[1].wave, Wave::Verify);
+        assert_eq!(d[2].wave, Wave::Code, "missing wave field defaults to Code (back-compat)");
+    }
+
+    #[test]
+    fn wave_serializes_lowercase_for_the_frontend() {
+        // the frontend splits waves off Dispatch.wave, so it must round-trip as the
+        // lowercase strings the orchestrate command returns.
+        let d = Dispatch { id: "a".into(), task: "x".into(), wave: Wave::Verify };
+        let s = serde_json::to_string(&d).unwrap();
+        assert!(s.contains("\"wave\":\"verify\""), "wave serializes lowercase: {s}");
+        let d2 = Dispatch { id: "b".into(), task: "y".into(), wave: Wave::Code };
+        assert!(serde_json::to_string(&d2).unwrap().contains("\"wave\":\"code\""));
     }
 
     #[test]
@@ -2790,6 +3202,169 @@ mod orchestrate_tests {
         assert!(parse_dispatch(&envelope("[{\"id\":\"ghost\",\"task\":\"y\"}]"), &known(&["a"])).is_err());
         // empty task filtered → zero kept → Err
         assert!(parse_dispatch(&envelope("[{\"id\":\"a\",\"task\":\"  \"}]"), &known(&["a"])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    // 07-04: the REAL 3-way fold (`git merge-tree --write-tree` wrapped in `commit-tree`
+    // between folds). These build a throwaway git repo so the fold runs against actual git
+    // plumbing — the only honest check that disjoint edits merge cleanly (both present) and
+    // a co-written file CONFLICTS (file + both panes), never silently last-writer-wins.
+    use super::*;
+    use std::path::Path;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t.t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t.t")
+            .output()
+            .expect("git ran");
+        assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+    }
+
+    /// A temp repo on `main` with one base commit (shared.txt + a.txt + b.txt) and several
+    /// `agent-teams/<pane>` branches forked from main. Returns the repo path.
+    fn fixture() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "at-integ-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["checkout", "-q", "-b", "main"]);
+        std::fs::write(root.join("shared.txt"), "line1\nline2\nline3\n").unwrap();
+        std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(root.join("b.txt"), "beta\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "base"]);
+        root
+    }
+
+    fn branch_edit(root: &Path, pane: &str, file: &str, content: &str) {
+        git(root, &["checkout", "-q", "-B", &format!("agent-teams/{pane}"), "main"]);
+        std::fs::write(root.join(file), content).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", &format!("bridge:run:{pane}")]);
+        git(root, &["checkout", "-q", "main"]);
+    }
+
+    fn fold(root: &Path, panes: &[&str]) -> (String, Vec<Conflict>, Vec<Skipped>) {
+        let base = git_capture(root, &["rev-parse", "main"]).unwrap();
+        let fps: Vec<FoldPane> = panes
+            .iter()
+            .map(|p| FoldPane { pane: (*p).into(), branch: format!("agent-teams/{p}") })
+            .collect();
+        fold_pane_branches(root, &base, &fps)
+    }
+
+    #[test]
+    fn parse_git_minor_handles_real_and_garbage() {
+        assert_eq!(parse_git_minor("git version 2.45.2"), Some((2, 45)));
+        assert_eq!(parse_git_minor("git version 2.38.0"), Some((2, 38)));
+        assert_eq!(parse_git_minor("git version 3.0.0"), Some((3, 0)));
+        assert_eq!(parse_git_minor("nonsense"), None);
+        assert_eq!(parse_git_minor("git version x.y"), None);
+    }
+
+    #[test]
+    fn fold_disjoint_branches_merges_both_changes_clean() {
+        // AC-3 (the clean half): two panes editing DIFFERENT files → no conflict, and the
+        // assembled tree contains BOTH changes (proves no co-writer is dropped).
+        let root = fixture();
+        branch_edit(&root, "p1", "a.txt", "alpha\nADDED-BY-P1\n");
+        branch_edit(&root, "p2", "b.txt", "beta\nADDED-BY-P2\n");
+        let base = git_capture(&root, &["rev-parse", "main"]).unwrap();
+        let (accum, conflicts, skipped) = fold(&root, &["p1", "p2"]);
+        assert!(conflicts.is_empty(), "disjoint edits do not conflict: {conflicts:?}");
+        assert!(skipped.is_empty(), "nothing skipped: {skipped:?}");
+        assert_ne!(accum, base, "accumulator advanced past base");
+        // both changes present in the merged commit's tree.
+        let a = git_capture(&root, &["show", &format!("{accum}:a.txt")]).unwrap();
+        let b = git_capture(&root, &["show", &format!("{accum}:b.txt")]).unwrap();
+        assert!(a.contains("ADDED-BY-P1"), "p1's change present: {a}");
+        assert!(b.contains("ADDED-BY-P2"), "p2's change present: {b}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fold_cowritten_file_reports_conflict_with_both_panes() {
+        // AC-3 (the conflict half): two panes editing the SAME region of the SAME file →
+        // a REPORTED conflict naming the file AND both contributing panes; neither change
+        // is silently dropped (the conflicting pane is SKIPPED, not overwritten).
+        let root = fixture();
+        branch_edit(&root, "p3", "shared.txt", "line1\nP3-CHANGE\nline3\n");
+        branch_edit(&root, "p4", "shared.txt", "line1\nP4-CHANGE\nline3\n");
+        let (_accum, conflicts, skipped) = fold(&root, &["p3", "p4"]);
+        assert_eq!(conflicts.len(), 1, "exactly one conflicting file: {conflicts:?}");
+        assert_eq!(conflicts[0].file, "shared.txt");
+        let mut panes = conflicts[0].panes.clone();
+        panes.sort();
+        assert_eq!(panes, vec!["p3".to_string(), "p4".to_string()], "BOTH writers named");
+        // the second pane is recorded as skipped (left for human resolution), NOT merged.
+        assert!(skipped.iter().any(|s| s.pane == "p4"), "conflicting pane skipped: {skipped:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fold_skips_pane_with_no_bridge_commit() {
+        // AC-6: a pane whose branch == main (it never committed) is SKIPPED with a typed
+        // reason, not folded as an empty change.
+        let root = fixture();
+        branch_edit(&root, "p1", "a.txt", "alpha\nADDED-BY-P1\n");
+        git(&root, &["branch", "-f", "agent-teams/p9", "main"]); // p9 has no commit beyond base
+        let (accum, conflicts, skipped) = fold(&root, &["p1", "p9"]);
+        assert!(conflicts.is_empty());
+        assert!(skipped.iter().any(|s| s.pane == "p9" && s.why.contains("no bridge commit")), "{skipped:?}");
+        // p1 still merged cleanly.
+        let a = git_capture(&root, &["show", &format!("{accum}:a.txt")]).unwrap();
+        assert!(a.contains("ADDED-BY-P1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_sweeps_all_prior_integration_worktrees() {
+        // plan Task-2 "no un-GC'd integration worktree across runs": the sweep removes EVERY
+        // bridge-integ-* worktree (previous runs', not just this run's unique-label one), and
+        // leaves unrelated pane worktrees alone.
+        let root = fixture();
+        // create two integ worktrees (different run labels) + one ordinary pane worktree.
+        for id in ["bridge-integ-2026-01-01-000000", "bridge-integ-2026-02-02-111111", "ws-p0"] {
+            let wt = supervisor::add_worktree(&root, id).expect("add_worktree");
+            assert!(wt.root.exists());
+        }
+        let wt_parent = root.join(".agent-teams-worktrees");
+        gc_stale_integrations(&root);
+        assert!(!wt_parent.join("bridge-integ-2026-01-01-000000").exists(), "prior run's integ swept");
+        assert!(!wt_parent.join("bridge-integ-2026-02-02-111111").exists(), "another run's integ swept");
+        assert!(wt_parent.join("ws-p0").exists(), "ordinary pane worktree untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fold_clean_pane_survives_a_later_conflict() {
+        // mixed run: p1 (disjoint, clean) + p3/p4 (conflict on shared.txt). p1 must stay
+        // in the assembled tree; only the conflicting p4 is skipped.
+        let root = fixture();
+        branch_edit(&root, "p1", "a.txt", "alpha\nADDED-BY-P1\n");
+        branch_edit(&root, "p3", "shared.txt", "line1\nP3-CHANGE\nline3\n");
+        branch_edit(&root, "p4", "shared.txt", "line1\nP4-CHANGE\nline3\n");
+        let (accum, conflicts, skipped) = fold(&root, &["p1", "p3", "p4"]);
+        assert_eq!(conflicts.len(), 1, "one conflict (p4 vs p3): {conflicts:?}");
+        assert!(skipped.iter().any(|s| s.pane == "p4"), "only p4 skipped: {skipped:?}");
+        // p1 AND p3 are in the assembled tree (folded before the p4 conflict).
+        let a = git_capture(&root, &["show", &format!("{accum}:a.txt")]).unwrap();
+        let sh = git_capture(&root, &["show", &format!("{accum}:shared.txt")]).unwrap();
+        assert!(a.contains("ADDED-BY-P1"), "clean p1 present: {a}");
+        assert!(sh.contains("P3-CHANGE"), "first writer p3 present: {sh}");
+        assert!(!sh.contains("P4-CHANGE"), "conflicting p4 NOT silently merged: {sh}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -3273,8 +3848,8 @@ mod socket_seam_tests {
         // D23 fail-safe: dispatch:false (preview) ⇒ ZERO writes, regardless of how
         // many tasks the synthesizer produced — the host inspects, then confirms.
         let mapping = vec![
-            Dispatch { id: "a".into(), task: "do A".into() },
-            Dispatch { id: "b".into(), task: "do B".into() },
+            Dispatch { id: "a".into(), task: "do A".into(), wave: Wave::Code },
+            Dispatch { id: "b".into(), task: "do B".into(), wave: Wave::Code },
         ];
         assert!(
             dispatch_plan(false, &mapping).is_empty(),
@@ -3353,8 +3928,8 @@ mod socket_seam_tests {
         // rows. Assert the payload shape the host inspects (built the same way
         // socket_orchestrate does, without needing an AppHandle / live PTY).
         let mapping = vec![
-            Dispatch { id: "a".into(), task: "do A".into() },
-            Dispatch { id: "b".into(), task: "do B".into() },
+            Dispatch { id: "a".into(), task: "do A".into(), wave: Wave::Code },
+            Dispatch { id: "b".into(), task: "do B".into(), wave: Wave::Code },
         ];
         let tasks: Vec<DispatchEntry> = mapping
             .iter()
