@@ -211,7 +211,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 .sched-run:hover { border-color: var(--accent); color: var(--accent); }
 .sched-run .icon { width: 12px; height: 12px; }
 
-#main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+#main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
 #topbar {
   padding: var(--s-2) var(--s-4); border-bottom: 1px solid var(--line);
   font-size: 13px; line-height: 1.4; color: var(--muted);
@@ -537,3 +537,138 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 #update-pill:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 #update-pill.hidden { display: none; }
 #update-pill .icon { width: 14px; height: 14px; }
+
+/* ═════════════ 09-03 Tier A alt-view board + 09-04 diff viewer ═════════════ */
+
+/* Queue/Board segmented toggle — its own row between rail-head and the queue list. */
+.view-toggle-strip {
+  display: flex; justify-content: center;
+  padding: var(--s-2) var(--s-3) 0;
+}
+.view-toggle {
+  display: inline-flex; gap: 2px; padding: 2px;
+  background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-2);
+}
+.view-seg {
+  background: transparent; color: var(--muted); border: 0;
+  border-radius: var(--r-1); padding: var(--s-1) var(--s-3);
+  font-size: 11px; font-weight: var(--fw-medium); cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.view-seg:hover { color: var(--fg-secondary); }
+.view-seg.active { background: var(--elevated); color: var(--fg); }
+
+/* Board overlay — absolute over #main; the Queue rail stays visible (Queue primary). */
+#board-overlay {
+  position: absolute; inset: 0; z-index: 5;
+  display: flex; flex-direction: column;
+  background: var(--bg);
+}
+#board-overlay.hidden { display: none; }
+.board-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: var(--s-3) var(--s-4); border-bottom: 1px solid var(--line);
+  font-size: 12px; font-weight: var(--fw-semibold); color: var(--fg-secondary);
+}
+.board-title { letter-spacing: 0.02em; }
+.board-close, .diff-close {
+  background: transparent; color: var(--muted); border: 0; cursor: pointer;
+  display: inline-flex; align-items: center; padding: var(--s-1); border-radius: var(--r-1);
+  transition: color var(--dur-fast) var(--ease-standard);
+}
+.board-close:hover, .diff-close:hover { color: var(--fg); }
+.board-cols {
+  flex: 1; min-height: 0; display: flex; gap: var(--s-3);
+  padding: var(--s-4); overflow-x: auto; overflow-y: hidden;
+}
+.board-col {
+  flex: 0 0 200px; display: flex; flex-direction: column; min-height: 0;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-3);
+}
+.board-col.drag-over { border-color: var(--accent); }
+.board-col-need { border-color: color-mix(in srgb, var(--need) 45%, var(--line)); }
+.board-col-head {
+  flex: 0 0 auto;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: var(--s-2) var(--s-3); border-bottom: 1px solid var(--line);
+  font-size: 11px; font-weight: var(--fw-semibold); letter-spacing: 0.06em;
+  color: var(--fg-secondary); text-transform: uppercase;
+}
+.board-col-need .board-col-name { color: var(--need); }
+.board-col-count {
+  font-variant-numeric: tabular-nums; color: var(--muted);
+  background: var(--bg); border-radius: var(--r-pill); padding: 0 var(--s-2); font-size: 10px;
+}
+/* card area scrolls; the column head stays put */
+.board-card-list {
+  flex: 1; min-height: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: var(--s-2);
+  padding: var(--s-2);
+}
+.board-card {
+  display: grid; grid-template-columns: 10px 1fr; grid-template-rows: auto auto;
+  column-gap: var(--s-2); align-items: center;
+  background: var(--elevated); border: 1px solid var(--line); border-radius: var(--r-2);
+  padding: var(--s-2); cursor: grab;
+  transition: border-color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard);
+}
+.board-card:hover { border-color: var(--line-strong); background: var(--overlay); }
+.board-card.active { border-color: var(--accent); }
+.board-card.need { border-left: 2px solid var(--need); }
+.board-card.dragging { opacity: 0.5; cursor: grabbing; }
+.board-card-dot { grid-row: 1 / span 2; width: 8px; height: 8px; border-radius: 50%; }
+.board-card-id { font-family: var(--font-mono); font-size: 12px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-card-meta { grid-column: 2; font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Diff overlay — absolute over #main; read-only unified diff for the active pane. */
+#diff-overlay {
+  position: absolute; inset: 0; z-index: 6;
+  display: flex; flex-direction: column;
+  background: var(--bg);
+}
+#diff-overlay.hidden { display: none; }
+.diff-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: var(--s-3) var(--s-4); border-bottom: 1px solid var(--line);
+  font-size: 12px; font-weight: var(--fw-semibold); color: var(--fg);
+}
+.diff-title { font-family: var(--font-mono); }
+.diff-files {
+  display: flex; flex-wrap: wrap; gap: var(--s-2);
+  padding: var(--s-2) var(--s-4); border-bottom: 1px solid var(--line);
+  background: var(--panel); max-height: 22%; overflow-y: auto;
+}
+.diff-files-count { font-size: 11px; color: var(--muted); align-self: center; margin-right: var(--s-2); }
+.diff-file-chip {
+  display: inline-flex; align-items: center; gap: var(--s-1);
+  background: var(--elevated); border: 1px solid var(--line); border-radius: var(--r-2);
+  padding: 2px var(--s-2); font-size: 11px; font-family: var(--font-mono);
+}
+.diff-file-st { font-weight: var(--fw-semibold); color: var(--muted); min-width: 1.4em; text-align: center; }
+.diff-file-st.st-m { color: var(--warning); }
+.diff-file-st.st-a { color: var(--success); }
+.diff-file-st.st-d { color: var(--danger); }
+.diff-file-st.st-r { color: var(--info); }
+.diff-file-name { color: var(--fg-secondary); }
+.diff-scroll { flex: 1; min-height: 0; overflow: auto; }
+.diff-body { font-family: var(--font-mono); font-size: 12px; line-height: 1.5; padding: var(--s-2) 0; }
+.diff-line { white-space: pre; padding: 0 var(--s-4); }
+.diff-added   { color: var(--success); background: color-mix(in srgb, var(--success) 8%, transparent); }
+.diff-removed { color: var(--danger);  background: color-mix(in srgb, var(--danger) 8%, transparent); }
+.diff-context { color: var(--muted); }
+.diff-hunk { color: var(--accent); background: var(--panel); }
+.diff-meta { color: var(--fg-secondary); }
+.diff-empty { padding: var(--s-6) var(--s-4); color: var(--muted); font-size: 13px; }
+
+/* Diff button in the topbar — match the other action buttons. */
+#diff-btn {
+  background: var(--panel); color: var(--fg); border: 1px solid var(--line);
+  border-radius: var(--r-2); padding: var(--s-2) var(--s-3); font-size: 12px; font-weight: var(--fw-medium);
+  cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+#diff-btn:hover { border-color: var(--accent); }
+
+@media (prefers-reduced-motion: reduce) {
+  .view-seg, .board-card, .board-close, .diff-close, #diff-btn { transition: none; }
+}
