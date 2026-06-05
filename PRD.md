@@ -5,7 +5,7 @@ context: personal
 status: spike-gated (red-team RETHINK 2026-06-02)
 created: 2026-06-02
 related: [[bridgespace-orchestrator]]
-tags: [agent-teams, macos, multi-harness, tauri, prd, agentic-engineering, bridgemind, voice, mcp]
+tags: [agent-teams, macos, multi-harness, tauri, prd, agentic-engineering, bridgemind, bridgememory, voice, mcp]
 source: "problem-first interview + 11-agent ideate→develop→multi-judge-panel synthesis (2026-06-02); feature parity scan vs BridgeMind (docs.bridgemind.ai)"
 ---
 
@@ -162,11 +162,11 @@ Rust core: PTY spawn/supervise (`portable-pty`), git worktrees, per-harness stat
 | BridgeMind feature | Maps to in Agent Teams | Phase | Moat note |
 |---|---|---|---|
 | **BridgeSpace** — multi-pane terminals | split view of ≥2 live sessions side by side | v1 | parity (tmux/Vibeyard do panes) — useful, not differentiating |
-| **BridgeSpace** — task board (kanban) | alternate board view over workspaces | v2 | **parity** w/ Vibe Kanban / Vibeyard — an *alt view*, never the pitch; the ranked Queue stays primary |
+| **BridgeSpace** — task board (kanban) | alternate board view over workspaces | v2 | **parity** w/ Vibe Kanban / Vibeyard — an *alt view*, never the pitch; the ranked Queue stays primary. *(2026-06-04: reframed permanent-cut → gated default-NO behind Phase D — see §15.3)* |
 | **BridgeSpace** — integrated code editor | edit diffs/files in-window | v2+ | heavy; parity; defer |
 | **BridgeCode** — terminal-first multi-provider agent | — | n/a | this *is* a harness; Agent Teams orchestrates harnesses (incl. BridgeCode if it ships), doesn't rebuild one |
 | **BridgeVoice** — on-device voice | **dictate the reply/approval to the top-of-queue blocked agent** | v1–v2 | **composes with the wedge** — "agent needs you → you *speak* the answer." On-device whisper. Genuine differentiator *because* it pairs with the Queue, not standalone |
-| **BridgeMCP** — protocol layer | a **local** MCP server (`agent-teams-mcp`) exposing queue/workspaces/status read-only, then mutation + Context Router (broadcast/handoff/relay) — the deferred **Context Router**, realized. Rides the extracted `compute_queue`/`rank()` core; serves your *own* MCP clients | v2 | **Native interop is the value, not BridgeMind-compat.** BridgeMCP-shaped aliases are an optional shim (no persisted Task model → `create_task` unsupportable). Detailed plan: **§14** |
+| **BridgeMCP** — protocol layer | a **local** MCP server (`agent-teams-mcp`) exposing queue/workspaces/status read-only, then mutation + Context Router (broadcast/handoff/relay) — the deferred **Context Router**, realized. Rides the extracted `compute_queue`/`rank()` core; serves your *own* MCP clients | v2 | **Native interop is the value, not BridgeMind-compat.** BridgeMCP-shaped aliases are an optional shim (no persisted Task model → `create_task` unsupportable). Detailed plan: **§14**; BridgeMind-integration verdict + resolved decisions: **§15** *(2026-06-04: `create_task` reframed unsupportable → NEEDS-MODEL behind Phase-D gate; `update_task.status` stays INCOMPATIBLE)* |
 
 **Discipline:** adopting BridgeMind's full surface (board + editor + panes + voice + MCP) on day one = rebuilding BridgeSpace/Vibeyard and *losing the wedge*. Sequence them all onto the **same state-adapter spine**; lead with the ranked Queue + Cursor support. Voice is the one worth pulling earlier — it amplifies the core "an agent needs you" loop.
 
@@ -199,13 +199,71 @@ Realizes the deferred Context Router (§4/§11/§12) as a **local MCP server** o
 
 > ⚠ **Effort honesty:** Phase B is the real underestimate (**2–3wk**, not 1–2) — net-new socket + Keychain + loopback HTTP + mutation gate + Settings UI; no external IPC seam exists today. Phase A is **1–2wk** including the tokio+rmcp+new-crate scaffolding (the *reads* are thin; the *process* is not).
 
-**Cut / deferred.** Kanban (parity per §12; blocked on a Task model) — **cut**. BridgeMCP-compat aliases / `teams.json` / cloud export — **deferred, demand-gated** (build only if a real BridgeMind user appears).
+**Cut / deferred.** Kanban (parity per §12; blocked on a Task model) — **cut** *(2026-06-04 reframed → gated default-NO behind Phase-D two-trigger gate, not permanent-cut; see §15.3)*. BridgeMCP-compat aliases / `teams.json` / cloud export — **deferred, demand-gated** (build only if a real BridgeMind user appears).
 
 **Invariants (must hold).** Single-source ranking (one `rank()`); read path app-independent off `events.jsonl`, mutations route over IPC to the running app (live `Supervisor`s exist only in Tauri `AppState`); `state-adapter` stays zero-dep; all durable files are **siblings of `state_root`** (startup wipes it, `lib.rs:753`); Model A — MCP notifies/routes, **never auto-approves** (D9-D10); `send_input` is one line + single trailing newline.
 
 **Supporting infra: Session Run Log.** Durable `runs.jsonl` (sibling of `state_root`) built **with the Phase 05-02 Scheduler** as its first consumer (`loginId`/`queuedMs`/`throttledCount`); also serves session-history (pain #3) and later MCP. Not on the approval path → no wedge risk. Effort S. *(final.md framed it as a hard scheduler prerequisite — it isn't: in-memory admission suffices for one app session since `state_root` is wiped on restart. It earns its slot as a 3-consumer enabler, not a blocker.)*
 
 **Open product decisions (see `.paul/analysis/context-router-mcp.md` §7):** (1) accept gating MCP behind milestone v1? (2) cut BridgeMCP-compat entirely vs defer? (3) stdio-only + euid forever, or HTTP+Bearer at all? (4) ship the `turnend`→`turn_end` fix standalone now? (5) Watch Wall companion now or hold?
+
+## 15. BridgeMind Integration — GO-NARROW verdict (folded 2026-06-04)
+
+Re-synthesis of two research panes (`ws20786x0-p0` BridgeMemory research + integration PRD; `ws20786x0-p1` 5-lane feasibility), assembled in `ws20786x0-p2`. **Status: proposed resolution — pending operator ratification; merging this PR is the acceptance act.** Source: `bridge/2026-06-04-220719/final.md`. This section **extends** §12/§14 — it does not replace the wedge. **Verdict: GO-NARROW** — ship narrow, local-first, queue-primary; default-NO on a persisted Task/Agent store; never cloud.
+
+**Build truth (machine-verified @ `b001b40`).** Integration target green: `cargo test --manifest-path app/src-tauri/Cargo.toml` → **54 passed / 0 failed / 1 ignored** + smoke 6/6 + qe 5/5, SUCCESS. The inert Phase-B MCP surface and the run-bridge fold pipeline exist `[VERIFIED]`. BridgeMemory product facts are `[CLAIMED]` (vendor pages; product unrun; **8 of 12 memory tools unknown**).
+
+### 15.1 Track verdicts (corrected sequencing)
+
+> Sequencing correction vs the raw synthesis: ship the **`[VERIFIED]`** Context Router **before** the **`[CLAIMED]`** memory store — the roadmap must not lead with its least-verified surface.
+>
+> ⚠ **Two calls here go beyond *both* research panes** (assembler judgment, flagged for explicit operator sign-off): **(a)** sequencing the Context Router ahead of memory; **(b)** cutting BridgeMemory P1 to the 4-tool store and dropping the force-graph UI. The panels recommended building memory *first* and a fuller 12-tool surface — these two are not panel conclusions.
+
+| Track | Decision | Note |
+|---|---|---|
+| Native Context Router (§14 A/B/C) + PR #62 review | **Ship FIRST** | `[VERIFIED]` surface; this *is* the MCP value |
+| `agent_teams_developer_guide` MCP prompt | **Ship** (Phase A patch) | trivial rmcp add; no `prompts/list` today |
+| BridgeMemory — **4-tool headless note store** | **Ship** (ungated file I/O) | `create_memory` / `search_memories` / `find_backlinks` / `suggest_connections` + minimal CRUD reads |
+| BridgeMemory — force-graph UI + 12-tool parity | **CUT from P1** | Obsidian/Basic-Memory parity maps to no named pain; overlaps the operator's own `~/Memory` + graphify stack |
+| BridgeMCP persisted Project/Task/Agent (Phase D) | **Default NO** | two-trigger gate; `update_task.status` INCOMPATIBLE with computed `rank()` |
+| Task *reads* (P3) | **Behind the Phase-D gate, not "soon"** | a read store with no writer = the second SSOT minus the door |
+| Compat tool aliases | **Demand-gated / never** | native names only now |
+| Cloud / hosted / credits | **Never** | local-first is the differentiator |
+
+### 15.2 Proposed resolutions — the six open decisions (from final.md §12)
+
+> Recommended calls below; **none is settled until the operator ratifies** (PR merge = acceptance).
+
+| # | Decision | Proposed resolution | Decisive reason |
+|---|---|---|---|
+| 1 | GO-NARROW / Phase D | **Accept; hold P3 too** | P3 read store is useless until P4 writes it → it *is* the second SSOT, minus the door |
+| 2 | Memory hub placement | **Out-of-tree canonical (App-Support sibling, repo-keyed); optional in-repo mirror later** | forced by per-pane *sparse* worktrees; survives the `state_root` wipe |
+| 3 | Compat aliases | **Native names only; demand-gate** | `list_agents ≔ list_workspaces` is a semantic lie (workspace = ephemeral PTY, not a persona) |
+| 4 | `create_agent` | **Decoupled persona config** | live `Supervisor`s exist only in Tauri `AppState`; an MCP spawn breaks the app-independent read path |
+| 5 | Fold into PRD.md | **Yes — this section; deltas surfaced (§15.3)** | matches the repo `docs(unify)` convention |
+| 6 | Full 12-tool manifest | **Define our own minimal superset; descope** | vendor docs 404 / product unrunnable; local-first → no wire to match; "12" is a marketing number |
+
+### 15.3 Deltas vs canonical (surfaced, not laundered)
+
+- **Kanban: "cut" (§12/§14) → "gated, default-NO behind a two-trigger Phase D."** Functionally still not built; reframed from permanent-cut to gated-cut. No board ships without (named BridgeMind user **+** explicit SSOT acceptance).
+- **`create_task`: "unsupportable" (§12) → "NEEDS-MODEL"** — buildable via the durable store, but gated under Phase D. **`update_task.status` stays INCOMPATIBLE** (status is computed by `rank()`, never client-written — the AC7 invariant).
+- **NEW (not vetted by the original §12/§14 panel):** a BridgeMemory **4-tool headless note store** as a near-term ungated add, targeting pain #3 (context loss). **Proposed** 2026-06-04 (assembler call beyond both panels); pending operator ratification.
+- **Correction to research §8:** "out-of-tree is the *only* way to share across panes" is **false** — `bridge_new_run` (`app/src-tauri/src/lib.rs`) already shares an in-repo dir via an absolute path into the main checkout. The real constraint is "not inside a per-pane *sparse* worktree." An in-repo mirror is a legitimate option, not an impossibility.
+
+### 15.4 Roadmap insert (sequences under §14, after milestone v1)
+
+| Phase | Delivers | Gate | Effort |
+|---|---|---|---|
+| Now | `agent_teams_developer_guide` MCP prompt | None | S |
+| §14 A/B/C + PR #62 | Context Router hardening + loopback-HTTP merge | Security review | L |
+| Mem-1 | `core/memory` + 4 ungated note tools (inert-first, mirrors the verified Phase-B pattern) | None (file I/O) | M |
+| Mem-2 | Memory graph view (`get_memory_graph`) | None | M |
+| D (default-NO) | persisted Task/Agent store + reads + mutations + Kanban | **Security review + two-trigger gate** | L |
+| Never | cloud Streamable-HTTP parity | — | — |
+
+**Invariants carried (from §14).** Single-source `rank()`; durable files are siblings of `state_root` (startup wipes it); Model A (MCP notifies/routes, **never auto-approves**); `core/memory` concurrency = file-per-note + atomic-rename + last-writer-wins (specify before coding — no upstream conflict model to copy); the memory store directory stays **separate** from the `bridge/<run-id>/` fold directory.
+
+Sources: `bridge/2026-06-04-220719/final.md`; research panes `.agent-teams-worktrees/ws20786x0-p{0,1}`.
 
 ---
 
