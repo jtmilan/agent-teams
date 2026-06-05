@@ -14,8 +14,8 @@ use rmcp::{tool, tool_router, ErrorData};
 use serde::{Deserialize, Serialize};
 
 use agent_teams_memory::{
-    backlinks, create_note, delete_note, get_note, list_notes, memory_root, repo_dir, repo_key_for,
-    search_notes, suggest, update_note, Note, NotePatch, Suggestion,
+    backlinks, build_graph, create_note, delete_note, get_note, list_notes, memory_root, repo_dir,
+    repo_key_for, search_notes, suggest, update_note, MemoryGraph, Note, NotePatch, Suggestion,
 };
 
 use crate::TeamServer;
@@ -239,5 +239,20 @@ impl TeamServer {
         let deleted = delete_note(&dir, &a.id)
             .map_err(|e| ErrorData::internal_error(format!("delete_memory: {e}"), None))?;
         Ok(Json(DeleteResult { deleted }))
+    }
+
+    #[tool(
+        name = "get_memory_graph",
+        description = "Phase 11 / Mem-2: the memory graph as {nodes, edges} — a pure \
+            read-only PROJECTION over the notes (owns no durable file). Edges are \
+            'link' (hard, author-made from a note's links) or 'suggested' (soft, \
+            heuristic). Read-only; works whether or not the app is running."
+    )]
+    async fn get_memory_graph(
+        &self,
+        Parameters(_a): Parameters<ListMemoriesArgs>,
+    ) -> Result<Json<MemoryGraph>, ErrorData> {
+        let dir = self.memory_dir()?;
+        Ok(Json(build_graph(&list_notes(&dir))))
     }
 }

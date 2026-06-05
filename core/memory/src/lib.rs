@@ -38,7 +38,7 @@
 //! enters `rank()`. It is a notes file, not an approval surface (the `runs.jsonl`
 //! posture). The 4 MCP tools that wrap it are **ungated** (pure file I/O).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -355,6 +355,114 @@ pub fn suggest(notes: &[Note], target_id: &str, limit: usize) -> Vec<Suggestion>
     out
 }
 
+// ───────────── Phase 11 / Mem-2: the memory graph PROJECTION (D50) ──────────────
+//
+// `build_graph` is a PURE projection over the notes — it owns NO durable file and
+// re-implements NO note I/O (single-source, like `compute_queue` over events.jsonl).
+// Edges: hard `"link"` edges from each note's outbound `links[]` (the author-made
+// edges; reconciled from the 11-01 plan's inferred `backlinks[]` — this store uses
+// outbound `links`), plus soft `"suggested"` edges from `suggest`. A suggested edge
+// that duplicates a hard edge (either direction) is dropped — the hard edge wins.
+
+/// One graph node = one note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GraphNode {
+    pub id: String,
+    pub title: String,
+    /// Edge count touching this node (size/sort hint for the view).
+    pub degree: u32,
+    pub updated_at: u64,
+}
+
+/// One graph edge. `kind` is `"link"` (hard, author-made, directed) or
+/// `"suggested"` (soft, heuristic, rendered undirected).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+}
+
+/// Object-rooted projection (MCP `outputSchema` requires a root object).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MemoryGraph {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}
+
+/// Number of soft suggestions to consider per note when building edges (kept small
+/// so the graph stays sparse — this is a minimal node-link view, NOT a dense
+/// force-graph).
+const SUGGEST_EDGES_PER_NODE: usize = 3;
+
+/// Build the memory graph PROJECTION from a note set. Pure; owns no durable file.
+pub fn build_graph(notes: &[Note]) -> MemoryGraph {
+    let ids: HashSet<&str> = notes.iter().map(|n| n.id.as_str()).collect();
+    let mut edges: Vec<GraphEdge> = Vec::new();
+    let mut hard_seen: HashSet<(String, String)> = HashSet::new();
+
+    // Hard "link" edges from outbound links[]; drop self-loops + dangling targets; de-dup.
+    for n in notes {
+        for l in &n.links {
+            if l == &n.id || !ids.contains(l.as_str()) {
+                continue;
+            }
+            if hard_seen.insert((n.id.clone(), l.clone())) {
+                edges.push(GraphEdge {
+                    from: n.id.clone(),
+                    to: l.clone(),
+                    kind: "link".to_string(),
+                });
+            }
+        }
+    }
+
+    // Soft "suggested" edges; undirected-canonical de-dup; suppressed where a hard
+    // edge already connects the pair (either direction).
+    let mut sug_seen: HashSet<(String, String)> = HashSet::new();
+    for n in notes {
+        for s in suggest(notes, &n.id, SUGGEST_EDGES_PER_NODE) {
+            let (a, b) = (n.id.clone(), s.note.id);
+            if a == b {
+                continue;
+            }
+            if hard_seen.contains(&(a.clone(), b.clone()))
+                || hard_seen.contains(&(b.clone(), a.clone()))
+            {
+                continue;
+            }
+            let canon = if a < b { (a, b) } else { (b, a) };
+            if sug_seen.insert(canon.clone()) {
+                edges.push(GraphEdge {
+                    from: canon.0,
+                    to: canon.1,
+                    kind: "suggested".to_string(),
+                });
+            }
+        }
+    }
+
+    let mut degree: HashMap<&str, u32> = HashMap::new();
+    for e in &edges {
+        *degree.entry(e.from.as_str()).or_insert(0) += 1;
+        *degree.entry(e.to.as_str()).or_insert(0) += 1;
+    }
+    let nodes = notes
+        .iter()
+        .map(|n| GraphNode {
+            id: n.id.clone(),
+            title: n.title.clone(),
+            degree: *degree.get(n.id.as_str()).unwrap_or(&0),
+            updated_at: n.updated_at,
+        })
+        .collect();
+
+    MemoryGraph { nodes, edges }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,5 +653,57 @@ mod tests {
         assert_eq!(sg[0].note.id, near.id);
         assert!(sg[0].score > 0 && !sg[0].reasons.is_empty());
         assert!(sg.iter().all(|x| x.note.id != t.id)); // never suggest self
+    }
+
+    #[test]
+    fn build_graph_classifies_links_and_suggested() {
+        let s = Scratch::new("graph");
+        let (_sr, dir) = dir_for(&s);
+        let b = create_note(&dir, "B".into(), "rust pty supervision".into(), vec!["arch".into()], vec![])
+            .unwrap();
+        // A links to B (hard edge) and shares tag+terms with C (soft edge candidate).
+        let a = create_note(
+            &dir,
+            "A".into(),
+            "rust pty file watch".into(),
+            vec!["arch".into()],
+            vec![b.id.clone()],
+        )
+        .unwrap();
+        let notes = list_notes(&dir);
+        let g = build_graph(&notes);
+        assert_eq!(g.nodes.len(), 2);
+        // Exactly one hard "link" edge A->B.
+        let links: Vec<_> = g.edges.iter().filter(|e| e.kind == "link").collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!((links[0].from.as_str(), links[0].to.as_str()), (a.id.as_str(), b.id.as_str()));
+        // The A~B pair is NOT also emitted as a suggested edge (hard edge wins).
+        assert!(!g.edges.iter().any(|e| e.kind == "suggested"
+            && ((e.from == a.id && e.to == b.id) || (e.from == b.id && e.to == a.id))));
+        // Degree reflects the edge.
+        assert!(g.nodes.iter().find(|n| n.id == a.id).unwrap().degree >= 1);
+    }
+
+    #[test]
+    fn build_graph_drops_self_loops_dangling_and_empty() {
+        let s = Scratch::new("graph2");
+        let (_sr, dir) = dir_for(&s);
+        // Self-link + dangling link → no hard edges.
+        let only = create_note(&dir, "solo".into(), "x".into(), vec![], vec![]).unwrap();
+        update_note(
+            &dir,
+            &only.id,
+            NotePatch {
+                links: Some(vec![only.id.clone(), "mem_does_not_exist".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let g = build_graph(&list_notes(&dir));
+        assert_eq!(g.nodes.len(), 1);
+        assert!(g.edges.iter().all(|e| e.kind != "link")); // self + dangling dropped
+        // Empty store → empty graph.
+        let empty = build_graph(&[]);
+        assert!(empty.nodes.is_empty() && empty.edges.is_empty());
     }
 }

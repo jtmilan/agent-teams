@@ -476,7 +476,7 @@ impl ServerHandler for TeamServer {
             " Memory tools (Phase 10, UNGATED local file I/O for pain #3 / context loss — \
              no app required, no allow_mutations gate): create_memory, search_memories, \
              find_backlinks, suggest_connections, get_memory, list_memories, update_memory, \
-             delete_memory.",
+             delete_memory; get_memory_graph (Phase 11 read-only {nodes,edges} projection).",
         );
         info.instructions = Some(instructions);
         info
