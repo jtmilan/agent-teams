@@ -1792,6 +1792,305 @@ if (spMicEl) {
   });
 }
 
+// ---- Settings → MCP loopback HTTP (advanced) ---------------------------------
+// DRAFT for human security review (06-02 Phase B). There is no pre-existing Settings
+// surface in index.html — this whole modal + its topbar trigger are built at runtime
+// (same pattern as showToast: createElement + append to body), so no HTML/CSS file is
+// touched. Backend is the single source of truth: we never cache `enabled` locally and
+// always re-read mcp_http_status(). The token is sensitive — rendered via textContent
+// only (never innerHTML / console.log), masked by default, revealed on demand.
+//
+// SECURITY NOTE (for the reviewer reading this code, not enforced here): on TCP
+// 127.0.0.1 the Unix-socket peer-euid gate is gone — the Bearer token (a 0600 file,
+// at-rest secrecy = the same-user boundary) + Origin/Host checks ARE the gate. The
+// transport is double-gated OFF by default: it binds only if http_enabled, and every
+// mutating op STILL passes allow_mutations inside handle_socket_request. All of that
+// lives in the backend; this lane is pure UI that calls invoke() — it neither
+// reimplements nor weakens any of it.
+let settingsEl = null;          // the overlay (built lazily on first open)
+let mcpHttpTokenShown = false;  // reveal/mask state for the token row (reset on each open)
+let mcpHttpToken = "";          // last fetched/regenerated token, held only in-memory for copy/reveal
+
+// Build the settings overlay once. The overlay LAYOUT (fixed/inset/scrim/flex-center)
+// is ID-selectored in CSS as `#modal,#bridge,#speak` — a new `#settings` id won't match
+// it — so those few props are set inline here (CSS custom properties resolve fine in
+// inline styles). Everything inside reuses the class-selectored design-token styles
+// (.modal-card, .modal-sub, .modal-actions, .primary) for free.
+function buildSettings() {
+  if (settingsEl) return settingsEl;
+  const overlay = document.createElement("div");
+  overlay.id = "settings";
+  overlay.className = "hidden";
+  Object.assign(overlay.style, {
+    position: "fixed", inset: "0", background: "var(--scrim)",
+    display: "flex", alignItems: "center", justifyContent: "center", zIndex: "50",
+  });
+
+  const card = document.createElement("div");
+  card.className = "modal-card";
+  card.style.width = "480px";
+
+  const h2 = document.createElement("h2");
+  h2.textContent = "Settings";
+  card.appendChild(h2);
+
+  // --- subsection header ---
+  const subLabel = document.createElement("div");
+  subLabel.className = "br-section-label";
+  subLabel.textContent = "MCP loopback HTTP (advanced)";
+  card.appendChild(subLabel);
+
+  // --- enable toggle row ---
+  const toggleRow = document.createElement("label");
+  toggleRow.style.display = "flex";
+  toggleRow.style.alignItems = "center";
+  toggleRow.style.gap = "var(--s-2)";
+  const toggle = document.createElement("input");
+  toggle.type = "checkbox";
+  toggle.id = "mcp-http-toggle";
+  toggle.style.width = "auto";
+  toggle.style.margin = "0";
+  const toggleText = document.createElement("span");
+  toggleText.textContent = "Enable loopback HTTP control plane";
+  toggleText.style.color = "var(--fg)";
+  toggleText.style.fontSize = "13px";
+  toggleRow.append(toggle, toggleText);
+  card.appendChild(toggleRow);
+
+  // "takes effect on next launch" note — shown after a toggle, hidden otherwise.
+  const launchNote = document.createElement("p");
+  launchNote.id = "mcp-http-launch-note";
+  launchNote.className = "modal-sub hidden";
+  launchNote.textContent = "Takes effect on next app launch (the listener binds at startup).";
+  launchNote.style.margin = "0 0 var(--s-3)";
+  card.appendChild(launchNote);
+
+  // --- status block ---
+  const status = document.createElement("div");
+  status.id = "mcp-http-status";
+  status.style.cssText =
+    "font-size:12px;line-height:1.6;color:var(--fg-secondary);" +
+    "background:var(--bg);border:1px solid var(--line);border-radius:var(--r-2);" +
+    "padding:var(--s-2) var(--s-3);margin:0 0 var(--s-3);font-family:var(--font-mono);";
+  status.textContent = "Loading status…";
+  card.appendChild(status);
+
+  // --- token row ---
+  const tokenLabel = document.createElement("div");
+  tokenLabel.className = "br-section-label";
+  tokenLabel.textContent = "Bearer token";
+  card.appendChild(tokenLabel);
+
+  const tokenField = document.createElement("div");
+  tokenField.id = "mcp-http-token";
+  tokenField.textContent = "••••••••  (hidden)";
+  tokenField.style.cssText =
+    "font-family:var(--font-mono);font-size:12px;color:var(--fg);" +
+    "background:var(--bg);border:1px solid var(--line);border-radius:var(--r-2);" +
+    "padding:var(--s-2) var(--s-3);margin:0 0 var(--s-2);word-break:break-all;min-height:18px;";
+  card.appendChild(tokenField);
+
+  const tokenActions = document.createElement("div");
+  tokenActions.style.cssText = "display:flex;gap:var(--s-2);margin:0 0 var(--s-3);";
+  const mkBtn = (id, text) => {
+    const b = document.createElement("button");
+    b.id = id;
+    b.type = "button";
+    b.textContent = text;
+    b.style.cssText =
+      "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--line);" +
+      "background:var(--bg);color:var(--fg);cursor:pointer;font-size:12px;font-weight:var(--fw-medium);";
+    return b;
+  };
+  const revealBtn = mkBtn("mcp-http-reveal", "Reveal");
+  const copyBtn = mkBtn("mcp-http-copy", "Copy");
+  const regenBtn = mkBtn("mcp-http-regen", "Regenerate");
+  tokenActions.append(revealBtn, copyBtn, regenBtn);
+  card.appendChild(tokenActions);
+
+  // --- warning line ---
+  const warn = document.createElement("p");
+  warn.className = "modal-sub";
+  warn.style.color = "var(--warning)";
+  warn.style.margin = "0 0 var(--s-4)";
+  warn.textContent =
+    "Warning: enabling exposes a local HTTP control plane on 127.0.0.1 guarded ONLY " +
+    "by this Bearer token. Mutating calls STILL require allow_mutations in " +
+    "mcp-config.json. Keep this token secret — anyone who can read it controls the plane.";
+  card.appendChild(warn);
+
+  // --- error + close ---
+  const errP = document.createElement("p");
+  errP.id = "mcp-http-error";
+  errP.style.cssText = "color:var(--danger);font-size:12px;line-height:1.45;min-height:16px;margin:0 0 var(--s-2);";
+  card.appendChild(errP);
+
+  const actions = document.createElement("div");
+  actions.className = "modal-actions";
+  const closeBtn = document.createElement("button");
+  closeBtn.id = "mcp-http-close";
+  closeBtn.type = "button";
+  closeBtn.textContent = "Close";
+  actions.appendChild(closeBtn);
+  card.appendChild(actions);
+
+  overlay.appendChild(card);
+  document.body.appendChild(overlay);
+  settingsEl = overlay;
+
+  // wire interactions
+  toggle.addEventListener("change", () => mcpHttpSetEnabled(toggle.checked));
+  revealBtn.addEventListener("click", mcpHttpReveal);
+  copyBtn.addEventListener("click", mcpHttpCopy);
+  regenBtn.addEventListener("click", mcpHttpRegen);
+  closeBtn.addEventListener("click", closeSettings);
+  // click the scrim (outside the card) to dismiss
+  overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) closeSettings(); });
+
+  return overlay;
+}
+
+function setMcpHttpError(msg) {
+  const el = document.getElementById("mcp-http-error");
+  if (el) el.textContent = msg || "";
+}
+
+// Mask the token field and reset reveal state (called on open and after mask).
+function maskMcpHttpToken() {
+  mcpHttpTokenShown = false;
+  const field = document.getElementById("mcp-http-token");
+  const btn = document.getElementById("mcp-http-reveal");
+  if (field) field.textContent = mcpHttpToken ? "••••••••  (hidden)" : "(no token yet)";
+  if (btn) btn.textContent = "Reveal";
+}
+
+// Read backend status (the single source of truth) and repaint the modal.
+async function refreshMcpHttpStatus() {
+  if (!hasTauri()) { setMcpHttpError("Tauri API unavailable"); return; }
+  try {
+    const s = await invoke("mcp_http_status"); // { enabled, port, token_present }
+    const toggle = document.getElementById("mcp-http-toggle");
+    if (toggle) toggle.checked = !!(s && s.enabled);
+    const status = document.getElementById("mcp-http-status");
+    if (status) {
+      const enabled = s && s.enabled ? "yes" : "no";
+      const port = s && s.port != null ? String(s.port) : "not running";
+      const tok = s && s.token_present ? "present" : "missing";
+      status.textContent = `enabled: ${enabled}   ·   bound port: ${port}   ·   token: ${tok}`;
+    }
+    // keep the masked token field agreeing with token_present (the source of truth) —
+    // a token can exist on the backend before we've ever revealed it this session, so
+    // the mask must read "hidden", not "(no token yet)". Don't clobber a live reveal.
+    if (!mcpHttpTokenShown) {
+      const field = document.getElementById("mcp-http-token");
+      if (field) field.textContent = s && s.token_present ? "••••••••  (hidden)" : "(no token yet)";
+    }
+  } catch (e) {
+    setMcpHttpError(String(e));
+  }
+}
+
+async function openSettings() {
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  buildSettings();
+  setMcpHttpError("");
+  // forget any previously revealed token + hide the launch note from a prior session
+  mcpHttpToken = "";
+  maskMcpHttpToken();
+  document.getElementById("mcp-http-launch-note")?.classList.add("hidden");
+  settingsEl.classList.remove("hidden");
+  await refreshMcpHttpStatus();
+}
+
+function closeSettings() { if (settingsEl) settingsEl.classList.add("hidden"); }
+
+// Toggle enable/disable. Backend writes http_enabled in mcp-config.json and ensures a
+// token exists on enable; binding only takes effect next launch, so we surface that note
+// and then re-read status (which still reflects the live listener, not the new flag).
+async function mcpHttpSetEnabled(enabled) {
+  if (!hasTauri()) { setMcpHttpError("Tauri API unavailable"); return; }
+  setMcpHttpError("");
+  try {
+    await invoke("mcp_http_set_enabled", { enabled });
+    document.getElementById("mcp-http-launch-note")?.classList.remove("hidden");
+  } catch (e) {
+    setMcpHttpError(String(e));
+    // revert the checkbox to the backend's actual state on failure
+  }
+  await refreshMcpHttpStatus();
+}
+
+// Reveal toggles between the real token (fetched same-user from the 0600 file) and the mask.
+async function mcpHttpReveal() {
+  const field = document.getElementById("mcp-http-token");
+  const btn = document.getElementById("mcp-http-reveal");
+  if (mcpHttpTokenShown) { maskMcpHttpToken(); return; }
+  if (!hasTauri()) { setMcpHttpError("Tauri API unavailable"); return; }
+  setMcpHttpError("");
+  try {
+    mcpHttpToken = await invoke("mcp_http_reveal_token");
+    if (field) field.textContent = mcpHttpToken || "(no token yet)";
+    if (btn) btn.textContent = "Hide";
+    mcpHttpTokenShown = true;
+  } catch (e) {
+    setMcpHttpError(String(e));
+  }
+}
+
+// Copy fetches the token if we don't already hold it, then writes to the clipboard.
+async function mcpHttpCopy() {
+  if (!hasTauri()) { setMcpHttpError("Tauri API unavailable"); return; }
+  setMcpHttpError("");
+  try {
+    if (!mcpHttpToken) mcpHttpToken = await invoke("mcp_http_reveal_token");
+    if (!mcpHttpToken) { setMcpHttpError("No token to copy — regenerate first."); return; }
+    await navigator.clipboard.writeText(mcpHttpToken);
+    showToast("Token copied to clipboard.");
+  } catch (e) {
+    setMcpHttpError(String(e));
+  }
+}
+
+// Regenerate mints a new 32-byte token (0600 file) and returns the hex once for display.
+async function mcpHttpRegen() {
+  if (!hasTauri()) { setMcpHttpError("Tauri API unavailable"); return; }
+  setMcpHttpError("");
+  try {
+    mcpHttpToken = await invoke("mcp_http_regenerate_token");
+    const field = document.getElementById("mcp-http-token");
+    const btn = document.getElementById("mcp-http-reveal");
+    if (field) field.textContent = mcpHttpToken || "(no token yet)";
+    if (btn) btn.textContent = "Hide";
+    mcpHttpTokenShown = true;
+    showToast("New token generated — copy it now.");
+    await refreshMcpHttpStatus();
+  } catch (e) {
+    setMcpHttpError(String(e));
+  }
+}
+
+// Topbar trigger — created at runtime and appended to .topbar-actions. The sprite has
+// no gear icon (and `<use>` on a missing symbol renders blank), so this is a text label,
+// styled inline to match the other topbar buttons (#browser-btn et al. are ID-selectored,
+// so a bare button wouldn't inherit their look).
+(function mountSettingsTrigger() {
+  const bar = document.querySelector(".topbar-actions");
+  if (!bar) return;
+  const btn = document.createElement("button");
+  btn.id = "settings-btn";
+  btn.type = "button";
+  btn.title = "Settings — MCP loopback HTTP (advanced)";
+  btn.textContent = "Settings";
+  btn.style.cssText =
+    "background:var(--panel);color:var(--fg);border:1px solid var(--line);" +
+    "border-radius:var(--r-2);padding:var(--s-2) var(--s-3);font-size:12px;" +
+    "font-weight:var(--fw-medium);cursor:pointer;display:inline-flex;align-items:center;gap:6px;";
+  btn.addEventListener("mouseenter", () => { btn.style.borderColor = "var(--accent)"; });
+  btn.addEventListener("mouseleave", () => { btn.style.borderColor = "var(--line)"; });
+  btn.addEventListener("click", openSettings);
+  bar.appendChild(btn);
+})();
+
 // ---- hotkeys ----
 document.addEventListener("keydown", (e) => {
   if (e.metaKey && e.shiftKey && (e.key === "J" || e.key === "j")) {
@@ -1815,6 +2114,8 @@ document.addEventListener("keydown", (e) => {
   } else if (e.metaKey && e.shiftKey && (e.key === "R" || e.key === "r")) {
     e.preventDefault();
     openSpeak();
+  } else if (e.key === "Escape" && settingsEl && !settingsEl.classList.contains("hidden")) {
+    closeSettings();
   } else if (e.key === "Escape" && !speakEl.classList.contains("hidden")) {
     closeSpeak();
   } else if (e.key === "Escape" && !bridgeEl.classList.contains("hidden")) {
