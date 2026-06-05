@@ -238,6 +238,16 @@ pub const SOCKET_FILE: &str = "agent-teams-mcp.sock";
 /// startup wipe). Holds the capability gate. Absent OR malformed ⇒ SAFE defaults.
 pub const MCP_CONFIG_FILE: &str = "mcp-config.json";
 
+/// Filename of the loopback-HTTP Bearer token — a SIBLING of `state_root`. MUST
+/// be created `0600` by the app (the at-rest secrecy of this token is the
+/// same-user boundary for the HTTP transport, replacing the socket's peer euid).
+pub const HTTP_TOKEN_FILE: &str = "agent-teams-mcp-http.token";
+
+/// Filename of the loopback-HTTP port-discovery file — a SIBLING of `state_root`.
+/// The app binds an ephemeral port (`127.0.0.1:0`) and writes the chosen port
+/// here so a future dialer can find it (mirrors the `.sock` path convention).
+pub const HTTP_PORT_FILE: &str = "agent-teams-mcp-http.port";
+
 /// The mutation socket path: `<state_root>/../agent-teams-mcp.sock`. Mirrors
 /// [`registry_path`] EXACTLY so the `.sock` and `agent-teams-live.json` co-locate.
 /// `None` if `state_root` has no parent.
@@ -249,6 +259,21 @@ pub fn socket_path(state_root: &Path) -> Option<PathBuf> {
 /// has no parent.
 pub fn mcp_config_path(state_root: &Path) -> Option<PathBuf> {
     state_root.parent().map(|parent| parent.join(MCP_CONFIG_FILE))
+}
+
+/// The loopback-HTTP Bearer token path: `<state_root>/../agent-teams-mcp-http.token`
+/// (sibling of `state_root`, mirroring [`socket_path`]). `None` if `state_root` has
+/// no parent. The app MUST create this file `0600`; its at-rest secrecy is the
+/// same-user boundary for the HTTP transport.
+pub fn http_token_path(state_root: &Path) -> Option<PathBuf> {
+    state_root.parent().map(|parent| parent.join(HTTP_TOKEN_FILE))
+}
+
+/// The loopback-HTTP port-discovery path: `<state_root>/../agent-teams-mcp-http.port`
+/// (sibling of `state_root`, mirroring [`socket_path`]). `None` if `state_root` has
+/// no parent.
+pub fn http_port_path(state_root: &Path) -> Option<PathBuf> {
+    state_root.parent().map(|parent| parent.join(HTTP_PORT_FILE))
 }
 
 /// One newline-delimited JSON request the sidecar writes to the socket. Tagged by
@@ -411,23 +436,49 @@ pub mod response_code {
 /// MCP runtime config (SIBLING of `state_root`). SAFE defaults: every capability
 /// OFF. The socket handler (app side) and the sidecar tools both honor
 /// `allow_mutations`; the **app side is the load-bearing enforcement** (a rogue
-/// client can dial the socket directly). HTTP/Keychain fields are deliberately
-/// absent in this socket-only PR (a later PR adds the loopback-HTTP transport).
+/// client can dial the socket directly).
+///
+/// **Two independent, default-OFF gates** guard the optional loopback-HTTP
+/// transport (this PR, a DRAFT for security review — not shipped):
+/// * `http_enabled` decides whether the app BINDS the loopback-HTTP listener at
+///   all. Default `false` ⇒ no socket is opened, nothing is reachable over TCP.
+/// * `allow_mutations` (unchanged) still gates every MUTATING op inside
+///   `handle_socket_request`, regardless of which transport delivered it.
+///
+/// A default install is `{ allow_mutations: false, http_enabled: false }`: HTTP
+/// off AND mutations off ⇒ a fail-closed nothing-reachable baseline.
+///
+/// **Token-at-rest is the new same-user boundary for the HTTP path.** Unlike the
+/// Unix socket (same-user-safe via peer euid + 0600), loopback TCP has no clean
+/// peer-cred on macOS, so the Bearer token IS the gate. It lives in a `0600`
+/// file, sibling of `state_root` ([`http_token_path`]) — NOT the macOS Keychain
+/// (Keychain ACLs key on code identity, which an ad-hoc-signed app churns per
+/// build; deferred / out of scope for this draft). The chosen ephemeral port is
+/// published to a second sibling file ([`http_port_path`]) for discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpConfig {
     /// Capability gate: are mutating ops (`send_input` / `focus`) permitted at
     /// all? Default `false` — fail SAFE, never fail open.
     #[serde(default)]
     pub allow_mutations: bool,
+    /// Transport gate: should the app BIND the opt-in loopback-HTTP listener
+    /// (127.0.0.1 only, ephemeral port, Bearer + Origin/Host gated)? Default
+    /// `false` — no listener, nothing reachable over TCP. Independent of
+    /// `allow_mutations`: even with HTTP bound, mutating ops still pass the
+    /// `allow_mutations` gate inside `handle_socket_request`.
+    #[serde(default)]
+    pub http_enabled: bool,
 }
 
-// Written explicitly (not `#[derive(Default)]`) so the SAFE default — mutations OFF
-// — is auditable at a glance for the security review, and stays `false` even if a
-// future field's type default differs. Equivalent to the derive today; intentional.
+// Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
+// OFF — is auditable at a glance for the security review, and stays `false` even
+// if a future field's type default differs. Equivalent to the derive today (two
+// `false` fields are still derivable, so clippy fires without the allow);
+// intentional.
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false }
+        Self { allow_mutations: false, http_enabled: false }
     }
 }
 
@@ -442,6 +493,122 @@ pub fn read_mcp_config(state_root: &Path) -> McpConfig {
         .ok()
         .and_then(|body| serde_json::from_str(&body).ok())
         .unwrap_or_default()
+}
+
+// ─────────────── loopback-HTTP transport guards (DRAFT — security review) ───────
+//
+// Pure, dep-free validators for the OPT-IN loopback-HTTP transport. On the Unix
+// socket the same-user boundary is peer euid + 0600; on TCP 127.0.0.1 that euid
+// gate is GONE (loopback is not user-scoped, and macOS gives no clean TCP
+// peer-cred). So here the **Bearer token + Host/Origin checks ARE the gate** — the
+// load-bearing replacement for euid, not belt-and-suspenders. Every helper returns
+// `bool` and FAILS CLOSED (missing/malformed/forged ⇒ `false`/reject). No I/O, no
+// logging, no token ever crosses a log boundary.
+
+/// `Host`-header allow-check (anti-DNS-rebinding). `true` ONLY when `host_header`
+/// is EXACTLY `"127.0.0.1:<bound_port>"` — the app binds 127.0.0.1 only, so the
+/// host must match the literal loopback IP and the live port. Missing header, a
+/// hostname (`localhost`, any DNS name), a wrong port, or extra cruft ⇒ `false`.
+///
+/// The asymmetry with [`http_origin_allowed`] (which also allows `localhost`) is
+/// INTENTIONAL: `Origin` is set by browsers and a loopback hostname there is benign,
+/// but the `Host` we route on must pin to the exact address+port we bound, so a
+/// rebound DNS name resolving to 127.0.0.1 can't smuggle a request through.
+pub fn http_host_allowed(host_header: Option<&str>, bound_port: u16) -> bool {
+    match host_header {
+        Some(host) => host == format!("127.0.0.1:{bound_port}"),
+        None => false,
+    }
+}
+
+/// `Origin`-header allow-check (anti-DNS-rebinding for browser callers). `None`
+/// ⇒ `true`: non-browser MCP clients send no `Origin`, and we do not want to lock
+/// them out. `Some(o)` ⇒ `true` ONLY when `o` is a loopback origin whose host is
+/// EXACTLY `127.0.0.1` or `localhost` (after the scheme + optional `:port` are
+/// stripped). Any other origin ⇒ `false`.
+///
+/// Critically this is NOT a `starts_with("http://127.0.0.1")` prefix test — that
+/// would accept `http://127.0.0.1.evil.com`, the exact DNS-rebinding origin this
+/// guard exists to block. We strip the scheme, cut at the first `/`, drop the
+/// `:port` suffix, then require the remaining host to EQUAL a loopback name.
+pub fn http_origin_allowed(origin_header: Option<&str>) -> bool {
+    let Some(origin) = origin_header else {
+        return true; // non-browser client, no Origin → allowed.
+    };
+    // Strip the scheme (http/https only — any other scheme is rejected).
+    let rest = match origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    {
+        Some(r) => r,
+        None => return false,
+    };
+    // The authority is everything up to the first '/' (path), '?' (query) or
+    // '#' (fragment). A bare origin usually has none of these.
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    // Drop a userinfo segment if any (`user@host`) — fail closed: a forged
+    // `127.0.0.1@evil.com` must NOT be read as host 127.0.0.1.
+    if authority.contains('@') {
+        return false;
+    }
+    // Drop the `:port` suffix to get the bare host. `rsplit_once` so an IPv6
+    // form (which we don't accept anyway) doesn't get mis-split — but a plain
+    // host:port splits cleanly.
+    let host = match authority.rsplit_once(':') {
+        Some((h, _port)) => h,
+        None => authority,
+    };
+    host == "127.0.0.1" || host == "localhost"
+}
+
+/// Bearer-token check for the HTTP transport — the load-bearing same-user gate.
+/// Parses `"Bearer <tok>"` (scheme matched case-insensitively per RFC 7235) and
+/// compares `<tok>` to `expected` in CONSTANT TIME. Returns `true` ONLY on an
+/// exact match.
+///
+/// Fails closed on every edge: an EMPTY `expected` ⇒ `false` (we never match the
+/// empty token, so a missing/empty token file can't authorize anyone); a missing,
+/// schemeless, or wrong-scheme header ⇒ `false`. The token is NOT trimmed —
+/// `" tok "` must not match `"tok"`.
+///
+/// **Constant-time:** a length mismatch short-circuits to `false` (length is not
+/// secret), but the byte comparison itself XOR-accumulates over ALL bytes with no
+/// early exit, so it leaks no information about WHERE a wrong token diverges (no
+/// timing oracle). Hand-rolled — this crate adds no constant-time-compare dep.
+pub fn bearer_token_matches(auth_header: Option<&str>, expected: &str) -> bool {
+    // Never authorize against an empty expected token.
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(header) = auth_header else {
+        return false;
+    };
+    // Split "<scheme> <token>" on the FIRST space. No space ⇒ malformed ⇒ reject.
+    let Some((scheme, token)) = header.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    constant_time_eq(token.as_bytes(), expected.as_bytes())
+}
+
+/// Constant-time byte-slice equality. A length difference returns `false` without
+/// comparing content (length is not secret here), but equal-length inputs are
+/// compared with a full XOR-accumulate (no early exit) so the time taken does not
+/// depend on the position of the first differing byte.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[cfg(test)]
@@ -763,5 +930,134 @@ mod tests {
         // Missing field ⇒ serde default false (fail safe).
         fs::write(&p, "{}").unwrap();
         assert!(!read_mcp_config(s.path()).allow_mutations);
+    }
+
+    // ─────────────── loopback-HTTP transport guards (DRAFT, 06-02) ──────────────
+
+    #[test]
+    fn mcp_config_http_enabled_defaults_off_and_is_independent_of_mutations() {
+        // The explicit Default has BOTH gates off — the fail-closed baseline.
+        let d = McpConfig::default();
+        assert!(!d.allow_mutations);
+        assert!(!d.http_enabled);
+
+        let s = Scratch::new("mcp-config-http");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent / malformed ⇒ SAFE default, http_enabled OFF (never fails open).
+        assert!(!read_mcp_config(s.path()).http_enabled);
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).http_enabled);
+        // Missing field ⇒ serde default false.
+        fs::write(&p, "{}").unwrap();
+        assert!(!read_mcp_config(s.path()).http_enabled);
+        // The two gates are independent: mutations on, HTTP still off.
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        let c = read_mcp_config(s.path());
+        assert!(c.allow_mutations);
+        assert!(!c.http_enabled);
+        // Only an explicit true binds the listener — and both gates round-trip.
+        fs::write(&p, r#"{"allow_mutations":false,"http_enabled":true}"#).unwrap();
+        let c = read_mcp_config(s.path());
+        assert!(!c.allow_mutations);
+        assert!(c.http_enabled);
+    }
+
+    #[test]
+    fn http_token_and_port_paths_are_siblings_of_state_root() {
+        assert_eq!(
+            http_token_path(Path::new("/var/app/agent-teams")),
+            Some(PathBuf::from("/var/app/agent-teams-mcp-http.token"))
+        );
+        assert_eq!(
+            http_port_path(Path::new("/var/app/agent-teams")),
+            Some(PathBuf::from("/var/app/agent-teams-mcp-http.port"))
+        );
+        // No parent ⇒ no path (mirrors socket_path's None case; never panics).
+        assert_eq!(http_token_path(Path::new("/")), None);
+        assert_eq!(http_port_path(Path::new("/")), None);
+    }
+
+    #[test]
+    fn http_host_allowed_requires_exact_loopback_ip_and_port() {
+        // Exact 127.0.0.1:<bound_port> ⇒ allowed.
+        assert!(http_host_allowed(Some("127.0.0.1:54321"), 54321));
+        // Missing Host ⇒ reject (fail closed).
+        assert!(!http_host_allowed(None, 54321));
+        // Wrong port ⇒ reject (the bound port must match exactly).
+        assert!(!http_host_allowed(Some("127.0.0.1:54322"), 54321));
+        // A hostname (even one that resolves to loopback) is NOT accepted — we
+        // bind 127.0.0.1 only, so the routed Host must be the literal IP.
+        assert!(!http_host_allowed(Some("localhost:54321"), 54321));
+        // A forged rebinding host is rejected.
+        assert!(!http_host_allowed(Some("127.0.0.1.evil.com:54321"), 54321));
+        assert!(!http_host_allowed(Some("evil.com:54321"), 54321));
+        // Missing port / bare IP ⇒ reject (no implicit port).
+        assert!(!http_host_allowed(Some("127.0.0.1"), 54321));
+        // Trailing cruft ⇒ reject (exact match only).
+        assert!(!http_host_allowed(Some("127.0.0.1:54321 "), 54321));
+        assert!(!http_host_allowed(Some("127.0.0.1:54321/x"), 54321));
+    }
+
+    #[test]
+    fn http_origin_allowed_blocks_dns_rebinding_origins() {
+        // No Origin (non-browser MCP client) ⇒ allowed.
+        assert!(http_origin_allowed(None));
+        // Loopback origins ⇒ allowed (with and without a port; http and https).
+        assert!(http_origin_allowed(Some("http://127.0.0.1")));
+        assert!(http_origin_allowed(Some("http://127.0.0.1:54321")));
+        assert!(http_origin_allowed(Some("http://localhost")));
+        assert!(http_origin_allowed(Some("http://localhost:54321")));
+        assert!(http_origin_allowed(Some("https://127.0.0.1:54321")));
+        // THE property test: a rebinding origin that merely STARTS WITH the
+        // loopback string must be rejected (a prefix check would wrongly pass).
+        assert!(!http_origin_allowed(Some("http://127.0.0.1.evil.com")));
+        assert!(!http_origin_allowed(Some("http://127.0.0.1.evil.com:54321")));
+        assert!(!http_origin_allowed(Some("http://localhost.evil.com")));
+        // A userinfo trick must not be read as the loopback host.
+        assert!(!http_origin_allowed(Some("http://127.0.0.1@evil.com")));
+        // A plain external origin ⇒ rejected.
+        assert!(!http_origin_allowed(Some("http://evil.com")));
+        // A non-http(s) scheme ⇒ rejected.
+        assert!(!http_origin_allowed(Some("file:///etc/passwd")));
+        assert!(!http_origin_allowed(Some("ftp://127.0.0.1")));
+        // Empty / schemeless ⇒ rejected.
+        assert!(!http_origin_allowed(Some("")));
+        assert!(!http_origin_allowed(Some("127.0.0.1")));
+    }
+
+    #[test]
+    fn bearer_token_matches_only_on_exact_constant_time_match() {
+        // Exact match (case-insensitive scheme).
+        assert!(bearer_token_matches(Some("Bearer s3cr3t"), "s3cr3t"));
+        assert!(bearer_token_matches(Some("bearer s3cr3t"), "s3cr3t"));
+        assert!(bearer_token_matches(Some("BEARER s3cr3t"), "s3cr3t"));
+        // Wrong token ⇒ reject (same length and different length).
+        assert!(!bearer_token_matches(Some("Bearer s3cr3x"), "s3cr3t"));
+        assert!(!bearer_token_matches(Some("Bearer short"), "s3cr3t"));
+        assert!(!bearer_token_matches(Some("Bearer s3cr3t-extra"), "s3cr3t"));
+        // Empty EXPECTED ⇒ never match (a missing/empty token file authorizes no one).
+        assert!(!bearer_token_matches(Some("Bearer "), ""));
+        assert!(!bearer_token_matches(Some("Bearer anything"), ""));
+        // Missing header ⇒ reject.
+        assert!(!bearer_token_matches(None, "s3cr3t"));
+        // Wrong scheme ⇒ reject.
+        assert!(!bearer_token_matches(Some("Basic s3cr3t"), "s3cr3t"));
+        assert!(!bearer_token_matches(Some("Token s3cr3t"), "s3cr3t"));
+        // Malformed (no space / no scheme) ⇒ reject.
+        assert!(!bearer_token_matches(Some("s3cr3t"), "s3cr3t"));
+        assert!(!bearer_token_matches(Some("Bearer"), "s3cr3t"));
+        assert!(!bearer_token_matches(Some(""), "s3cr3t"));
+        // Token is NOT trimmed — surrounding whitespace must not match.
+        assert!(!bearer_token_matches(Some("Bearer  s3cr3t"), "s3cr3t"));
+        assert!(!bearer_token_matches(Some("Bearer s3cr3t "), "s3cr3t"));
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_equal_bytes() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(!constant_time_eq(b"ab", b"abc"));
     }
 }

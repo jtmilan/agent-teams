@@ -14,6 +14,16 @@ use agent_teams_core::{
     op_timeout, read_mcp_config, response_code, socket_path, DispatchEntry, SocketData,
     SocketRequest, SocketResponse,
 };
+// 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
+// NO peer euid (macOS gives no clean TCP peer-cred), so the Bearer token + Host/Origin
+// checks ARE the same-user gate, not belt-and-suspenders. These validators live in
+// core/mcp (pure, dep-free, unit-tested THERE); this file IMPORTS and USES them — it
+// does NOT re-implement them. http_token_path / http_port_path mirror socket_path's
+// sibling-of-state_root convention.
+use agent_teams_core::{
+    bearer_token_matches, http_host_allowed, http_origin_allowed, http_port_path,
+    http_token_path, mcp_config_path, McpConfig,
+};
 use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
 use state_adapter::State as AdapterState;
@@ -49,6 +59,11 @@ struct AppState {
     // on a dedicated capture thread (see `start_dictation`). AppState holds only the
     // Send control handle (a stop signal + the join handle + the raw-WAV path).
     dictation: Mutex<Option<Dictation>>,
+    // 06-02 Phase-B HTTP transport (DRAFT): the LIVE bound port of the loopback-HTTP
+    // listener, set when `spawn_http_listener` binds (None if http_enabled=false or the
+    // bind failed). mcp_http_status reports this — it's the source of truth for
+    // "is the listener actually running and on what port", distinct from the config flag.
+    http_port: Mutex<Option<u16>>,
 }
 
 /// Control handle for an in-flight push-to-talk capture. Holds only `Send` things —
@@ -600,6 +615,68 @@ fn run_now(state: tauri::State<AppState>, app: tauri::AppHandle, id: String) -> 
         serde_json::json!({ "id": ps.id, "harness": ps.harness }),
     );
     Ok(())
+}
+
+// ──────────── 06-02 Phase-B HTTP transport: Tauri commands (settings UI) ─────────
+//
+// The frontend's HTTP-transport settings surface. enabled = config `http_enabled`
+// (the BIND gate; takes effect next launch — binding is at startup), NOT liveness;
+// port = the LIVE bound port from AppState (None if the listener isn't running);
+// token_present = the 0600 token file exists. The two token commands read/write the
+// same-user 0600 file. All four are cfg(unix) — the listener is too.
+
+/// Status for the settings UI: `{ enabled, port, token_present }`. `enabled` is the
+/// CONFIG flag (`http_enabled`), `port` is the LIVE AppState port (Some only while the
+/// listener runs), `token_present` is whether the 0600 token file exists.
+#[cfg(unix)]
+#[tauri::command]
+fn mcp_http_status(state: tauri::State<AppState>) -> serde_json::Value {
+    let enabled = read_mcp_config(&state.state_root).http_enabled;
+    let port = *state.http_port.lock().unwrap();
+    let token_present = http_token_path(&state.state_root)
+        .map(|p| p.exists())
+        .unwrap_or(false);
+    serde_json::json!({
+        "enabled": enabled,
+        "port": port,
+        "token_present": token_present,
+    })
+}
+
+/// Set `http_enabled` in mcp-config.json (read-modify-write PRESERVING
+/// `allow_mutations`). On enable, ensure the 0600 token exists. Takes effect NEXT
+/// LAUNCH (the listener binds at startup). Never returns the token.
+#[cfg(unix)]
+#[tauri::command]
+fn mcp_http_set_enabled(state: tauri::State<AppState>, enabled: bool) -> Result<(), String> {
+    // Read-modify-write the WHOLE McpConfig so allow_mutations survives untouched.
+    let mut cfg: McpConfig = read_mcp_config(&state.state_root);
+    cfg.http_enabled = enabled;
+    let path = mcp_config_path(&state.state_root)
+        .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
+    let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    // On enable, make sure the at-rest secret exists (0600) so it's ready next launch.
+    if enabled {
+        ensure_http_token(&state.state_root).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Generate a fresh 32-byte token (0600 file), returning the hex for ONE-TIME display
+/// in the UI. The old token is overwritten — any prior caller must be re-issued.
+#[cfg(unix)]
+#[tauri::command]
+fn mcp_http_regenerate_token(state: tauri::State<AppState>) -> Result<String, String> {
+    regenerate_http_token(&state.state_root).map_err(|e| e.to_string())
+}
+
+/// Read + return the current token (the same-user 0600 file) for the copy button.
+/// Same-user only by file perms; the value is never logged.
+#[cfg(unix)]
+#[tauri::command]
+fn mcp_http_reveal_token(state: tauri::State<AppState>) -> Result<String, String> {
+    read_http_token(&state.state_root).map_err(|e| e.to_string())
 }
 
 /// Close a session: kill the PTY, remove its git worktree (if any), drop state.
@@ -2383,6 +2460,283 @@ fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) 
 }
 // ════════════════ 06-02 phase-b socket seam [END] ════════════════
 
+// ════════════════ 06-02 phase-b HTTP transport [BEGIN] ════════════════
+//
+// An OPT-IN, default-OFF loopback-HTTP transport — a SECOND way to reach the SAME
+// transport-agnostic `handle_socket_request(app, req)` the UDS listener uses. NO new
+// mutation logic, NO second write path. DRAFT for human security review; not shipped.
+//
+// WHY THE GATE IS DIFFERENT FROM THE UDS PATH (read carefully): the Unix socket is
+// same-user-safe via peer euid (getpeereid) + 0600. On TCP 127.0.0.1 that euid gate
+// is GONE — loopback is NOT user-scoped; any local process/uid can connect and macOS
+// gives no clean TCP peer-cred. So the **Bearer token + Host/Origin checks ARE the
+// gate** (the load-bearing replacement for euid). The Bearer's AT-REST SECRECY (a
+// 0600 file, sibling of state_root) is the new same-user boundary: if another local
+// user can read the token, they bypass everything.
+//
+// DOUBLE GATE, both default OFF: the listener BINDS only if `http_enabled`
+// (McpConfig), AND every mutating op still passes the EXISTING `allow_mutations` gate
+// INSIDE handle_socket_request. A default install (http off + mutations off) reaches
+// nothing.
+//
+// PER-REQUEST ORDER (the deliverable; each branch MUST respond or the conn hangs):
+//   405 if not POST → 403 on Host → 403 on Origin → 401 on Bearer (BEFORE the body is
+//   touched at all) → 400 on body parse → handle_socket_request → 200. Auth happens
+//   BEFORE reading/parsing/routing the body, so a rebinding probe or a tokenless
+//   caller never reaches the body OR the router. Fail closed on every edge.
+
+/// 32-byte token → lowercase hex (64 chars). The at-rest secret for the HTTP path.
+const HTTP_TOKEN_BYTES: usize = 32;
+/// Cap the request body so a connected caller can't grow app memory unbounded. Mirrors
+/// the UDS listener's 64 KiB request cap.
+const HTTP_MAX_BODY_BYTES: u64 = 64 * 1024;
+
+/// Write `bytes` as lowercase hex to `path`, creating the file `0600` ATOMICALLY (the
+/// mode is set AT create via `OpenOptionsExt::mode` — the file is NEVER world-readable
+/// even for an instant). Truncates an existing file. Used by token generation; the
+/// caller NEVER logs the returned/written hex.
+#[cfg(unix)]
+fn write_token_file_0600(path: &std::path::Path, hex: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Unlink any existing file FIRST so the open always takes the CREATE path → `mode(0o600)`
+    // is applied atomically at create and the file's FIRST appearance carrying the new secret
+    // is already 0600. This makes the write order-independent: on the REGENERATE/overwrite case
+    // the fresh secret is NEVER briefly visible at a pre-loosened mode (the security-review
+    // hardening — same-user-only window, but eliminated rather than merely re-pinned afterwards).
+    let _ = std::fs::remove_file(path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600) // now always applied (we removed any pre-existing file above).
+        .open(path)?;
+    f.write_all(hex.as_bytes())?;
+    // Belt-and-suspenders: re-pin 0600 in case the path somehow pre-existed (TOCTOU) between the
+    // unlink and the create — defense-in-depth, the create-time mode is the load-bearing guarantee.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Generate a fresh 32-byte token (OS CSPRNG) → lowercase hex. Pure (no I/O).
+#[cfg(unix)]
+fn generate_token_hex() -> std::io::Result<String> {
+    let mut buf = [0u8; HTTP_TOKEN_BYTES];
+    getrandom::getrandom(&mut buf).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut hex = String::with_capacity(HTTP_TOKEN_BYTES * 2);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Resolve the token path or fail (`state_root` always has a parent in practice; a
+/// `None` is a hard config error, NOT a fail-open).
+#[cfg(unix)]
+fn http_token_path_or_err(state_root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    http_token_path(state_root).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "state_root has no parent for the http token sibling",
+        )
+    })
+}
+
+/// Ensure a token exists and is `0600`. If the file exists: read it AND repair perms to
+/// 0600 if looser (a same-user file left world/group-readable is the leak this guards).
+/// Else: generate 32 random bytes → hex, write `0600` from the start. NEVER logs the
+/// token; NEVER puts it in an error message.
+#[cfg(unix)]
+fn ensure_http_token(state_root: &std::path::Path) -> std::io::Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = http_token_path_or_err(state_root)?;
+    if path.exists() {
+        // Repair perms first (read should not widen the exposure window).
+        let meta = std::fs::metadata(&path)?;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let tok = std::fs::read_to_string(&path)?;
+        Ok(tok.trim().to_string())
+    } else {
+        let hex = generate_token_hex()?;
+        write_token_file_0600(&path, &hex)?;
+        Ok(hex)
+    }
+}
+
+/// Generate a NEW token, overwriting any existing one, written `0600`. Returns the hex
+/// for one-time display. NEVER logged.
+#[cfg(unix)]
+fn regenerate_http_token(state_root: &std::path::Path) -> std::io::Result<String> {
+    let path = http_token_path_or_err(state_root)?;
+    let hex = generate_token_hex()?;
+    write_token_file_0600(&path, &hex)?;
+    Ok(hex)
+}
+
+/// Pure read of the token file (no perm repair — that's `ensure_http_token`'s job). The
+/// per-request auth path uses this; a read error FAILS CLOSED (the caller turns any
+/// error into a 401, never a bypass). NEVER logged.
+#[cfg(unix)]
+fn read_http_token(state_root: &std::path::Path) -> std::io::Result<String> {
+    let path = http_token_path_or_err(state_root)?;
+    let tok = std::fs::read_to_string(&path)?;
+    Ok(tok.trim().to_string())
+}
+
+/// Serve ONE accepted HTTP request through the gate, then through the EXISTING
+/// `handle_socket_request`. Returns the `Response` to send. Every branch yields a
+/// response (the caller always responds → the connection never hangs). NOTHING touches
+/// the body before the Bearer check passes.
+#[cfg(unix)]
+fn serve_http_request(
+    app: &tauri::AppHandle,
+    req: &mut tiny_http::Request,
+    state_root: &std::path::Path,
+    bound_port: u16,
+) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    use tiny_http::{Method, Response};
+
+    // (a) Method: POST only. Anything else → 405. (No body inspected.)
+    if *req.method() != Method::Post {
+        return Response::from_string("method not allowed").with_status_code(405);
+    }
+
+    // Header lookup is case-insensitive via HeaderField::equiv (do NOT hand-roll a
+    // lowercase compare). Missing header → None → the validators fail closed.
+    let header_value = |name: &'static str| -> Option<&str> {
+        req.headers()
+            .iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str())
+    };
+
+    // (b) Host then Origin — anti-DNS-rebinding, BEFORE auth so a rebinding probe never
+    // even reaches the token compare. core validators pin 127.0.0.1:<bound_port> (Host)
+    // and a loopback Origin (or no Origin, for non-browser clients).
+    if !http_host_allowed(header_value("Host"), bound_port) {
+        return Response::from_string("forbidden host").with_status_code(403);
+    }
+    if !http_origin_allowed(header_value("Origin")) {
+        return Response::from_string("forbidden origin").with_status_code(403);
+    }
+
+    // (c) Bearer — the load-bearing same-user gate, BEFORE the body is read/parsed and
+    // BEFORE routing. Any token-read error FAILS CLOSED to 401 (never a bypass). The
+    // compare is constant-time inside core::bearer_token_matches. Token NEVER logged.
+    let expected = match read_http_token(state_root) {
+        Ok(t) => t,
+        Err(_) => return Response::from_string("unauthorized").with_status_code(401),
+    };
+    if !bearer_token_matches(header_value("Authorization"), &expected) {
+        return Response::from_string("unauthorized").with_status_code(401);
+    }
+
+    // (d) ONLY NOW read the body, capped at 64 KiB. serde parse → 400 on error.
+    use std::io::Read;
+    let mut body = Vec::new();
+    if req.as_reader().take(HTTP_MAX_BODY_BYTES).read_to_end(&mut body).is_err() {
+        return Response::from_string("bad request").with_status_code(400);
+    }
+    let parsed: SocketRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => return Response::from_string("bad request").with_status_code(400),
+    };
+
+    // (e) The EXISTING capability(allow_mutations)-gated handler — the SECOND gate. No
+    // shorter kill here: handle_socket_request time-boxes Orchestrate internally (D43),
+    // and tiny_http imposes no response deadline, so a 180s Orchestrate is safe by
+    // construction (we do NOT port the UDS set_read_timeout dance — that bounded a
+    // silent UDS peer, not us).
+    let resp = handle_socket_request(app, parsed);
+    let body = serde_json::to_string(&resp).unwrap_or_else(|_| {
+        // Serialization of a SocketResponse can't realistically fail; if it ever did,
+        // emit a structured error rather than leak anything.
+        r#"{"ok":false,"code":"INTERNAL","message":"serialize failed"}"#.to_string()
+    });
+    Response::from_string(body)
+        .with_status_code(200)
+        .with_header(
+            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                .expect("static header"),
+        )
+}
+
+/// Bind the OPT-IN loopback-HTTP listener (127.0.0.1 ONLY, ephemeral port) and serve it
+/// on a DEDICATED std thread (the app has no tokio runtime in setup() — same constraint
+/// as the UDS listener). RETURNS EARLY unless `http_enabled` (the bind gate). On enable:
+/// ensure the token exists (0600), bind, publish the chosen port to a sibling file +
+/// AppState, then serve. Bind failure is NON-FATAL (logged; reads/UDS unaffected). Each
+/// request error is contained to that request — one bad request never kills the listener.
+#[cfg(unix)]
+fn spawn_http_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
+    // Bind gate: do NOTHING unless http_enabled. Default install ⇒ no listener.
+    if !read_mcp_config(&state_root).http_enabled {
+        // Hygiene (mirrors the UDS listener's stale-socket removal on bind): clear a
+        // stale port file from a prior enabled run so discovery never points a future
+        // caller at a now-dead port some other local process could later squat. Best-
+        // effort; absence is the correct "not listening" signal.
+        if let Some(port_path) = http_port_path(&state_root) {
+            let _ = std::fs::remove_file(port_path);
+        }
+        return;
+    }
+    // Ensure the at-rest secret exists (0600) before we open the port — a bound
+    // listener with no token would 401 everything, but we want the token ready.
+    if let Err(e) = ensure_http_token(&state_root) {
+        // NEVER log the token; the error here is an I/O error, not the secret.
+        eprintln!("[agent-teams] mcp http: token ensure failed: {e} — HTTP transport disabled");
+        return;
+    }
+
+    // 127.0.0.1 ONLY (never 0.0.0.0 / ::), ephemeral port (:0). The OS picks the port.
+    let server = match tiny_http::Server::http("127.0.0.1:0") {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "[agent-teams] mcp http: bind 127.0.0.1:0 failed: {e} — HTTP transport disabled (reads/UDS unaffected)"
+            );
+            return;
+        }
+    };
+
+    // The OS-assigned port. Needed for the Host allow-check AND for discovery.
+    let bound_port = match server.server_addr().to_ip().map(|a| a.port()) {
+        Some(p) => p,
+        None => {
+            eprintln!("[agent-teams] mcp http: could not read bound port — HTTP transport disabled");
+            return;
+        }
+    };
+
+    // Publish the port: AppState (status reports the LIVE port) + a sibling file
+    // (discovery, mirroring socket_path). Best-effort on the file.
+    {
+        let st = app.state::<AppState>();
+        *st.http_port.lock().unwrap() = Some(bound_port);
+    }
+    if let Some(port_path) = http_port_path(&state_root) {
+        if let Err(e) = std::fs::write(&port_path, bound_port.to_string()) {
+            eprintln!("[agent-teams] mcp http: write port file failed: {e} (status/AppState still has it)");
+        }
+    }
+    eprintln!("[agent-teams] mcp http listening at 127.0.0.1:{bound_port} (Bearer + Host/Origin gated)");
+
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let resp = serve_http_request(&app, &mut req, &state_root, bound_port);
+            // Contain a respond() error to THIS request — never kill the listener.
+            if let Err(e) = req.respond(resp) {
+                eprintln!("[agent-teams] mcp http: respond error: {e} (continuing)");
+            }
+        }
+    });
+}
+// ════════════════ 06-02 phase-b HTTP transport [END] ════════════════
+
 // ───────────────────── Plan 05-04: voice INPUT (push-to-talk dictation) ─────────
 //
 // The voice-INPUT half deferred from 05-03 (D35/D36): hold push-to-talk → in-app mic
@@ -2784,6 +3138,10 @@ pub fn run() {
             // clone for the 06-02 MCP socket listener thread (same reason).
             #[cfg(unix)]
             let state_root_socket = state_root.clone();
+            // clone for the 06-02 Phase-B HTTP listener thread (computed like the
+            // socket one; the bind is gated on http_enabled inside the spawn).
+            #[cfg(unix)]
+            let state_root_http = state_root.clone();
             // (Re)initialize the live registry for THIS app instance (Phase A→B seam,
             // D37): stamp our pid + an EMPTY workspace set, which CLEARS any stale
             // entries a prior run left behind. Sibling of state_root, so it outlives the
@@ -2803,6 +3161,9 @@ pub fn run() {
                 live_registry_lock: Mutex::new(()),
                 // 05-04: no capture in flight at launch (push-to-talk fills this).
                 dictation: Mutex::new(None),
+                // 06-02 Phase-B HTTP: no listener bound yet (filled by
+                // spawn_http_listener iff http_enabled).
+                http_port: Mutex::new(None),
             });
 
             // 05-04: pre-warm whisper once at launch (off-thread, best-effort) so the
@@ -2817,6 +3178,15 @@ pub fn run() {
             // Non-fatal on bind failure; same-user-(euid)-gated; capability-gated.
             #[cfg(unix)]
             spawn_socket_listener(app.handle().clone(), state_root_socket);
+
+            // ── 06-02 phase-b HTTP listener (DRAFT — security review) ──
+            // OPT-IN, default-OFF loopback-HTTP transport to the SAME
+            // handle_socket_request. Returns early unless http_enabled (the BIND gate);
+            // binds 127.0.0.1:0 only; Bearer + Host/Origin gated. Non-fatal on any
+            // failure (UDS/reads unaffected). DOUBLE GATE: even when bound, mutating ops
+            // still pass allow_mutations inside the handler.
+            #[cfg(unix)]
+            spawn_http_listener(app.handle().clone(), state_root_http);
 
             // OS-global ⌘⇧J: raise the window + tell the frontend to jump to the
             // top of the queue (works even when the app is in the background).
@@ -3018,7 +3388,17 @@ pub fn run() {
             speak,
             start_dictation,
             stop_dictation,
-            transcribe
+            transcribe,
+            // 06-02 Phase-B HTTP transport (DRAFT — security review). cfg(unix) like
+            // the listener; the frontend settings surface consumes these.
+            #[cfg(unix)]
+            mcp_http_status,
+            #[cfg(unix)]
+            mcp_http_set_enabled,
+            #[cfg(unix)]
+            mcp_http_regenerate_token,
+            #[cfg(unix)]
+            mcp_http_reveal_token
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -3956,5 +4336,96 @@ mod socket_seam_tests {
             }
             other => panic!("expected Mapping, got {other:?}"),
         }
+    }
+}
+
+// ─────────────── 06-02 Phase-B HTTP transport: token-store tests ────────────────
+//
+// Exercise the at-rest secret store (the same-user boundary for the HTTP path). The
+// PURE validators (Host/Origin/Bearer) are unit-tested in core/mcp; here we test the
+// FILE side this crate owns: 0600-at-create, regenerate changes it, looser perms are
+// repaired to 0600 on `ensure_http_token`. All cfg(unix) — perms are a Unix concept,
+// and the whole transport is cfg(unix).
+#[cfg(all(test, unix))]
+mod http_token_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A throwaway state_root under the OS temp dir. The token lands as a SIBLING of
+    /// state_root (http_token_path), so the parent must exist.
+    fn tmp_state_root(tag: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "at-http-tok-{tag}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state_root = base.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        state_root
+    }
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn ensure_creates_token_file_0600_and_64_hex_chars() {
+        let sr = tmp_state_root("create");
+        let path = http_token_path(&sr).unwrap();
+        assert!(!path.exists(), "no token before ensure");
+
+        let tok = ensure_http_token(&sr).unwrap();
+        assert!(path.exists(), "ensure creates the token file");
+        // Created 0600 from the start — never world/group-readable.
+        assert_eq!(mode_of(&path), 0o600, "token file MUST be 0600");
+        // 32 random bytes → 64 lowercase hex chars.
+        assert_eq!(tok.len(), 64, "32-byte token is 64 hex chars");
+        assert!(tok.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        // The on-disk content matches what ensure returned.
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), tok);
+
+        // Idempotent: a second ensure returns the SAME token (does not rotate).
+        let again = ensure_http_token(&sr).unwrap();
+        assert_eq!(again, tok, "ensure must not rotate an existing token");
+
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+
+    #[test]
+    fn regenerate_changes_the_token_and_keeps_0600() {
+        let sr = tmp_state_root("regen");
+        let path = http_token_path(&sr).unwrap();
+
+        let first = ensure_http_token(&sr).unwrap();
+        let second = regenerate_http_token(&sr).unwrap();
+        assert_ne!(first, second, "regenerate MUST produce a new token");
+        assert_eq!(mode_of(&path), 0o600, "regenerated token stays 0600");
+        // The on-disk token is now the regenerated one (a stale reader can't auth).
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), second);
+        assert_eq!(read_http_token(&sr).unwrap(), second);
+
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+
+    #[test]
+    fn looser_perms_are_repaired_to_0600_on_ensure() {
+        let sr = tmp_state_root("repair");
+        let path = http_token_path(&sr).unwrap();
+
+        // Seed a token, then deliberately widen its perms to world-readable (0644) —
+        // the leak this guard exists to close (another local user could read it).
+        let seeded = ensure_http_token(&sr).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(mode_of(&path), 0o644, "precondition: perms are loose");
+
+        // ensure must REPAIR perms to 0600 (and return the SAME token — no rotation).
+        let after = ensure_http_token(&sr).unwrap();
+        assert_eq!(mode_of(&path), 0o600, "ensure repairs loose perms to 0600");
+        assert_eq!(after, seeded, "repair does not rotate the token");
+
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
     }
 }

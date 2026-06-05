@@ -49,4 +49,14 @@ libc = "0.2"
 # downsamples to whisper's 16 kHz s16le (cpal+hound do NOT resample).
 cpal = "0.16"
 hound = "3.5"
+# 06-02 Phase-B HTTP transport (DRAFT — security review; not shipped). A blocking
+# HTTP/1.1 server (no tokio — the app has no async runtime in setup(), the same
+# constraint that put the UDS listener on a dedicated std thread). The Bearer-token
+# + Host/Origin gate (load-bearing on loopback TCP, where there is no peer euid) is
+# in core/mcp; this only carries the bytes.
+tiny_http = "0.12"
+# OS entropy for the 32-byte HTTP Bearer token (the at-rest secret is the same-user
+# boundary for the HTTP path). getrandom reads the OS CSPRNG directly — no extra
+# state, no seeding. NOT for any keystream, just the one token.
+getrandom = "0.2"
 
