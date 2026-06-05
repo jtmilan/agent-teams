@@ -3067,6 +3067,10 @@ fn stop_dictation(state: tauri::State<AppState>) -> Result<String, String> {
     if !status.success() {
         return Err(format!("afconvert failed (status {status})"));
     }
+    // the device-native raw capture is consumed by afconvert; remove it now (data-at-
+    // rest hygiene — previously only stale-cleared at the NEXT capture's start, so the
+    // last utterance's audio lingered). Best-effort, local same-user.
+    let _ = std::fs::remove_file(&d.raw_wav);
     Ok(out.to_string_lossy().into_owned())
 }
 
@@ -3083,7 +3087,33 @@ fn transcribe(app: tauri::AppHandle, wav_path: String) -> Result<String, String>
     // 60s ceiling: tiny.en on a short PTT clip is sub-second warm; this only guards a
     // wedged process, it is not the expected latency.
     let out = run_capture_cmd(cmd, std::time::Duration::from_secs(60))?;
+    // the converted 16 kHz clip is consumed once transcribed; remove it (data-at-rest
+    // hygiene). Best-effort, local same-user; the sole caller always passes the
+    // dictation WAV (prewarm shells run_capture_cmd directly, not transcribe).
+    let _ = std::fs::remove_file(&wav_path);
     Ok(out.trim().to_string())
+}
+
+/// Decide which `needs_human` rows fire an OS notification THIS tick, edge-triggered:
+/// a row fires only when it ENTERS the needs set (not already in `prev`), and nothing
+/// fires while the window is focused. Returns `(rows_to_fire, next_prev)` where
+/// `next_prev` is the full current needs-id set REGARDLESS of focus — so a block that
+/// persists across ticks (or across a focus→unfocus) is never re-notified. Pure SSOT
+/// for the HUD timer's edge-trigger (unit-tested). RateLimit rows never reach here: the
+/// caller pre-filters on `needs_human` (RateLimit → needs_human=false).
+fn notifications_to_fire<'a>(
+    prev: &std::collections::HashSet<String>,
+    needs: &[&'a QueueRow],
+    focused: bool,
+) -> (Vec<&'a QueueRow>, std::collections::HashSet<String>) {
+    let next_prev: std::collections::HashSet<String> =
+        needs.iter().map(|r| r.id.clone()).collect();
+    let fire: Vec<&'a QueueRow> = if focused {
+        Vec::new()
+    } else {
+        needs.iter().filter(|r| !prev.contains(&r.id)).copied().collect()
+    };
+    (fire, next_prev)
 }
 
 /// Pre-warm whisper at launch (best-effort, off-thread): the FIRST whisper run on a
@@ -3289,19 +3319,16 @@ pub fn run() {
                         .get_webview_window("main")
                         .and_then(|w| w.is_focused().ok())
                         .unwrap_or(false);
-                    if !focused {
-                        for r in &needs {
-                            if !prev.contains(&r.id) {
-                                let _ = timer_handle
-                                    .notification()
-                                    .builder()
-                                    .title(format!("{} · {} needs you", r.harness, r.id))
-                                    .body(format!("waiting: {}", r.reason.as_deref().unwrap_or("-")))
-                                    .show();
-                            }
-                        }
+                    let (fire, next_prev) = notifications_to_fire(&prev, &needs, focused);
+                    for r in fire {
+                        let _ = timer_handle
+                            .notification()
+                            .builder()
+                            .title(format!("{} · {} needs you", r.harness, r.id))
+                            .body(format!("waiting: {}", r.reason.as_deref().unwrap_or("-")))
+                            .show();
                     }
-                    prev = needs.iter().map(|r| r.id.clone()).collect();
+                    prev = next_prev;
 
                     // ---- Plan 05-02 admission tick (D33) ----
                     // Fill free working slots from the pending queue. Compute the
@@ -4427,5 +4454,54 @@ mod http_token_tests {
         assert_eq!(after, seeded, "repair does not rotate the token");
 
         let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn needs_row(id: &str) -> QueueRow {
+        QueueRow {
+            id: id.into(),
+            harness: "claude".into(),
+            state: "waiting".into(),
+            reason: Some("approval".into()),
+            needs_human: true,
+            since: 0,
+        }
+    }
+
+    #[test]
+    fn notification_edge_trigger_fires_once_persists_suppressed_and_re_fires() {
+        let a = needs_row("a");
+        let needs = vec![&a];
+        let empty: HashSet<String> = HashSet::new();
+
+        // (1) a NEW needs id fires once; next_prev now holds it.
+        let (fire, next) = notifications_to_fire(&empty, &needs, false);
+        assert_eq!(fire.len(), 1);
+        assert_eq!(fire[0].id, "a");
+        assert!(next.contains("a"));
+
+        // (2) same id next tick → no re-fire.
+        let (fire, _) = notifications_to_fire(&next, &needs, false);
+        assert!(fire.is_empty(), "a persisting block must not re-fire");
+
+        // (3) id leaves (empty needs) then re-enters → fires again.
+        let (fire, gone) = notifications_to_fire(&next, &[], false);
+        assert!(fire.is_empty());
+        assert!(gone.is_empty(), "prev clears when the block leaves");
+        let (fire, _) = notifications_to_fire(&gone, &needs, false);
+        assert_eq!(fire.len(), 1, "re-entering fires again");
+
+        // (4) focused → nothing fires, but next_prev STILL advances, so a later
+        // UNFOCUSED tick stays suppressed for the same persisting block.
+        let (fire, next_focused) = notifications_to_fire(&empty, &needs, true);
+        assert!(fire.is_empty(), "focused suppresses the notification");
+        assert!(next_focused.contains("a"), "prev advances even while focused");
+        let (fire, _) = notifications_to_fire(&next_focused, &needs, false);
+        assert!(fire.is_empty(), "unfocusing must not re-fire a block seen while focused");
     }
 }
