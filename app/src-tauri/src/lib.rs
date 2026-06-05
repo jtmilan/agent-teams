@@ -3702,6 +3702,54 @@ mod integration_tests {
     }
 
     #[test]
+    fn fold_conflict_attributes_only_panes_that_touched_the_file() {
+        // Conflict attribution names ONLY the panes that touched the conflicting file —
+        // a folded-but-untouching pane (p2) must be EXCLUDED from conflicts[0].panes.
+        // (Dropping the contributor filter would wrongly attribute p2; the existing
+        // co-written test is a no-op there since both panes touch the same file.)
+        let root = fixture();
+        branch_edit(&root, "p1", "a.txt", "alpha\nADDED-BY-P1\n"); // clean
+        branch_edit(&root, "p2", "b.txt", "beta\nADDED-BY-P2\n"); // clean, disjoint file
+        branch_edit(&root, "p3", "a.txt", "alpha\nP3-DIFFERENT\n"); // conflicts p1 on a.txt
+        let (_accum, conflicts, _skipped) = fold(&root, &["p1", "p2", "p3"]);
+        assert_eq!(conflicts.len(), 1, "one conflicting file: {conflicts:?}");
+        assert_eq!(conflicts[0].file, "a.txt");
+        let mut panes = conflicts[0].panes.clone();
+        panes.sort();
+        assert_eq!(
+            panes,
+            vec!["p1".to_string(), "p3".to_string()],
+            "only the touchers named; the folded-but-untouching p2 excluded"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_integration_target_degrades_to_none_on_every_bad_marker() {
+        // None → fall back to the 07-01 main target (the no-regression path). Pin all 5
+        // branches, incl. the stale/swept-worktree guard (path no longer a dir → None).
+        let run = std::env::temp_dir().join(format!("at-integ-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&run);
+        std::fs::create_dir_all(&run).unwrap();
+        let marker = integration_marker_path(&run);
+
+        assert!(read_integration_target(&run).is_none(), "(1) absent marker → None");
+        std::fs::write(&marker, "not json").unwrap();
+        assert!(read_integration_target(&run).is_none(), "(2) unparseable JSON → None");
+        std::fs::write(&marker, r#"{"other":1}"#).unwrap();
+        assert!(read_integration_target(&run).is_none(), "(3) missing worktree key → None");
+        std::fs::write(&marker, r#"{"worktree":"/no/such/dir/xyz123"}"#).unwrap();
+        assert!(read_integration_target(&run).is_none(), "(4) non-dir worktree → None");
+
+        let d = run.join("integ-wt");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&marker, serde_json::json!({ "worktree": &d }).to_string()).unwrap();
+        assert_eq!(read_integration_target(&run), Some(d.clone()), "(5) existing dir → Some");
+
+        let _ = std::fs::remove_dir_all(&run);
+    }
+
+    #[test]
     fn fold_skips_pane_with_no_bridge_commit() {
         // AC-6: a pane whose branch == main (it never committed) is SKIPPED with a typed
         // reason, not folded as an empty change.
