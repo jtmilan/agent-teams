@@ -2203,6 +2203,23 @@ fn dispatch_plan(dispatch: bool, mapping: &[Dispatch]) -> &[Dispatch] {
     }
 }
 
+/// Partition dispatched tasks into (normalize-ok `(id, line)` targets, ids whose
+/// task FAILED `normalize_input`). A task that fails normalize (interior newline /
+/// control char) must be REPORTED by the caller (folded into `skipped`), never
+/// silently dropped — that is the `send_to_panes` "never a silent vanish" contract.
+/// Pure (no PTY / AppState) so it is unit-testable headless.
+fn partition_normalizable(rows: &[Dispatch]) -> (Vec<(String, String)>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut dropped = Vec::new();
+    for d in rows {
+        match normalize_input(&d.task) {
+            Ok(line) => targets.push((d.id.clone(), line)),
+            Err(_) => dropped.push(d.id.clone()),
+        }
+    }
+    (targets, dropped)
+}
+
 /// Send one already-`normalize_input`'d line to each id in `targets` through the
 /// EXISTING gated [`write_to_pane`] (inherits D30 is_alive). Partitions ids into
 /// `sent` (write succeeded) vs `skipped` (dead/unknown pane — never silently
@@ -2254,12 +2271,17 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
             .with_data(SocketData::Mapping { tasks });
     }
     // DISPATCH: one line + trailing \n per pane, through the gate. A task that fails
-    // normalize (e.g. interior newline) is skipped, not aborted-the-whole-run.
-    let targets: Vec<(String, String)> = to_write
-        .iter()
-        .filter_map(|d| normalize_input(&d.task).ok().map(|line| (d.id.clone(), line)))
-        .collect();
-    let result = send_to_panes(&st, targets);
+    // normalize (e.g. interior newline) must be REPORTED in `skipped`, not silently
+    // dropped (send_to_panes' contract) — partition, then fold the drops into skipped
+    // so every dispatched id is accounted for in sent ∪ skipped.
+    let (targets, dropped) = partition_normalizable(to_write);
+    let result = match send_to_panes(&st, targets) {
+        SocketData::Broadcast { sent, mut skipped } => {
+            skipped.extend(dropped);
+            SocketData::Broadcast { sent, skipped }
+        }
+        other => other,
+    };
     SocketResponse::ok("dispatched").with_data(result)
 }
 
@@ -4248,6 +4270,23 @@ mod socket_seam_tests {
         assert_eq!(dispatch_plan(true, &mapping).len(), 2);
         // An empty mapping is trivially empty either way (never panics).
         assert!(dispatch_plan(true, &[]).is_empty());
+    }
+
+    #[test]
+    fn dispatch_partitions_normalize_failures_into_dropped() {
+        // A synthesized task with an interior newline fails normalize_input; it must
+        // be ACCOUNTED FOR (the caller folds `dropped` into `skipped`), never silently
+        // lost. Every input id ends up in targets ∪ dropped.
+        let mapping = [
+            Dispatch { id: "ok".into(), task: "do A".into(), wave: Wave::Code },
+            Dispatch { id: "bad".into(), task: "do X\nthen Y".into(), wave: Wave::Code },
+        ];
+        let (targets, dropped) = partition_normalizable(&mapping);
+        assert_eq!(targets.len(), 1, "the clean task is a write target");
+        assert_eq!(targets[0].0, "ok");
+        assert_eq!(dropped, vec!["bad".to_string()], "the newline task is reported, not dropped");
+        // accountability invariant: no dispatched id silently vanishes.
+        assert_eq!(targets.len() + dropped.len(), mapping.len());
     }
 
     #[test]
