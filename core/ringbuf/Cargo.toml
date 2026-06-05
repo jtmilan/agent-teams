@@ -1,0 +1,11 @@
+[package]
+name = "ringbuf"
+version = "0.1.0"
+edition = "2021"
+description = "Agent Teams — Phase 08/09 snapshot/delta ring buffer. STUB: pre-seed so the workspace compiles with the member present; the parallel lane 'ring-buffer' fills core/ringbuf/* in place off this commit."
+
+[lib]
+name = "ringbuf"
+path = "src/lib.rs"
+
+[dependencies]

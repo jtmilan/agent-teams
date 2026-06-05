@@ -1,0 +1,11 @@
+[package]
+name = "daemon"
+version = "0.1.0"
+edition = "2021"
+description = "Agent Teams — Phase 08 detached daemon (D45). STUB: pre-seed so the workspace compiles with the member present; the parallel lane 'daemon-core' fills core/daemon/* in place off this commit."
+
+[lib]
+name = "daemon"
+path = "src/lib.rs"
+
+[dependencies]
