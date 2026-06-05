@@ -255,6 +255,12 @@ pub fn mcp_config_path(state_root: &Path) -> Option<PathBuf> {
 /// `op` so the on-wire JSON is exactly: `{"op":"send_input","id":..,"text":..}` and
 /// `{"op":"focus","id":..}`. One request per line; the app-side handler
 /// deserializes, routes, and replies a [`SocketResponse`].
+///
+/// 06-03 adds the **Context Router** ops on top of the 06-02 mutation seam — they
+/// route a GOAL / a broadcast / a handoff through the EXISTING in-app
+/// `orchestrate()` / `write_to_pane` / fan-in paths (no second synthesizer). The
+/// synthesis-wrapping op (`Orchestrate`) needs a LONG read window on both sides
+/// (the headless-claude D43 budget is 120s); see [`op_timeout`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SocketRequest {
@@ -265,10 +271,95 @@ pub enum SocketRequest {
     SendInput { id: String, text: String },
     /// Raise / jump to a workspace in the running app.
     Focus { id: String },
+    /// Context Router (06-03): run the EXISTING in-app synthesizer (`orchestrate`,
+    /// D22) over the live pane set for `goal`. `dispatch:false` (the SAFE default at
+    /// the tool boundary) PREVIEWS — returns the `{id,task}` mapping in
+    /// [`SocketData::Mapping`] WITHOUT writing to any pane (D23). `dispatch:true`
+    /// loops the mapping through the gated `write_to_pane` (each one line + trailing
+    /// `\n`, dead panes skipped). A `parse_dispatch` Err ⇒ dispatch NOTHING.
+    Orchestrate { goal: String, dispatch: bool },
+    /// Context Router (06-03): send `text` to EVERY live pane through the same gate
+    /// as `SendInput` (is_alive/D30, one line + `\n`, Model-A — never auto-answers
+    /// an approval). Returns [`SocketData::Broadcast`] `{sent, skipped}`.
+    Broadcast { text: String },
+    /// Context Router (06-03): relay ONE single-line handoff message (provenance
+    /// from `from` + the operator's `instruction`) to pane `to` through the gate.
+    /// ONE relay hop — NO multi-turn agent-to-agent loop, NO second synthesizer.
+    Handoff { from: String, to: String, instruction: String },
+}
+
+/// The per-op read/write timeout. The SINGLE source of truth both the app
+/// (`serve_socket_conn`, AFTER it has parsed a valid request) and the sidecar
+/// (`dial`, the read-wait that blocks on the app's reply) import, so the two sides
+/// can never disagree on how long a given op may take.
+///
+/// **Why per-op (the 06-02 security-review gap).** Fast ops (`SendInput`/`Focus`/
+/// `Broadcast`/`Handoff`) are a single lock+write and must stay snappy (5s) so a
+/// wedged peer can't tie up the serial listener. But `Orchestrate` WRAPS the
+/// in-app synthesizer, which runs headless `claude` up to the D43 120s
+/// kill-timeout — a 5s window would abort it ~24× too early. Only the synthesis op
+/// gets the long window ([`ORCHESTRATE_TIMEOUT`], 120s + margin); everything else
+/// stays bounded at [`FAST_OP_TIMEOUT`].
+pub fn op_timeout(req: &SocketRequest) -> std::time::Duration {
+    match req {
+        SocketRequest::Orchestrate { .. } => ORCHESTRATE_TIMEOUT,
+        _ => FAST_OP_TIMEOUT,
+    }
+}
+
+/// Read/write timeout for the fast (single lock+write) ops. A wedged same-user
+/// peer on one of these can stall the serial listener for at most this long.
+pub const FAST_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Read/write window for `Orchestrate` — the D43 headless-claude kill-timeout
+/// (120s) plus margin for the surrounding I/O, so the synthesis op is never aborted
+/// by the SOCKET timeout before the app's OWN D43 kill-timeout can fire (the app
+/// stays the authority on when synthesis is "too long").
+pub const ORCHESTRATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// One `{id, task}` entry in an `Orchestrate{dispatch:false}` preview mapping. The
+/// core mirror of the app's private `Dispatch` row — defined HERE so the structured
+/// [`SocketResponse::data`] payload crosses the wire through the shared SSOT and the
+/// sidecar can deserialize it without reaching into the app crate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DispatchEntry {
+    /// Target pane id (matches `QueueRow.id`).
+    pub id: String,
+    /// The synthesized, self-contained task for that pane.
+    pub task: String,
+}
+
+/// Structured payload a [`SocketResponse`] may carry (06-03). The 06-02 responses
+/// are flat `{ok,code,detail}` and carry NO `data`; this is the typed channel for
+/// the Context Router ops that must return DATA (a preview mapping, a broadcast
+/// fan-out result) rather than abusing the human-readable `detail` string.
+///
+/// A TYPED enum (not `Option<serde_json::Value>`) so [`SocketResponse`] keeps its
+/// `Eq`/`PartialEq` derives (`serde_json::Value` is not `Eq`) and both panes agree
+/// on the exact shape. Tagged by `kind` for an unambiguous wire form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SocketData {
+    /// `Orchestrate{dispatch:false}` preview: the per-pane `{id,task}` mapping the
+    /// host inspects BEFORE a separate `dispatch:true` call fans it out (D23).
+    Mapping { tasks: Vec<DispatchEntry> },
+    /// `Broadcast` (and a dispatched `Orchestrate`) fan-out result: the ids that
+    /// received input vs the dead panes that were skipped (never silently dropped).
+    Broadcast { sent: Vec<String>, skipped: Vec<String> },
 }
 
 /// The app's structured reply to a [`SocketRequest`] (one line of JSON). NEVER
 /// carries secret material.
+///
+/// 06-03 adds the optional, typed [`data`](Self::data) payload so the Context
+/// Router ops can return DATA (a preview mapping / a broadcast result) without
+/// abusing `detail`. **Backward-compatible:** `data` is `#[serde(default,
+/// skip_serializing_if = "Option::is_none")]`, so a 06-02 `{ok,code,detail}`
+/// response serializes BYTE-FOR-BYTE as before (no `data` key) and an old reply
+/// with no `data` field still deserializes — the existing 06-02 tests + handlers
+/// are unaffected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocketResponse {
     /// `true` iff the op was applied to the live app.
@@ -277,16 +368,25 @@ pub struct SocketResponse {
     pub code: String,
     /// Human-readable detail (diagnostic only).
     pub detail: String,
+    /// Optional typed payload (06-03 Context Router ops). Absent for every 06-02
+    /// response, so the flat `{ok,code,detail}` wire form is preserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<SocketData>,
 }
 
 impl SocketResponse {
-    /// Construct an `ok` response with [`response_code::OK`].
+    /// Construct an `ok` response with [`response_code::OK`] and no payload.
     pub fn ok(detail: impl Into<String>) -> Self {
-        Self { ok: true, code: response_code::OK.to_string(), detail: detail.into() }
+        Self { ok: true, code: response_code::OK.to_string(), detail: detail.into(), data: None }
     }
-    /// Construct a failure response with a [`response_code`] string.
+    /// Construct a failure response with a [`response_code`] string and no payload.
     pub fn err(code: &str, detail: impl Into<String>) -> Self {
-        Self { ok: false, code: code.to_string(), detail: detail.into() }
+        Self { ok: false, code: code.to_string(), detail: detail.into(), data: None }
+    }
+    /// Attach a typed [`SocketData`] payload to a response (builder; 06-03).
+    pub fn with_data(mut self, data: SocketData) -> Self {
+        self.data = Some(data);
+        self
     }
 }
 
@@ -544,6 +644,105 @@ mod tests {
         let e = SocketResponse::err(response_code::DEAD_PANE, "x");
         assert_eq!(e.code, "DEAD_PANE");
         assert!(!e.ok);
+    }
+
+    // ───────────────── Context Router wire types (06-03) ───────────────────────
+
+    #[test]
+    fn context_router_ops_round_trip_through_the_exact_wire_contract() {
+        // orchestrate → {"op":"orchestrate","goal":..,"dispatch":..}
+        let o = serde_json::to_string(&SocketRequest::Orchestrate {
+            goal: "ship the login page".into(),
+            dispatch: false,
+        })
+        .unwrap();
+        assert_eq!(o, r#"{"op":"orchestrate","goal":"ship the login page","dispatch":false}"#);
+        assert_eq!(
+            serde_json::from_str::<SocketRequest>(&o).unwrap(),
+            SocketRequest::Orchestrate { goal: "ship the login page".into(), dispatch: false }
+        );
+        // broadcast → {"op":"broadcast","text":..}
+        let b = serde_json::to_string(&SocketRequest::Broadcast { text: "status?".into() }).unwrap();
+        assert_eq!(b, r#"{"op":"broadcast","text":"status?"}"#);
+        assert_eq!(
+            serde_json::from_str::<SocketRequest>(&b).unwrap(),
+            SocketRequest::Broadcast { text: "status?".into() }
+        );
+        // handoff → {"op":"handoff","from":..,"to":..,"instruction":..}
+        let h = serde_json::to_string(&SocketRequest::Handoff {
+            from: "a1".into(),
+            to: "b2".into(),
+            instruction: "wire it up".into(),
+        })
+        .unwrap();
+        assert_eq!(h, r#"{"op":"handoff","from":"a1","to":"b2","instruction":"wire it up"}"#);
+        assert_eq!(
+            serde_json::from_str::<SocketRequest>(&h).unwrap(),
+            SocketRequest::Handoff { from: "a1".into(), to: "b2".into(), instruction: "wire it up".into() }
+        );
+    }
+
+    #[test]
+    fn structured_response_payload_round_trips_mapping_and_broadcast() {
+        // Mapping (the dispatch:false preview) carries the {id,task} rows.
+        let mapping = SocketResponse::ok("preview").with_data(SocketData::Mapping {
+            tasks: vec![
+                DispatchEntry { id: "a".into(), task: "do A".into() },
+                DispatchEntry { id: "b".into(), task: "do B".into() },
+            ],
+        });
+        let s = serde_json::to_string(&mapping).unwrap();
+        let back: SocketResponse = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, mapping);
+        match back.data.unwrap() {
+            SocketData::Mapping { tasks } => {
+                assert_eq!(tasks.len(), 2);
+                assert_eq!(tasks[0].id, "a");
+                assert_eq!(tasks[1].task, "do B");
+            }
+            other => panic!("expected Mapping, got {other:?}"),
+        }
+        // Broadcast result carries the sent/skipped id partition.
+        let bc = SocketResponse::ok("broadcast")
+            .with_data(SocketData::Broadcast { sent: vec!["a".into()], skipped: vec!["dead".into()] });
+        let s = serde_json::to_string(&bc).unwrap();
+        // `kind`-tagged enum is unambiguous on the wire.
+        assert!(s.contains(r#""kind":"broadcast""#));
+        let back: SocketResponse = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, bc);
+    }
+
+    #[test]
+    fn response_data_is_backward_compatible_with_the_06_02_flat_shape() {
+        // GAP 1: a payload-less response serializes EXACTLY as the 06-02 flat
+        // {ok,code,detail} — skip_serializing_if drops `data`, so existing handlers
+        // + tests are byte-for-byte unaffected.
+        let flat = SocketResponse::err(response_code::DEAD_PANE, "dead");
+        let s = serde_json::to_string(&flat).unwrap();
+        assert_eq!(s, r#"{"ok":false,"code":"DEAD_PANE","detail":"dead"}"#);
+        // An old reply that has no `data` field still deserializes (serde default).
+        let old: SocketResponse =
+            serde_json::from_str(r#"{"ok":true,"code":"OK","detail":"sent"}"#).unwrap();
+        assert_eq!(old, SocketResponse::ok("sent"));
+        assert!(old.data.is_none());
+    }
+
+    #[test]
+    fn op_timeout_is_long_only_for_orchestrate_fast_for_everything_else() {
+        // GAP 2: only the synthesis-wrapping op gets the >120s window; the rest stay
+        // bounded so a wedged peer on a fast op can't tie up the listener unbounded.
+        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true });
+        assert_eq!(long, ORCHESTRATE_TIMEOUT);
+        assert!(long.as_secs() > 120, "orchestrate must outlast the D43 120s kill-timeout");
+        for fast in [
+            SocketRequest::SendInput { id: "w".into(), text: "y".into() },
+            SocketRequest::Focus { id: "w".into() },
+            SocketRequest::Broadcast { text: "hi".into() },
+            SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "go".into() },
+        ] {
+            assert_eq!(op_timeout(&fast), FAST_OP_TIMEOUT);
+        }
+        assert_eq!(FAST_OP_TIMEOUT.as_secs(), 5);
     }
 
     #[test]

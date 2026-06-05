@@ -24,16 +24,28 @@ use super::PhaseBError;
 // Re-export the shared SSOT types so `mutations.rs` (and any reviewer) resolves the
 // wire contract through the SINGLE definition in core, not a sidecar-local copy.
 // `socket_path`/`SOCKET_FILE` are re-exported for contract completeness even though
-// the sidecar resolves the path via `agent_teams_core` directly.
+// the sidecar resolves the path via `agent_teams_core` directly. `op_timeout` is the
+// per-op read/write window SSOT both sides import (06-03 GAP 2).
 #[allow(unused_imports)]
-pub use agent_teams_core::{response_code, socket_path, SocketRequest, SocketResponse, SOCKET_FILE};
+pub use agent_teams_core::{
+    op_timeout, response_code, socket_path, SocketRequest, SocketResponse, SOCKET_FILE,
+};
 
-/// How long the sidecar waits on the round-trip before giving up. The app handler
-/// replies promptly (one lock + write); a hang means a wedged app, which we surface
-/// as a transport error rather than blocking the MCP client forever.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Dial the app's mutation socket and round-trip one request, using the PER-OP
+/// timeout from the shared SSOT [`op_timeout`] (06-03 GAP 2). The 06-02 fast ops
+/// (`SendInput`/`Focus`) keep the 5s window; the synthesis-wrapping `Orchestrate`
+/// gets the long (>120s) window so the sidecar's READ-WAIT does not give up while
+/// the app runs the headless-claude synthesis. The READ side is the load-bearing
+/// one — it blocks waiting for the app's reply through the whole synthesis.
+///
+/// This is the dial every tool should use. [`dial`] is kept as a thin alias for the
+/// 06-02 tools/tests that hard-code the fast contract.
+pub fn dial_op(socket: &Path, req: &SocketRequest) -> Result<SocketResponse, PhaseBError> {
+    dial_with_timeout(socket, req, op_timeout(req))
+}
 
-/// Dial the app's mutation socket and round-trip one request (SIDECAR side).
+/// Dial the app's mutation socket and round-trip one request (SIDECAR side) with an
+/// explicit `timeout` on the read/write.
 ///
 /// Connects [`socket_path`], writes one JSON line, reads one [`SocketResponse`]
 /// line. A socket that is **absent / refuses to connect** ⇒ the caller maps to
@@ -43,15 +55,20 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Blocking std I/O: the tool wrapper runs this on a `spawn_blocking` thread so the
 /// async runtime is never stalled by a single local client.
-pub fn dial(socket: &Path, req: &SocketRequest) -> Result<SocketResponse, PhaseBError> {
+pub fn dial_with_timeout(
+    socket: &Path,
+    req: &SocketRequest,
+    timeout: Duration,
+) -> Result<SocketResponse, PhaseBError> {
     // Absent / refused ⇒ app-down. Any connect error is treated as "app not
     // running" so the tool returns the structured APP_NOT_RUNNING code.
     let mut stream = UnixStream::connect(socket).map_err(|_| {
         PhaseBError::Incomplete("socket::dial: app socket absent/unreachable (APP_NOT_RUNNING)")
     })?;
-    // Bound the I/O so a wedged app can't block the client forever.
-    let _ = stream.set_read_timeout(Some(DIAL_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(DIAL_TIMEOUT));
+    // Bound the I/O so a wedged app can't block the client forever. The window is
+    // per-op: long enough for Orchestrate's wrapped synthesis, fast for the rest.
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 
     // One request per line.
     let mut line = serde_json::to_string(req)
@@ -70,6 +87,13 @@ pub fn dial(socket: &Path, req: &SocketRequest) -> Result<SocketResponse, PhaseB
         .map_err(|_| PhaseBError::Incomplete("socket::dial: read failed/timeout"))?;
     serde_json::from_str::<SocketResponse>(reply.trim_end())
         .map_err(|_| PhaseBError::Incomplete("socket::dial: malformed app reply"))
+}
+
+/// 06-02 fast-op dial: round-trip one request at the per-op timeout (an alias for
+/// [`dial_op`]). Kept so the 06-02 `team_send_input`/`team_focus_workspace` callers
+/// + tests read unchanged.
+pub fn dial(socket: &Path, req: &SocketRequest) -> Result<SocketResponse, PhaseBError> {
+    dial_op(socket, req)
 }
 
 #[cfg(test)]

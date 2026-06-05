@@ -204,6 +204,73 @@ impl TeamServer {
         self.run_mutation(phase_b::socket::SocketRequest::Focus { id: args.id })
             .await
     }
+
+    // ──────────── 06-03 Context Router tools (gated by allow_mutations) ──────────
+    // Drive the in-app team (orchestrate / broadcast / handoff) over the SAME
+    // euid-gated, capability-gated socket. PREVIEW-FIRST: team_orchestrate's
+    // `dispatch` defaults FALSE — an external host gets the {id,task} mapping to
+    // inspect and must make a SEPARATE dispatch:true call to fan out (D23, never a
+    // blind fan-out). All three are absent from the router unless `phase-b-mutations`
+    // is built AND allow_mutations=true at call time.
+
+    #[tool(
+        name = "team_orchestrate",
+        description = "Context Router: synthesize the goal into one task per LIVE pane \
+            via the in-app orchestrator, then PREVIEW or DISPATCH. dispatch=false \
+            (DEFAULT) returns the {id,task} mapping and dispatches NOTHING (inspect \
+            first); dispatch=true sends each task to its pane through the gate and \
+            returns {sent,skipped}. Requires the app running AND allow_mutations=true. \
+            Uses the same single in-app synthesizer as the Bridge (no second copy); \
+            a synthesis failure dispatches nothing. NEVER auto-approves a pane's \
+            pending prompt."
+    )]
+    async fn team_orchestrate(
+        &self,
+        Parameters(args): Parameters<phase_b::mutations::OrchestrateArgs>,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        self.run_router_op(phase_b::socket::SocketRequest::Orchestrate {
+            goal: args.goal,
+            dispatch: args.dispatch,
+        })
+        .await
+    }
+
+    #[tool(
+        name = "team_broadcast",
+        description = "Context Router: send one line of text to EVERY live pane \
+            through the same gate as team_send_input (is_alive, one line + newline). \
+            Returns {sent:[ids], skipped:[dead ids]} — dead panes are reported, never \
+            silently dropped. Requires the app running AND allow_mutations=true. \
+            Model A: delivers the operator's text verbatim — NEVER auto-answers a \
+            pending approval."
+    )]
+    async fn team_broadcast(
+        &self,
+        Parameters(args): Parameters<phase_b::mutations::BroadcastArgs>,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        self.run_router_op(phase_b::socket::SocketRequest::Broadcast { text: args.text })
+            .await
+    }
+
+    #[tool(
+        name = "team_handoff",
+        description = "Context Router: relay ONE single-line handoff message \
+            (provenance 'from' + your instruction) to pane 'to' through the gate — \
+            one hop, no multi-turn loop. Requires the app running AND \
+            allow_mutations=true. Returns DEAD_PANE / UNKNOWN_WORKSPACE / \
+            APP_NOT_RUNNING on failure."
+    )]
+    async fn team_handoff(
+        &self,
+        Parameters(args): Parameters<phase_b::mutations::HandoffArgs>,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        self.run_router_op(phase_b::socket::SocketRequest::Handoff {
+            from: args.from,
+            to: args.to,
+            instruction: args.instruction,
+        })
+        .await
+    }
 }
 
 /// Phase-B mutation plumbing on `TeamServer` (plain `impl`, no `#[tool]` methods).
@@ -235,6 +302,7 @@ impl TeamServer {
             ));
         };
         // (3) Dial on a blocking thread (std UnixStream; don't stall the async runtime).
+        //     `dial` selects the per-op timeout (06-03 GAP 2) — fast for these ops.
         let reply = tokio::task::spawn_blocking(move || phase_b::socket::dial(&sock, &req))
             .await
             .map_err(|e| ErrorData::internal_error(format!("dial task join: {e}"), None))?;
@@ -251,9 +319,55 @@ impl TeamServer {
             }
         }
     }
+
+    /// Context Router (06-03) plumbing: the SAME gate → resolve → dial → map flow as
+    /// [`run_mutation`], but returns a [`phase_b::mutations::RouterAck`] (carries the
+    /// structured `data` payload — preview mapping / fan-out result) and dials via the
+    /// per-op timeout (`dial_op`), so `Orchestrate` gets the long (>120s) read window
+    /// while the rest stay fast (06-03 GAP 2). The capability gate is re-checked HERE
+    /// (UX) and AGAIN app-side (the load-bearing enforcement against a rogue dialer).
+    async fn run_router_op(
+        &self,
+        req: phase_b::socket::SocketRequest,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        use agent_teams_core::{read_mcp_config, socket_path};
+        use phase_b::mutations::{map_router_reply, MutationError};
+
+        // (1) Capability gate. SAFE default: absent/malformed config ⇒ mutations off.
+        if !read_mcp_config(&self.state_dir).allow_mutations {
+            return Err(ErrorData::invalid_request(
+                "MUTATIONS_DISABLED: mutations are off (set allow_mutations=true in mcp-config.json, \
+                 sibling of the state dir). The app also enforces this gate."
+                    .to_string(),
+                None,
+            ));
+        }
+        // (2) Resolve the socket path (sibling of state_root, SSOT).
+        let Some(sock) = socket_path(&self.state_dir) else {
+            return Err(ErrorData::internal_error(
+                "no parent for state dir — cannot resolve the mutation socket path".to_string(),
+                None,
+            ));
+        };
+        // (3) Dial on a blocking thread (std UnixStream) with the PER-OP timeout.
+        let reply = tokio::task::spawn_blocking(move || phase_b::socket::dial_op(&sock, &req))
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("dial task join: {e}"), None))?;
+        // (4) Map the app's structured reply (preserving the `data` payload).
+        match map_router_reply(reply) {
+            Ok(ack) => Ok(Json(ack)),
+            Err(e) => {
+                let msg = phase_b::mutations::mutation_error_message(&e);
+                match e {
+                    MutationError::AppNotRunning => Err(ErrorData::internal_error(msg, None)),
+                    _ => Err(ErrorData::invalid_request(msg, None)),
+                }
+            }
+        }
+    }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for TeamServer {
     fn get_info(&self) -> ServerInfo {
         // `ServerInfo` is `#[non_exhaustive]` — start from default, then set the
@@ -277,7 +391,11 @@ impl ServerHandler for TeamServer {
             " Mutation tools (Phase B, gated by allow_mutations in mcp-config.json, \
              require the app running): team_send_input (route the human's reply to a \
              live PTY — NEVER auto-approves), team_focus_workspace (focus a workspace \
-             by id).",
+             by id). Context Router tools (06-03, same gate): team_orchestrate \
+             (synthesize the goal into per-pane tasks; dispatch=false PREVIEWS the \
+             mapping, dispatch=true fans it out), team_broadcast (one line to every \
+             live pane → {sent,skipped}), team_handoff (relay one line from→to, one \
+             hop).",
         );
         #[cfg(not(feature = "phase-b-mutations"))]
         instructions.push_str(" Phase A: no mutations.");
