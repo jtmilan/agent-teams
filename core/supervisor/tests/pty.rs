@@ -33,6 +33,13 @@ fn worktree_add_then_remove() {
     // repo-root target → cwd is the worktree root (no sparse subpath)
     assert_eq!(wt.cwd, wt.root);
     assert_eq!(wt.git_root, std::fs::canonicalize(&repo).unwrap_or(repo.clone()));
+    // the repo-root worktree must MATERIALIZE the committed tree (a bare `git checkout`
+    // repopulates the --no-checkout worktree) — guards against a future change shipping
+    // empty repo-root panes, which the dir/path asserts above would not catch.
+    assert!(
+        wt.cwd.join("README.md").exists(),
+        "repo-root worktree must materialize tracked files"
+    );
 
     remove_worktree(&wt.git_root, "wsx", &wt.root).unwrap();
     assert!(!wt.root.exists(), "worktree removed");
