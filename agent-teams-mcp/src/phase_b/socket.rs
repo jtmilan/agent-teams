@@ -118,4 +118,76 @@ mod tests {
         let r = dial(&nope, &SocketRequest::Focus { id: "w".into() });
         assert!(matches!(r, Err(PhaseBError::Incomplete(_))));
     }
+
+    /// The load-bearing happy path + the two connected-but-failed branches against a
+    /// LIVE socket (the only external IPC seam; previously only the absent-socket path
+    /// was tested). Binds a one-shot UnixListener and asserts dial_with_timeout for:
+    /// a valid ok reply, a valid err reply (app-level rejection, still transports), a
+    /// garbage line (malformed-reply error — NOT mistaken for app-down), and a
+    /// connected-but-silent server (read-timeout — distinct from connect-refused).
+    #[test]
+    fn dial_round_trips_live_replies_and_classifies_transport_errors() {
+        use std::io::{BufRead, Write};
+
+        // One-shot server: read the request line, then write `reply` and close, or
+        // (None) hold the connection open WITHOUT replying so the read-timeout fires.
+        fn serve_once(tag: &str, reply: Option<Vec<u8>>) -> std::path::PathBuf {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!("at-dial-{tag}-{nonce}.sock"));
+            let _ = std::fs::remove_file(&path);
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut req = String::new();
+                    let _ = r.read_line(&mut req);
+                    match reply {
+                        Some(bytes) => {
+                            let _ = stream.write_all(&bytes);
+                            let _ = stream.flush();
+                        }
+                        None => std::thread::sleep(Duration::from_secs(2)), // hold open, no reply
+                    }
+                }
+            });
+            std::thread::sleep(Duration::from_millis(30)); // let bind/listen settle
+            path
+        }
+
+        let req = SocketRequest::Focus { id: "w".into() };
+        let t = Duration::from_secs(2);
+
+        // (a) valid ok reply → Ok(ok:true)
+        let mut ok_line = serde_json::to_string(&SocketResponse::ok("done")).unwrap();
+        ok_line.push('\n');
+        let p = serve_once("ok", Some(ok_line.into_bytes()));
+        let resp = dial_with_timeout(&p, &req, t).expect("ok reply transports");
+        assert!(resp.ok);
+        let _ = std::fs::remove_file(&p);
+
+        // (b) valid err reply → Ok(ok:false): an app-level rejection still transports,
+        // so the caller maps it to Rejected, not APP_NOT_RUNNING.
+        let mut err_line = serde_json::to_string(&SocketResponse::err("DEAD_PANE", "dead")).unwrap();
+        err_line.push('\n');
+        let p = serve_once("err", Some(err_line.into_bytes()));
+        let resp = dial_with_timeout(&p, &req, t).expect("err reply still transports");
+        assert!(!resp.ok);
+        assert_eq!(resp.code, "DEAD_PANE");
+        let _ = std::fs::remove_file(&p);
+
+        // (c) garbage line → distinct malformed-reply error (NOT app-down).
+        let p = serve_once("garbage", Some(b"this is not json\n".to_vec()));
+        let r = dial_with_timeout(&p, &req, t);
+        assert!(matches!(r, Err(PhaseBError::Incomplete(m)) if m.contains("malformed")));
+        let _ = std::fs::remove_file(&p);
+
+        // (d) connected but silent → read-timeout (distinct from connect-refused).
+        let p = serve_once("silent", None);
+        let r = dial_with_timeout(&p, &req, Duration::from_millis(200));
+        assert!(matches!(r, Err(PhaseBError::Incomplete(m)) if m.contains("read")));
+        let _ = std::fs::remove_file(&p);
+    }
 }
