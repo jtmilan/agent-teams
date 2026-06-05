@@ -13,6 +13,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-teams-daemon"
+version = "0.1.0"
+
+[[package]]
 name = "agent-teams-mcp"
 version = "0.1.0"
 dependencies = [
@@ -24,6 +28,10 @@ dependencies = [
  "serde_json",
  "tokio",
 ]
+
+[[package]]
+name = "agent-teams-task"
+version = "0.1.0"
 
 [[package]]
 name = "android_system_properties"
