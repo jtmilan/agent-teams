@@ -164,17 +164,37 @@ pub fn add_worktree(selected: &Path, id: &str) -> std::io::Result<Worktree> {
     // startup dirty-sweep kept, or a same-session reopen — don't re-`worktree add`
     // (which would error "already exists" → caller falls back to the raw repo dir →
     // wrong cwd → resume keys the wrong conversation). Recompute cwd and return.
-    if root.exists()
-        && git_out(&root, &["rev-parse", "--is-inside-work-tree"])
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    {
-        let cwd = if subpath.as_os_str().is_empty() {
-            root.clone()
-        } else {
-            root.join(&subpath)
-        };
-        return Ok(Worktree { cwd, root, git_root, branch });
+    if root.exists() {
+        // Reuse ONLY a GENUINE worktree rooted exactly at `root`. `--is-inside-work-tree`
+        // is `true` for ANY dir under the main checkout, so a plain (non-worktree) dir
+        // squatting at this path would be wrongly "reused" → a Worktree rooted at the
+        // MAIN checkout (a pane then editing main = the multi-session-collision hazard).
+        // The sound check: a real linked worktree's `--show-toplevel` IS `root`; a plain
+        // subdir's resolves to the main git_root. Canonicalize both (macOS /var symlink).
+        let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let is_genuine_worktree = git_out(&root, &["rev-parse", "--show-toplevel"])
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()))
+            .and_then(|tl| std::fs::canonicalize(&tl).ok())
+            .map(|tl| tl == canon_root)
+            .unwrap_or(false);
+        if is_genuine_worktree {
+            let cwd = if subpath.as_os_str().is_empty() {
+                root.clone()
+            } else {
+                root.join(&subpath)
+            };
+            return Ok(Worktree { cwd, root, git_root, branch });
+        }
+        // The path exists but is NOT a genuine worktree (a plain dir squatting it). Fail
+        // LOUD rather than silently returning a main-rooted Worktree, and rather than
+        // letting `git worktree add` below error opaquely. The operator removes the dir
+        // or picks another id.
+        return Err(io_err(format!(
+            "worktree path occupied by a non-worktree dir: {} (remove it or use another id)",
+            root.display()
+        )));
     }
 
     if let Some(parent) = root.parent() {

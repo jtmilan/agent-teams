@@ -168,3 +168,31 @@ fn pty_io_roundtrip_and_lifecycle() {
     sup.kill();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Sound-guard regression: a PLAIN (non-worktree) dir squatting the worktree path
+// must NOT be "reused". The old guard (root.exists() && is-inside-work-tree, which is
+// true for ANY dir under the main checkout) returned a Worktree rooted at the MAIN
+// checkout → a pane editing main. add_worktree must fail loud instead.
+#[test]
+fn add_worktree_rejects_a_plain_dir_squatting_the_path() {
+    let repo = std::env::temp_dir().join(format!("at-sup-squat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("README.md"), "x").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+
+    // a plain dir (no .git, not a registered worktree) squatting the worktree path
+    let squat = repo.join(".agent-teams-worktrees").join("wsx");
+    std::fs::create_dir_all(&squat).unwrap();
+    std::fs::write(squat.join("junk.txt"), "not a worktree").unwrap();
+
+    let r = add_worktree(&repo, "wsx");
+    assert!(
+        r.is_err(),
+        "must reject a plain squatting dir, not mis-reuse it (the old guard returned a main-rooted worktree)"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
