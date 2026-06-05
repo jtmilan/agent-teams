@@ -373,11 +373,19 @@ pub fn freshen_worktree(wt: &Worktree, target: &str) -> std::io::Result<()> {
     }
     let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
 
-    // already fresh? (a just-created worktree is at main) → no destructive op (AC-3)
+    // already fresh? (a just-created worktree is at main) → no destructive op (AC-3).
+    // HEAD == sha is NOT sufficient: a reused worktree can sit AT the target SHA yet
+    // be DIRTY (uncommitted tracked edits + untracked files, never committed → HEAD
+    // never moved off the base). The contract is to discard exactly that prior-run
+    // state, so only short-circuit when `git status --porcelain` is also empty;
+    // otherwise fall through to the destructive reset + clean below.
     let head_out = git_out(&wt.root, &["rev-parse", "HEAD"])?;
     let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
     if head_out.status.success() && head == sha {
-        return Ok(());
+        let status = git_out(&wt.root, &["status", "--porcelain"])?;
+        if status.status.success() && status.stdout.is_empty() {
+            return Ok(());
+        }
     }
 
     // discard ALL prior-run state: branch → pinned base, then remove untracked
@@ -508,6 +516,54 @@ mod tests {
         assert_eq!(std::fs::read_to_string(wt.root.join("base.txt")).unwrap(), "v1");
 
         let _ = remove_worktree(&repo, "freshen1", &wt.root);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    // 07-03 / D41 regression guard: a REUSED worktree can sit AT the target SHA yet
+    // be dirty (uncommitted tracked edit + untracked file, never committed → HEAD
+    // never moved off the base). freshen MUST still discard that — the head==sha
+    // early-return is gated on a clean `git status --porcelain`, not HEAD alone.
+    #[test]
+    fn freshen_worktree_cleans_dirty_tree_at_target_sha() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let repo = std::env::temp_dir().join(format!("at-freshen-dirty-{nonce}"));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("base.txt"), "v1").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        let base_sha = String::from_utf8_lossy(&git(&repo, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        let wt = add_worktree(&repo, "freshen2").expect("add_worktree");
+
+        // dirty WITHOUT committing → HEAD stays at base_sha (the dangerous reuse state)
+        std::fs::write(wt.root.join("base.txt"), "UNCOMMITTED").unwrap();
+        std::fs::write(wt.root.join("untracked2.txt"), "wip").unwrap();
+        let head = String::from_utf8_lossy(&git(&wt.root, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        assert_eq!(head, base_sha, "precondition: worktree HEAD is AT the target SHA");
+
+        freshen_worktree(&wt, &base_sha).expect("freshen");
+
+        // dirty-at-target must be CLEANED, not skipped by the head==sha early return
+        assert_eq!(
+            std::fs::read_to_string(wt.root.join("base.txt")).unwrap(),
+            "v1",
+            "uncommitted tracked edit discarded"
+        );
+        assert!(!wt.root.join("untracked2.txt").exists(), "untracked file cleaned");
+
+        let _ = remove_worktree(&repo, "freshen2", &wt.root);
         let _ = std::fs::remove_dir_all(&repo);
     }
 }
