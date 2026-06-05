@@ -689,6 +689,20 @@ mod tests {
     }
 
     #[test]
+    fn rate_limit_projects_underscore_form_and_is_waiting_without_needs_human() {
+        // cursor resource_exhausted → waiting/rate_limit (the underscore wire form, NOT
+        // the app's off-spec `ratelimit`). The ONLY projected row that is state="waiting"
+        // yet needs_human=false — proving a waiting row does not always need a human.
+        let s = Scratch::new("ratelimit");
+        s.workspace("throttled", r#"{"harness":"cursor","event":"resource_exhausted","ts":2500}"#);
+        let row = get_workspace(s.path(), "throttled").expect("row");
+        assert_eq!(row.state, "waiting");
+        assert_eq!(row.reason.as_deref(), Some("rate_limit"));
+        assert!(!row.needs_human);
+        assert_eq!(row.since, 2500);
+    }
+
+    #[test]
     fn ranks_needs_human_first_via_single_source_rank() {
         let s = Scratch::new("rank");
         s.workspace("idle", r#"{"harness":"cursor","event":"stop","ts":500}"#);
