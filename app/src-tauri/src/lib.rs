@@ -3749,6 +3749,39 @@ mod integration_tests {
         let _ = std::fs::remove_dir_all(&run);
     }
 
+    // Like branch_edit but commits TWO files on the pane branch in one commit (for the
+    // multi-file-conflict case — avoids touching the shared fixture).
+    fn branch_edit_two(root: &Path, pane: &str, f1: &str, c1: &str, f2: &str, c2: &str) {
+        git(root, &["checkout", "-q", "-B", &format!("agent-teams/{pane}"), "main"]);
+        std::fs::write(root.join(f1), c1).unwrap();
+        std::fs::write(root.join(f2), c2).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", &format!("bridge:run:{pane}")]);
+        git(root, &["checkout", "-q", "main"]);
+    }
+
+    #[test]
+    fn fold_reports_a_conflict_per_cowritten_file() {
+        // The conflict-collection loop emits ONE Conflict per conflicted file. Existing
+        // tests have exactly one conflicted file; this folds two panes conflicting on TWO
+        // files → assert TWO attributed Conflict entries (catches a collapse-to-first-line
+        // regression + proves per-file attribution runs more than once).
+        let root = fixture();
+        branch_edit_two(&root, "p3", "x.txt", "x1\nP3-X\nx3\n", "y.txt", "y1\nP3-Y\ny3\n");
+        branch_edit_two(&root, "p4", "x.txt", "x1\nP4-X\nx3\n", "y.txt", "y1\nP4-Y\ny3\n");
+        let (_accum, conflicts, _skipped) = fold(&root, &["p3", "p4"]);
+        assert_eq!(conflicts.len(), 2, "one Conflict per conflicted file: {conflicts:?}");
+        let mut files: Vec<String> = conflicts.iter().map(|c| c.file.clone()).collect();
+        files.sort();
+        assert_eq!(files, vec!["x.txt".to_string(), "y.txt".to_string()]);
+        for c in &conflicts {
+            let mut panes = c.panes.clone();
+            panes.sort();
+            assert_eq!(panes, vec!["p3".to_string(), "p4".to_string()], "both writers per file");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn fold_skips_pane_with_no_bridge_commit() {
         // AC-6: a pane whose branch == main (it never committed) is SKIPPED with a typed
