@@ -581,3 +581,64 @@ async fn main() -> anyhow::Result<()> {
     service.waiting().await?;
     Ok(())
 }
+
+// The SHIPPED mutation path is run_mutation / run_router_op (the registered #[tool]
+// methods route through them inline). The existing tests in phase_b/mutations.rs cover
+// the free team_* wrappers (NOT on this path) + map_reply. These drive the registered
+// path's capability gate directly: the SAFE-default refusal (config absent ⇒ mutations
+// off) must reject BEFORE dialing, and an enabled gate must let the dial through.
+#[cfg(all(test, feature = "phase-b-mutations"))]
+mod gate_tests {
+    use super::*;
+    use phase_b::socket::SocketRequest;
+
+    /// A unique temp state dir; the mutation socket + mcp-config.json are its siblings.
+    fn scratch(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("at-mcp-gate-{tag}-{nonce}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn run_mutation_refuses_before_dialing_when_disabled() {
+        // no mcp-config.json → allow_mutations defaults FALSE → refuse at the gate,
+        // never dialing (so the message is MUTATIONS_DISABLED, NOT APP_NOT_RUNNING).
+        let srv = TeamServer::new(scratch("off"));
+        let Err(err) = srv.run_mutation(SocketRequest::Focus { id: "w".into() }).await else {
+            panic!("disabled mutations must be refused");
+        };
+        assert!(err.message.contains("MUTATIONS_DISABLED"), "got: {}", err.message);
+        assert!(!err.message.contains("APP_NOT_RUNNING"), "must not have dialed: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn run_mutation_passes_gate_when_enabled_then_app_not_running() {
+        // allow_mutations=true + no live app → past the gate, dials, app-down. Proves the
+        // gate did NOT short-circuit (no MUTATIONS_DISABLED) and surfaces APP_NOT_RUNNING.
+        let state = scratch("on");
+        let cfg = agent_teams_core::mcp_config_path(&state).expect("config path");
+        std::fs::write(&cfg, r#"{"allow_mutations":true}"#).unwrap();
+        let srv = TeamServer::new(state);
+        let Err(err) = srv.run_mutation(SocketRequest::Focus { id: "w".into() }).await else {
+            panic!("no live app → app-not-running");
+        };
+        assert!(!err.message.contains("MUTATIONS_DISABLED"), "gate must let it through: {}", err.message);
+        assert!(err.message.contains("APP_NOT_RUNNING"), "got: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn run_router_op_refuses_before_dialing_when_disabled() {
+        // the Context Router path (orchestrate/broadcast/handoff) shares the same gate.
+        let srv = TeamServer::new(scratch("router-off"));
+        let Err(err) = srv.run_router_op(SocketRequest::Focus { id: "w".into() }).await else {
+            panic!("disabled mutations must be refused on the router path too");
+        };
+        assert!(err.message.contains("MUTATIONS_DISABLED"), "got: {}", err.message);
+    }
+}
