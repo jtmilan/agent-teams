@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core/state-adapter", "core/supervisor", "core/mcp", "agent-teams-mcp"]
+members = ["core/state-adapter", "core/supervisor", "core/mcp", "agent-teams-mcp", "core/daemon", "core/task", "core/ringbuf", "core/memory"]
 # app/ is the Tauri project — its own build (own target, own deps tree); it
 # depends on the core crates by path. Excluded so cargo doesn't absorb it.
 exclude = ["app"]
@@ -10,4 +10,6 @@ exclude = ["app"]
 # core/supervisor    : Phase 02 — PTY session supervisor + git-worktree isolation
 # core/mcp           : Phase A  — serde-able QueueRow projection over state-adapter
 # agent-teams-mcp    : Phase A  — read-only MCP sidecar (rmcp, stdio) over core/mcp
+# core/daemon        : Phase 08 — detached-daemon launch-agnostic skeleton (pre-seed stub)
+# core/task          : Phase 09 — persisted Task model (option-b plan-item #1; pre-seed stub)
 # app/src-tauri      : Phase 02 — Tauri shell (added in 02-02)

@@ -12,7 +12,7 @@
 use state_adapter::inject::{inject, InjectConfig, InjectHarness};
 use state_adapter::watch::{current_states, discover};
 use state_adapter::{Harness, State, WaitingReason};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn main() {
@@ -94,7 +94,7 @@ fn now_ms() -> u64 {
 }
 
 /// Poll the state dir and redraw only when the ranked snapshot changes.
-fn watch_loop(dir: &PathBuf) {
+fn watch_loop(dir: &Path) {
     let mut last = String::new();
     loop {
         let frame = render(dir);
@@ -106,7 +106,7 @@ fn watch_loop(dir: &PathBuf) {
     }
 }
 
-fn render(dir: &PathBuf) -> String {
+fn render(dir: &Path) -> String {
     let rows = current_states(&discover(dir));
     let now = now_ms();
     let mut out = String::new();

@@ -166,3 +166,336 @@ pub fn rank<T: Clone>(items: &[(T, AgentState)]) -> Vec<(T, AgentState)> {
     });
     v
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ----- deterministic, dependency-free fuzzer (hand-rolled xorshift) -----
+    // No rand/proptest crate (repo convention). Same seed every run ⇒ failures
+    // are reproducible.
+    struct Lcg(u64);
+    impl Lcg {
+        fn new() -> Self {
+            Lcg(0x2545_F491_4F6C_DD1D)
+        }
+        // Named `next_u64`, not `next`, to dodge clippy::should_implement_trait.
+        fn next_u64(&mut self) -> u64 {
+            let mut s = self.0;
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            self.0 = s;
+            s
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next_u64() % n
+        }
+    }
+
+    const REASONS: [Option<WaitingReason>; 5] = [
+        None,
+        Some(WaitingReason::Approval),
+        Some(WaitingReason::Question),
+        Some(WaitingReason::TurnEnd),
+        Some(WaitingReason::RateLimit),
+    ];
+    const STATES: [State; 5] = [
+        State::Idle,
+        State::Working,
+        State::Waiting,
+        State::Done,
+        State::Error,
+    ];
+
+    /// The ranking-priority spec, re-encoded independently of the (private)
+    /// `reason_priority`: approval < question < turn_end < rate_limit < none.
+    /// The whole point is to pin the spec from the test side, so we never call
+    /// the production fn here.
+    fn prio(r: Option<WaitingReason>) -> u8 {
+        match r {
+            Some(WaitingReason::Approval) => 0,
+            Some(WaitingReason::Question) => 1,
+            Some(WaitingReason::TurnEnd) => 2,
+            Some(WaitingReason::RateLimit) => 3,
+            None => 4,
+        }
+    }
+
+    fn skey(s: State) -> u8 {
+        match s {
+            State::Idle => 0,
+            State::Working => 1,
+            State::Waiting => 2,
+            State::Done => 3,
+            State::Error => 4,
+        }
+    }
+
+    /// Total order over an element, used for multiset (permutation) comparison.
+    fn elem_key(item: &(usize, AgentState)) -> (usize, u8, u8, u8, u64) {
+        let s = item.1;
+        (
+            item.0,
+            skey(s.state),
+            prio(s.waiting_reason),
+            s.needs_human as u8,
+            s.since,
+        )
+    }
+
+    /// The full rank sort key, re-encoded test-side: needs_human first (true
+    /// before false), then priority ascending, then `since` ascending.
+    fn rank_key(s: AgentState) -> (u8, u8, u64) {
+        ((!s.needs_human) as u8, prio(s.waiting_reason), s.since)
+    }
+
+    fn gen_state(rng: &mut Lcg) -> AgentState {
+        let state = STATES[rng.below(STATES.len() as u64) as usize];
+        let reason = REASONS[rng.below(REASONS.len() as u64) as usize];
+        let since = rng.below(8); // small range ⇒ frequent `since` ties
+        AgentState {
+            state,
+            waiting_reason: reason,
+            needs_human: needs_human(reason),
+            since,
+        }
+    }
+
+    fn gen_items(rng: &mut Lcg, n: usize) -> Vec<(usize, AgentState)> {
+        (0..n).map(|i| (i, gen_state(rng))).collect()
+    }
+
+    fn ev(harness: Harness, event: &str, decision: Option<Decision>) -> RawEvent {
+        RawEvent {
+            harness,
+            event: event.to_string(),
+            decision,
+            at: 0,
+        }
+    }
+
+    // ------------------------------- rank -----------------------------------
+
+    #[test]
+    fn rank_is_a_permutation() {
+        let mut rng = Lcg::new();
+        for _ in 0..256 {
+            let n = rng.below(12) as usize;
+            let items = gen_items(&mut rng, n);
+            let ranked = rank(&items);
+            let mut before: Vec<_> = items.iter().map(elem_key).collect();
+            let mut after: Vec<_> = ranked.iter().map(elem_key).collect();
+            before.sort_unstable();
+            after.sort_unstable();
+            assert_eq!(before, after, "rank changed the multiset");
+        }
+    }
+
+    #[test]
+    fn rank_needs_human_strictly_first() {
+        let mut rng = Lcg::new();
+        for _ in 0..256 {
+            let n = rng.below(16) as usize;
+            let items = gen_items(&mut rng, n);
+            let ranked = rank(&items);
+            for w in ranked.windows(2) {
+                // A non-needs row must never be followed by a needs row.
+                assert!(
+                    w[0].1.needs_human || !w[1].1.needs_human,
+                    "needs_human=true followed a false: {:?} -> {:?}",
+                    w[0].1,
+                    w[1].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rank_priority_then_since_monotonic() {
+        let mut rng = Lcg::new();
+        for _ in 0..256 {
+            let n = rng.below(16) as usize;
+            let items = gen_items(&mut rng, n);
+            let ranked = rank(&items);
+            for w in ranked.windows(2) {
+                // Adjacent rows are non-decreasing on (needs_human desc,
+                // priority asc, since asc) — the encoded spec.
+                assert!(
+                    rank_key(w[0].1) <= rank_key(w[1].1),
+                    "non-monotonic order: {:?} then {:?}",
+                    w[0].1,
+                    w[1].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rank_idempotent() {
+        let mut rng = Lcg::new();
+        for _ in 0..256 {
+            let n = rng.below(16) as usize;
+            let items = gen_items(&mut rng, n);
+            let once = rank(&items);
+            let twice = rank(&once);
+            let a: Vec<_> = once.iter().map(elem_key).collect();
+            let b: Vec<_> = twice.iter().map(elem_key).collect();
+            assert_eq!(a, b, "rank(rank(x)) reordered rank(x)");
+        }
+    }
+
+    #[test]
+    fn rank_stable_on_equal_keys() {
+        // Tiny key space (5 reasons × 4 `since`) over many items ⇒ heavy
+        // collisions, so equal-key runs are common. Payload = input index;
+        // a stable sort must keep each run in ascending index order.
+        let mut rng = Lcg::new();
+        let items: Vec<(usize, AgentState)> = (0..400)
+            .map(|i| {
+                let reason = REASONS[rng.below(REASONS.len() as u64) as usize];
+                let since = rng.below(4);
+                (
+                    i,
+                    AgentState {
+                        state: State::Working,
+                        waiting_reason: reason,
+                        needs_human: needs_human(reason),
+                        since,
+                    },
+                )
+            })
+            .collect();
+        let ranked = rank(&items);
+        for w in ranked.windows(2) {
+            if rank_key(w[0].1) == rank_key(w[1].1) {
+                assert!(
+                    w[0].0 < w[1].0,
+                    "stability broken: index {} preceded {} on an equal key",
+                    w[0].0,
+                    w[1].0
+                );
+            }
+        }
+    }
+
+    // ---------------------------- needs_human -------------------------------
+
+    #[test]
+    fn needs_human_truth_table() {
+        assert!(needs_human(Some(WaitingReason::Approval)));
+        assert!(needs_human(Some(WaitingReason::Question)));
+        assert!(!needs_human(Some(WaitingReason::TurnEnd)));
+        assert!(!needs_human(Some(WaitingReason::RateLimit)));
+        assert!(!needs_human(None));
+    }
+
+    // ----------------------------- normalize --------------------------------
+
+    #[test]
+    fn normalize_never_panics_over_matrix() {
+        let harnesses = [Harness::Claude, Harness::Cursor];
+        let events = [
+            // claude
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PermissionRequest",
+            "PermissionDenied",
+            "Notification",
+            "Stop",
+            "StopFailure",
+            "SubagentStop",
+            // cursor
+            "sessionStart",
+            "beforeShellExecution",
+            "preToolUse",
+            "afterShellExecution",
+            "stop",
+            "resource_exhausted",
+            // unknown / cross-harness / edge strings
+            "",
+            "unknown_event",
+            "pretooluse",
+            "PRETOOLUSE",
+            "Stop ",
+        ];
+        let decisions = [None, Some(Decision::Allow), Some(Decision::Defer)];
+        for &h in &harnesses {
+            for &e in &events {
+                for &d in &decisions {
+                    let st = normalize(&ev(h, e, d));
+                    // Core invariant: the cached `needs_human` flag always
+                    // agrees with the pure fn over the resolved reason.
+                    assert_eq!(
+                        st.needs_human,
+                        needs_human(st.waiting_reason),
+                        "needs_human/reason disagree for {:?} {:?} {:?}",
+                        h,
+                        e,
+                        d
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_unknown_event_is_working_never_blocks() {
+        // D9: an unrecognized event assumes the agent is working and never a
+        // false block — for either harness and any decision tag.
+        let unknowns = [
+            "",
+            "totally_unknown",
+            "pretooluse",
+            "PRETOOLUSE",
+            "permissionrequest",
+            "Stop ",
+        ];
+        for &h in &[Harness::Claude, Harness::Cursor] {
+            for &e in &unknowns {
+                for &d in &[None, Some(Decision::Allow), Some(Decision::Defer)] {
+                    let st = normalize(&ev(h, e, d));
+                    assert_eq!(st.state, State::Working, "{:?} {:?} {:?}", h, e, d);
+                    assert_eq!(st.waiting_reason, None, "{:?} {:?} {:?}", h, e, d);
+                    assert!(!st.needs_human, "{:?} {:?} {:?}", h, e, d);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_ratelimit_not_needs_human() {
+        // D33: Cursor resource exhaustion is a wait that routes to the
+        // scheduler, NOT to the human.
+        let st = normalize(&ev(Harness::Cursor, "resource_exhausted", None));
+        assert_eq!(st.state, State::Waiting);
+        assert_eq!(st.waiting_reason, Some(WaitingReason::RateLimit));
+        assert!(!st.needs_human);
+    }
+
+    #[test]
+    fn normalize_interception_defer_vs_allow() {
+        // D9: an interception is a block only when the writer's policy DEFERS;
+        // Allow (or an untagged None) is routine.
+        let interceptions = [
+            (Harness::Claude, "PreToolUse"),
+            (Harness::Cursor, "beforeShellExecution"),
+            (Harness::Cursor, "preToolUse"),
+        ];
+        for &(h, e) in &interceptions {
+            let deferred = normalize(&ev(h, e, Some(Decision::Defer)));
+            assert_eq!(deferred.state, State::Waiting, "{:?} {:?}", h, e);
+            assert_eq!(deferred.waiting_reason, Some(WaitingReason::Approval));
+            assert!(deferred.needs_human, "defer must need human: {:?} {:?}", h, e);
+
+            for d in [Some(Decision::Allow), None] {
+                let routine = normalize(&ev(h, e, d));
+                assert_eq!(routine.state, State::Working, "{:?} {:?} {:?}", h, e, d);
+                assert_eq!(routine.waiting_reason, None, "{:?} {:?} {:?}", h, e, d);
+                assert!(!routine.needs_human, "{:?} {:?} {:?}", h, e, d);
+            }
+        }
+    }
+}
