@@ -1060,4 +1060,203 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"ab"));
         assert!(!constant_time_eq(b"ab", b"abc"));
     }
+
+    // ───────────────────────── security fuzz (lane: security-fuzz) ──────────────
+    //
+    // Hand-rolled deterministic xorshift — NO rand/proptest dep (repo convention).
+    // Same seed every run ⇒ any failure is reproducible. These harden the OPT-IN
+    // loopback-HTTP / Bearer guards, which become the load-bearing same-user
+    // boundary once the Unix-socket peer-euid gate is gone (the token-at-rest +
+    // Host/Origin checks ARE the gate). The targeted tests pin the security
+    // verdict against a trivial oracle over thousands of random inputs; the final
+    // sweep hardens every guard against panicking on arbitrary input.
+
+    struct Fuzz(u64);
+    impl Fuzz {
+        fn new() -> Self {
+            Fuzz(0x2545_F491_4F6C_DD1D)
+        }
+        // `next_u64`, not `next`, to dodge clippy::should_implement_trait.
+        fn next_u64(&mut self) -> u64 {
+            let mut s = self.0;
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            self.0 = s;
+            s
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next_u64() % n
+        }
+        /// Pick one of `opts` (the &'static strs are Copy, so the choice outlives
+        /// the temporary slice).
+        fn pick(&mut self, opts: &[&'static str]) -> &'static str {
+            opts[self.below(opts.len() as u64) as usize]
+        }
+        /// Random string, length `0..=max`, over a URL-parser-provoking alphabet
+        /// (loopback tokens, scheme/host/port/userinfo/path separators).
+        fn ascii(&mut self, max: usize) -> String {
+            const POOL: &[u8] = b"0123456789.:/@-_ abcXYZlocalhost127evilpr";
+            let len = self.below(max as u64 + 1) as usize;
+            (0..len)
+                .map(|_| POOL[self.below(POOL.len() as u64) as usize] as char)
+                .collect()
+        }
+        /// Non-empty alphanumeric label — a host segment that is NEVER loopback.
+        fn alnum(&mut self, max: usize) -> String {
+            const POOL: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+            let len = 1 + self.below(max as u64) as usize;
+            (0..len)
+                .map(|_| POOL[self.below(POOL.len() as u64) as usize] as char)
+                .collect()
+        }
+        /// Random run of digits, length `0..=max` (an optional `:port` body).
+        fn digits(&mut self, max: usize) -> String {
+            let len = self.below(max as u64 + 1) as usize;
+            (0..len)
+                .map(|_| char::from(b'0' + self.below(10) as u8))
+                .collect()
+        }
+        fn bytes(&mut self, max: usize) -> Vec<u8> {
+            let len = self.below(max as u64 + 1) as usize;
+            (0..len).map(|_| self.below(256) as u8).collect()
+        }
+    }
+
+    #[test]
+    fn fuzz_http_origin_rejects_rebinding_and_accepts_loopback() {
+        let mut f = Fuzz::new();
+        for _ in 0..2000 {
+            let lbl = f.alnum(8);
+            let port = f.digits(5);
+            let host = f.pick(&["127.0.0.1", "localhost"]);
+            let scheme = f.pick(&["http://", "https://"]);
+
+            // A loopback token followed by an extra DNS label is NOT loopback —
+            // the DNS-rebinding class a `starts_with` check would wrongly pass.
+            let rebinding = format!("{scheme}{host}.{lbl}");
+            assert!(
+                !http_origin_allowed(Some(&rebinding)),
+                "rebinding origin accepted: {rebinding:?}"
+            );
+            // Userinfo trick: the real host is after the `@`, so this must reject.
+            let userinfo = format!("{scheme}{host}@{lbl}.com");
+            assert!(
+                !http_origin_allowed(Some(&userinfo)),
+                "userinfo origin accepted: {userinfo:?}"
+            );
+            // A plain external host ⇒ reject.
+            let evil = format!("{scheme}{lbl}.com");
+            assert!(
+                !http_origin_allowed(Some(&evil)),
+                "external origin accepted: {evil:?}"
+            );
+            // A non-http(s) scheme over loopback ⇒ reject (scheme must be http/s).
+            let badscheme = format!("ftp://{host}:{port}");
+            assert!(
+                !http_origin_allowed(Some(&badscheme)),
+                "non-http scheme accepted: {badscheme:?}"
+            );
+
+            // Positive: a bare loopback origin (with optional :port) ⇒ accept.
+            let ok = if port.is_empty() {
+                format!("{scheme}{host}")
+            } else {
+                format!("{scheme}{host}:{port}")
+            };
+            assert!(
+                http_origin_allowed(Some(&ok)),
+                "loopback origin rejected: {ok:?}"
+            );
+        }
+        // A non-browser client (no Origin) is always allowed.
+        assert!(http_origin_allowed(None));
+    }
+
+    #[test]
+    fn fuzz_http_host_allowed_is_exact_literal_match() {
+        let mut f = Fuzz::new();
+        for _ in 0..2000 {
+            let port = (f.below(65535) + 1) as u16;
+            let h = f.ascii(20);
+            // The whole spec: allowed IFF the Host is the exact bound loopback
+            // authority. Pin the impl against that trivial oracle — any drift to a
+            // `contains`/`starts_with`/hostname match trips here.
+            let want = h == format!("127.0.0.1:{port}");
+            assert_eq!(
+                http_host_allowed(Some(&h), port),
+                want,
+                "host {h:?} port {port}"
+            );
+            // The exact literal is always accepted; a missing Host never is.
+            assert!(http_host_allowed(Some(&format!("127.0.0.1:{port}")), port));
+            assert!(!http_host_allowed(None, port));
+        }
+    }
+
+    #[test]
+    fn fuzz_bearer_token_matches_equals_structured_oracle() {
+        let mut f = Fuzz::new();
+        for _ in 0..2000 {
+            let exp = f.ascii(16);
+            // Half the time force token == expected to exercise the accept path.
+            let tok = if f.below(2) == 0 { exp.clone() } else { f.ascii(16) };
+            let scheme = f.pick(&["Bearer", "bearer", "BEARER", "BeArEr", "Basic", "Token", "x"]);
+            // `format!("{scheme} {tok}")` ⇒ the FIRST space is our separator (the
+            // schemes hold none), so split_once(' ') recovers exactly `tok` even
+            // when `tok` itself contains spaces — the oracle below is then exact.
+            let header = format!("{scheme} {tok}");
+
+            let got = bearer_token_matches(Some(&header), &exp);
+            let want = scheme.eq_ignore_ascii_case("bearer") && !exp.is_empty() && tok == exp;
+            assert_eq!(got, want, "header {header:?} expected {exp:?}");
+
+            // An empty expected token authorizes NO ONE, whatever the header.
+            assert!(!bearer_token_matches(Some(&header), ""));
+            // A missing Authorization header authorizes no one.
+            assert!(!bearer_token_matches(None, &exp));
+        }
+    }
+
+    #[test]
+    fn fuzz_constant_time_eq_agrees_with_slice_eq() {
+        let mut f = Fuzz::new();
+        for _ in 0..2000 {
+            let a = f.bytes(24);
+            let b = f.bytes(24);
+            // It must be semantically `==` (just timing-safe) on every input.
+            assert_eq!(constant_time_eq(&a, &b), a == b, "ct vs == disagree");
+            // Reflexive: equal inputs ⇒ true.
+            assert!(constant_time_eq(&a, &a));
+            // A single-bit perturbation of a non-empty input ⇒ false.
+            if !a.is_empty() {
+                let mut c = a.clone();
+                let i = f.below(c.len() as u64) as usize;
+                c[i] ^= 1;
+                assert!(!constant_time_eq(&a, &c), "perturbed slice matched");
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_security_guards_never_panic_on_arbitrary_input() {
+        let mut f = Fuzz::new();
+        for _ in 0..4000 {
+            let scheme = f.pick(&["", "http://", "https://", "ftp://", "j:", "//"]);
+            let origin = format!("{scheme}{}", f.ascii(24));
+            // Every guard must terminate with a bool on any input — no panic, no
+            // utf8/slice-boundary crash. Verdict correctness is pinned by the
+            // targeted tests above; here we only harden against crashes.
+            let port = (f.below(65535) + 1) as u16;
+            let _ = http_host_allowed(Some(&origin), port);
+            let _ = http_origin_allowed(Some(&origin));
+            let _ = bearer_token_matches(Some(&origin), &f.ascii(8));
+            let raw = f.bytes(32);
+            let _ = constant_time_eq(&raw, origin.as_bytes());
+        }
+        // The None paths must also be crash-free and honor their documented default.
+        assert!(http_origin_allowed(None));
+        assert!(!http_host_allowed(None, 1));
+        assert!(!bearer_token_matches(None, "x"));
+    }
 }
