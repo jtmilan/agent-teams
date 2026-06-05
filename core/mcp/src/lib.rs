@@ -689,6 +689,22 @@ mod tests {
     }
 
     #[test]
+    fn error_state_projects_the_error_wire_string_with_null_reason() {
+        // claude StopFailure → error/None. State::Error is a REACHABLE terminal state
+        // (the only one besides waiting/done surfaced to MCP), and "error" was the last
+        // reachable-state wire string never executed — same bug class the turn_end /
+        // rate_limit tests guard (a typo "err"/"errored" would ship silently). Also pins
+        // reason_str(None) → JSON null (not the table's "-" placeholder).
+        let s = Scratch::new("errorstate");
+        s.workspace("failed", r#"{"harness":"claude","event":"StopFailure","ts":3000}"#);
+        let row = get_workspace(s.path(), "failed").expect("row");
+        assert_eq!(row.state, "error");
+        assert!(row.reason.is_none(), "an error carries no waiting-reason → null");
+        assert!(!row.needs_human);
+        assert_eq!(row.since, 3000);
+    }
+
+    #[test]
     fn ranks_needs_human_first_via_single_source_rank() {
         let s = Scratch::new("rank");
         s.workspace("idle", r#"{"harness":"cursor","event":"stop","ts":500}"#);
