@@ -706,4 +706,79 @@ mod tests {
         let empty = build_graph(&[]);
         assert!(empty.nodes.is_empty() && empty.edges.is_empty());
     }
+
+    // ── Real-thread concurrency hardening (this store is written CONCURRENTLY by
+    //    external MCP agents — the earlier tests simulate sequentially). ──
+
+    #[test]
+    fn concurrent_distinct_creates_all_survive() {
+        use std::sync::Arc;
+        let s = Scratch::new("conc-distinct");
+        let (_sr, dir) = dir_for(&s);
+        let dir = Arc::new(dir);
+        let n = 16usize;
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let dir = Arc::clone(&dir);
+                std::thread::spawn(move || {
+                    create_note(&dir, format!("t{i}"), format!("body {i}"), vec![], vec![])
+                        .unwrap()
+                        .id
+                })
+            })
+            .collect();
+        let ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        // Distinct notes never contend → all N present + readable, all ids unique.
+        let all = list_notes(&dir);
+        assert_eq!(all.len(), n);
+        for id in &ids {
+            assert!(get_note(&dir, id).is_some());
+        }
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), n);
+    }
+
+    #[test]
+    fn concurrent_same_id_writes_lww_never_corrupt() {
+        use std::sync::Arc;
+        let s = Scratch::new("conc-same");
+        let (_sr, dir) = dir_for(&s);
+        let base = create_note(&dir, "base".into(), "v0".into(), vec![], vec![]).unwrap();
+        let dir = Arc::new(dir);
+        let id = Arc::new(base.id.clone());
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let dir = Arc::clone(&dir);
+                let id = Arc::clone(&id);
+                std::thread::spawn(move || {
+                    let mut note = get_note(&dir, &id).unwrap();
+                    note.body = format!("writer-{i}");
+                    note.updated_at = now_ms();
+                    write_note_atomic(&dir, &note).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        // After concurrent same-id writes: the note is ALWAYS a whole, parseable note
+        // (atomic rename → no partial), its body is exactly one writer's (LWW, not merged).
+        let got = get_note(&dir, &id).expect("note readable & whole after concurrent writes");
+        assert!(got.body.starts_with("writer-") || got.body == "v0");
+        // Exactly one `.json` file for the id; no leftover temp files.
+        let entries: Vec<_> = std::fs::read_dir(dir.as_path()).unwrap().flatten().collect();
+        let jsons = entries
+            .iter()
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                !n.starts_with('.') && n.ends_with(".json")
+            })
+            .count();
+        let temps = entries
+            .iter()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(jsons, 1, "exactly one note file survives");
+        assert_eq!(temps, 0, "no temp files left behind");
+    }
 }
