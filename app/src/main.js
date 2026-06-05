@@ -157,6 +157,11 @@ function fitSession(s, id) {
 
 let gridMode = false;
 let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
+// drag-to-resize: per-workspace column fraction arrays, kept OFF the workspace
+// object so they're excluded from persistWorkspaces (in-memory only — MVP). One
+// fr per column; the user perturbs them by dragging the seam handles.
+const gridFr = {};
+let dragState = null;
 let broadcast = false; // type once → every pane in the active workspace
 
 // panes that receive broadcast input: the active workspace's live panes, MINUS any
@@ -215,7 +220,11 @@ function relayout() {
   if (gridMode && activePanes.length > 0) {
     host.classList.add("grid");
     const cols = gridCols > 0 ? gridCols : Math.min(5, Math.ceil(Math.sqrt(activePanes.length)));
-    host.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
+    // resizable columns: an fr-array the drag perturbs; reset to equal whenever the
+    // column count changes (cols-sel / pane add+remove / ws switch all re-enter here).
+    let colFr = gridFr[activeWs];
+    if (!colFr || colFr.length !== cols) { colFr = Array(cols).fill(1); gridFr[activeWs] = colFr; }
+    host.style.gridTemplateColumns = colFr.map((f) => `${f}fr`).join(" ");
     if (colsSelEl) colsSelEl.style.display = "";
     for (const id of ids) {
       const show = inActive.has(id);
@@ -225,6 +234,7 @@ function relayout() {
   } else {
     host.classList.remove("grid");
     host.style.gridTemplateColumns = "";
+    clearHandles();
     if (colsSelEl) colsSelEl.style.display = "none";
     for (const id of ids) {
       sessions[id].el.style.display = inActive.has(id) && id === activeId ? "flex" : "none";
@@ -237,7 +247,140 @@ function relayout() {
       const s = sessions[id];
       if (s) fitSession(s, id);
     }
+    // build + place the resize handles AFTER the fit pass, so they measure the
+    // settled geometry (rebuilt every relayout → always matches the current grid).
+    if (gridMode && activePanes.length > 0) {
+      buildHandles(activePanes);
+      positionHandles();
+    } else {
+      clearHandles();
+    }
   });
+}
+
+// ── drag-to-resize for the tiled grid (column track edges) ───────────────────
+// Handles are an ABSOLUTE overlay over #terminal (NOT grid items — those would
+// corrupt the ceil(sqrt(n)) auto-flow). Positioned from MEASURED pane geometry.
+// During a drag we mutate ONLY gridTemplateColumns (pure CSS, zero IPC) and fire
+// exactly ONE terminal refit on release, so the resize_pty→SIGWINCH→repaint→resize
+// loop that fitSession guards against never storms.
+
+function gridActivePanes() {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  return ws ? ws.paneIds.filter((id) => sessions[id]) : [];
+}
+
+function clearHandles() {
+  host.querySelectorAll(".grid-handle").forEach((h) => h.remove());
+}
+
+function buildHandles(activePanes) {
+  clearHandles();
+  const colFr = gridFr[activeWs];
+  if (!gridMode || !colFr || colFr.length < 2 || activePanes.length < 2) return;
+  for (let i = 0; i < colFr.length - 1; i++) {
+    const h = document.createElement("div");
+    h.className = "grid-handle";
+    h.dataset.col = String(i);
+    h.setAttribute("role", "separator");
+    h.setAttribute("aria-orientation", "vertical");
+    h.tabIndex = 0;
+    h.title = "Drag to resize · double-click to reset";
+    h.addEventListener("pointerdown", startColResize);
+    h.addEventListener("dblclick", resetPair);
+    host.appendChild(h);
+  }
+}
+
+// Place each handle on its column seam, from RENDERED geometry (offsetLeft/Width,
+// never fr math → sub-cell xterm slack never drifts it). Content coords + full
+// scrollHeight → handles scroll WITH the grid, no scroll listener needed.
+function positionHandles() {
+  const handles = host.querySelectorAll(".grid-handle");
+  if (!handles.length) return;
+  const colFr = gridFr[activeWs];
+  if (!colFr) return;
+  const top = gridActivePanes().slice(0, colFr.length).map((id) => sessions[id] && sessions[id].el);
+  const fullH = host.scrollHeight;
+  handles.forEach((h) => {
+    const i = parseInt(h.dataset.col, 10);
+    const a = top[i];
+    const b = top[i + 1];
+    if (!a || !b) { h.style.display = "none"; return; } // empty trailing column
+    h.style.display = "";
+    h.style.left = `${(a.offsetLeft + a.offsetWidth + b.offsetLeft) / 2}px`;
+    h.style.top = "0px";
+    h.style.height = `${fullH}px`;
+  });
+}
+
+function startColResize(e) {
+  e.preventDefault();
+  e.stopPropagation(); // block bubble to mount.mousedown → setActivePane
+  const colFr = gridFr[activeWs];
+  if (!colFr) return;
+  const i = parseInt(e.currentTarget.dataset.col, 10);
+  const top = gridActivePanes().slice(0, colFr.length).map((id) => sessions[id] && sessions[id].el);
+  const a = top[i];
+  const b = top[i + 1];
+  if (!a || !b) return;
+  const pairFr = colFr[i] + colFr[i + 1];
+  const pairPx = a.offsetWidth + b.offsetWidth;
+  dragState = {
+    handle: e.currentTarget, i, colFr, pairFr, pairPx,
+    pxPerFr: pairPx / pairFr, aLeft: a.offsetLeft,
+    startX: e.clientX, startLeftPx: a.offsetWidth, min: 160,
+  };
+  e.currentTarget.classList.add("dragging");
+  e.currentTarget.setPointerCapture(e.pointerId); // route move/up here even over an xterm
+  e.currentTarget.addEventListener("pointermove", onColResizeMove);
+  e.currentTarget.addEventListener("pointerup", onColResizeUp);
+  e.currentTarget.addEventListener("lostpointercapture", onColResizeUp);
+  document.body.classList.add("at-resizing");
+}
+
+function onColResizeMove(e) {
+  const d = dragState;
+  if (!d) return;
+  let left = d.startLeftPx + (e.clientX - d.startX);
+  left = Math.max(d.min, Math.min(d.pairPx - d.min, left)); // column-width floor
+  d.colFr[d.i] = left / d.pxPerFr;
+  d.colFr[d.i + 1] = d.pairFr - d.colFr[d.i];
+  host.style.gridTemplateColumns = d.colFr.map((f) => `${f}fr`).join(" ");
+  d.handle.style.left = `${d.aLeft + left}px`; // only the dragged seam moves
+}
+
+function onColResizeUp(e) {
+  const d = dragState;
+  if (!d) return;
+  d.handle.removeEventListener("pointermove", onColResizeMove);
+  d.handle.removeEventListener("pointerup", onColResizeUp);
+  d.handle.removeEventListener("lostpointercapture", onColResizeUp);
+  try { d.handle.releasePointerCapture(e.pointerId); } catch (_) {}
+  d.handle.classList.remove("dragging");
+  document.body.classList.remove("at-resizing");
+  dragState = null;
+  refitVisible();    // exactly ONE refit → the lastRows/lastCols guard dedups
+  positionHandles();
+}
+
+function resetPair(e) {
+  const colFr = gridFr[activeWs];
+  if (!colFr) return;
+  const i = parseInt(e.currentTarget.dataset.col, 10);
+  const sum = colFr[i] + colFr[i + 1];
+  colFr[i] = sum / 2;
+  colFr[i + 1] = sum / 2;
+  host.style.gridTemplateColumns = colFr.map((f) => `${f}fr`).join(" ");
+  refitVisible();
+  positionHandles();
+}
+
+function refitVisible() {
+  for (const id of gridActivePanes()) {
+    const s = sessions[id];
+    if (s) fitSession(s, id);
+  }
 }
 
 function updateGridBtn() {
@@ -2669,6 +2812,9 @@ window.addEventListener("resize", () => {
       const s = sessions[id];
       if (s) fitSession(s, id);
     }
+    // reposition resize handles onto their seams (px recompute only — the fr
+    // arrays are unit-relative so custom widths survive a window resize unchanged).
+    positionHandles();
   }, 120);
 });
 
