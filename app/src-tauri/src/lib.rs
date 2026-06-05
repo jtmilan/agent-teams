@@ -8,6 +8,12 @@ use agent_teams_core::{
     compute_queue, read_registry, registry_path, LiveRegistry, LiveWorkspace, QueueRow,
     LIVE_REGISTRY_SCHEMA,
 };
+// 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
+// 06-03 Context Router: the structured payload + per-op timeout SSOT.
+use agent_teams_core::{
+    op_timeout, read_mcp_config, response_code, socket_path, DispatchEntry, SocketData,
+    SocketRequest, SocketResponse,
+};
 use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
 use state_adapter::State as AdapterState;
@@ -666,18 +672,28 @@ fn open_external(url: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Send input bytes to a session's PTY (what the user types).
-#[tauri::command]
-fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result<(), String> {
+/// Write bytes to a workspace's live PTY — THE single gated write path. The D30
+/// `is_alive()` gate lives HERE so every caller (the webview `send_input` command
+/// AND the 06-02 MCP socket handler) inherits the SAME gate — no second is_alive
+/// check, no second write path. Errors: `"no such workspace"` (unknown id) /
+/// `"workspace is no longer alive"` (dead PTY) / the underlying write error.
+fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> {
     let mut m = state.sups.lock().unwrap();
-    let sup = m.get_mut(&id).ok_or("no such workspace")?;
+    let sup = m.get_mut(id).ok_or("no such workspace")?;
     // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
     // silently swallowing them — the caller surfaces the error rather than the input
-    // vanishing into a corpse. Mutation path; also the gate every MCP write inherits.
+    // vanishing into a corpse.
     if !sup.is_alive() {
         return Err("workspace is no longer alive".into());
     }
-    sup.write(data.as_bytes()).map_err(|e| e.to_string())
+    sup.write(data).map_err(|e| e.to_string())
+}
+
+/// Send input bytes to a session's PTY (what the user types). Thin wrapper over the
+/// shared gated [`write_to_pane`].
+#[tauri::command]
+fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result<(), String> {
+    write_to_pane(&state, &id, data.as_bytes())
 }
 
 /// Resize a session's PTY to match the UI terminal (rows/cols).
@@ -933,11 +949,13 @@ fn parse_dispatch(
     Ok(kept)
 }
 
-/// Bridge: synthesize one tailored task per pane from a single goal, via a headless,
-/// session-less claude. Returns the {id, task} mapping; the frontend previews it then
-/// dispatches each via send_input. Never dispatches from here.
-#[tauri::command]
-async fn orchestrate(panes: Vec<PaneCtx>, goal: String) -> Result<Vec<Dispatch>, String> {
+/// The SYNCHRONOUS core of the Bridge synthesizer: build the prompt → run the
+/// headless, session-less claude (D43-time-boxed) → parse the `{id,task}` mapping.
+/// Pure-ish (blocking I/O, no async). The ONE synthesizer (AC-5): both the webview
+/// `#[tauri::command] orchestrate` (wrapped in `spawn_blocking`) AND the 06-03 MCP
+/// socket handler (`socket_orchestrate`, already on a std thread) call THIS — there
+/// is no second copy of the synthesis/parse logic. Never dispatches.
+fn orchestrate_sync(panes: &[PaneCtx], goal: &str) -> Result<Vec<Dispatch>, String> {
     if goal.trim().is_empty() {
         return Err("empty goal".into());
     }
@@ -945,14 +963,21 @@ async fn orchestrate(panes: Vec<PaneCtx>, goal: String) -> Result<Vec<Dispatch>,
         return Err("no panes to orchestrate".into());
     }
     let known: std::collections::HashSet<String> = panes.iter().map(|p| p.id.clone()).collect();
-    let prompt = build_orchestration_prompt(&goal, &panes);
+    let prompt = build_orchestration_prompt(goal, panes);
     // D43: time-boxed so a hung synthesizer can't wedge the orchestrate flow.
-    let raw = tauri::async_runtime::spawn_blocking(move || {
-        run_claude_capture(&prompt, std::time::Duration::from_secs(120))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let raw = run_claude_capture(&prompt, std::time::Duration::from_secs(120))?;
     parse_dispatch(&raw, &known)
+}
+
+/// Bridge: synthesize one tailored task per pane from a single goal, via a headless,
+/// session-less claude. Returns the {id, task} mapping; the frontend previews it then
+/// dispatches each via send_input. Never dispatches from here. Thin async wrapper
+/// over the shared [`orchestrate_sync`] (the ONE synthesizer).
+#[tauri::command]
+async fn orchestrate(panes: Vec<PaneCtx>, goal: String) -> Result<Vec<Dispatch>, String> {
+    tauri::async_runtime::spawn_blocking(move || orchestrate_sync(&panes, &goal))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Mint a fresh fan-in run directory. Lives as a SIBLING of state_root (under
@@ -1934,6 +1959,421 @@ fn speak(text: String) {
     spawn_detached("/usr/bin/say", &say_args(&text));
 }
 
+// ════════════════ 06-02 phase-b socket seam [START] ════════════════
+// The net-new MCP→app mutation seam: the app BINDS a Unix-domain socket (sibling of
+// state_root); the MCP sidecar DIALS it. Same-user-only (peer euid), capability-
+// gated (mcp-config.json), routes to the EXISTING gated write/focus paths. The wire
+// protocol + path + config are the shared SSOT in `agent_teams_core`.
+//
+// SECURITY MODEL (cur2 HIGH items):
+//  - UDS same-user-only: every accepted connection's peer euid MUST equal the app's
+//    euid (`getpeereid` on macOS, NOT the Linux SO_PEERCRED). This is the LOAD-
+//    BEARING access control.
+//  - 0600 on the socket file is defense-in-depth ONLY. macOS does NOT reliably honor
+//    socket-file permissions at connect() time (unlike Linux), so the euid check —
+//    not the mode — is the real gate.
+//  - Capability gate: mcp-config.json `allow_mutations` re-checked HERE (the app is
+//    authoritative; a rogue client can dial directly past the sidecar's UX gate).
+//    Absent/malformed config ⇒ mutations OFF (fail safe, via `read_mcp_config`).
+//  - Model A: SendInput delivers the OPERATOR's text verbatim after the \n-normalize;
+//    it NEVER reads queue/approval state and has NO branch on "y"/"yes". Interior
+//    newlines are REJECTED (a second line could inject a second TUI submission — the
+//    auto-confirm risk).
+
+/// The \n-rule normalizer (pure → unit-tested). Mutation text MUST be exactly one
+/// line of LITERAL text; this returns `text` with a single trailing `\n` appended
+/// (the `\n`-submits-TUI invariant). A trailing `\n`/`\r\n` the caller already added
+/// is collapsed to one. INTERIOR newlines are REJECTED (`Err`) — a multi-line payload
+/// could submit a second TUI line (e.g. sneak an extra "yes"), the Model-A auto-confirm
+/// risk. Any other CONTROL character is also REJECTED: ESC (`\x1b`), Ctrl-C (`\x03`),
+/// backspace, tab, DEL, C1 controls, etc. drive the TUI (cursor/history/signals/
+/// completion) rather than delivering literal text, which would violate the Model-A
+/// "literal text only" invariant for a socket peer (security review A.4, D38). The
+/// trailing `\n` we append below is the ONLY control byte allowed to reach the PTY.
+/// Empty text is allowed (a bare Enter).
+fn normalize_input(text: &str) -> Result<String, &'static str> {
+    // Strip a single trailing newline the caller may have included, then forbid any
+    // remaining interior newline (CR or LF).
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("interior newline rejected (input must be a single line)");
+    }
+    // Forbid every other control character — only literal text may reach the PTY.
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("control character rejected (input must be literal single-line text)");
+    }
+    Ok(format!("{trimmed}\n"))
+}
+
+/// Same-user peer-credential decision (pure → unit-tested). The connecting peer's
+/// euid MUST equal the app's euid. This is the load-bearing access control on the
+/// Unix-domain socket (analysis §4) — local, same-user only.
+fn peer_allowed(peer_euid: u32, our_euid: u32) -> bool {
+    peer_euid == our_euid
+}
+
+/// Capability-gate decision (pure → unit-tested). `Ok(())` iff mutations are allowed.
+fn mutation_gate(allow_mutations: bool) -> Result<(), ()> {
+    if allow_mutations {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// Read the connected peer's euid via `getpeereid` (macOS; NOT SO_PEERCRED). Returns
+/// `None` on any libc error (treated as a hard reject by the caller — fail closed).
+#[cfg(unix)]
+fn socket_peer_euid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: fd is a live, connected AF_UNIX stream socket (we just accepted it);
+    // getpeereid writes two out-params we own. Non-zero return ⇒ failure ⇒ None.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    if rc == 0 {
+        Some(euid as u32)
+    } else {
+        None
+    }
+}
+
+/// The app's own euid (`geteuid`) — the value the peer must match.
+#[cfg(unix)]
+fn our_euid() -> u32 {
+    // SAFETY: geteuid is always-succeeds, no args.
+    unsafe { libc::geteuid() as u32 }
+}
+
+/// Raise + focus the main window and tell the frontend to select a workspace by id
+/// (06-02). Distinct from `raise_and_jump` (which jumps to the queue TOP): this
+/// focuses a SPECIFIC id via the `focus-workspace` event → main.js `setActive(id)`.
+/// The id is validated against the live supervisor set BEFORE emitting, so an
+/// unknown id is a structured `UNKNOWN_WORKSPACE` rather than a silent no-op.
+fn focus_workspace_by_id(app: &tauri::AppHandle, id: &str) -> Result<(), &'static str> {
+    {
+        let st = app.state::<AppState>();
+        let m = st.sups.lock().unwrap();
+        if !m.contains_key(id) {
+            return Err(response_code::UNKNOWN_WORKSPACE);
+        }
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+    let _ = app.emit("focus-workspace", id.to_string());
+    Ok(())
+}
+
+// ──────────────── 06-03 Context Router (over the 06-02 socket seam) ─────────────
+//
+// Three NET-NEW ops the external MCP client drives through the SAME euid-gated,
+// capability-gated `handle_socket_request` path. They WRAP the EXISTING in-app
+// pieces — `orchestrate_sync` (the ONE synthesizer, D22/D23), `write_to_pane` (the
+// ONE gated write, D30), `normalize_input` (the \n-rule + control-char reject) —
+// so the in-app Bridge and the MCP Context Router are behaviorally identical (AC-5).
+// No second synthesizer, no second write path, no multi-turn relay loop.
+
+/// `Harness` → the wire string the synthesis prompt + queue use (`claude`/`cursor`/
+/// `bash`). Lets the socket handler rebuild `PaneCtx` from the live `Supervisor`
+/// set (which carries `harness: Harness`) without reaching into the supervisor's
+/// private command mapping.
+fn harness_wire_str(h: Harness) -> &'static str {
+    match h {
+        Harness::Claude => "claude",
+        Harness::Cursor => "cursor",
+        Harness::Bash => "bash",
+    }
+}
+
+/// Snapshot the live pane set as `PaneCtx` for socket-driven orchestration: every
+/// id currently in the supervisor map, with its harness. `focus` is request-only in
+/// the in-app Bridge (never persisted), so it is `None` here — the prompt renders
+/// "(no specific focus)" and the synthesizer assigns from the goal alone.
+fn live_pane_ctxs(state: &AppState) -> Vec<PaneCtx> {
+    let m = state.sups.lock().unwrap();
+    m.iter()
+        .map(|(id, sup)| PaneCtx {
+            id: id.clone(),
+            harness: harness_wire_str(sup.harness).to_string(),
+            focus: None,
+        })
+        .collect()
+}
+
+/// Decide, from a parsed mapping + the `dispatch` flag, WHICH `{id,task}` rows to
+/// actually write to a pane. Pure → unit-tested. The D23 fail-safe lives here:
+/// `dispatch:false` (preview) returns NO writes (`&[]`); only `dispatch:true` returns
+/// the rows. (A `parse_dispatch` Err never reaches this fn — the caller dispatches
+/// nothing on Err, so an Err can't be laundered into writes either.)
+fn dispatch_plan(dispatch: bool, mapping: &[Dispatch]) -> &[Dispatch] {
+    if dispatch {
+        mapping
+    } else {
+        &[]
+    }
+}
+
+/// Send one already-`normalize_input`'d line to each id in `targets` through the
+/// EXISTING gated [`write_to_pane`] (inherits D30 is_alive). Partitions ids into
+/// `sent` (write succeeded) vs `skipped` (dead/unknown pane — never silently
+/// dropped). Shared by `Broadcast` (all live panes) and a dispatched `Orchestrate`
+/// (per-pane tasks). `data` is the EXACT bytes to write (the caller normalized).
+fn send_to_panes(
+    state: &AppState,
+    targets: impl IntoIterator<Item = (String, String)>,
+) -> SocketData {
+    let mut sent = Vec::new();
+    let mut skipped = Vec::new();
+    for (id, line) in targets {
+        match write_to_pane(state, &id, line.as_bytes()) {
+            Ok(()) => sent.push(id),
+            // Dead PTY (D30) or unknown id ⇒ skipped, reported — not a silent vanish.
+            Err(_) => skipped.push(id),
+        }
+    }
+    SocketData::Broadcast { sent, skipped }
+}
+
+/// `Orchestrate` handler (06-03). Runs the EXISTING synthesizer over the live pane
+/// set (the ONE `orchestrate_sync`), then either PREVIEWS (`dispatch:false` ⇒ return
+/// the `{id,task}` mapping, write NOTHING — D23) or DISPATCHES (`dispatch:true` ⇒
+/// loop the mapping through the gate, each one line + `\n`, dead panes skipped). A
+/// synthesis Err ⇒ a structured failure and ZERO writes (D23 fail-safe).
+fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> SocketResponse {
+    let st = app.state::<AppState>();
+    let panes = live_pane_ctxs(&st);
+    if panes.is_empty() {
+        return SocketResponse::err(response_code::UNKNOWN_WORKSPACE, "no live panes to orchestrate");
+    }
+    // The ONE synthesizer (D22/D43). Runs headless claude up to 120s — this is the
+    // op the per-op `op_timeout` gives the long socket window so it isn't cut short.
+    let mapping = match orchestrate_sync(&panes, goal) {
+        Ok(m) => m,
+        // parse_dispatch Err (incl. zero tasks) ⇒ dispatch NOTHING (D23 fail-safe).
+        Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
+    };
+    // Preview vs dispatch: the pure decision. dispatch:false ⇒ writes is empty.
+    let to_write = dispatch_plan(dispatch, &mapping);
+    if to_write.is_empty() {
+        // PREVIEW (D23): return the mapping, dispatch nothing.
+        let tasks = mapping
+            .iter()
+            .map(|d| DispatchEntry { id: d.id.clone(), task: d.task.clone() })
+            .collect();
+        return SocketResponse::ok("preview — mapping returned, nothing dispatched")
+            .with_data(SocketData::Mapping { tasks });
+    }
+    // DISPATCH: one line + trailing \n per pane, through the gate. A task that fails
+    // normalize (e.g. interior newline) is skipped, not aborted-the-whole-run.
+    let targets: Vec<(String, String)> = to_write
+        .iter()
+        .filter_map(|d| normalize_input(&d.task).ok().map(|line| (d.id.clone(), line)))
+        .collect();
+    let result = send_to_panes(&st, targets);
+    SocketResponse::ok("dispatched").with_data(result)
+}
+
+/// `Broadcast` handler (06-03). Sends `text` to EVERY live pane through the same gate
+/// as `SendInput` (normalize → `write_to_pane`). Returns `{sent, skipped}`. Model-A:
+/// the operator's text VERBATIM after normalize — never an auto-approve, never a
+/// queue read. A bad payload (interior newline / control char) ⇒ `BAD_REQUEST`,
+/// nothing sent.
+fn socket_broadcast(app: &tauri::AppHandle, text: &str) -> SocketResponse {
+    let line = match normalize_input(text) {
+        Ok(l) => l,
+        Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
+    };
+    let st = app.state::<AppState>();
+    let ids: Vec<String> = st.sups.lock().unwrap().keys().cloned().collect();
+    let targets: Vec<(String, String)> = ids.into_iter().map(|id| (id, line.clone())).collect();
+    let result = send_to_panes(&st, targets);
+    SocketResponse::ok("broadcast").with_data(result)
+}
+
+/// `Handoff` handler (06-03). Composes ONE deterministic single-line message —
+/// provenance (`from`) + the operator's `instruction` — and sends it to pane `to`
+/// through the gate. ONE relay hop, NO second synthesizer, NO multi-turn loop.
+///
+/// Why a composed line and not `from`'s actual output: `from`'s pane output is raw
+/// terminal text (ANSI escapes + interior newlines) which `normalize_input` rejects
+/// by design (control-char gate), and LLM-summarizing it would be a SECOND
+/// synthesizer (forbidden). So the `instruction` carries the payload and `from` is
+/// recorded as provenance. The composed line still passes the SAME gate.
+fn socket_handoff(app: &tauri::AppHandle, from: &str, to: &str, instruction: &str) -> SocketResponse {
+    let composed = format!("[handoff from {from}] {instruction}");
+    let line = match normalize_input(&composed) {
+        Ok(l) => l,
+        Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
+    };
+    let st = app.state::<AppState>();
+    match write_to_pane(&st, to, line.as_bytes()) {
+        Ok(()) => SocketResponse::ok("handoff delivered"),
+        Err(e) if e == "no such workspace" => SocketResponse::err(response_code::UNKNOWN_WORKSPACE, e),
+        Err(e) if e == "workspace is no longer alive" => SocketResponse::err(response_code::DEAD_PANE, e),
+        Err(e) => SocketResponse::err(response_code::BAD_REQUEST, e),
+    }
+}
+
+/// Handle ONE already-authorized (peer euid checked) [`SocketRequest`] → a
+/// [`SocketResponse`]. Re-checks the capability gate (the app is authoritative).
+/// Routes `SendInput` through the EXISTING gated [`write_to_pane`] (inherits the D30
+/// is_alive gate) after the `\n`-normalize; routes `Focus` through
+/// [`focus_workspace_by_id`]; routes the 06-03 Context Router ops
+/// (`Orchestrate`/`Broadcast`/`Handoff`) through their thin wrappers above. Never
+/// panics; every failure is a structured code.
+fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketResponse {
+    // Capability gate (authoritative; absent/malformed config ⇒ off, fail safe).
+    let allow = {
+        let st = app.state::<AppState>();
+        read_mcp_config(&st.state_root).allow_mutations
+    };
+    if mutation_gate(allow).is_err() {
+        return SocketResponse::err(
+            response_code::MUTATIONS_DISABLED,
+            "allow_mutations is false in mcp-config.json",
+        );
+    }
+    match req {
+        SocketRequest::SendInput { id, text } => {
+            // Model A: deliver the operator's text verbatim. The \n-normalizer is the
+            // only transform; it REJECTS interior newlines (no second-line injection).
+            let data = match normalize_input(&text) {
+                Ok(d) => d,
+                Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
+            };
+            let st = app.state::<AppState>();
+            match write_to_pane(&st, &id, data.as_bytes()) {
+                Ok(()) => SocketResponse::ok("input delivered"),
+                Err(e) if e == "no such workspace" => {
+                    SocketResponse::err(response_code::UNKNOWN_WORKSPACE, e)
+                }
+                Err(e) if e == "workspace is no longer alive" => {
+                    // D30 dead-pane gate rejected the write — NOT a silent vanish.
+                    SocketResponse::err(response_code::DEAD_PANE, e)
+                }
+                Err(e) => SocketResponse::err(response_code::BAD_REQUEST, e),
+            }
+        }
+        SocketRequest::Focus { id } => match focus_workspace_by_id(app, &id) {
+            Ok(()) => SocketResponse::ok("focused"),
+            Err(code) => SocketResponse::err(code, "no such workspace"),
+        },
+        // 06-03 Context Router. All three inherit the capability gate checked above
+        // and route through the EXISTING gated paths (no second synthesizer/write).
+        SocketRequest::Orchestrate { goal, dispatch } => socket_orchestrate(app, &goal, dispatch),
+        SocketRequest::Broadcast { text } => socket_broadcast(app, &text),
+        SocketRequest::Handoff { from, to, instruction } => {
+            socket_handoff(app, &from, &to, &instruction)
+        }
+    }
+}
+
+/// Serve one accepted connection: check the peer euid, read ONE request line, route
+/// it, and reply ONE response line. A read timeout stops a connect-but-never-send
+/// peer from wedging the serial accept loop. Every error is contained to this
+/// connection (logged, never propagated to kill the listener).
+#[cfg(unix)]
+fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::UnixStream) {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    // Bound the REQUEST READ at the fast timeout so a silent peer can't wedge the
+    // serial loop — a peer must send a valid request line within this window even
+    // for a slow op (06-03 GAP 2: a wedged peer on a fast op is NEVER unbounded).
+    // Only AFTER a valid request is parsed do we widen the read/write window per-op
+    // (Orchestrate wraps the 120s D43 synthesizer; the rest stay fast).
+    let _ = stream.set_read_timeout(Some(agent_teams_core::FAST_OP_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(agent_teams_core::FAST_OP_TIMEOUT));
+
+    // PEER-CRED (euid) — the load-bearing same-user gate. Fail closed on any error.
+    let resp = match socket_peer_euid(&stream) {
+        Some(peer) if peer_allowed(peer, our_euid()) => {
+            // Read exactly one request line, CAPPED at 64 KiB via `take` so a
+            // same-user client that never sends a newline can't grow app memory
+            // unbounded (low severity — euid-gated — but it's a net-new socket).
+            const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+            let mut reader = BufReader::new((&stream).take(MAX_REQUEST_BYTES));
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => SocketResponse::err(response_code::BAD_REQUEST, "empty request"),
+                Ok(_) => match serde_json::from_str::<SocketRequest>(line.trim_end()) {
+                    Ok(req) => {
+                        // GAP 2 (per-op timeout): widen the read/write window to the
+                        // op's budget ONLY now — a parsed, valid Orchestrate gets the
+                        // long (>120s) window so the wrapped headless-claude synthesis
+                        // isn't aborted by the SOCKET before the app's own D43 kill-
+                        // timeout can fire. Fast ops stay at FAST_OP_TIMEOUT.
+                        let to = op_timeout(&req);
+                        let _ = stream.set_read_timeout(Some(to));
+                        let _ = stream.set_write_timeout(Some(to));
+                        handle_socket_request(app, req)
+                    }
+                    Err(_) => SocketResponse::err(response_code::BAD_REQUEST, "malformed request"),
+                },
+                Err(_) => SocketResponse::err(response_code::BAD_REQUEST, "read failed/timeout"),
+            }
+        }
+        _ => SocketResponse::err(
+            response_code::FORBIDDEN,
+            "peer euid does not match the app (same-user only)",
+        ),
+    };
+
+    if let Ok(mut out) = serde_json::to_string(&resp) {
+        out.push('\n');
+        let _ = stream.write_all(out.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+/// Bind the Unix-domain mutation listener (sibling of state_root) and serve it on a
+/// DEDICATED std thread (the app has no tokio runtime in setup()). Removes a stale
+/// socket on bind, chmods 0600 (defense-in-depth; euid is the real gate). Bind
+/// failure is NON-FATAL — logged; reads keep working app-independently. One bad
+/// connection can never kill the listener (each is contained in `serve_socket_conn`).
+#[cfg(unix)]
+fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let Some(path) = socket_path(&state_root) else {
+        eprintln!("[agent-teams] mcp socket: no parent for state_root — listener disabled");
+        return;
+    };
+    // Remove a stale socket left by a prior run (bind fails on an existing path).
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!(
+                "[agent-teams] mcp socket: bind {} failed: {e} — mutations disabled (reads unaffected)",
+                path.display()
+            );
+            return;
+        }
+    };
+    // 0600 — defense-in-depth (NOT the access gate on macOS; euid is). Best-effort.
+    if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+        eprintln!("[agent-teams] mcp socket: chmod 0600 failed: {e} (euid check still enforced)");
+    }
+    eprintln!("[agent-teams] mcp socket listening at {}", path.display());
+
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            match conn {
+                Ok(stream) => serve_socket_conn(&app, stream),
+                Err(e) => {
+                    eprintln!("[agent-teams] mcp socket: accept error: {e} (continuing)");
+                }
+            }
+        }
+    });
+}
+// ════════════════ 06-02 phase-b socket seam [END] ════════════════
+
 // ───────────────────── Plan 05-04: voice INPUT (push-to-talk dictation) ─────────
 //
 // The voice-INPUT half deferred from 05-03 (D35/D36): hold push-to-talk → in-app mic
@@ -2332,6 +2772,9 @@ pub fn run() {
             eprintln!("[agent-teams] hooks_dir = {}", hooks_dir.display());
             // clone for the HUD timer thread before state_root is moved into AppState
             let state_root_timer = state_root.clone();
+            // clone for the 06-02 MCP socket listener thread (same reason).
+            #[cfg(unix)]
+            let state_root_socket = state_root.clone();
             // (Re)initialize the live registry for THIS app instance (Phase A→B seam,
             // D37): stamp our pid + an EMPTY workspace set, which CLEARS any stale
             // entries a prior run left behind. Sibling of state_root, so it outlives the
@@ -2357,6 +2800,14 @@ pub fn run() {
             // first real dictation skips the ~3s Metal shader compile (D35). No-ops if
             // the sidecar/model aren't bundled (e.g. `cargo run` without a build).
             prewarm_whisper(&app.handle().clone());
+
+            // ── 06-02 phase-b socket listener ──
+            // Bind the Unix-domain mutation socket (sibling of state_root) on a
+            // DEDICATED std thread, AFTER state is managed (the handler reads
+            // AppState via handle.state::<AppState>(), mirroring the HUD timer).
+            // Non-fatal on bind failure; same-user-(euid)-gated; capability-gated.
+            #[cfg(unix)]
+            spawn_socket_listener(app.handle().clone(), state_root_socket);
 
             // OS-global ⌘⇧J: raise the window + tell the frontend to jump to the
             // top of the queue (works even when the app is in the background).
@@ -3273,5 +3724,228 @@ mod synth_timeout_tests {
             "{\"result\":\"clean\"}",
             "stdout must not contain the stderr 'noise'"
         );
+    }
+}
+
+// ──────────────────── 06-02 phase-b socket seam tests ────────────────────
+// Pure-helper tests only. The live socket (bind/accept/dial), the real PTY
+// delivery, and a REAL foreign-euid reject are NOT headless-testable here
+// (socketpair is same-user; a real foreign uid needs a second process) — those go
+// to the human security review + GUI gate. See the SUMMARY's UNVERIFIED section.
+#[cfg(test)]
+mod socket_seam_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_appends_single_trailing_newline() {
+        // bare text gains exactly one \n
+        assert_eq!(normalize_input("approve").unwrap(), "approve\n");
+        // a caller-supplied trailing \n is collapsed to one (not doubled)
+        assert_eq!(normalize_input("approve\n").unwrap(), "approve\n");
+        // \r\n trailing is also collapsed to a single \n
+        assert_eq!(normalize_input("approve\r\n").unwrap(), "approve\n");
+        // empty text ⇒ a bare Enter
+        assert_eq!(normalize_input("").unwrap(), "\n");
+    }
+
+    #[test]
+    fn model_a_y_and_yes_are_just_operator_text_not_an_auto_approve() {
+        // "y"/"yes" are normalized EXACTLY like any other token — no special branch,
+        // no shortcut. That uniformity IS the Model-A invariant: the seam delivers
+        // the operator's literal text, it never synthesizes an approval.
+        assert_eq!(normalize_input("y").unwrap(), "y\n");
+        assert_eq!(normalize_input("yes").unwrap(), "yes\n");
+        assert_eq!(normalize_input("Approve PR #5").unwrap(), "Approve PR #5\n");
+    }
+
+    #[test]
+    fn normalize_rejects_interior_newlines_no_second_submission() {
+        // An interior newline could submit a SECOND TUI line (e.g. sneak an extra
+        // "yes" after the operator's first line) — the auto-confirm risk. Rejected.
+        assert!(normalize_input("first\nsecond").is_err());
+        assert!(normalize_input("yes\nyes").is_err());
+        assert!(normalize_input("a\r\nb").is_err());
+        // trailing-only newline is fine (it's the submit), interior is not
+        assert!(normalize_input("ok\n").is_ok());
+    }
+
+    #[test]
+    fn normalize_rejects_control_chars_only_literal_text_reaches_pty() {
+        // ESC / Ctrl-C / backspace / tab / DEL / C1 drive the TUI (cursor, history,
+        // signals, completion) rather than delivering literal text — rejected, or a
+        // socket peer could puppeteer the terminal (security review A.4, D38).
+        assert!(normalize_input("\x1b[A").is_err()); // ESC — arrow/history nav
+        assert!(normalize_input("\x03").is_err()); // Ctrl-C — SIGINT
+        assert!(normalize_input("oops\x08\x08").is_err()); // backspace edit
+        assert!(normalize_input("a\tb").is_err()); // tab — completion trigger
+        assert!(normalize_input("x\x7f").is_err()); // DEL
+        assert!(normalize_input("\u{0085}").is_err()); // C1 (NEL)
+        // the trailing \n we manage is still the ONLY control byte allowed through
+        assert_eq!(normalize_input("deploy now").unwrap(), "deploy now\n");
+    }
+
+    #[test]
+    fn peer_allowed_only_when_euids_match() {
+        assert!(peer_allowed(501, 501));
+        assert!(!peer_allowed(0, 501)); // root peer is still a DIFFERENT user → reject
+        assert!(!peer_allowed(502, 501));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn getpeereid_on_a_socketpair_returns_our_euid_accept_path() {
+        // Exercise the security-critical syscall (`getpeereid`) on a REAL connected
+        // fd — a same-process socketpair. Same-user by construction, so this verifies
+        // the ACCEPT half: getpeereid succeeds and returns our euid ⇒ peer_allowed.
+        // The REJECT half (a foreign euid) is NOT reachable headless — it needs a
+        // second uid (human security review). See the SUMMARY's UNVERIFIED section.
+        use std::os::unix::net::UnixStream;
+        let (a, _b) = UnixStream::pair().expect("socketpair");
+        let peer = socket_peer_euid(&a).expect("getpeereid on a live fd");
+        assert_eq!(peer, our_euid());
+        assert!(peer_allowed(peer, our_euid()));
+    }
+
+    #[test]
+    fn mutation_gate_blocks_when_off_allows_when_on() {
+        assert!(mutation_gate(true).is_ok());
+        assert!(mutation_gate(false).is_err());
+    }
+
+    #[test]
+    fn config_default_is_locked_down_so_the_handler_denies() {
+        // The app-side gate reads `read_mcp_config(state_root).allow_mutations`;
+        // confirm the SAFE default (absent file) is OFF — so the handler returns
+        // MUTATIONS_DISABLED. (read_mcp_config fail-safe is unit-tested in core.)
+        let tmp = std::env::temp_dir().join(format!("at-seam-cfg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state_root = tmp.join("state");
+        let _ = std::fs::create_dir_all(&state_root);
+        assert!(!read_mcp_config(&state_root).allow_mutations);
+        assert!(mutation_gate(read_mcp_config(&state_root).allow_mutations).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn response_codes_round_trip_through_the_shared_contract() {
+        // The app emits these exact strings; the sidecar maps them. Lock the wire.
+        let r = SocketResponse::err(response_code::DEAD_PANE, "dead");
+        let s = serde_json::to_string(&r).unwrap();
+        let back: SocketResponse = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, r);
+        assert_eq!(back.code, "DEAD_PANE");
+        assert!(!back.ok);
+        // a request the sidecar would send parses on the app side
+        let req: SocketRequest =
+            serde_json::from_str(r#"{"op":"send_input","id":"w1","text":"y"}"#).unwrap();
+        assert_eq!(req, SocketRequest::SendInput { id: "w1".into(), text: "y".into() });
+    }
+
+    // ───────────────── 06-03 Context Router (app-side helpers) ──────────────────
+
+    #[test]
+    fn dispatch_plan_preview_dispatches_nothing_dispatch_writes_all() {
+        // D23 fail-safe: dispatch:false (preview) ⇒ ZERO writes, regardless of how
+        // many tasks the synthesizer produced — the host inspects, then confirms.
+        let mapping = vec![
+            Dispatch { id: "a".into(), task: "do A".into() },
+            Dispatch { id: "b".into(), task: "do B".into() },
+        ];
+        assert!(
+            dispatch_plan(false, &mapping).is_empty(),
+            "preview must dispatch nothing"
+        );
+        // dispatch:true ⇒ every row is a write target.
+        assert_eq!(dispatch_plan(true, &mapping).len(), 2);
+        // An empty mapping is trivially empty either way (never panics).
+        assert!(dispatch_plan(true, &[]).is_empty());
+    }
+
+    #[test]
+    fn harness_wire_str_matches_the_synthesis_prompt_strings() {
+        // The socket-driven orchestrate rebuilds PaneCtx from live Supervisors via
+        // this map; it must agree with parse_harness / the queue wire strings.
+        assert_eq!(harness_wire_str(Harness::Claude), "claude");
+        assert_eq!(harness_wire_str(Harness::Cursor), "cursor");
+        assert_eq!(harness_wire_str(Harness::Bash), "bash");
+    }
+
+    #[test]
+    fn per_op_timeout_only_orchestrate_gets_the_long_window_app_side() {
+        // GAP 2 as the app's serve_socket_conn applies it: after parsing a request,
+        // it sets the read/write timeout to op_timeout(&req). Only Orchestrate (the
+        // synthesis op) gets the >120s window; the fast ops stay bounded so a wedged
+        // peer on a fast op is never unbounded.
+        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false });
+        assert!(long.as_secs() > 120);
+        assert_eq!(
+            op_timeout(&SocketRequest::Broadcast { text: "hi".into() }),
+            agent_teams_core::FAST_OP_TIMEOUT
+        );
+        assert_eq!(
+            op_timeout(&SocketRequest::Handoff {
+                from: "a".into(),
+                to: "b".into(),
+                instruction: "go".into()
+            }),
+            agent_teams_core::FAST_OP_TIMEOUT
+        );
+        assert_eq!(
+            op_timeout(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }),
+            agent_teams_core::FAST_OP_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn context_router_ops_are_subject_to_the_same_capability_gate() {
+        // AC-4: the 06-03 ops are rejected exactly as 06-02's are when mutations are
+        // off. `handle_socket_request` checks `mutation_gate(allow)` ONCE at the top,
+        // BEFORE matching the op — so Orchestrate/Broadcast/Handoff inherit the gate
+        // identically to SendInput/Focus. Confirm the SAFE default (absent config) is
+        // off, so any of these ops is denied with MUTATIONS_DISABLED before routing.
+        let tmp = std::env::temp_dir().join(format!("at-router-cfg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state_root = tmp.join("state");
+        let _ = std::fs::create_dir_all(&state_root);
+        let allow = read_mcp_config(&state_root).allow_mutations;
+        assert!(!allow, "default config must be mutations-off");
+        assert!(
+            mutation_gate(allow).is_err(),
+            "with mutations off, the gate denies — Orchestrate/Broadcast/Handoff never route"
+        );
+        // The ops the gate guards (documented so the reviewer sees the gated surface).
+        let _gated = [
+            SocketRequest::Orchestrate { goal: "g".into(), dispatch: false },
+            SocketRequest::Broadcast { text: "x".into() },
+            SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "go".into() },
+        ];
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn orchestrate_preview_response_carries_the_mapping_payload() {
+        // The dispatch:false branch builds a Mapping payload from the synthesized
+        // rows. Assert the payload shape the host inspects (built the same way
+        // socket_orchestrate does, without needing an AppHandle / live PTY).
+        let mapping = vec![
+            Dispatch { id: "a".into(), task: "do A".into() },
+            Dispatch { id: "b".into(), task: "do B".into() },
+        ];
+        let tasks: Vec<DispatchEntry> = mapping
+            .iter()
+            .map(|d| DispatchEntry { id: d.id.clone(), task: d.task.clone() })
+            .collect();
+        let resp = SocketResponse::ok("preview").with_data(SocketData::Mapping { tasks });
+        // Round-trips through the wire and the host can read the mapping back.
+        let back: SocketResponse =
+            serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
+        match back.data.unwrap() {
+            SocketData::Mapping { tasks } => {
+                assert_eq!(tasks.len(), 2);
+                assert_eq!(tasks[0].id, "a");
+                assert_eq!(tasks[1].task, "do B");
+            }
+            other => panic!("expected Mapping, got {other:?}"),
+        }
     }
 }

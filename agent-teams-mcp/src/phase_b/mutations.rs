@@ -13,13 +13,20 @@
 //!
 //! **Model A invariant.** A mutation routes the *human's* input and notifies; it
 //! NEVER auto-approves an agent's pending prompt and NEVER auto-empties the ranked
-//! queue (D9–D10).
+//! queue (D9–D10). These fns take only `(id, text)` / `(id)` and pass the operator's
+//! text through verbatim — they NEVER read queue / approval state and have NO branch
+//! keyed on "y"/"yes". That ABSENCE is the invariant; the app boundary normalizes
+//! and gates.
 
-#![allow(dead_code)] // Scaffold: unregistered, unconsumed.
+#![allow(dead_code)] // Wired into the (feature-gated) tool router by main.rs.
+
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::socket::{self, response_code, SocketRequest};
 use super::PhaseBError;
+use agent_teams_core::SocketData;
 
 /// Args for the future `team_send_input` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -42,7 +49,7 @@ pub struct FocusWorkspaceArgs {
 
 /// Acknowledgement a mutation tool returns once implemented. Object-rooted (MCP
 /// `outputSchema` discipline, Phase-A gotcha) via the `schemars` derive.
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct MutationAck {
     /// `true` iff the app applied the mutation.
     pub ok: bool,
@@ -72,54 +79,303 @@ pub enum MutationError {
 /// [`super::socket::response_code`] (those come from a *present* app).
 pub const APP_NOT_RUNNING: &str = "APP_NOT_RUNNING";
 
-/// `team_send_input` (Phase B). When implemented it MUST: (1) build
-/// [`super::socket::SocketRequest::SendInput`]`{id,text}` and
-/// [`super::socket::dial`] it; (2) a socket that is absent / refuses ⇒
-/// [`MutationError::AppNotRunning`] ([`APP_NOT_RUNNING`]); (3) map a non-`OK`
-/// reply (e.g. the `is_alive()` / D30 dead-pane gate) to
-/// [`MutationError::Rejected`] — never a silent vanish (AC-2); (4) NEVER
-/// auto-approve (Model A). Today: inert.
-pub fn team_send_input(_args: SendInputArgs) -> Result<MutationAck, PhaseBError> {
-    Err(PhaseBError::Incomplete(
-        "team_send_input: Phase B — socket dial + is_alive/\\n gate routing not implemented",
-    ))
+/// Map the app's [`super::socket::SocketResponse`] (or a transport failure) into a
+/// sidecar [`MutationError`] / [`MutationAck`]. Pure → unit-testable without I/O.
+///
+/// - transport `Incomplete` (socket absent / refused / wedged) ⇒ [`MutationError::AppNotRunning`].
+/// - reply `ok:true` ⇒ [`MutationAck`].
+/// - reply `ok:false` (e.g. `DEAD_PANE` from the D30 gate, `UNKNOWN_WORKSPACE`,
+///   `MUTATIONS_DISABLED`, `FORBIDDEN`, `BAD_REQUEST`) ⇒ [`MutationError::Rejected`] —
+///   never a silent vanish (AC-2).
+pub fn map_reply(reply: Result<socket::SocketResponse, PhaseBError>) -> Result<MutationAck, MutationError> {
+    match reply {
+        // Any dial failure means we could not reach the live app.
+        Err(_) => Err(MutationError::AppNotRunning),
+        Ok(resp) if resp.ok => Ok(MutationAck { ok: true, detail: resp.detail }),
+        Ok(resp) => Err(MutationError::Rejected(resp.code)),
+    }
 }
 
-/// `team_focus_workspace` (Phase B). When implemented: dial
-/// [`super::socket::SocketRequest::Focus`]`{id}`; socket absent ⇒
-/// [`MutationError::AppNotRunning`]. Today: inert.
-pub fn team_focus_workspace(_args: FocusWorkspaceArgs) -> Result<MutationAck, PhaseBError> {
-    Err(PhaseBError::Incomplete(
-        "team_focus_workspace: Phase B — socket dial (focus) not implemented",
-    ))
+/// `team_send_input` (Phase B). Builds [`SocketRequest::SendInput`]`{id,text}`,
+/// dials the app socket, and maps the reply. The sidecar transmits `text`
+/// **verbatim** — the `\n`-rule (one line + single trailing newline) and interior-
+/// newline rejection are enforced at the APP boundary, not divergently here. Socket
+/// absent ⇒ [`MutationError::AppNotRunning`] ([`APP_NOT_RUNNING`]); a non-`OK` reply
+/// (e.g. the `is_alive()` / D30 dead-pane gate, or the `allow_mutations` gate) ⇒
+/// [`MutationError::Rejected`] — never a silent vanish (AC-2). NEVER auto-approves
+/// (Model A): there is no queue read and no branch on the text content.
+pub fn team_send_input(socket_path: &Path, args: SendInputArgs) -> Result<MutationAck, MutationError> {
+    let req = SocketRequest::SendInput { id: args.id, text: args.text };
+    map_reply(socket::dial(socket_path, &req))
+}
+
+/// `team_focus_workspace` (Phase B). Dials [`SocketRequest::Focus`]`{id}`; socket
+/// absent ⇒ [`MutationError::AppNotRunning`]; an unknown id ⇒
+/// [`MutationError::Rejected`]`(UNKNOWN_WORKSPACE)`.
+pub fn team_focus_workspace(socket_path: &Path, args: FocusWorkspaceArgs) -> Result<MutationAck, MutationError> {
+    let req = SocketRequest::Focus { id: args.id };
+    map_reply(socket::dial(socket_path, &req))
+}
+
+/// A short, MCP-client-facing message for a [`MutationError`] (no secrets).
+pub fn mutation_error_message(e: &MutationError) -> String {
+    match e {
+        MutationError::AppNotRunning => format!(
+            "{APP_NOT_RUNNING}: the Agent Teams app is not running (mutations require the live app; reads still work)"
+        ),
+        MutationError::Rejected(code) if code == response_code::DEAD_PANE => {
+            "DEAD_PANE: the target workspace PTY is no longer alive (write rejected, not dropped)".to_string()
+        }
+        MutationError::Rejected(code) if code == response_code::UNKNOWN_WORKSPACE => {
+            "UNKNOWN_WORKSPACE: no such workspace id in the live set".to_string()
+        }
+        MutationError::Rejected(code) if code == response_code::MUTATIONS_DISABLED => {
+            "MUTATIONS_DISABLED: mutations are off in mcp-config.json (allow_mutations=false)".to_string()
+        }
+        MutationError::Rejected(code) if code == response_code::FORBIDDEN => {
+            "FORBIDDEN: caller failed the same-user (euid) check".to_string()
+        }
+        MutationError::Rejected(code) => format!("rejected by the app: {code}"),
+        MutationError::Incomplete(s) => (*s).to_string(),
+    }
+}
+
+// ──────────────── 06-03 Context Router tool plumbing (gated, thin) ──────────────
+//
+// Three NET-NEW tools on top of the 06-02 mutation seam — `team_orchestrate` /
+// `team_broadcast` / `team_handoff`. Like the 06-02 tools they are THIN dialers:
+// each builds a [`SocketRequest`], dials the app socket, and maps the reply. The
+// app owns the synthesis (`orchestrate`) + the gated writes — the sidecar adds NO
+// business logic, NO second synthesizer. The ONLY difference from the 06-02 tools
+// is that two of these ops return STRUCTURED DATA (a preview mapping / a fan-out
+// result), so they map to [`RouterAck`] (carries an optional [`SocketData`]) rather
+// than the bare [`MutationAck`].
+
+/// Args for `team_orchestrate`. `dispatch` defaults FALSE (preview-first, D23) — an
+/// MCP client that omits it gets the SAFE preview, never a blind fan-out.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct OrchestrateArgs {
+    /// The team goal to synthesize into per-pane tasks (via the in-app synthesizer).
+    pub goal: String,
+    /// `false` (default) ⇒ PREVIEW: return the `{id,task}` mapping, dispatch nothing.
+    /// `true` ⇒ DISPATCH: send each task to its pane through the gate. Preview-first.
+    #[serde(default)]
+    pub dispatch: bool,
+}
+
+/// Args for `team_broadcast`. The operator's text, delivered VERBATIM to every live
+/// pane (Model A — never an auto-approve).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BroadcastArgs {
+    /// Exactly ONE line; the app appends the trailing newline + gates each pane.
+    pub text: String,
+}
+
+/// Args for `team_handoff`. ONE relay hop: a composed single-line message
+/// (provenance `from` + `instruction`) is sent to pane `to` through the gate.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct HandoffArgs {
+    /// The pane the work is handed off FROM (provenance; recorded in the message).
+    pub from: String,
+    /// The pane that RECEIVES the relayed instruction.
+    pub to: String,
+    /// The operator's single-line instruction for `to`.
+    pub instruction: String,
+}
+
+/// Acknowledgement a Context Router tool returns. Object-rooted (MCP `outputSchema`
+/// discipline) and carries the OPTIONAL typed [`SocketData`] payload — the
+/// `team_orchestrate{dispatch:false}` preview mapping or the `team_broadcast`
+/// `{sent,skipped}` result. `data` is `null` for ops that only ack (handoff, a
+/// dispatched orchestrate still returns its `{sent,skipped}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct RouterAck {
+    /// `true` iff the app applied the op.
+    pub ok: bool,
+    /// Human-readable detail echoed from the app (never secret-bearing).
+    pub detail: String,
+    /// The typed payload (preview mapping / broadcast result), or `null`.
+    pub data: Option<SocketData>,
+}
+
+/// Map the app's [`socket::SocketResponse`] (or a transport failure) into a
+/// [`RouterAck`] / [`MutationError`], PRESERVING the structured `data` payload. Pure
+/// → unit-testable. Same code-mapping as [`map_reply`]; the only addition is that an
+/// `ok` reply carries its `data` through to the host (the preview mapping / fan-out
+/// result), and a non-`OK` reply is still a structured [`MutationError::Rejected`] —
+/// never a silent vanish.
+pub fn map_router_reply(
+    reply: Result<socket::SocketResponse, PhaseBError>,
+) -> Result<RouterAck, MutationError> {
+    match reply {
+        Err(_) => Err(MutationError::AppNotRunning),
+        Ok(resp) if resp.ok => Ok(RouterAck { ok: true, detail: resp.detail, data: resp.data }),
+        Ok(resp) => Err(MutationError::Rejected(resp.code)),
+    }
+}
+
+/// `team_orchestrate` (06-03). Dials [`SocketRequest::Orchestrate`]`{goal,dispatch}`
+/// — the app runs the EXISTING synthesizer; `dispatch:false` returns the mapping
+/// (preview, D23), `dispatch:true` fans it out. The sidecar adds NO synthesis. This
+/// op needs the LONG read window (the app runs headless claude up to 120s), so it
+/// dials via [`socket::dial_with_timeout`] using the per-op SSOT timeout.
+pub fn team_orchestrate(socket_path: &Path, args: OrchestrateArgs) -> Result<RouterAck, MutationError> {
+    let req = SocketRequest::Orchestrate { goal: args.goal, dispatch: args.dispatch };
+    map_router_reply(socket::dial_op(socket_path, &req))
+}
+
+/// `team_broadcast` (06-03). Dials [`SocketRequest::Broadcast`]`{text}`; the app
+/// sends it to every live pane through the gate and returns `{sent,skipped}`. Model
+/// A: the operator's text verbatim — no queue read, no "y"/"yes" branch.
+pub fn team_broadcast(socket_path: &Path, args: BroadcastArgs) -> Result<RouterAck, MutationError> {
+    let req = SocketRequest::Broadcast { text: args.text };
+    map_router_reply(socket::dial_op(socket_path, &req))
+}
+
+/// `team_handoff` (06-03). Dials [`SocketRequest::Handoff`]`{from,to,instruction}`;
+/// the app composes ONE single-line message and relays it to `to` through the gate.
+/// ONE hop — no multi-turn loop.
+pub fn team_handoff(socket_path: &Path, args: HandoffArgs) -> Result<RouterAck, MutationError> {
+    let req = SocketRequest::Handoff { from: args.from, to: args.to, instruction: args.instruction };
+    map_router_reply(socket::dial_op(socket_path, &req))
 }
 
 /// The Phase-B mutation tool names — the surface the future `#[tool_router]` will
 /// register once IPC + auth land. Listed so the shape is reviewable while unwired.
 pub const MUTATION_TOOLS: &[&str] = &["team_send_input", "team_focus_workspace"];
 
+/// The 06-03 Context Router tool names (registered alongside the mutation tools
+/// under `phase-b-mutations`). Listed so the gated surface is reviewable.
+pub const CONTEXT_ROUTER_TOOLS: &[&str] = &["team_orchestrate", "team_broadcast", "team_handoff"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn mutation_stubs_are_inert_not_panicking() {
-        assert!(matches!(
-            team_send_input(SendInputArgs {
-                id: "w".into(),
-                text: "approve".into()
-            }),
-            Err(PhaseBError::Incomplete(_))
+    fn dial_to_absent_socket_maps_to_app_not_running() {
+        // No app ⇒ connect refused ⇒ the structured APP_NOT_RUNNING outcome, never
+        // a panic and never a silent success.
+        let nope = std::env::temp_dir().join("agent-teams-mut-DEFINITELY-ABSENT.sock");
+        let _ = std::fs::remove_file(&nope);
+        let r = team_send_input(&nope, SendInputArgs { id: "w".into(), text: "approve".into() });
+        assert_eq!(r, Err(MutationError::AppNotRunning));
+        let r = team_focus_workspace(&nope, FocusWorkspaceArgs { id: "w".into() });
+        assert_eq!(r, Err(MutationError::AppNotRunning));
+    }
+
+    #[test]
+    fn map_reply_distinguishes_ok_rejected_and_app_down() {
+        use super::socket::SocketResponse;
+        // ok:true ⇒ ack
+        assert_eq!(
+            map_reply(Ok(SocketResponse::ok("sent"))),
+            Ok(MutationAck { ok: true, detail: "sent".into() })
+        );
+        // ok:false (D30 dead-pane gate) ⇒ Rejected, NOT a silent vanish (AC-2)
+        assert_eq!(
+            map_reply(Ok(SocketResponse::err(response_code::DEAD_PANE, "dead"))),
+            Err(MutationError::Rejected(response_code::DEAD_PANE.to_string()))
+        );
+        // transport failure ⇒ AppNotRunning (AC-3)
+        assert_eq!(
+            map_reply(Err(PhaseBError::Incomplete("x"))),
+            Err(MutationError::AppNotRunning)
+        );
+    }
+
+    #[test]
+    fn error_messages_are_structured_and_secret_free() {
+        let m = mutation_error_message(&MutationError::AppNotRunning);
+        assert!(m.starts_with(APP_NOT_RUNNING));
+        let m = mutation_error_message(&MutationError::Rejected(
+            response_code::MUTATIONS_DISABLED.to_string(),
         ));
-        assert!(matches!(
-            team_focus_workspace(FocusWorkspaceArgs { id: "w".into() }),
-            Err(PhaseBError::Incomplete(_))
-        ));
+        assert!(m.contains("MUTATIONS_DISABLED"));
     }
 
     #[test]
     fn tool_surface_and_codes_are_stable() {
         assert_eq!(MUTATION_TOOLS, &["team_send_input", "team_focus_workspace"]);
         assert_eq!(APP_NOT_RUNNING, "APP_NOT_RUNNING");
+    }
+
+    // ───────────────── 06-03 Context Router tool plumbing ───────────────────────
+
+    #[test]
+    fn context_router_tool_surface_is_stable() {
+        assert_eq!(
+            CONTEXT_ROUTER_TOOLS,
+            &["team_orchestrate", "team_broadcast", "team_handoff"]
+        );
+    }
+
+    #[test]
+    fn map_router_reply_preserves_data_payload_and_distinguishes_outcomes() {
+        use super::socket::SocketResponse;
+        use agent_teams_core::{DispatchEntry, SocketData};
+
+        // ok + Mapping payload (the dispatch:false preview) flows through to the host.
+        let resp = SocketResponse::ok("preview").with_data(SocketData::Mapping {
+            tasks: vec![DispatchEntry { id: "a".into(), task: "do A".into() }],
+        });
+        let ack = map_router_reply(Ok(resp)).expect("ok reply");
+        assert!(ack.ok);
+        match ack.data.expect("mapping payload preserved") {
+            SocketData::Mapping { tasks } => assert_eq!(tasks[0].id, "a"),
+            other => panic!("expected Mapping, got {other:?}"),
+        }
+        // ok + Broadcast payload preserved.
+        let resp = SocketResponse::ok("broadcast")
+            .with_data(SocketData::Broadcast { sent: vec!["a".into()], skipped: vec!["d".into()] });
+        let ack = map_router_reply(Ok(resp)).expect("ok reply");
+        assert!(matches!(ack.data, Some(SocketData::Broadcast { .. })));
+        // non-OK reply ⇒ Rejected (NOT a silent vanish), carrying the code.
+        assert_eq!(
+            map_router_reply(Ok(SocketResponse::err(response_code::DEAD_PANE, "dead"))),
+            Err(MutationError::Rejected(response_code::DEAD_PANE.to_string()))
+        );
+        // transport failure ⇒ AppNotRunning.
+        assert_eq!(
+            map_router_reply(Err(PhaseBError::Incomplete("x"))),
+            Err(MutationError::AppNotRunning)
+        );
+        // a payload-less ok reply ⇒ data is None (handoff acks this way).
+        let ack = map_router_reply(Ok(SocketResponse::ok("handoff delivered"))).unwrap();
+        assert!(ack.data.is_none());
+    }
+
+    #[test]
+    fn router_dials_to_absent_socket_map_to_app_not_running() {
+        // No app ⇒ connect refused ⇒ structured APP_NOT_RUNNING for all three tools,
+        // never a panic and never a silent success.
+        let nope = std::env::temp_dir().join("agent-teams-router-DEFINITELY-ABSENT.sock");
+        let _ = std::fs::remove_file(&nope);
+        assert_eq!(
+            team_orchestrate(&nope, OrchestrateArgs { goal: "g".into(), dispatch: false }),
+            Err(MutationError::AppNotRunning)
+        );
+        assert_eq!(
+            team_broadcast(&nope, BroadcastArgs { text: "hi".into() }),
+            Err(MutationError::AppNotRunning)
+        );
+        assert_eq!(
+            team_handoff(
+                &nope,
+                HandoffArgs { from: "a".into(), to: "b".into(), instruction: "go".into() }
+            ),
+            Err(MutationError::AppNotRunning)
+        );
+    }
+
+    #[test]
+    fn orchestrate_dispatch_arg_defaults_false_preview_first() {
+        // The preview-first invariant at the args boundary: an MCP client that omits
+        // `dispatch` must get the SAFE preview (false), never a blind fan-out.
+        let args: OrchestrateArgs = serde_json::from_str(r#"{"goal":"ship it"}"#).unwrap();
+        assert!(!args.dispatch, "dispatch must default to false (preview-first)");
+        let args: OrchestrateArgs =
+            serde_json::from_str(r#"{"goal":"ship it","dispatch":true}"#).unwrap();
+        assert!(args.dispatch);
     }
 }

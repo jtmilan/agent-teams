@@ -1,0 +1,6 @@
+{
+  "_README": "MCP runtime config for Agent Teams Phase B (06-02, socket layer). SAFE DEFAULTS: mutations are OFF. To ENABLE the team_send_input / team_focus_workspace mutation tools, copy this file (WITHOUT the underscore-prefixed _README keys, which are documentation only) to the SIBLING of the state dir and set allow_mutations to true.",
+  "_LOCATION": "Sibling of state_root: $AGENT_TEAMS_STATE_DIR/../mcp-config.json, else ~/Library/Application Support/mcp-config.json (next to agent-teams-live.json). It is read by BOTH the app socket handler (authoritative) and the MCP sidecar tools. Absent OR malformed => mutations OFF (fail safe).",
+  "_SECURITY": "Mutations flow over a same-user Unix-domain socket (peer euid check). This config is the capability gate only; it carries NO secrets. The HTTP transport + Keychain Bearer are a SEPARATE later PR and are intentionally not represented here.",
+  "allow_mutations": false
+}
