@@ -145,3 +145,17 @@ is the only reading consistent with every hard constraint. Flagged for the revie
 - clippy clean on all new code (only the PRE-EXISTING `compute_queue` map_or at
   `core/mcp/src/lib.rs:109` warns — out of scope per 06-02)
 - `node --check app/src/main.js` → OK (untouched)
+
+---
+
+## Post-merge correction — the router bug this verification MISSED (commit `cb999a3`)
+
+The gates above were **all green yet the entire Phase-B mutation tool surface was DEAD.** The `#[tool_handler]` on `impl ServerHandler for TeamServer` (`agent-teams-mcp/src/main.rs:370`) had **no `router` arg** → rmcp-macros 1.7 defaulted it to `Self::tool_router()` (the **read-only BASE** router) for `list_tools`/`call_tool`, while `new()` merged the mutation router into the **instance field** `self.tool_router`. Net: all 5 mutation tools (`team_send_input`/`team_focus_workspace`/`team_orchestrate`/`team_broadcast`/`team_handoff`) were written to `self.tool_router` but **never served** — advertised in `get_info`, **ABSENT from `tools/list`**, uncallable even with the feature on + `allow_mutations:true`.
+
+**Why every check above passed anyway:** the Rust unit tests exercise the handler functions directly (not the rmcp tool registry), and the `strings`-grep finds the tool names in `get_info`/instructions (not in the served `tools/list`). **Neither can see macro-level registration.**
+
+**Fix:** `#[tool_handler(router = self.tool_router)]` → serves from the merged instance field. **Verify trick (the only check that catches this):** pipe `initialize` + `notifications/initialized` + `tools/list` JSON-RPC to a built `--release --features phase-b-mutations` binary over stdio and parse `result.tools[].name` → **8 tools (was 3).**
+
+**Live end-to-end gate PASSED (the plan's blocking GUI checkpoint):** the operator drove the real MCP client (Claude Code + Cursor) against the running app with `allow_mutations:true` — `team_get_queue` (link ✓, 3 panes), `team_handoff p0→p1` (delivered ✓), gate-false → `MUTATIONS_DISABLED` ✓ → restored true ✓. The whole client→socket→app→pane mutation surface works end-to-end. See [[mcp-tool-handler-router-bug]].
+
+**Merged:** PR #58 → main `abe1939` (loop closed PLAN ✓ APPLY ✓ UNIFY ✓; D44). Phase 06 = 3/3 COMPLETE.
