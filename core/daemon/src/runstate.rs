@@ -158,4 +158,21 @@ mod tests {
         fs::write(&path, "{ not json").unwrap();
         assert!(read_runstate(s.path()).is_none());
     }
+
+    /// The documented omit-on-write contract: a DEFAULT record (both optionals None)
+    /// serializes to JUST `{"schema":1}` (skip_serializing_if drops the Nones) and reads
+    /// back as default. The both-Some roundtrip above never triggers the omit path, so a
+    /// serde-attribute regression on either optional would escape it.
+    #[test]
+    fn default_runstate_omits_none_optionals_and_roundtrips() {
+        assert_eq!(
+            serde_json::to_string(&DaemonRunState::default()).unwrap(),
+            r#"{"schema":1}"#,
+            "None optionals must be omitted on write"
+        );
+        let s = Scratch::new("default");
+        write_runstate(s.path(), &DaemonRunState::default()).unwrap();
+        let back = read_runstate(s.path()).expect("default run state parses");
+        assert_eq!(back, DaemonRunState::default(), "omitted fields default back to None");
+    }
 }

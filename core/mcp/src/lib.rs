@@ -754,6 +754,28 @@ mod tests {
         assert!(get_workspace(s.path(), "nope").is_none());
     }
 
+    /// A workspace dir with an EMPTY or MALFORMED `events.jsonl` is still
+    /// discovered by `list_workspaces` (discover only checks the file exists), but
+    /// `get_workspace`/`compute_queue` drop it (no parseable latest state). This is
+    /// the documented divergence (lib.rs `get_workspace` doc) — previously only the
+    /// no-dir-at-all path was tested.
+    #[test]
+    fn empty_or_malformed_events_listed_but_not_projected() {
+        let s = Scratch::new("illformed");
+        s.workspace("good", r#"{"harness":"claude","event":"SessionStart","ts":1}"#);
+        s.workspace("empty", ""); // events.jsonl with no non-empty line
+        s.workspace("garbage", "{ not json"); // unparseable; no harness field
+        // discover includes ANY dir with an events.jsonl → all three, sorted.
+        assert_eq!(list_workspaces(s.path()), vec!["empty", "garbage", "good"]);
+        // but only the parseable one projects a row.
+        assert!(get_workspace(s.path(), "good").is_some());
+        assert!(get_workspace(s.path(), "empty").is_none());
+        assert!(get_workspace(s.path(), "garbage").is_none());
+        let rows = compute_queue(s.path(), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "good");
+    }
+
     #[test]
     fn registry_path_is_sibling_of_state_root() {
         let p = registry_path(Path::new("/var/app/agent-teams")).unwrap();

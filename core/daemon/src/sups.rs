@@ -79,4 +79,17 @@ mod tests {
             ShutdownDecision::HoldOpen
         );
     }
+
+    /// `insert` is idempotent on the id and `len()` (the idle-shutdown count) must
+    /// never double-count a re-registered id — a regression there would keep the
+    /// daemon from ever reaching 0 live panes (shutdown-eligible).
+    #[test]
+    fn sups_insert_is_idempotent_and_counts_correctly() {
+        let mut s = SupsPlaceholder::new();
+        assert_eq!(s.insert("ws-1"), None); // first insert of a new id → no prior handle
+        assert_eq!(s.insert("ws-1"), Some(PaneHandle)); // re-insert → returns the prior handle
+        assert_eq!(s.len(), 1); // and the count stays 1, never 2
+        s.insert("ws-2");
+        assert_eq!(s.len(), 2); // distinct ids each counted
+    }
 }
