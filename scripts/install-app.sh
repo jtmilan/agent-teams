@@ -77,23 +77,51 @@ ditto "$SRC" "$DEST"                       # bundle-correct copy (preserves perm
                                            # codesign --deep below covers the staged model
                                            # + the unsigned whisper-cli externalBin.
 
+# Provision the stable "Agent Teams Dev" code-signing identity if it's absent, so
+# the preferred-identity branch below actually fires. This closes the c3 cert gap:
+# previously install-app.sh only WARNed and asked the operator to run the cert
+# script by hand, so on any fresh box the identity never existed → it always fell
+# back to ad-hoc → the mic / Screen-Recording TCC grant reset on every rebuild.
+# ensure-dev-cert.sh is idempotent (a no-op when the identity already exists).
+# GUARDED with `|| echo …`: this script runs under `set -euo pipefail`, so an
+# unguarded non-zero exit here would abort the whole install and leave the bundle
+# unsigned. Instead we let provisioning fail soft and fall through to the ad-hoc
+# fallback below, preserving the hard guarantee that a fresh machine still
+# installs and runs.
+echo "==> ensuring stable code-signing identity present…"
+# Resolve the identity name ONCE and pass it through to provisioning, so an
+# AGENT_TEAMS_SIGN_IDENTITY override mints AND signs under the same name (the
+# wrapper forwards IDENTITY_NAME to gen-signing-cert.sh). Without this the two
+# would drift — provisioning the default name while signing looks for the override.
+SIGN_IDENTITY="${AGENT_TEAMS_SIGN_IDENTITY:-Agent Teams Dev}"
+IDENTITY_NAME="$SIGN_IDENTITY" bash "$REPO/scripts/ensure-dev-cert.sh" \
+  || echo "WARN: identity provisioning failed; will fall back to ad-hoc signing below." >&2
+
 # Re-sign the installed copy. Prefer a STABLE self-signed identity over ad-hoc
 # ('-'): with a fixed cert the Designated Requirement pins the certificate + the
 # bundle id (both stable across rebuilds) instead of the cdhash, so the
 # Screen-Recording / microphone TCC grant SURVIVES every `tauri build` + update.
 # Ad-hoc re-hashes the bundle each build → cdhash churns → TCC forgets the grant.
-# Run `bash scripts/gen-signing-cert.sh` once to create the identity.
+# The ensure-dev-cert.sh call above creates the identity when missing; this branch
+# then prefers it and falls back to ad-hoc only if provisioning was unavailable.
 # NOTE: --deep but deliberately NOT --options runtime — a hardened runtime without
 # capture entitlements would BLOCK the very mic/screen access we are preserving.
-SIGN_IDENTITY="${AGENT_TEAMS_SIGN_IDENTITY:-Agent Teams Dev}"
 if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_IDENTITY\""; then
   echo "==> signing with stable identity: \"$SIGN_IDENTITY\" (TCC grants persist across updates)"
-  codesign --force --deep -s "$SIGN_IDENTITY" "$DEST"
+  # NON-FATAL: a stable-identity sign can still fail on a headless box (no GUI to click
+  # the one-time keychain-ACL "Always Allow" when KEYCHAIN_PASSWORD wasn't exported).
+  # Under `set -euo pipefail` an UNGUARDED failure here would abort the whole install and
+  # leave the bundle unsigned — so on failure we fall through to ad-hoc. The install ALWAYS
+  # lands a signature (the hard "fresh/headless machine must still install + run" guarantee).
+  if ! codesign --force --deep -s "$SIGN_IDENTITY" "$DEST"; then
+    echo "WARN: signing with \"$SIGN_IDENTITY\" failed (headless / keychain-ACL prompt declined)." >&2
+    echo "      Falling back to ad-hoc so the install still completes." >&2
+    codesign --force --deep -s - "$DEST"   # ad-hoc fallback — never leave the bundle unsigned
+  fi
 else
   echo "WARN: no \"$SIGN_IDENTITY\" code-signing identity found." >&2
-  echo "      Run \`bash scripts/gen-signing-cert.sh\` once so Screen-Recording / mic" >&2
-  echo "      TCC grants survive future updates. Falling back to ad-hoc for now" >&2
-  echo "      (grants will reset on each rebuild)." >&2
+  echo "      ensure-dev-cert.sh could not provision it (see above); Screen-Recording /" >&2
+  echo "      mic TCC grants will reset on each rebuild. Falling back to ad-hoc for now." >&2
   codesign --force --deep -s - "$DEST"     # ad-hoc fallback
 fi
 xattr -dr com.apple.quarantine "$DEST"     # clear Gatekeeper quarantine (recursive →

@@ -30,12 +30,19 @@ Derived from PRD §11 (pains → phases) + post-spike decomposition. The whole p
 |---|---|---|
 | **07-01** | Ground-truth the Bridge fan-in synthesizer — stop `bridge_synthesize` laundering stale/false pane self-reports (manifest + git-truth/STALE-stamp + authoritative test + VERIFIED/CLAIMED/CONTRADICTED prompt + structured report). D39. | ✅ **Complete** (PR #31) — 7-agent investigation (`.paul/analysis/bridge-synthesis-improvements.md`) + adversarial review; GUI-verified by canary run. DEFERRED: P0-B run-scoped worktrees, P1 two-wave integration (infeasible as drafted). |
 | **07-02** | Bridge **auto-synthesis** — monitor dispatched agents (`bridge_ready` + `pollBridgeReady`), auto-fire fan-in ONCE when reports complete (`## BOUNDARIES` sentinel) + size-stable; Auto toggle, retry cap, stuck-timeout. D40. | ✅ **Complete** (PR #33) — adversarial review caught 4 real bugs (double-fire + 3) pre-merge. |
+| **07-03** | **Fresh-from-main worktrees** — `freshen_worktree` at spawn (reset reused worktree base → current main, identity triple preserved); `fresh_from_main` flag default FALSE → **INERT**. D41. | ✅ **Complete** (PR #50; `07-03-SUMMARY.md` backfilled v0.4) — landed inert; opt-in Bridge wiring (AC-5) + UI toggle DEFERRED. |
+| **07-04** | **Two-wave Bridge integration** — `Wave{Code,Verify}`; Wave-1 panes commit owned files; `bridge_assemble_integration` real 3-way `git merge-tree` fold; conflicts skip-not-overwrite. **Inert by default** (`localStorage at_bridge_twowave`). D42. | ✅ **Complete** (PR #57) — rebased onto main (caught + fixed the `wave`-field composition break); flip-ON needs a live GUI verify. |
+| **07-05** | Claude-synthesis **kill-timeout** — both headless `claude -p` synth calls time-boxed 120s (`run_capture_cmd`, separate stdout/stderr temp files). D43. | ✅ **Complete** (PR #47) — 4 deterministic unit tests. |
+
+**Phase 07 = ✅ 5/5 COMPLETE** (07-01..05 all landed + summarized).
 
 ## Milestone v2 — Protocol + surfaces (Phase 06 ✅ COMPLETE)
 
 | Phase | Name | Delivers | Status |
 |---|---|---|---|
 | **06** | MCP / Context Router | read-only MCP sidecar (adapter-as-resource) → live-registry liveness → **Phase B** mutations (Unix socket + peer-cred + opt-in loopback HTTP + Keychain) → **Context Router** (orchestrate/broadcast/handoff as MCP tools) | ✅ **COMPLETE (3/3)** — Phase A sidecar ✅ (PR #22) + scaffold ✅ (PR #25); **06-01 SSOT rewrite + live-registry writer ✅ GUI-verified** (D37, PR #42); **06-02 Phase B socket+euid mutation seam ✅** (D38, PR #53 — euid-gated `team_send_input`/`team_focus_workspace`; opt-in loopback HTTP + Keychain DEFERRED to its own security-gated phase); **06-03 Context Router ✅** (D44, the v2 headline, PR #58 — `team_orchestrate`/`team_broadcast`/`team_handoff` over the gated socket, preview-then-dispatch; **live MCP-client end-to-end test PASSED**; router-fix `cb999a3` registered the Phase-B tools). |
+
+**Progress:** milestone v2 — Phase 06 ✅ COMPLETE (3/3); Phase 07 ✅ COMPLETE (5/5). 🚢 **v0.4.0 SHIPPED** — first installable with the Context Router `team_*` surface (06-02 socket + 06-03 MCP tools; mutations OFF by default). `.paul/RELEASE-v0.4-SUMMARY.md`. Remaining v2: 06-02's deferred HTTP+Keychain half (own security-gated phase); kanban/editor (CUT/deferred).
 
 ## Later milestones (not v0.1 — hold the line)
 
