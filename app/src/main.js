@@ -971,7 +971,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
   if (hasTauri()) {
     let res;
     try { res = await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume }); }
-    catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); return null; }
+    catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); showToast("Spawn failed: " + String(e)); return null; }
     // Scheduler (D33): over the concurrency cap the backend creates NO PTY and
     // returns { queued:true, position }. Park the pane in the Scheduler section
     // (no xterm, NOT in ws.paneIds — it isn't live); the `workspace-admitted`
@@ -2710,4 +2710,5 @@ loadPending(); // restore queued Scheduler rows so a webview reload doesn't orph
 setSchedMax(schedMax()); // push the persisted cap to the backend + render the surface (silent: not a user action)
 pollOutput();
 pollQueue();
+restoreBridgeRun(); // resume an in-flight Bridge fan-in after a webview reload — else pollBridgeReady's guard (bridgeRunDir && bridgePaneIds.length) stays false and auto-synth is silently inert until the modal is reopened
 pollBridgeReady(); // 07-02: auto-synthesize when a dispatched run's agents finish
