@@ -29,6 +29,7 @@
       "../../core/hooks/cursor-hooks.tmpl.json": "hooks/cursor-hooks.tmpl.json",
       "../../core/hooks/claude-mcp.tmpl.json": "hooks/claude-mcp.tmpl.json",
       "../../core/hooks/cursor-mcp.tmpl.json": "hooks/cursor-mcp.tmpl.json",
+      "../../core/hooks/cursor-role.tmpl.md": "hooks/cursor-role.tmpl.md",
       "models/ggml-tiny.en.bin": "models/ggml-tiny.en.bin"
     },
     "icon": [

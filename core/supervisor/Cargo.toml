@@ -7,3 +7,6 @@ description = "Agent Teams — PTY session supervisor + git-worktree isolation (
 [dependencies]
 portable-pty = "0.8"
 state-adapter = { path = "../state-adapter" }
+# 17-01: typed agent-role personas — injected as a system prompt at spawn
+# (claude --append-system-prompt; cursor .cursor/rules/agent-role.mdc).
+roles = { path = "../roles" }

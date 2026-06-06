@@ -140,6 +140,39 @@ pub fn inject_mcp_config(
     }
 }
 
+/// Inject a per-role persona into a CURSOR pane as a project-local Cursor rule
+/// (Plan 17-01). cursor-agent has NO `--append-system-prompt` flag, so a written
+/// `.cursor/rules/*.mdc` rule is its only persistent steering — the EXACT mechanism
+/// [`inject`] / [`inject_mcp_config`] already use for `.cursor/hooks.json` /
+/// `.cursor/mcp.json` (project-local file + `.git/info/exclude`).
+///
+/// Renders `cursor-role.tmpl.md` (filling `{{PERSONA}}` = the role's system-prompt
+/// body) → writes `<repo_dir>/.cursor/rules/agent-role.mdc` → excludes it from git so
+/// `git status` stays clean. Returns the path written. Additive sibling to [`inject`]
+/// and [`inject_mcp_config`] — do NOT fold this into either.
+///
+/// Claude does NOT use this (it gets `--append-system-prompt` on the CLI); bash never
+/// reaches here. `templates_dir` is `core/hooks/` (where the `*.tmpl.md` live).
+pub fn inject_cursor_role(
+    repo_dir: &Path,
+    templates_dir: &Path,
+    persona: &str,
+) -> io::Result<PathBuf> {
+    const REL: &str = ".cursor/rules/agent-role.mdc";
+    let tmpl = fs::read_to_string(templates_dir.join("cursor-role.tmpl.md"))?;
+    let rendered = tmpl.replace("{{PERSONA}}", persona);
+
+    let out = repo_dir.join(REL);
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&out, rendered)?;
+
+    // keep `git status` clean — the rule is generated tooling, not project source
+    exclude_from_git(repo_dir, REL)?;
+    Ok(out)
+}
+
 /// Where an injected MCP config lands (claude vs cursor mechanism).
 enum McpTarget {
     /// Claude: a staged file OUTSIDE the worktree, passed by absolute path.
@@ -299,6 +332,38 @@ mod mcp_tests {
             body.matches(".cursor/mcp.json").count(),
             1,
             "exclude entry must be idempotent: {body:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 17-01 / AC3: inject_cursor_role renders cursor-role.tmpl.md → writes
+    // <worktree>/.cursor/rules/agent-role.mdc containing the persona, and appends the
+    // path to .git/info/exclude exactly once (idempotent on a second call).
+    #[test]
+    fn cursor_role_rule_written_and_excluded_idempotently() {
+        let root = scratch("role");
+        let repo = root.join("worktree");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+
+        let persona = "You are a SCOUT. Map this repository before any building.";
+        let out = inject_cursor_role(&repo, &templates_dir(), persona).expect("inject role");
+
+        // written at the expected project-local rule path
+        assert_eq!(out, repo.join(".cursor/rules/agent-role.mdc"));
+        assert!(out.exists(), "rule file present in the worktree");
+        let body = fs::read_to_string(&out).unwrap();
+        assert!(body.contains(persona), "persona is the rule body: {body:?}");
+        assert!(body.contains("alwaysApply: true"), "rule frontmatter applies always");
+
+        // excluded from git exactly once, idempotent on a second call
+        inject_cursor_role(&repo, &templates_dir(), persona).expect("inject role again");
+        let excl = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            excl.matches(".cursor/rules/agent-role.mdc").count(),
+            1,
+            "rule exclude entry must be idempotent: {excl:?}"
         );
 
         let _ = fs::remove_dir_all(&root);
