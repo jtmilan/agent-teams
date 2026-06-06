@@ -58,21 +58,67 @@ pub enum Harness {
     Bash,
 }
 
+/// The data-driven, per-variant facts about a harness (Phase 2 / preset-wizard
+/// facet 1). Everything here is a PURE CONSTANT of the variant — no runtime state.
+/// Behavior that depends on runtime state (conversation resume/id, MCP config path,
+/// role persona) is NOT here: it stays in `session_args` / `mcp_args` and the role
+/// block in `Supervisor::spawn`, which are parameterized by `&WorkspaceSpec`.
+///
+/// Adding a harness = one new `Harness` variant + one new row in
+/// `Harness::descriptor`. The `match` in `descriptor` is CLOSED (no `_ =>`), so Rust
+/// exhaustiveness FORCES a complete row for every new variant — the migration safety
+/// net. `all()` then surfaces the variant to the catalog/UI for free.
+#[derive(Debug, Clone, Copy)]
+pub struct HarnessDescriptor {
+    /// the binary to spawn (`CommandBuilder::new(this)`).
+    pub command: &'static str,
+    /// hook-injection harness, or `None` for a non-injecting shell (bash).
+    pub inject: Option<InjectHarness>,
+    /// stable wire id — `parse_harness`, the admission queue, the synthesis prompt,
+    /// and preset `harnesses[]` all key on this (`"claude"`).
+    pub wire: &'static str,
+    /// human display label for the wizard dropdown / harness grid (`"Claude"`).
+    pub display: &'static str,
+}
+
 impl Harness {
-    fn command(self) -> CommandBuilder {
+    /// The per-variant table row (Phase 2). CLOSED match — adding a variant without a
+    /// row is a COMPILE error, which is the whole point (forces a complete row).
+    pub fn descriptor(self) -> HarnessDescriptor {
         match self {
-            Harness::Claude => CommandBuilder::new("claude"),
-            Harness::Cursor => CommandBuilder::new("cursor-agent"),
-            Harness::Bash => CommandBuilder::new("bash"),
+            Harness::Claude => HarnessDescriptor {
+                command: "claude",
+                inject: Some(InjectHarness::Claude),
+                wire: "claude",
+                display: "Claude",
+            },
+            Harness::Cursor => HarnessDescriptor {
+                command: "cursor-agent",
+                inject: Some(InjectHarness::Cursor),
+                wire: "cursor",
+                display: "Cursor",
+            },
+            Harness::Bash => HarnessDescriptor {
+                command: "bash",
+                inject: None,
+                wire: "bash",
+                display: "Bash",
+            },
         }
     }
 
+    /// All variants — for enumerating in the harness catalog / wizard UI and for a
+    /// table-driven `parse_harness` (no per-variant arm to forget).
+    pub fn all() -> [Harness; 3] {
+        [Harness::Claude, Harness::Cursor, Harness::Bash]
+    }
+
+    fn command(self) -> CommandBuilder {
+        CommandBuilder::new(self.descriptor().command)
+    }
+
     fn inject_harness(self) -> Option<InjectHarness> {
-        match self {
-            Harness::Claude => Some(InjectHarness::Claude),
-            Harness::Cursor => Some(InjectHarness::Cursor),
-            Harness::Bash => None,
-        }
+        self.descriptor().inject
     }
 }
 

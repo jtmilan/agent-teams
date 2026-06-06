@@ -163,6 +163,22 @@ let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
 // fr per column; the user perturbs them by dragging the seam handles.
 const gridFr = {};
 const gridRowFr = {}; // parallel to gridFr: one fr per ROW (horizontal seam resize)
+// Persist the drag fractions per-workspace (col + row) so sizing survives a restart.
+// SAFE against stale data: relayout() resets any fr array whose length ≠ the live
+// col/row count (the !==cols / !==rowCount guards), so a restored array for a
+// workspace that later changes pane count is discarded, never resurrected.
+const GRIDFR_KEY = "at_gridfr";
+function persistGridFr() {
+  try { localStorage.setItem(GRIDFR_KEY, JSON.stringify({ cols: gridFr, rows: gridRowFr })); } catch (_) {}
+}
+function loadGridFr() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(GRIDFR_KEY) || "null"); } catch (_) { saved = null; }
+  if (!saved || typeof saved !== "object") return;
+  const ok = (v) => Array.isArray(v) && v.length >= 1 && v.every((n) => typeof n === "number" && n > 0 && Number.isFinite(n));
+  for (const [ws, fr] of Object.entries(saved.cols || {})) if (ok(fr)) gridFr[ws] = fr.slice();
+  for (const [ws, fr] of Object.entries(saved.rows || {})) if (ok(fr)) gridRowFr[ws] = fr.slice();
+}
 let dragState = null;
 let broadcast = false; // type once → every pane in the active workspace
 
@@ -406,6 +422,7 @@ function onColResizeUp(e) {
   dragState = null;
   refitVisible();    // exactly ONE refit → the lastRows/lastCols guard dedups
   positionHandles();
+  persistGridFr();   // settled column fractions → survive restart
 }
 
 function resetPair(e) {
@@ -418,6 +435,7 @@ function resetPair(e) {
   host.style.gridTemplateColumns = colFr.map((f) => `${f}fr`).join(" ");
   refitVisible();
   positionHandles();
+  persistGridFr();
 }
 
 // ── row (horizontal seam) resize — mirror of the column path on the Y axis ───
@@ -471,6 +489,7 @@ function onRowResizeUp(e) {
   dragState = null;
   refitVisible();    // exactly ONE refit → the lastRows/lastCols guard dedups
   positionHandles();
+  persistGridFr();   // settled row fractions → survive restart
 }
 
 function resetRowPair(e) {
@@ -483,6 +502,7 @@ function resetRowPair(e) {
   host.style.gridTemplateRows = rowFr.map((f) => `minmax(120px, ${f}fr)`).join(" ");
   refitVisible();
   positionHandles();
+  persistGridFr();
 }
 
 function refitVisible() {
@@ -1304,6 +1324,7 @@ async function closeWorkspaceGroup(wsId) {
   persistPending();
   renderScheduler();
   delete workspaces[wsId];
+  delete gridFr[wsId]; delete gridRowFr[wsId]; persistGridFr(); // don't leak fr entries for a closed ws
   if (activeWs === wsId) {
     const next = Object.keys(workspaces).find((w) => !workspaces[w].dormant) || null;
     if (next) setActiveWs(next);
@@ -1557,6 +1578,15 @@ async function launchWizard() {
   if (!defaultFolder && hasTauri()) { try { defaultFolder = await invoke("default_folder"); } catch (_) {} }
   openWizard({
     onCreate: async (args) => {
+      // Ruling D: the chosen folder MUST exist before we spawn — a stale pinned
+      // preset.folder (or a typo) would make add_worktree fail and do_spawn fall back
+      // to the bare path with NO git-worktree isolation (silent data-loss risk). Throw
+      // so doCreate keeps the wizard open and surfaces this in #wiz-error (no spawn).
+      if (hasTauri()) {
+        let ok = false;
+        try { ok = await invoke("path_is_dir", { path: args.repo }); } catch (_) { ok = false; }
+        if (!ok) throw new Error("Folder not found: " + args.repo);
+      }
       rememberFolder(args.repo);
       localStorage.setItem("at_last_harness", args.harnesses[0]);
       localStorage.setItem("at_last_count", String(args.count));
@@ -1566,6 +1596,11 @@ async function launchWizard() {
     defaultFolder,
     defaultHarness: localStorage.getItem("at_last_harness") || "claude",
     count: parseInt(localStorage.getItem("at_last_count"), 10) || 1,
+    // Scheduler (D33) snapshot for the wizard's overflow hint: schedMax() is the cap,
+    // _schedWorking the live `working` count from the last list_queue poll. The wizard
+    // never bypasses the cap; it only warns that the overflow will queue.
+    cap: schedMax(),
+    working: _schedWorking,
     recents: getRecents(),
   });
 }
@@ -1861,12 +1896,21 @@ let bridgeIntegPath = null;    // abs path of the assembled integration worktree
 let bridgeAssembling = false;  // assembly in flight (concurrency guard for the wave-1→2 step)
 let bridgeCodePaneIds = [];    // the wave-1 code pane ids (used to assemble the integ tree)
 
-// live panes of the active workspace (harness = the workspace default; per-pane
-// overrides aren't tracked in the model, so this is a best-effort hint).
+// live panes of the active workspace. The per-pane harness AND role ARE tracked in
+// the model (spawnPane persists ws.harnesses[idx] / ws.roles[idx] at the same spawn
+// index it bakes into the id `${wsId}-p${idx}`), so map each pane to ITS harness/role
+// by that index — NOT positionally (closeWorkspace compacts paneIds without
+// reindexing harnesses/roles). The orchestrator interpolates both into the per-pane
+// task prompt (lib.rs build_orchestration_prompt), so a mislabel mis-instructs it.
 function bridgeLivePanes() {
   const ws = activeWs ? workspaces[activeWs] : null;
   if (!ws) return [];
-  return ws.paneIds.filter((id) => sessions[id]).map((id) => ({ id, harness: ws.harness }));
+  return ws.paneIds
+    .filter((id) => sessions[id])
+    .map((id) => {
+      const idx = Number(id.slice(id.lastIndexOf("-p") + 2)); // spawn index = harnesses/roles key
+      return { id, harness: (ws.harnesses && ws.harnesses[idx]) || ws.harness, role: (ws.roles && ws.roles[idx]) || undefined };
+    });
 }
 
 // resets only the SYNTHESIS PREVIEW (not the fan-in run state — see restoreBridgeRun)
@@ -1948,11 +1992,12 @@ function openBridge() {
     row.className = "br-pane-row";
     const label = document.createElement("span");
     label.className = "br-pane-id";
-    label.textContent = `${p.id} · ${p.harness}`;
+    label.textContent = p.role ? `${p.id} · ${p.harness} · ${p.role}` : `${p.id} · ${p.harness}`;
     const input = document.createElement("input");
     input.className = "br-focus";
     input.dataset.id = p.id;
     input.dataset.harness = p.harness;
+    input.dataset.role = p.role || ""; // carry the typed role to synthesizeBridge (→ orchestrate)
     input.placeholder = "focus (optional)";
     input.value = p.harness; // pre-fill with the harness as a default focus hint
     row.append(label, input);
@@ -1974,7 +2019,7 @@ async function synthesizeBridge() {
   if (!goal) { err.textContent = "Enter a goal first."; return; }
   // re-read live panes from the focus inputs; only panes still alive are sent
   const panes = [...document.querySelectorAll("#br-panes .br-focus")]
-    .map((i) => ({ id: i.dataset.id, harness: i.dataset.harness, focus: i.value.trim() || null }))
+    .map((i) => ({ id: i.dataset.id, harness: i.dataset.harness, role: i.dataset.role || null, focus: i.value.trim() || null }))
     .filter((p) => sessions[p.id]);
   if (panes.length === 0) { err.textContent = "No live panes to orchestrate."; return; }
   if (!hasTauri()) { err.textContent = "Tauri API unavailable."; return; }
@@ -3014,6 +3059,7 @@ if (tauriEvent && tauriEvent.listen) {
   });
 }
 
+loadGridFr();  // restore per-workspace drag fractions (relayout's length-guard drops any that no longer fit)
 loadWorkspaces();
 loadPending(); // restore queued Scheduler rows so a webview reload doesn't orphan them
 setSchedMax(schedMax()); // push the persisted cap to the backend + render the surface (silent: not a user action)

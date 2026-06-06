@@ -38,6 +38,8 @@ export function openWizard(opts = {}) {
     folder: opts.defaultFolder || "",
     defaultHarness: opts.defaultHarness || core.DEFAULT_HARNESS,
     count: opts.count || 1,
+    cap: opts.cap,         // Scheduler max_concurrent (D33) for the overflow hint; null = no hint
+    working: opts.working, // live `working` count at open time (free slots = cap − working)
   });
   renderRecents(opts.recents || []);
   if (!wired) wireOnce();
@@ -120,7 +122,22 @@ function renderLayout() {
     prev.appendChild(d);
   }
 
+  renderCapHint();
   renderPresets();
+}
+
+// Cap-aware overflow hint (D33): when the chosen pane count exceeds the free working
+// slots, the backend QUEUES the overflow (not an error — {queued,position} is success);
+// tell the user so a parked pane isn't a surprise. Hidden when nothing overflows or the
+// cap is unknown. Recomputed on every renderLayout() → updates as the count tile changes.
+function renderCapHint() {
+  const el = $("wiz-cap-hint");
+  if (!el) return;
+  const over = core.overflowCount(wstate);
+  if (over <= 0) { el.textContent = ""; el.classList.add("hidden"); return; }
+  const free = Math.max(0, wstate.cap - wstate.working);
+  el.textContent = `${wstate.count} terminals — ${over} will queue (only ${free} of ${wstate.cap} concurrency slots free). Queued agents start automatically as slots free up.`;
+  el.classList.remove("hidden");
 }
 
 // Render preset chips BEFORE the static #wiz-preset-new button (never innerHTML-reset
@@ -131,11 +148,20 @@ function renderPresets() {
   row.querySelectorAll(".wiz-preset").forEach((c) => c.remove());
   for (const p of listPresets()) {
     const chip = document.createElement("div");
-    chip.className = "wiz-preset" + (p.id === wstate.activePresetId ? " active" : "");
+    // unspawnable = references a harness this build can't spawn (presets.js, forward-
+    // compat for a removed harness). Disable apply (not delete — a broken USER preset
+    // must stay removable), don't crash. Apply is gated in applyPresetById.
+    chip.className = "wiz-preset"
+      + (p.id === wstate.activePresetId ? " active" : "")
+      + (p.unspawnable ? " disabled" : "");
     chip.dataset.id = p.id;
     chip.setAttribute("role", "button"); // keyboard-applicable (Enter/Space) — see wireOnce
-    chip.tabIndex = 0;
-    chip.title = p.unspawnable ? "uses an unavailable harness" : `${p.name} — ${harnessSummary(p.harnesses)}`;
+    chip.tabIndex = p.unspawnable ? -1 : 0; // unreachable by Tab when not applicable
+    if (p.unspawnable) chip.setAttribute("aria-disabled", "true");
+    const unknown = p.unspawnable ? p.harnesses.filter((h) => !KNOWN_HARNESSES.includes(h)) : [];
+    chip.title = p.unspawnable
+      ? `Unavailable — unknown harness: ${unknown.join(", ")}`
+      : `${p.name} — ${harnessSummary(p.harnesses)}`;
     const label = document.createElement("span");
     label.textContent = p.name;
     chip.appendChild(label);
@@ -291,7 +317,10 @@ function flashSaved() {
 // Apply a preset by id, then land on the Agents step as a review (NOT auto-spawn).
 function applyPresetById(id) {
   const p = getPreset(id);
-  if (p) { wstate = core.setStep(core.applyPreset(wstate, p), 3); setError(""); render(); }
+  // An unspawnable preset (references a removed/unknown harness) is inert — both the
+  // click and keydown paths funnel here, so this one guard covers both.
+  if (!p || p.unspawnable) return;
+  wstate = core.setStep(core.applyPreset(wstate, p), 3); setError(""); render();
 }
 
 async function doCreate(state) {
