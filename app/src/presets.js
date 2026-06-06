@@ -31,6 +31,14 @@ export const ENVELOPE_VERSION = 1;
 export const KNOWN_HARNESSES = ["claude", "cursor", "bash"];
 export function isKnownHarness(id) { return KNOWN_HARNESSES.includes(id); }
 
+// Role ids the wizard can assign per pane (17-01). "none" = homogeneous (no role,
+// today's default). The other four map 1:1 to core/roles `AgentRole`
+// (coordinator/builder/scout/reviewer) — keep in sync with that enum + the app's
+// `parse::<AgentRole>` (app/src-tauri). Bash panes ignore roles. The wizard stores
+// "none" for the no-role slot; createWorkspace maps "none" → undefined at spawn.
+export const KNOWN_ROLES = ["none", "coordinator", "builder", "scout", "reviewer"];
+export function isKnownRole(id) { return KNOWN_ROLES.includes(id); }
+
 // Shipped presets. builtin:true => read-only (duplicate to edit), never persisted to
 // localStorage, never deletable. ids are stable + readable ("builtin-*").
 export const BUILTIN_PRESETS = [

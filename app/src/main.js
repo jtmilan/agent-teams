@@ -1254,15 +1254,20 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
 // uses the single `harness` (the legacy path — submitModal/quickCreate). The mixed
 // seam already lives in spawnPane(harnessOverride); this just feeds it per index.
 // `ws.harness` (the workspace default used by reopen/add-agent) tracks pane 0.
-// `role` (17-01) applies the chosen role to every pane in this create.
-async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses }) {
+// `roles` (17-01, optional) is the per-pane role list from the wizard ("none" =
+// roleless); when absent the scalar `role` (the add-agent modal) applies to every pane.
+async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles }) {
   const perPane = (Array.isArray(harnesses) && harnesses.length === count) ? harnesses : Array(count).fill(harness);
+  // 17-01: per-pane roles (wizard) take precedence; map "none"/"" → undefined
+  // (homogeneous). Fall back to the single `role` (add-agent) for every pane.
+  const perRole = (Array.isArray(roles) && roles.length === count)
+    ? roles.map((r) => (r && r !== "none" ? r : undefined))
+    : Array(count).fill(role || undefined);
   const wsId = newWsId();
   workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], counter: 0, count, dormant: false };
-  // 17-01: every pane in this create gets the chosen role (per-pane picker; team
-  // presets are a follow-up). Empty/none → undefined → homogeneous panes (back-compat).
-  // Per-pane harness (wizard presets) + role compose: harness from perPane[i], role shared.
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, role || undefined);
+  // Per-pane harness (wizard presets) + per-pane role compose: harness from perPane[i],
+  // role from perRole[i]. spawnPane persists each into ws.harnesses[]/ws.roles[].
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, perRole[i]);
   gridMode = count > 1; // a multi-pane workspace opens in grid view (else relayout shows one pane)
   setActiveWs(wsId);
   persistWorkspaces();
