@@ -283,7 +283,13 @@ mod mcp_tests {
         let v: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&written).unwrap()).expect("parseable JSON");
         let srv = &v["mcpServers"]["agent-teams"];
-        assert_eq!(srv["command"], "/abs/path/to/agent-teams-mcp");
+        // cursor-agent splits the `command` string on whitespace (claude doesn't),
+        // so the bundled `/Applications/Agent Teams.app/…` path with a space makes it
+        // `spawn /Applications/Agent` → ENOENT. Wrap in `/bin/sh -c "exec '<path>'"`:
+        // the command is space-free (/bin/sh) and sh handles the quoted spaced path.
+        assert_eq!(srv["command"], "/bin/sh");
+        assert_eq!(srv["args"][0], "-c");
+        assert_eq!(srv["args"][1], "exec '/abs/path/to/agent-teams-mcp'");
         assert_eq!(srv["env"]["AGENT_TEAMS_STATE_DIR"], state.to_string_lossy().as_ref());
 
         // excluded exactly once, idempotent on a second inject

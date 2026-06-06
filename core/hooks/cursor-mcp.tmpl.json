@@ -1,1 +1,1 @@
-{ "mcpServers": { "agent-teams": { "command": "{{SIDECAR}}", "args": [], "env": { "AGENT_TEAMS_STATE_DIR": "{{STATE_DIR}}" } } } }
+{ "mcpServers": { "agent-teams": { "command": "/bin/sh", "args": ["-c", "exec '{{SIDECAR}}'"], "env": { "AGENT_TEAMS_STATE_DIR": "{{STATE_DIR}}" } } } }
