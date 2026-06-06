@@ -23,6 +23,10 @@ anyhow = "1"
 agent-teams-core = { path = "../core/mcp", features = ["schema"] }
 # Phase 10 / Mem-1: OFF by default (inert-first). Enabled by `memory-notes`.
 agent-teams-memory = { path = "../core/memory", features = ["schema"], optional = true }
+# Phase 14 / item 4b: OFF by default (inert-first). Enabled by `task-tools`.
+# serde-only crate (NO schemars by its dep discipline) — task.rs projects a LOCAL
+# JsonSchema view, never embedding the core Task type into a wire wrapper.
+agent-teams-task = { path = "../core/task", optional = true }
 
 [features]
 # PHASE B — INCOMPLETE. Compiles the skeleton module tree under `src/phase_b/`
@@ -38,3 +42,11 @@ phase-b-mutations = []
 # SEPARATE memory_tool_router merged in new() only under this feature, so default
 # builds do not advertise the tools. Ungated (pure file I/O, no allow_mutations).
 memory-notes = ["dep:agent-teams-memory"]
+
+# PHASE 14 / item 4b — task_* MCP write tools. Inert-first: pulls core/task + a
+# SEPARATE task_tool_router merged in new() only under this feature, so default
+# builds do not advertise the tools (Model-A-safe by construction; the item-1
+# externalBin ships read-only). Ungated (pure file I/O, no allow_mutations); the
+# safety bound is the SEC controls (server-minted ids, provenance, validate-then-
+# append) wired in src/task.rs, NOT a capability flag.
+task-tools = ["dep:agent-teams-task"]
