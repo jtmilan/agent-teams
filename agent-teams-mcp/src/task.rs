@@ -51,7 +51,11 @@
 //!   ONLY a task this pane authored (the genesis `Actor::Pane{workspace_id}` must
 //!   equal the scope). Unset ⇒ unrestricted (operator / dev / back-compat). This
 //!   REDUCES casual cross-pane T4 (it is a same-user-forgeable guardrail, like
-//!   provenance — not an authenticated boundary).
+//!   provenance — not an authenticated boundary). Concretely forgeable: a CURSOR
+//!   pane's injected MCP config (`.cursor/mcp.json`) lives IN its agent-writable
+//!   worktree, so a determined pane could rewrite its own scope/repo-key and
+//!   re-spawn the sidecar. The guardrail bounds accidents and honest-but-injected
+//!   agents, not a same-user attacker who controls the shell.
 //! - **(AC7)** there is NO `status` / `state` field on `Task`, and the Args reject
 //!   any unknown field (`deny_unknown_fields`) — a client cannot smuggle a `status`
 //!   key (`rank()` stays the sole machine agent-state authority).
@@ -75,8 +79,8 @@ use rmcp::{tool, tool_router, ErrorData};
 use serde::{Deserialize, Serialize};
 
 use agent_teams_task::{
-    create_task, current_lifecycle, genesis_title, log_task_ids, read_tasks, read_transitions,
-    tasks_log_path, tasks_path, transition, Actor, Column, Lifecycle, Task, Transition, MAX_TASKS,
+    create_task, current_lifecycle, log_task_ids, read_tasks, read_transitions, tasks_log_path,
+    tasks_path, transition, Actor, Column, Lifecycle, Task, Transition, MAX_TASKS,
     MAX_TRANSITIONS_PER_TASK,
 };
 
@@ -205,9 +209,9 @@ struct TaskView {
 }
 
 impl TaskView {
-    /// Build a view from a MUTABLE-STORE task (operator-owned), folding its lifecycle
-    /// out of the (already-read) log.
-    fn from_task(t: &Task, log: &[Transition]) -> Self {
+    /// Build a view from a MUTABLE-STORE task (operator-owned) with its lifecycle
+    /// ALREADY resolved — so a batch reader folds the log ONCE, not per task.
+    fn from_task(t: &Task, lifecycle: Lifecycle) -> Self {
         TaskView {
             id: t.id.clone(),
             title: t.title.clone(),
@@ -215,31 +219,25 @@ impl TaskView {
             order: t.order,
             created_at: t.created_at,
             updated_at: t.updated_at,
-            lifecycle: current_lifecycle(log, &t.id).to_string(),
+            lifecycle: lifecycle.to_string(),
             workspace_id: t.workspace_id.clone(),
             pane_id: t.pane_id.clone(),
             run_id: t.run_id.clone(),
         }
     }
 
-    /// Build a view for a LOG-ONLY (agent-created) task: title from its genesis line,
-    /// lifecycle folded from the log, column defaulted to `backlog`, timestamps from
-    /// the genesis `at`. These never touch the mutable store (C4), so they have no
-    /// operator column/order/links.
-    fn from_log(id: &str, log: &[Transition]) -> Self {
-        let at = log
-            .iter()
-            .find(|t| t.task_id == id && t.from.is_none())
-            .map(|t| t.at)
-            .unwrap_or(0);
+    /// Build a view for a LOG-ONLY (agent-created) task from its ALREADY-folded parts
+    /// (title + genesis `at` + lifecycle). Column defaults to `backlog`; these never
+    /// touch the mutable store (C4), so they have no operator column/order/links.
+    fn from_log_parts(id: &str, title: Option<&str>, at: u64, lifecycle: Lifecycle) -> Self {
         TaskView {
             id: id.to_string(),
-            title: genesis_title(log, id).unwrap_or_default(),
+            title: title.unwrap_or_default().to_string(),
             column: "backlog".to_string(),
             order: 0,
             created_at: at,
             updated_at: at,
-            lifecycle: current_lifecycle(log, id).to_string(),
+            lifecycle: lifecycle.to_string(),
             workspace_id: None,
             pane_id: None,
             run_id: None,
@@ -251,26 +249,56 @@ impl TaskView {
 /// operator-store tasks (folded with lifecycle) ∪ the agent-created (log-only)
 /// tasks. The store wins on id overlap (an operator task that also has a genesis
 /// line is rendered once, from the store).
+///
+/// Folds the log ONCE into per-task lifecycle + genesis (O(L)), so listing T tasks is
+/// O(L + T), NOT O(T·L) — bounds the read amplifier (C6/T5; the task analog of
+/// memory's capped `build_graph`). The caps already bound L, but a single pass keeps
+/// `task_list` cheap even at the cap.
 fn list_views(store_tasks: &[Task], log: &[Transition]) -> Vec<TaskView> {
-    let store_ids: std::collections::BTreeSet<&str> =
-        store_tasks.iter().map(|t| t.id.as_str()).collect();
-    let mut out: Vec<TaskView> = store_tasks.iter().map(|t| TaskView::from_task(t, log)).collect();
+    use std::collections::{BTreeMap, BTreeSet};
+    // Single pass: the last `to` per task is its current lifecycle (append order is
+    // causal); the FIRST genesis line per task sets (title, at).
+    let mut lifecycle: BTreeMap<&str, Lifecycle> = BTreeMap::new();
+    let mut genesis: BTreeMap<&str, (Option<&str>, u64)> = BTreeMap::new();
+    for t in log {
+        lifecycle.insert(t.task_id.as_str(), t.to);
+        if t.from.is_none() {
+            genesis
+                .entry(t.task_id.as_str())
+                .or_insert((t.title.as_deref(), t.at));
+        }
+    }
+    let lc = |id: &str| lifecycle.get(id).copied().unwrap_or(Lifecycle::Created);
+
+    let store_ids: BTreeSet<&str> = store_tasks.iter().map(|t| t.id.as_str()).collect();
+    let mut out: Vec<TaskView> = store_tasks
+        .iter()
+        .map(|t| TaskView::from_task(t, lc(&t.id)))
+        .collect();
+    // log-only (agent-created) tasks in genesis (append) order, skipping store ids.
     for id in log_task_ids(log) {
         if !store_ids.contains(id.as_str()) {
-            out.push(TaskView::from_log(&id, log));
+            let (title, at) = genesis.get(id.as_str()).copied().unwrap_or((None, 0));
+            out.push(TaskView::from_log_parts(&id, title, at, lc(&id)));
         }
     }
     out
 }
 
 /// PURE single-task read: the store record if present, else a log-only
-/// (agent-created) task if it has a genesis line, else `None`.
+/// (agent-created) task if it has a genesis line, else `None`. One task → the per-call
+/// `current_lifecycle` fold (O(L)) is fine (no per-task amplifier here).
 fn get_view(id: &str, store_tasks: &[Task], log: &[Transition]) -> Option<TaskView> {
     if let Some(t) = store_tasks.iter().find(|t| t.id == id) {
-        return Some(TaskView::from_task(t, log));
+        return Some(TaskView::from_task(t, current_lifecycle(log, id)));
     }
-    if log.iter().any(|t| t.task_id == id && t.from.is_none()) {
-        return Some(TaskView::from_log(id, log));
+    if let Some(g) = log.iter().find(|t| t.task_id == id && t.from.is_none()) {
+        return Some(TaskView::from_log_parts(
+            id,
+            g.title.as_deref(),
+            g.at,
+            current_lifecycle(log, id),
+        ));
     }
     None
 }
