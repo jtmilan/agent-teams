@@ -33,4 +33,4 @@ Persist a survivor `idxList` and re-spawn each pane at its ORIGINAL counter-idx 
 main has **D61 = queue motion** (#122). Sibling **#121** (open STATE reconcile) proposes D61=roles / D62=role-wire → this fix takes **D63**; the D-series clash is #121's to reconcile on merge.
 
 ## Loop
-PLAN ✓ → APPLY ○ → UNIFY ○
+PLAN ✓ → APPLY ✓ → UNIFY ✓  (D63; `close-reopen-reindex-SUMMARY.md`; PR #123; resume correctness = operator GUI-verify)
