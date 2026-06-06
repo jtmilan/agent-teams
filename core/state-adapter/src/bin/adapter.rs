@@ -56,6 +56,11 @@ fn cmd_inject(args: &[String]) {
         repo_dir: repo,
         writer_path: hooks.join("state-writer.sh"),
         templates_dir: hooks,
+        // state_root is only consulted by inject_mcp_config (16-01); this CLI only
+        // dogfoods hook `inject`, so derive it best-effort from the env (unused here).
+        state_root: std::env::var("AGENT_TEAMS_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_default(),
     };
     match inject(&cfg, harness) {
         Ok(p) => println!("injected {} → {}", harness_str_inject(harness), p.display()),

@@ -39,6 +39,11 @@ struct AppState {
     // the folder directly (not a git repo → no worktree to remove).
     meta: Mutex<HashMap<String, Option<(PathBuf, PathBuf)>>>,
     hooks_dir: PathBuf,
+    // resolved absolute path to the bundled read-only `agent-teams-mcp` stdio
+    // sidecar (16-01 / D56). Resolved ONCE at setup (mirrors hooks_dir) and threaded
+    // into Supervisor::spawn so every Claude/Cursor pane gets the read-only MCP
+    // surface. A missing binary degrades to "no MCP in the pane" (never a spawn err).
+    sidecar_bin: PathBuf,
     state_root: PathBuf,
     // persistent record of live worktrees (sibling of state_root so it survives
     // the startup wipe) — lets us sweep orphans left by crashes/restarts.
@@ -509,7 +514,7 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
         session_id: sess_id,
         resume: do_resume,
     };
-    let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root) {
+    let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root, &state.sidecar_bin) {
         Ok(s) => s,
         Err(e) => {
             // spawn failed — don't leak the worktree we just created
@@ -935,6 +940,12 @@ fn stage_hooks(src: &std::path::Path) -> Option<PathBuf> {
         "state-writer.sh",
         "claude-hooks.tmpl.json",
         "cursor-hooks.tmpl.json",
+        // 16-01 / D56: the MCP-config templates inject_mcp_config renders per pane.
+        // Staged alongside the hook templates so the packaged app (where the source
+        // tree is absent) can find them; the per-pane claude config is ALSO written
+        // here (a sibling of state_root, outside any worktree).
+        "claude-mcp.tmpl.json",
+        "cursor-mcp.tmpl.json",
     ] {
         std::fs::copy(src.join(name), dest.join(name)).ok()?;
     }
@@ -3309,6 +3320,54 @@ fn resolve_whisper_bin() -> Result<PathBuf, String> {
     ))
 }
 
+/// Resolve the bundled read-only `agent-teams-mcp` stdio sidecar (16-01 / D56),
+/// mirroring [`resolve_whisper_bin`]'s precedence but returning a `PathBuf` (not a
+/// `Result`): the sidecar is OPTIONAL, so a missing binary must degrade to "no MCP
+/// in the pane" (the supervisor's `inject_mcp_config`/`mcp_args` handle a bogus
+/// path / failed inject without breaking the spawn — AC-6), never panic.
+///
+/// Precedence:
+/// 1. `AGENT_TEAMS_MCP_BIN` override (dev / tests).
+/// 2. The externalBin beside the running app binary (Tauri strips the host-triple
+///    suffix at bundle time → just `agent-teams-mcp` in `Contents/MacOS/`).
+/// 3. Dev fallback — PREFER the committed `binaries/agent-teams-mcp-<triple>`
+///    prebuilt (ALWAYS present in the tree), then a fresher local
+///    `target/{release,debug}/agent-teams-mcp` if one exists (a `cargo build`).
+/// If nothing resolves, return the (possibly-absent) `current_exe`-adjacent path
+/// as a best-effort last resort — the supervisor degrades gracefully on a miss.
+fn resolve_sidecar_bin() -> PathBuf {
+    if let Ok(p) = std::env::var("AGENT_TEAMS_MCP_BIN") {
+        return PathBuf::from(p);
+    }
+    // beside the running executable (the bundled externalBin)
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("agent-teams-mcp")));
+    if let Some(cand) = &beside {
+        if cand.exists() {
+            return cand.clone();
+        }
+    }
+    // dev fallback: app/src-tauri → ../../<...>. The committed prebuilt is ALWAYS
+    // present (it ships in the tree); prefer it, then a fresher local cargo build.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let prebuilt = manifest.join("binaries/agent-teams-mcp-aarch64-apple-darwin");
+    if prebuilt.exists() {
+        return prebuilt;
+    }
+    // app/src-tauri → ../../target (the workspace target; agent-teams-mcp IS a
+    // workspace member, so `cargo build` lands the binary here).
+    for profile in ["release", "debug"] {
+        let cand = manifest.join(format!("../../target/{profile}/agent-teams-mcp"));
+        if cand.exists() {
+            return cand;
+        }
+    }
+    // last resort: the (absent) beside-exe path, or the prebuilt path — the caller
+    // degrades to "no MCP in the pane" rather than failing the spawn.
+    beside.unwrap_or(prebuilt)
+}
+
 /// Resolve the ggml-tiny.en model. Precedence: 1. `AGENT_TEAMS_WHISPER_MODEL` override;
 /// 2. bundled as a Tauri resource (`models/ggml-tiny.en.bin`, fetched at build, NOT
 /// committed); 3. a typed Err. Takes the app handle for the bundled-resource lookup.
@@ -3636,6 +3695,10 @@ pub fn run() {
             // and register state here rather than before the builder.
             let hooks_dir = resolve_hooks_dir(app);
             eprintln!("[agent-teams] hooks_dir = {}", hooks_dir.display());
+            // 16-01 / D56: resolve the read-only MCP sidecar once (mirrors hooks_dir),
+            // threaded into AppState.sidecar_bin → every Claude/Cursor pane spawn.
+            let sidecar_bin = resolve_sidecar_bin();
+            eprintln!("[agent-teams] sidecar_bin = {}", sidecar_bin.display());
             // clone for the HUD timer thread before state_root is moved into AppState
             let state_root_timer = state_root.clone();
             // clone for the 06-02 MCP socket listener thread (same reason).
@@ -3654,6 +3717,7 @@ pub fn run() {
                 sups: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
                 hooks_dir,
+                sidecar_bin,
                 state_root,
                 worktree_registry,
                 // Plan 05-02 scheduler: default cap of 3 working agents; empty queue;
@@ -4777,6 +4841,27 @@ mod dictation_tests {
         std::env::set_var("AGENT_TEAMS_WHISPER_BIN", "/custom/whisper-cli");
         assert_eq!(resolve_whisper_bin().unwrap(), PathBuf::from("/custom/whisper-cli"));
         std::env::remove_var("AGENT_TEAMS_WHISPER_BIN");
+    }
+
+    // 16-01 / D56: resolve_sidecar_bin honors the AGENT_TEAMS_MCP_BIN override (the
+    // dev/test seam) and, without it, falls back to the ALWAYS-present committed
+    // prebuilt (or a fresher target/ build) — returning a PathBuf, never panicking,
+    // so a missing sidecar degrades to "no MCP in the pane" (AC-6), never a hard fail.
+    #[test]
+    fn resolve_sidecar_bin_uses_env_override() {
+        std::env::set_var("AGENT_TEAMS_MCP_BIN", "/custom/agent-teams-mcp");
+        assert_eq!(resolve_sidecar_bin(), PathBuf::from("/custom/agent-teams-mcp"));
+        std::env::remove_var("AGENT_TEAMS_MCP_BIN");
+        // with no override + no binary beside the test exe, the dev fallback resolves
+        // the committed prebuilt (always in the tree) — an absolute, existing path.
+        let resolved = resolve_sidecar_bin();
+        assert!(resolved.is_absolute(), "dev fallback must be absolute: {}", resolved.display());
+        assert!(
+            resolved.exists(),
+            "dev fallback must resolve an existing binary (the committed prebuilt): {}",
+            resolved.display()
+        );
+        assert_eq!(resolved.file_name().and_then(|s| s.to_str()), Some("agent-teams-mcp-aarch64-apple-darwin"));
     }
 
     // REAL end-to-end transcription WITHOUT a mic or TCC: say → afconvert → whisper-cli.

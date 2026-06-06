@@ -11,3 +11,9 @@ path = "src/lib.rs"
 # Task 2 (lib + normalize tests) is intentionally dependency-free so `cargo test`
 # runs offline. Task 4 (watcher + CLI) adds serde_json + notify for the bin target.
 [dependencies]
+
+# Test-only: 16-01 inject_mcp_config tests parse the rendered config to assert the
+# command + AGENT_TEAMS_STATE_DIR env shape. The shipped lib stays std-only — this
+# is a dev-dependency, never linked into the runtime crate.
+[dev-dependencies]
+serde_json = "1"
