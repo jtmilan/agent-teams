@@ -297,3 +297,232 @@ impl TeamServer {
         Ok(Json(build_graph(&list_notes(&dir))))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ════════════════ Sidecar tool-boundary hardening (writeside-memroles lane) ═══════
+    //
+    // This module had NO tests. `core/memory` is heavily covered (allowlist, caps, LWW,
+    // concurrency, provenance) and is the SSOT for the security logic — we do NOT
+    // re-test it here. What lives ONLY in this layer, and was unguarded, is:
+    //   • `default_limit` — the read-fan-out DoS clamp (an agent-supplied `limit` is
+    //     bounded to 500; an unbounded `take(limit)` would let one call drag the whole
+    //     store) and its default-20;
+    //   • `reject_bad_id` — the structured `invalid_params` rejection (the doc-comment's
+    //     "clean error instead of a silent null that masks the attempt" promise);
+    //   • the WIRING: that `get/update/delete_memory` actually gate on `valid_note_id`
+    //     and surface that rejection as an Err BEFORE any path resolution — i.e. the
+    //     tool layer's defense-in-depth is really wired, not just present in core.
+    // Mirrors task.rs's discipline (test the in-module logic; don't fight async/env):
+    // the bad-id rejection precedes `memory_dir()`, so those cases need NO env. The
+    // happy-path tool tests touch NO env either — each gets a UNIQUE `state_dir`, so
+    // `memory_root(state_dir)` → `<unique-root>/state-memory/<key>` is test-private
+    // regardless of the cwd-derived repo key (two tests can't collide). We deliberately
+    // do NOT call `std::env::set_var`: concurrent `setenv`/`getenv` across libtest's
+    // parallel test threads is a process-environment data race (UB on the `environ`
+    // block, not merely on the value), and pinning a constant does not make it safe.
+
+    /// Extract the JSON-RPC error code from a tool result WITHOUT requiring the Ok type
+    /// to be `Debug` (`rmcp::Json<T>` is not `Debug`, so `.unwrap_err()` won't compile).
+    /// `Some(code)` on Err, `None` on Ok.
+    fn err_code<T>(r: Result<T, ErrorData>) -> Option<i32> {
+        r.err().map(|e| e.code.0)
+    }
+
+    /// A TeamServer over a fresh, test-private state_dir (nested so its parent — where
+    /// the `<name>-memory` sibling lands — is also test-private).
+    fn server_with_unique_state() -> (TeamServer, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "at-mcp-mem-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        (TeamServer::new(state_dir.clone()), root)
+    }
+
+    #[test]
+    fn default_limit_clamps_and_defaults() {
+        assert_eq!(default_limit(None), 20, "unset → default 20");
+        assert_eq!(default_limit(Some(0)), 0, "explicit 0 is honored");
+        assert_eq!(default_limit(Some(50)), 50, "in-range passes through");
+        assert_eq!(default_limit(Some(500)), 500, "exactly the cap passes");
+        assert_eq!(default_limit(Some(501)), 500, "just past the cap is clamped");
+        assert_eq!(
+            default_limit(Some(u32::MAX)),
+            500,
+            "an adversarial huge limit is clamped to 500 (read-fan-out DoS bound)"
+        );
+    }
+
+    #[test]
+    fn reject_bad_id_is_structured_invalid_params() {
+        let e = reject_bad_id();
+        // JSON-RPC invalid_params (-32602) — a clean, structured rejection (NOT a silent
+        // null, NOT an internal_error that would leak as a 500-class fault).
+        assert_eq!(e.code.0, -32602, "must be JSON-RPC invalid_params");
+        assert!(!e.message.is_empty(), "rejection carries a message");
+        assert!(
+            e.message.to_lowercase().contains("id"),
+            "message names the offending field: {:?}",
+            e.message
+        );
+    }
+
+    #[test]
+    fn tool_layer_gates_on_the_same_allowlist_as_core() {
+        // Defense-in-depth: the tool layer's id guard is the EXACT `valid_note_id`
+        // predicate core enforces (re-exported + used in get/update/delete_memory).
+        // A minted-shape id passes; traversal / absolute / non-minted are rejected —
+        // so the tool can never resolve a path core would reject.
+        assert!(valid_note_id("mem_123"));
+        for bad in ["../sentinel", "/etc/passwd", "mem_../x", "mem_a", "", "mem_"] {
+            assert!(!valid_note_id(bad), "tool guard must reject {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_update_delete_reject_bad_id_before_path_resolution() {
+        // THE tool-boundary wiring proof: a malicious id is rejected with a structured
+        // Err by every id-taking tool, and that rejection happens BEFORE `memory_dir()`
+        // (so it is independent of env / state_dir). A regression that dropped the guard
+        // would return Ok(null)/Ok(false) (a silent miss) — these assert the Err arm.
+        let (srv, root) = server_with_unique_state();
+        for bad in ["../sentinel", "/etc/passwd", "mem_../escape", "mem_abc", ""] {
+            let g = srv
+                .get_memory(Parameters(GetMemoryArgs { id: bad.into() }))
+                .await;
+            assert_eq!(err_code(g), Some(-32602), "get_memory({bad:?}) must Err");
+
+            let u = srv
+                .update_memory(Parameters(UpdateMemoryArgs {
+                    id: bad.into(),
+                    title: Some("x".into()),
+                    body: None,
+                    tags: None,
+                    links: None,
+                }))
+                .await;
+            assert_eq!(err_code(u), Some(-32602), "update_memory({bad:?}) must Err");
+
+            let d = srv
+                .delete_memory(Parameters(DeleteMemoryArgs { id: bad.into() }))
+                .await;
+            assert_eq!(err_code(d), Some(-32602), "delete_memory({bad:?}) must Err");
+        }
+        // The rejections never created the memory partition (path was never resolved).
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn create_get_list_delete_round_trip_through_the_tools() {
+        // Lock the async wiring end-to-end: the tools delegate to core/memory correctly
+        // (server-minted id flows back, get/list see the create, delete removes it).
+        // A unique state_dir makes the resolved partition test-private (no env touched).
+        let (srv, root) = server_with_unique_state();
+
+        let created = srv
+            .create_memory(Parameters(CreateMemoryArgs {
+                title: "Why per-note files".into(),
+                body: "atomic rename + LWW".into(),
+                tags: vec!["arch".into()],
+                links: vec![],
+            }))
+            .await
+            .expect("create_memory ok")
+            .0
+            .note
+            .expect("a note is returned");
+        assert!(valid_note_id(&created.id), "server-minted id is allowlist-valid");
+
+        // get_memory returns the same note via its (valid) id.
+        let got = srv
+            .get_memory(Parameters(GetMemoryArgs {
+                id: created.id.clone(),
+            }))
+            .await
+            .expect("get_memory ok")
+            .0
+            .note
+            .expect("the created note is found");
+        assert_eq!(got.id, created.id);
+        assert_eq!(got.title, "Why per-note files");
+
+        // list_memories includes it.
+        let listed = srv
+            .list_memories(Parameters(ListMemoriesArgs::default()))
+            .await
+            .expect("list_memories ok")
+            .0
+            .memories;
+        assert!(listed.iter().any(|n| n.id == created.id), "create is listed");
+
+        // delete_memory removes it; a second delete reports {deleted:false}.
+        let del = srv
+            .delete_memory(Parameters(DeleteMemoryArgs {
+                id: created.id.clone(),
+            }))
+            .await
+            .expect("delete_memory ok")
+            .0
+            .deleted;
+        assert!(del, "first delete reports deleted:true");
+        let del2 = srv
+            .delete_memory(Parameters(DeleteMemoryArgs {
+                id: created.id.clone(),
+            }))
+            .await
+            .expect("delete_memory ok")
+            .0
+            .deleted;
+        assert!(!del2, "second delete reports deleted:false (idempotent)");
+        assert!(
+            srv.get_memory(Parameters(GetMemoryArgs { id: created.id }))
+                .await
+                .unwrap()
+                .0
+                .note
+                .is_none(),
+            "the note is gone after delete"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn create_memory_oversize_body_is_invalid_params_no_partial() {
+        // The tool maps a core cap breach to invalid_params (not a 500) and writes
+        // nothing. (Core proves the cap; this proves the tool's error MAPPING + that the
+        // store stays empty through the tool path.) Unique state_dir; no env touched.
+        let (srv, root) = server_with_unique_state();
+        let oversize = "x".repeat(agent_teams_memory::MAX_BODY_BYTES + 1);
+        let res = srv
+            .create_memory(Parameters(CreateMemoryArgs {
+                title: "t".into(),
+                body: oversize,
+                tags: vec![],
+                links: vec![],
+            }))
+            .await;
+        assert_eq!(
+            err_code(res),
+            Some(-32602),
+            "an oversize body must be rejected by the tool as invalid_params"
+        );
+
+        let listed = srv
+            .list_memories(Parameters(ListMemoriesArgs::default()))
+            .await
+            .unwrap()
+            .0
+            .memories;
+        assert!(listed.is_empty(), "no partial/oversize note was written");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

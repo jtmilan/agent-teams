@@ -1261,4 +1261,265 @@ mod tests {
         let g = build_graph(&[]);
         assert!(g.nodes.is_empty() && g.edges.is_empty());
     }
+
+    // ════════════════ Adversarial hardening (writeside-memroles lane) ════════════════
+    //
+    // The pre-existing suite already covers, well: the C1 `valid_note_id` allowlist
+    // (`valid_note_id_allowlist`), the no-fs-escape integration (`malicious_id_..`),
+    // every cap's +1 REJECT side (`oversize_*`, `too_many_*`), LWW + no-corrupt +
+    // no-temp-litter under REAL threads (`concurrent_same_id_writes_lww_never_corrupt`),
+    // distinct-create concurrency, derived backlinks, and provenance round-trip. The
+    // additions below target GENUINE gaps the existing suite leaves open — NOT padding:
+    //   1. the cap BOUNDARY-ACCEPT side (existing tests only prove `len+1` is rejected;
+    //      an off-by-one `>` → `>=` would silently reject a LEGAL exactly-at-cap write
+    //      and is currently unguarded);
+    //   2. `sanitize_key` / `repo_dir` path-containment — the REPO-key analog of the C1
+    //      note-id allowlist (the memory store partitions by repo key; an unsanitized
+    //      key is a directory-escape just like an unsanitized note id). UNTESTED today;
+    //   3. a deterministic xorshift fuzz loop pinning the EXACT `valid_note_id` oracle;
+    //   4. `count_notes` skip-semantics (the disk-exhaustion cap's counter) — temps and
+    //      non-json must not count toward MAX_NOTES_PER_DIR.
+
+    // ── 1. Cap BOUNDARY-ACCEPT: exactly-at-limit must be ACCEPTED (validate_write
+    //       uses `>`, so the boundary value is legal; this is the side the existing
+    //       `oversize_*` / `too_many_*` tests do NOT cover). ──
+
+    #[test]
+    fn body_exactly_at_cap_is_accepted() {
+        let s = Scratch::new("bound-body");
+        let (_sr, dir) = dir_for(&s);
+        let exact = "x".repeat(MAX_BODY_BYTES); // EXACTLY the cap, not +1
+        let n = create_note(&dir, "t".into(), exact.clone(), vec![], vec![], None)
+            .expect("a body of exactly MAX_BODY_BYTES must be accepted");
+        assert_eq!(n.body.len(), MAX_BODY_BYTES);
+        assert_eq!(get_note(&dir, &n.id).unwrap().body.len(), MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn title_exactly_at_cap_is_accepted() {
+        let s = Scratch::new("bound-title");
+        let (_sr, dir) = dir_for(&s);
+        let exact = "t".repeat(MAX_TITLE_BYTES);
+        let n = create_note(&dir, exact, "b".into(), vec![], vec![], None)
+            .expect("a title of exactly MAX_TITLE_BYTES must be accepted");
+        assert_eq!(n.title.len(), MAX_TITLE_BYTES);
+    }
+
+    #[test]
+    fn tag_and_link_exactly_at_byte_cap_accepted() {
+        let s = Scratch::new("bound-elem-bytes");
+        let (_sr, dir) = dir_for(&s);
+        let tag = "t".repeat(MAX_TAG_BYTES); // exactly at the per-element byte cap
+        let link = "l".repeat(MAX_LINK_BYTES);
+        let n = create_note(&dir, "t".into(), "b".into(), vec![tag], vec![link], None)
+            .expect("a tag/link of exactly its byte cap must be accepted");
+        assert_eq!(n.tags[0].len(), MAX_TAG_BYTES);
+        assert_eq!(n.links[0].len(), MAX_LINK_BYTES);
+    }
+
+    #[test]
+    fn tag_and_link_count_exactly_at_cap_accepted() {
+        let s = Scratch::new("bound-elem-count");
+        let (_sr, dir) = dir_for(&s);
+        // EXACTLY MAX_TAGS / MAX_LINKS elements (the existing test proves +1 is rejected;
+        // this proves the boundary count itself is legal — off-by-one guard).
+        let tags: Vec<String> = (0..MAX_TAGS).map(|i| format!("t{i}")).collect();
+        let links: Vec<String> = (0..MAX_LINKS).map(|i| format!("mem_{i}")).collect();
+        let n = create_note(&dir, "t".into(), "b".into(), tags, links, None)
+            .expect("exactly MAX_TAGS tags and MAX_LINKS links must be accepted");
+        assert_eq!(n.tags.len(), MAX_TAGS);
+        assert_eq!(n.links.len(), MAX_LINKS);
+    }
+
+    #[test]
+    fn update_to_exactly_at_body_cap_is_accepted() {
+        // The reject side of update is covered by `update_enforces_caps_on_patched_body`;
+        // this is the boundary-accept side on the UPDATE path (same `validate_write`).
+        let s = Scratch::new("bound-update");
+        let (_sr, dir) = dir_for(&s);
+        let n = create_note(&dir, "t".into(), "small".into(), vec![], vec![], None).unwrap();
+        let exact = "x".repeat(MAX_BODY_BYTES);
+        let upd = update_note(
+            &dir,
+            &n.id,
+            NotePatch {
+                body: Some(exact),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("update to an exactly-at-cap body must succeed")
+        .expect("the note exists");
+        assert_eq!(upd.body.len(), MAX_BODY_BYTES);
+        assert_eq!(get_note(&dir, &n.id).unwrap().body.len(), MAX_BODY_BYTES);
+    }
+
+    // ── 2. `sanitize_key` / `repo_dir` containment — the REPO-key analog of the C1
+    //       note-id allowlist. An attacker-influenced repo key must NOT escape `root`;
+    //       the result must stay a SINGLE path component directly under `root`. ──
+
+    #[test]
+    fn repo_dir_contains_malicious_keys_to_single_component_under_root() {
+        let root = std::env::temp_dir().join(format!(
+            "at-mem-reporoot-{}-{}",
+            std::process::id(),
+            WRITE_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Every adversarial key must resolve to a child of `root` with NO `/` and NO `..`.
+        for bad in [
+            "../escape",
+            "../../escape",
+            "/etc/passwd",
+            "a/b/c",
+            "..",
+            ".",
+            "foo/../bar",
+            "with space",
+            "weird\u{0}null",
+        ] {
+            let d = repo_dir(&root, bad);
+            // Stays directly under root (parent IS root → exactly one component below).
+            assert_eq!(
+                d.parent(),
+                Some(root.as_path()),
+                "repo_dir({bad:?}) escaped its root: {d:?}"
+            );
+            // The leaf carries no separator and no parent-traversal token.
+            let leaf = d.file_name().unwrap().to_string_lossy();
+            assert!(!leaf.contains('/'), "leaf {leaf:?} has a separator");
+            assert!(!leaf.contains(".."), "leaf {leaf:?} has a `..`");
+            assert_ne!(leaf.as_ref(), "..", "leaf is the parent dir");
+            // And it never normalizes UP to root or above (no ParentDir component).
+            assert!(
+                d.components()
+                    .all(|c| !matches!(c, std::path::Component::ParentDir)),
+                "repo_dir({bad:?}) contains a ParentDir component: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_dir_empty_key_falls_back_to_default_component() {
+        let root = PathBuf::from("/tmp/at-mem-root-empty");
+        // An empty / all-illegal key must NOT yield `root` itself (which would alias
+        // every repo onto one shared dir) — `sanitize_key` substitutes "default".
+        let d_empty = repo_dir(&root, "");
+        assert_eq!(d_empty, root.join("default"));
+        assert_ne!(d_empty, root, "empty key must not collapse onto the root");
+    }
+
+    #[test]
+    fn repo_key_for_is_stable_and_path_safe() {
+        // Same path → same key (FNV-1a is deterministic); the key is itself a safe
+        // single component (only `repo_` + lowercase hex). Uses a path that need not
+        // exist — `repo_key_for` falls back to the raw path when canonicalize fails.
+        let p = std::env::temp_dir().join("at-mem-stable-repo-key-XYZ");
+        let k1 = repo_key_for(&p);
+        let k2 = repo_key_for(&p);
+        assert_eq!(k1, k2, "repo_key_for must be deterministic for one path");
+        assert!(k1.starts_with("repo_"), "key shape: {k1}");
+        assert!(
+            k1.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "key must be path-safe (alnum/underscore only): {k1}"
+        );
+        // A different path yields a different key (no trivial collision).
+        let other = std::env::temp_dir().join("at-mem-stable-repo-key-OTHER");
+        assert_ne!(k1, repo_key_for(&other));
+        // The repo-key passes sanitize_key UNCHANGED (it is already a safe component).
+        assert_eq!(repo_dir(&p, &k1).file_name().unwrap().to_string_lossy(), k1);
+    }
+
+    // ── 3. Deterministic xorshift fuzz pinning the EXACT `valid_note_id` oracle.
+    //       std-only (no rand dep): the corpus mixes the sanctioned alphabet with
+    //       traversal bytes, and an INDEPENDENT reference predicate must agree on
+    //       every input — so the hand-rolled `^mem_[0-9_]+$` can never silently drift
+    //       (e.g. start accepting a `/`, `.`, or letter, or the empty remainder). ──
+
+    #[test]
+    fn valid_note_id_fuzz_matches_reference_oracle() {
+        // Independent re-statement of the contract: `mem_` prefix + NON-empty rest of
+        // ASCII digits / underscores ONLY. Deliberately NOT a call to valid_note_id.
+        fn reference(id: &str) -> bool {
+            match id.strip_prefix("mem_") {
+                None => false,
+                Some(rest) => {
+                    !rest.is_empty()
+                        && rest.chars().all(|c| c.is_ascii_digit() || c == '_')
+                }
+            }
+        }
+
+        // Alphabet skewed toward the boundary: digits/underscore (legal), plus the
+        // exact bytes that MUST break the allowlist (`/`, `.`, letters, NUL, prefix chars).
+        const ALPHABET: &[u8] = b"mem_0123456789_/.abXZ\0-";
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15; // fixed seed → reproducible
+        let mut next = || {
+            // xorshift64
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for _ in 0..20_000 {
+            let len = (next() % 12) as usize; // include 0-length (empty) inputs
+            let mut bytes = Vec::with_capacity(len);
+            for _ in 0..len {
+                bytes.push(ALPHABET[(next() as usize) % ALPHABET.len()]);
+            }
+            // Bias ~half the corpus to actually start with the prefix so the
+            // accept-branch is exercised, not just rejects.
+            if next() & 1 == 0 {
+                let mut prefixed = b"mem_".to_vec();
+                prefixed.extend_from_slice(&bytes);
+                bytes = prefixed;
+            }
+            let id = String::from_utf8_lossy(&bytes).into_owned();
+            assert_eq!(
+                valid_note_id(&id),
+                reference(&id),
+                "valid_note_id disagrees with the reference oracle on {id:?}"
+            );
+            // Any id the allowlist ACCEPTS must be path-safe: a single component whose
+            // note_path stays directly under `dir` (the C1 guarantee that makes the
+            // get/update/delete short-circuit a real containment boundary).
+            if valid_note_id(&id) {
+                let dir = Path::new("/tmp/at-mem-fuzz-dir");
+                let p = note_path(dir, &id);
+                assert_eq!(p.parent(), Some(dir), "accepted id {id:?} escaped dir");
+                assert!(
+                    p.components()
+                        .all(|c| !matches!(c, std::path::Component::ParentDir)),
+                    "accepted id {id:?} yields a ParentDir component"
+                );
+            }
+        }
+    }
+
+    // ── 4. `count_notes` (the MAX_NOTES_PER_DIR disk-exhaustion counter) must count
+    //       ONLY committed `*.json` notes — skipping write temps and non-json — else a
+    //       litter of temps could trip the cap early, or a `.tmp` could be miscounted.
+    //       (The 50k cap itself is scale-untestable in a unit test; we lock the COUNTER
+    //       semantics that back it.) ──
+
+    #[test]
+    fn count_notes_skips_temps_and_non_json() {
+        let s = Scratch::new("count-skip");
+        let (_sr, dir) = dir_for(&s);
+        let a = create_note(&dir, "a".into(), "x".into(), vec![], vec![], None).unwrap();
+        let _b = create_note(&dir, "b".into(), "y".into(), vec![], vec![], None).unwrap();
+        // Litter the dir: an interrupted write temp, a dotfile, and a non-json file.
+        std::fs::write(
+            dir.join(format!(".{}.json.tmp.{}.7", a.id, std::process::id())),
+            b"{ partial",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.txt"), b"not a note").unwrap();
+        std::fs::write(dir.join("README.md"), b"# nope").unwrap();
+        // Only the two real notes count — temps/non-json are invisible to the cap.
+        assert_eq!(count_notes(&dir), 2);
+        // And list_notes agrees (same skip discipline → no phantom notes surfaced).
+        assert_eq!(list_notes(&dir).len(), 2);
+    }
 }
