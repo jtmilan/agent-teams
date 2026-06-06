@@ -106,7 +106,9 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 #new-btn:hover, #ws-new-btn:hover { background: var(--accent-hover); }
 /* queue gets height priority over workspaces — attention-first */
-#queue { list-style: none; margin: 0; padding: var(--s-2); flex: 2 1 0; min-height: 60px; overflow-y: auto; }
+/* position:relative (10-01) so a .qrow.closing exit (position:absolute) pins against
+   the rail, not the viewport — the only structural add for the queue-motion upgrade. */
+#queue { position: relative; list-style: none; margin: 0; padding: var(--s-2); flex: 2 1 0; min-height: 60px; overflow-y: auto; }
 
 /* WORKSPACES section */
 #ws-head {
@@ -164,6 +166,18 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 .mark { color: var(--need); font-weight: var(--fw-semibold); }
 .qid { font-family: var(--font-mono); font-size: 13px; line-height: 1.3; color: var(--fg); }
 .qmeta { grid-column: 2; font-size: 11px; line-height: 1.45; color: var(--muted); }
+/* 10-01 queue motion: a row exiting the rail is pinned out of flow + faded (WAAPI),
+   then removed — survivors close the gap via FLIP. pointer-events:none so the fading
+   ghost can't intercept clicks on the rows reordering beneath it. */
+.qrow.closing { position: absolute; z-index: 0; pointer-events: none; margin: 0; }
+/* one-shot amber glow when a row JUST gained needs_human (keeps the inset --need bar);
+   the global prefers-reduced-motion block already collapses this to ~1ms. */
+@keyframes need-pulse {
+  0%   { box-shadow: inset 2px 0 0 var(--need), 0 0 0 0 transparent; }
+  35%  { box-shadow: inset 2px 0 0 var(--need), 0 0 0 6px color-mix(in srgb, var(--need) 28%, transparent); }
+  100% { box-shadow: inset 2px 0 0 var(--need), 0 0 0 0 transparent; }
+}
+.qrow.needs.pulse { animation: need-pulse 620ms var(--ease-emphasis); }
 /* "all clear" empty state for the attention queue */
 .queue-empty {
   padding: var(--s-5) var(--s-4); text-align: center;

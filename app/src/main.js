@@ -4,6 +4,7 @@
 import { Terminal } from "/vendor/xterm.mjs";
 import { FitAddon } from "/vendor/addon-fit.mjs";
 import { openWizard } from "./wizard.js";
+import { reconcilePlan, railMeta } from "./rail-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -573,38 +574,179 @@ async function pollQueue() {
   setTimeout(pollQueue, 1000);
 }
 
+// ---- rail motion (10-01): keyed reconcile + WAAPI FLIP / enter / exit + amber pulse ----
+// The rail re-renders every ~1s (pollQueue). Instead of replaceChildren() snapping the
+// whole list, we keep DOM nodes keyed by pane id and only enter/exit/move what changed,
+// so survivors FLIP smoothly. Motion fires ONLY when geometry actually moves (the dy
+// gate) → a no-change tick or an active-only change produces ZERO motion. Ranking stays
+// Rust-owned: we render list_queue's order verbatim (rail-core never re-ranks).
+const railNodes = new Map();   // pane id -> <li>          (the keys renderRail lacked)
+const railClosing = new Map(); // pane id -> { li, anim }  (resurrect guard: re-enter mid-exit)
+const _railReduceMQ =
+  typeof window !== "undefined" && window.matchMedia
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : { matches: false };
+function railReduced() { return _railReduceMQ.matches; }
+
+// Motion tokens read once from :root (the design-token SSOT); fall back if absent.
+let _motionTokens = null;
+function motionTokens() {
+  if (_motionTokens) return _motionTokens;
+  const cs = getComputedStyle(document.documentElement);
+  const ms = (v, d) => { const n = parseFloat(cs.getPropertyValue(v)); return Number.isFinite(n) ? n : d; };
+  const ez = (v, d) => cs.getPropertyValue(v).trim() || d;
+  _motionTokens = {
+    durFast: ms("--dur-fast", 120), durBase: ms("--dur-base", 180), durSlow: ms("--dur-slow", 240),
+    easeStandard: ez("--ease-standard", "ease"),
+    easeEmphasis: ez("--ease-emphasis", "ease"),
+    easeExit: ez("--ease-exit", "ease"),
+  };
+  return _motionTokens;
+}
+
+function buildRailRow(r) {
+  const li = document.createElement("li");
+  li.className = "qrow";
+  const mark = document.createElement("span"); mark.className = "mark";
+  const qid = document.createElement("span"); qid.className = "qid"; qid.textContent = r.id;
+  const qmeta = document.createElement("span"); qmeta.className = "qmeta";
+  li.append(mark, qid, qmeta);
+  li.onclick = () => setActive(r.id);
+  updateRailRow(li, r);
+  return li;
+}
+
+// Re-apply per-tick row state IN PLACE (classList.toggle, so .pulse/.closing survive).
+// Returns gainedNeeds — `wasNeeds` is read BEFORE toggling `.needs` so a steadily-needing
+// row never re-pulses every tick (the amber-strobe trap).
+function updateRailRow(li, r) {
+  const wasNeeds = li.classList.contains("needs");
+  const nowNeeds = !!r.needs_human;
+  li.classList.toggle("needs", nowNeeds);
+  li.classList.toggle("active", r.id === activeId);
+  li.querySelector(".mark").textContent = nowNeeds ? "►" : "";
+  li.querySelector(".qmeta").textContent = railMeta(r);
+  return !wasNeeds && nowNeeds;
+}
+
+// Two-phase exit: pin the row out of flow at its current rect (.closing → position:absolute
+// against the now-position:relative #queue), fade it, THEN remove — because `.hidden` is
+// `display:none !important`, you can't fade a removed node. Reduced motion → remove instantly.
+function exitRailRow(ul, id, li) {
+  if (railReduced()) { li.remove(); return; }
+  const rect = li.getBoundingClientRect();
+  const urect = ul.getBoundingClientRect();
+  li.classList.add("closing");
+  li.style.top = `${rect.top - urect.top + ul.scrollTop}px`;
+  li.style.left = `${rect.left - urect.left}px`;
+  li.style.width = `${rect.width}px`;
+  const t = motionTokens();
+  const anim = li.animate(
+    [{ opacity: 1, transform: "translateX(0)" }, { opacity: 0, transform: "translateX(10px)" }],
+    { duration: t.durFast, easing: t.easeExit, fill: "forwards" }, // fill ok: node removed onfinish
+  );
+  railClosing.set(id, { li, anim });
+  anim.onfinish = () => { li.remove(); railClosing.delete(id); };
+  anim.oncancel = () => { railClosing.delete(id); };
+}
+
 function renderRail(queue, all) {
   const ul = document.getElementById("queue");
+  if (!ul) return;
   const seen = new Set(queue.map((r) => r.id));
   const extra = (all || [])
     .filter((id) => !seen.has(id))
     .map((id) => ({ id, harness: "", state: "starting", reason: "-", needs_human: false }));
-  const rows = [...queue, ...extra];
-  ul.replaceChildren();
+  const rows = [...queue, ...extra]; // ranked queue ∪ synthetic "starting" — DON'T drop extras
+  const reduced = railReduced();
+
+  // EMPTY: exit every live row, then show the placeholder.
   if (rows.length === 0) {
-    const li = document.createElement("li");
-    li.className = "queue-empty";
-    li.textContent = "No agents yet — ⌘N to start one.";
-    ul.appendChild(li);
+    for (const [id, li] of [...railNodes]) { railNodes.delete(id); exitRailRow(ul, id, li); }
+    if (!ul.querySelector(".queue-empty")) {
+      const e = document.createElement("li");
+      e.className = "queue-empty";
+      e.textContent = "No agents yet — ⌘N to start one.";
+      ul.appendChild(e);
+    }
     return;
   }
+
+  const nextSet = new Set(rows.map((r) => r.id));
+
+  // (1) MEASURE first tops of persisting nodes (before any mutation).
+  const firstTop = new Map();
+  if (!reduced) {
+    for (const [id, li] of railNodes) {
+      if (!li.classList.contains("closing")) firstTop.set(id, li.getBoundingClientRect().top);
+    }
+  }
+
+  const emptyEl = ul.querySelector(".queue-empty");
+  if (emptyEl) emptyEl.remove();
+
+  // (2) EXITS — ids we hold that the backend dropped this tick.
+  for (const [id, li] of [...railNodes]) {
+    if (!nextSet.has(id)) { railNodes.delete(id); exitRailRow(ul, id, li); }
+  }
+
+  // (2b) REUSE / RESURRECT / BUILD.
+  const entering = [];
+  const pulses = [];
   for (const r of rows) {
-    const li = document.createElement("li");
-    li.className =
-      "qrow" + (r.needs_human ? " needs" : "") + (r.id === activeId ? " active" : "");
-    const meta = `${r.harness} ${r.state}` + (r.reason && r.reason !== "-" ? ` · ${r.reason}` : "");
-    const mark = document.createElement("span");
-    mark.className = "mark";
-    mark.textContent = r.needs_human ? "►" : "";
-    const qid = document.createElement("span");
-    qid.className = "qid";
-    qid.textContent = r.id;
-    const qmeta = document.createElement("span");
-    qmeta.className = "qmeta";
-    qmeta.textContent = meta.trim();
-    li.append(mark, qid, qmeta);
-    li.onclick = () => setActive(r.id);
-    ul.appendChild(li);
+    let li = railNodes.get(r.id);
+    if (li) { if (updateRailRow(li, r)) pulses.push(li); continue; }
+    const closing = railClosing.get(r.id);
+    if (closing) { // re-entered while still fading out → reclaim its node
+      if (closing.anim) { try { closing.anim.cancel(); } catch (_) {} }
+      li = closing.li;
+      li.classList.remove("closing");
+      li.style.position = ""; li.style.top = ""; li.style.left = "";
+      li.style.width = ""; li.style.opacity = ""; li.style.transform = "";
+      railClosing.delete(r.id);
+      if (updateRailRow(li, r)) pulses.push(li);
+    } else {
+      li = buildRailRow(r);
+      if (!reduced) li.style.opacity = "0"; // avoid a 1-frame full-opacity flash before enter
+      entering.push(li);
+    }
+    railNodes.set(r.id, li);
+  }
+
+  // (2c) ORDER — appendChild in rank order moves each node into place; closing ghosts
+  // stay put (out of flow). list_queue order is honored verbatim (no client re-rank).
+  for (const r of rows) ul.appendChild(railNodes.get(r.id));
+
+  if (reduced) return; // correct final DOM, zero motion
+
+  // (3) MEASURE last + (4) INVERT+PLAY (FLIP). No fill → releases to layout for next tick.
+  const t = motionTokens();
+  for (const [id, top0] of firstTop) {
+    const li = railNodes.get(id);
+    if (!li) continue; // exited this tick → it fades, doesn't FLIP
+    const dy = top0 - li.getBoundingClientRect().top;
+    if (Math.abs(dy) < 0.5) continue; // only animate rows that actually moved
+    li.animate(
+      [{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }],
+      { duration: t.durBase, easing: t.easeStandard },
+    );
+  }
+
+  // ENTER — staggered fade + slide-in; clear the inline opacity guard on finish.
+  entering.forEach((li, i) => {
+    const a = li.animate(
+      [{ opacity: 0, transform: "translateX(14px)" }, { opacity: 1, transform: "translateX(0)" }],
+      { duration: t.durBase, delay: i * 45, easing: t.easeEmphasis },
+    );
+    a.onfinish = () => { li.style.opacity = ""; };
+  });
+
+  // PULSE — a row that JUST gained needs_human flashes the load-bearing amber once.
+  for (const li of pulses) {
+    li.classList.remove("pulse");
+    void li.offsetWidth; // restart the CSS keyframe
+    li.classList.add("pulse");
+    li.addEventListener("animationend", () => li.classList.remove("pulse"), { once: true });
   }
 }
 
