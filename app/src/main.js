@@ -3,6 +3,7 @@
 // feedback loop). No bundler: ESM-vendored xterm + withGlobalTauri.
 import { Terminal } from "/vendor/xterm.mjs";
 import { FitAddon } from "/vendor/addon-fit.mjs";
+import { openWizard } from "./wizard.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -161,6 +162,7 @@ let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
 // object so they're excluded from persistWorkspaces (in-memory only — MVP). One
 // fr per column; the user perturbs them by dragging the seam handles.
 const gridFr = {};
+const gridRowFr = {}; // parallel to gridFr: one fr per ROW (horizontal seam resize)
 let dragState = null;
 let broadcast = false; // type once → every pane in the active workspace
 
@@ -225,6 +227,14 @@ function relayout() {
     let colFr = gridFr[activeWs];
     if (!colFr || colFr.length !== cols) { colFr = Array(cols).fill(1); gridFr[activeWs] = colFr; }
     host.style.gridTemplateColumns = colFr.map((f) => `${f}fr`).join(" ");
+    // resizable rows: mirror colFr but keyed on rowCount (ceil(panes/cols)); reset to
+    // equal whenever the row count changes (same triggers as the column reset above).
+    // minmax(120px,…) floors each row track so a row can't collapse below a usable
+    // height — the grid term-pane min-height was dropped to 0 so the TRACK owns the floor.
+    const rowCount = Math.ceil(activePanes.length / cols);
+    let rowFr = gridRowFr[activeWs];
+    if (!rowFr || rowFr.length !== rowCount) { rowFr = Array(rowCount).fill(1); gridRowFr[activeWs] = rowFr; }
+    host.style.gridTemplateRows = rowFr.map((f) => `minmax(120px, ${f}fr)`).join(" ");
     if (colsSelEl) colsSelEl.style.display = "";
     for (const id of ids) {
       const show = inActive.has(id);
@@ -234,6 +244,7 @@ function relayout() {
   } else {
     host.classList.remove("grid");
     host.style.gridTemplateColumns = "";
+    host.style.gridTemplateRows = "";
     clearHandles();
     if (colsSelEl) colsSelEl.style.display = "none";
     for (const id of ids) {
@@ -276,19 +287,38 @@ function clearHandles() {
 
 function buildHandles(activePanes) {
   clearHandles();
+  if (!gridMode || activePanes.length < 2) return;
   const colFr = gridFr[activeWs];
-  if (!gridMode || !colFr || colFr.length < 2 || activePanes.length < 2) return;
-  for (let i = 0; i < colFr.length - 1; i++) {
-    const h = document.createElement("div");
-    h.className = "grid-handle";
-    h.dataset.col = String(i);
-    h.setAttribute("role", "separator");
-    h.setAttribute("aria-orientation", "vertical");
-    h.tabIndex = 0;
-    h.title = "Drag to resize · double-click to reset";
-    h.addEventListener("pointerdown", startColResize);
-    h.addEventListener("dblclick", resetPair);
-    host.appendChild(h);
+  const rowFr = gridRowFr[activeWs];
+  // vertical handles: one per column seam (.col → col-resize)
+  if (colFr && colFr.length >= 2) {
+    for (let i = 0; i < colFr.length - 1; i++) {
+      const h = document.createElement("div");
+      h.className = "grid-handle col";
+      h.dataset.col = String(i);
+      h.setAttribute("role", "separator");
+      h.setAttribute("aria-orientation", "vertical");
+      h.tabIndex = 0;
+      h.title = "Drag to resize · double-click to reset";
+      h.addEventListener("pointerdown", startColResize);
+      h.addEventListener("dblclick", resetPair);
+      host.appendChild(h);
+    }
+  }
+  // horizontal handles: one per row seam (.row → row-resize)
+  if (rowFr && rowFr.length >= 2) {
+    for (let i = 0; i < rowFr.length - 1; i++) {
+      const h = document.createElement("div");
+      h.className = "grid-handle row";
+      h.dataset.row = String(i);
+      h.setAttribute("role", "separator");
+      h.setAttribute("aria-orientation", "horizontal");
+      h.tabIndex = 0;
+      h.title = "Drag to resize · double-click to reset";
+      h.addEventListener("pointerdown", startRowResize);
+      h.addEventListener("dblclick", resetRowPair);
+      host.appendChild(h);
+    }
   }
 }
 
@@ -299,18 +329,32 @@ function positionHandles() {
   const handles = host.querySelectorAll(".grid-handle");
   if (!handles.length) return;
   const colFr = gridFr[activeWs];
-  if (!colFr) return;
-  const top = gridActivePanes().slice(0, colFr.length).map((id) => sessions[id] && sessions[id].el);
+  const cols = colFr ? colFr.length : 0;
+  const panes = gridActivePanes().map((id) => sessions[id] && sessions[id].el);
+  const firstRow = panes.slice(0, cols); // first-row panes → column seam x-coords
   const fullH = host.scrollHeight;
+  const fullW = host.scrollWidth;
   handles.forEach((h) => {
-    const i = parseInt(h.dataset.col, 10);
-    const a = top[i];
-    const b = top[i + 1];
-    if (!a || !b) { h.style.display = "none"; return; } // empty trailing column
-    h.style.display = "";
-    h.style.left = `${(a.offsetLeft + a.offsetWidth + b.offsetLeft) / 2}px`;
-    h.style.top = "0px";
-    h.style.height = `${fullH}px`;
+    if (h.classList.contains("row")) {
+      // row seam i sits between the first pane of row i and the first pane of row i+1
+      const i = parseInt(h.dataset.row, 10);
+      const a = panes[i * cols];
+      const b = panes[(i + 1) * cols];
+      if (!a || !b) { h.style.display = "none"; return; }
+      h.style.display = "";
+      h.style.top = `${(a.offsetTop + a.offsetHeight + b.offsetTop) / 2}px`;
+      h.style.left = "0px";
+      h.style.width = `${fullW}px`;
+    } else {
+      const i = parseInt(h.dataset.col, 10);
+      const a = firstRow[i];
+      const b = firstRow[i + 1];
+      if (!a || !b) { h.style.display = "none"; return; } // empty trailing column
+      h.style.display = "";
+      h.style.left = `${(a.offsetLeft + a.offsetWidth + b.offsetLeft) / 2}px`;
+      h.style.top = "0px";
+      h.style.height = `${fullH}px`;
+    }
   });
 }
 
@@ -372,6 +416,71 @@ function resetPair(e) {
   colFr[i] = sum / 2;
   colFr[i + 1] = sum / 2;
   host.style.gridTemplateColumns = colFr.map((f) => `${f}fr`).join(" ");
+  refitVisible();
+  positionHandles();
+}
+
+// ── row (horizontal seam) resize — mirror of the column path on the Y axis ───
+function startRowResize(e) {
+  e.preventDefault();
+  e.stopPropagation(); // block bubble to mount.mousedown → setActivePane
+  const rowFr = gridRowFr[activeWs];
+  const colFr = gridFr[activeWs];
+  if (!rowFr || !colFr) return;
+  const cols = colFr.length;
+  const i = parseInt(e.currentTarget.dataset.row, 10);
+  const panes = gridActivePanes().map((id) => sessions[id] && sessions[id].el);
+  const a = panes[i * cols];
+  const b = panes[(i + 1) * cols];
+  if (!a || !b) return;
+  const pairFr = rowFr[i] + rowFr[i + 1];
+  const pairPx = a.offsetHeight + b.offsetHeight;
+  dragState = {
+    handle: e.currentTarget, i, rowFr, pairFr, pairPx,
+    pxPerFr: pairPx / pairFr, aTop: a.offsetTop,
+    startY: e.clientY, startTopPx: a.offsetHeight, min: 120,
+  };
+  e.currentTarget.classList.add("dragging");
+  e.currentTarget.setPointerCapture(e.pointerId); // route move/up here even over an xterm
+  e.currentTarget.addEventListener("pointermove", onRowResizeMove);
+  e.currentTarget.addEventListener("pointerup", onRowResizeUp);
+  e.currentTarget.addEventListener("lostpointercapture", onRowResizeUp);
+  document.body.classList.add("at-resizing", "row-resize");
+}
+
+function onRowResizeMove(e) {
+  const d = dragState;
+  if (!d) return;
+  let top = d.startTopPx + (e.clientY - d.startY);
+  top = Math.max(d.min, Math.min(d.pairPx - d.min, top)); // row-height floor
+  d.rowFr[d.i] = top / d.pxPerFr;
+  d.rowFr[d.i + 1] = d.pairFr - d.rowFr[d.i];
+  host.style.gridTemplateRows = d.rowFr.map((f) => `minmax(120px, ${f}fr)`).join(" ");
+  d.handle.style.top = `${d.aTop + top}px`; // only the dragged seam moves
+}
+
+function onRowResizeUp(e) {
+  const d = dragState;
+  if (!d) return;
+  d.handle.removeEventListener("pointermove", onRowResizeMove);
+  d.handle.removeEventListener("pointerup", onRowResizeUp);
+  d.handle.removeEventListener("lostpointercapture", onRowResizeUp);
+  try { d.handle.releasePointerCapture(e.pointerId); } catch (_) {}
+  d.handle.classList.remove("dragging");
+  document.body.classList.remove("at-resizing", "row-resize");
+  dragState = null;
+  refitVisible();    // exactly ONE refit → the lastRows/lastCols guard dedups
+  positionHandles();
+}
+
+function resetRowPair(e) {
+  const rowFr = gridRowFr[activeWs];
+  if (!rowFr) return;
+  const i = parseInt(e.currentTarget.dataset.row, 10);
+  const sum = rowFr[i] + rowFr[i + 1];
+  rowFr[i] = sum / 2;
+  rowFr[i + 1] = sum / 2;
+  host.style.gridTemplateRows = rowFr.map((f) => `minmax(120px, ${f}fr)`).join(" ");
   refitVisible();
   positionHandles();
 }
@@ -1140,13 +1249,21 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
   return id;
 }
 
-// Create a workspace with N panes and make it active.
-async function createWorkspace({ name, color, repo, harness, count, prompt, role }) {
+// Create a workspace with N panes and make it active. `harnesses` (optional) is a
+// per-pane harness list (a preset's "2 claude + 2 cursor"); when absent every pane
+// uses the single `harness` (the legacy path — submitModal/quickCreate). The mixed
+// seam already lives in spawnPane(harnessOverride); this just feeds it per index.
+// `ws.harness` (the workspace default used by reopen/add-agent) tracks pane 0.
+// `role` (17-01) applies the chosen role to every pane in this create.
+async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses }) {
+  const perPane = (Array.isArray(harnesses) && harnesses.length === count) ? harnesses : Array(count).fill(harness);
   const wsId = newWsId();
-  workspaces[wsId] = { name, color, repo, harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], counter: 0, count, dormant: false };
+  workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], counter: 0, count, dormant: false };
   // 17-01: every pane in this create gets the chosen role (per-pane picker; team
   // presets are a follow-up). Empty/none → undefined → homogeneous panes (back-compat).
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, undefined, false, role || undefined);
+  // Per-pane harness (wizard presets) + role compose: harness from perPane[i], role shared.
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, role || undefined);
+  gridMode = count > 1; // a multi-pane workspace opens in grid view (else relayout shows one pane)
   setActiveWs(wsId);
   persistWorkspaces();
   renderWorkspaces();
@@ -1432,7 +1549,27 @@ function openAddAgent(wsId) {
 }
 function closeModal() { modal.classList.add("hidden"); }
 
-document.getElementById("new-btn").onclick = openModal;
+// Create flow → the 3-step layout wizard (Phase 1). onCreate adds color + remembers
+// last-used + spawns; the wizard owns folder/count/per-pane harness. Add-agent stays
+// on #modal (openAddAgent), so the old modal path is untouched.
+async function launchWizard() {
+  let defaultFolder = localStorage.getItem("at_last_folder") || "";
+  if (!defaultFolder && hasTauri()) { try { defaultFolder = await invoke("default_folder"); } catch (_) {} }
+  openWizard({
+    onCreate: async (args) => {
+      rememberFolder(args.repo);
+      localStorage.setItem("at_last_harness", args.harnesses[0]);
+      localStorage.setItem("at_last_count", String(args.count));
+      const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+      await createWorkspace({ ...args, color });
+    },
+    defaultFolder,
+    defaultHarness: localStorage.getItem("at_last_harness") || "claude",
+    count: parseInt(localStorage.getItem("at_last_count"), 10) || 1,
+    recents: getRecents(),
+  });
+}
+document.getElementById("new-btn").onclick = launchWizard;
 document.getElementById("f-cancel").onclick = closeModal;
 
 document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
@@ -1486,7 +1623,7 @@ document.getElementById("f-create").onclick = submitModal;
 async function quickCreate() {
   if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
   const folder = localStorage.getItem("at_last_folder");
-  if (!folder) { openModal(); return; }
+  if (!folder) { launchWizard(); return; }
   const harness = localStorage.getItem("at_last_harness") || "claude";
   const count = parseInt(localStorage.getItem("at_last_count"), 10) || 1;
   const name = folder.split("/").filter(Boolean).pop() || "workspace";
@@ -2750,7 +2887,7 @@ document.addEventListener("keydown", (e) => {
     focusTop();
   } else if (e.metaKey && (e.key === "n" || e.key === "N")) {
     e.preventDefault();
-    openModal();
+    launchWizard();
   } else if (e.metaKey && (e.key === "g" || e.key === "G")) {
     e.preventDefault();
     toggleGrid();
@@ -2855,7 +2992,7 @@ if (colsSelEl) colsSelEl.onchange = () => { gridCols = parseInt(colsSelEl.value,
 const wsQuickBtnEl = document.getElementById("ws-quick-btn");
 if (wsQuickBtnEl) wsQuickBtnEl.onclick = () => quickCreate();
 const wsNewBtnEl = document.getElementById("ws-new-btn");
-if (wsNewBtnEl) wsNewBtnEl.onclick = openModal;
+if (wsNewBtnEl) wsNewBtnEl.onclick = launchWizard;
 const wsCollapseEl = document.getElementById("ws-collapse");
 if (wsCollapseEl) wsCollapseEl.onclick = () => {
   const list = document.getElementById("workspaces");
