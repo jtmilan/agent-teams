@@ -824,6 +824,12 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
   display: flex; flex-wrap: wrap; gap: var(--s-2);
   margin: 0 0 var(--s-5);
 }
+/* cap-aware overflow hint (D33): advisory, not an error — queued panes are success */
+.wiz-cap-hint {
+  margin: calc(-1 * var(--s-3)) 0 var(--s-4);
+  font-size: 12px; line-height: 1.45; color: var(--muted);
+}
+.wiz-cap-hint.hidden { display: none; }
 /* a preset chip: name + inline delete; `.active` = currently-applied preset */
 .wiz-preset {
   display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
@@ -844,6 +850,13 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .wiz-preset.active {
   background: var(--accent); border-color: var(--accent); color: var(--on-accent);
 }
+/* unspawnable preset (unknown/removed harness): apply is inert (gated in JS), but the
+   chip stays clickable so its inline 🗑 still works — hence opacity, NOT pointer-events. */
+.wiz-preset.disabled {
+  opacity: 0.5; cursor: not-allowed; background: var(--bg); border-color: var(--line); color: var(--muted);
+}
+.wiz-preset.disabled:hover { background: var(--bg); border-color: var(--line); }
+.wiz-preset.disabled .wiz-preset-del { cursor: pointer; }
 /* inline 🗑 delete inside a chip — quiet until hover, danger on hover */
 .wiz-preset-del {
   display: inline-flex; align-items: center; justify-content: center;

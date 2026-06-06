@@ -26,6 +26,7 @@ import {
   isLastStep,
   toCreateArgs,
   gridShape,
+  overflowCount,
 } from "./wizard-core.js";
 import { KNOWN_HARNESSES, KNOWN_ROLES } from "./presets.js";
 
@@ -50,9 +51,11 @@ describe("createInitialState", () => {
     expect(s.roles).toEqual([DEFAULT_ROLE]);
     expect(s.activePresetId).toBeNull();
     expect(s.seedPrompt).toBe("");
+    expect(s.cap).toBeNull();   // Scheduler cap snapshot — null when unknown (no opts)
+    expect(s.working).toBe(0);  // live working-count snapshot — 0 default
     // exact state shape — no stray keys (defaultHarness is an opt, NOT a state field)
     expect(Object.keys(s).sort()).toEqual(
-      ["activePresetId", "count", "folder", "harnesses", "name", "roles", "seedPrompt", "step"],
+      ["activePresetId", "cap", "count", "folder", "harnesses", "name", "roles", "seedPrompt", "step", "working"],
     );
     expect("defaultHarness" in s).toBe(false);
   });
@@ -355,5 +358,20 @@ describe("per-pane roles (17-01)", () => {
     s = openWithoutAI(s);
     expect(s.harnesses).toEqual(["bash", "bash"]);
     expect(s.roles).toEqual(["none", "none"]);
+  });
+});
+
+describe("overflowCount — cap-aware queue hint (D33)", () => {
+  it("returns 0 when the cap is unknown (browser / pre-poll)", () => {
+    expect(overflowCount(createInitialState({ count: 9 }))).toBe(0); // no cap opt → cap null
+  });
+  it("returns 0 when the panes fit the free slots", () => {
+    expect(overflowCount(createInitialState({ count: 2, cap: 4, working: 0 }))).toBe(0);
+  });
+  it("overflow = count - (cap - working): 4 panes, cap 4, 2 working → 2 free → 2 overflow", () => {
+    expect(overflowCount(createInitialState({ count: 4, cap: 4, working: 2 }))).toBe(2);
+  });
+  it("a full cap → every pane overflows", () => {
+    expect(overflowCount(createInitialState({ count: 3, cap: 2, working: 2 }))).toBe(3);
   });
 });

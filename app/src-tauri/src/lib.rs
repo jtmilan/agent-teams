@@ -238,12 +238,10 @@ fn bundle_version(bundle: &std::path::Path) -> Option<String> {
 }
 
 fn parse_harness(s: &str) -> Option<Harness> {
-    match s {
-        "claude" => Some(Harness::Claude),
-        "cursor" => Some(Harness::Cursor),
-        "bash" => Some(Harness::Bash),
-        _ => None,
-    }
+    // Table-driven off the supervisor descriptor (Phase 2): a new harness is parseable
+    // as soon as it has a descriptor row, with no per-variant arm here to forget (the
+    // old `_ => None` silently dropped any new variant).
+    Harness::all().into_iter().find(|h| h.descriptor().wire == s)
 }
 
 /// Plan 04-05 safety net: true if claude has a stored transcript `<id>.jsonl`
@@ -767,6 +765,16 @@ fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), Stri
 #[tauri::command]
 fn default_folder() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+}
+
+/// True iff `path` is an existing directory. The wizard calls this before Create so a
+/// stale pinned preset folder (or a typo) is caught BEFORE spawn: a non-existent path
+/// makes `add_worktree` fail → `do_spawn` falls back to the bare dir with NO worktree
+/// isolation (ruling D). `is_dir` (not git-repo membership) is the right gate —
+/// `do_spawn` intentionally supports a bare non-git folder.
+#[tauri::command]
+fn path_is_dir(path: String) -> bool {
+    !path.is_empty() && std::path::Path::new(&path).is_dir()
 }
 
 /// Interactive region screenshot → temp file → open in Preview for markup
@@ -2737,11 +2745,9 @@ fn focus_workspace_by_id(app: &tauri::AppHandle, id: &str) -> Result<(), &'stati
 /// set (which carries `harness: Harness`) without reaching into the supervisor's
 /// private command mapping.
 fn harness_wire_str(h: Harness) -> &'static str {
-    match h {
-        Harness::Claude => "claude",
-        Harness::Cursor => "cursor",
-        Harness::Bash => "bash",
-    }
+    // Single source of truth: the supervisor's per-harness descriptor table (Phase 2).
+    // A new harness gets its wire string from its descriptor row — no arm to forget here.
+    h.descriptor().wire
 }
 
 /// Snapshot the live pane set as `PaneCtx` for socket-driven orchestration: every
@@ -4052,6 +4058,7 @@ pub fn run() {
             spawn_workspace,
             close_workspace,
             default_folder,
+            path_is_dir,
             capture_region,
             open_external,
             send_input,

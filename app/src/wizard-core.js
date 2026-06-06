@@ -58,6 +58,12 @@ export function createInitialState(opts = {}) {
   // unknown ids fall back to DEFAULT_HARNESS (defensive, like presets.js reads).
   const reqHarness = opts.defaultHarness || DEFAULT_HARNESS;
   const seed = KNOWN_HARNESSES.includes(reqHarness) ? reqHarness : DEFAULT_HARNESS;
+  // Scheduler cap snapshot (05-02, D33) for the layout-step overflow hint. cap=null
+  // ⇒ unknown (browser harness / pre-first-poll) ⇒ no hint. working = live `working`
+  // count at open time (a static open-time snapshot is enough to warn N panes won't
+  // all fit — exact parking is the Scheduler's job).
+  const cap = Number.isFinite(opts.cap) && opts.cap >= 1 ? (opts.cap | 0) : null;
+  const working = Number.isFinite(opts.working) && opts.working >= 0 ? (opts.working | 0) : 0;
   return {
     step: 1,
     name: opts.name || "",
@@ -67,7 +73,18 @@ export function createInitialState(opts = {}) {
     roles: Array(count).fill(DEFAULT_ROLE), // 17-01: per-pane role (INVARIANT: length === count)
     seedPrompt: "",
     activePresetId: null,
+    cap,
+    working,
   };
+}
+
+// How many of the chosen panes will overflow the admission cap and QUEUE (not error —
+// {queued,position} is success, D33). free = cap − working (already-running agents
+// count against the cap). 0 when cap is unknown.
+export function overflowCount(state) {
+  if (state.cap == null) return 0;
+  const free = Math.max(0, state.cap - state.working);
+  return Math.max(0, state.count - free);
 }
 
 // ---- step navigation (none of these validate — canAdvance() is the gate) -----
