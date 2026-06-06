@@ -46,4 +46,4 @@ Replace the full-rebuild loop with a **keyed reconcile**:
 - **R4:** Tauri CSP blocks an external/inline script (if anime.js). Mitigate: vendor local + verify CSP; WAAPI sidesteps entirely.
 
 ## Loop
-PLAN ✓ → APPLY ✓ → UNIFY ✓  (operator GUI-verified 2026-06-06; `10-01-SUMMARY.md`; D61; PR #118)
+PLAN ✓ → APPLY ✓ → UNIFY ✓  (operator GUI-verified 2026-06-06; `10-01-SUMMARY.md`; D61; PR #122)
