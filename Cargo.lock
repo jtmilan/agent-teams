@@ -27,7 +27,6 @@ version = "0.1.0"
 dependencies = [
  "agent-teams-core",
  "agent-teams-memory",
- "agent-teams-task",
  "anyhow",
  "rmcp",
  "schemars",
