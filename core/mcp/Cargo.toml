@@ -20,6 +20,17 @@ serde = { version = "1", features = ["derive"] }
 # NOT state-adapter (which stays zero-dep / hand-rolls its JSONL reader); this
 # crate already carries serde, so a real JSON parser is fine here.
 serde_json = "1"
+# Phase-12 (D51) sidecar-dial HMAC-SHA256 identity-challenge SSOT primitive.
+# PROVISIONAL — the phases-10-15 SLATE §7 routed "add hmac+sha2 to the deliberately
+# dep-lean core/mcp vs hand-roll" to the security review's dep-lean ruling; this dep-add
+# is PENDING that ruling, NOT a settled decision (see 12-01-PLAN "Dep decision" note).
+# We use the well-audited `hmac`+`sha2` rather than hand-rolling SHA-256 (you do not
+# hand-roll a hash); the constant-time MAC compare still reuses this crate's own
+# hand-rolled `constant_time_eq` (no `subtle`/extra constant-time dep). `hex` does the
+# token/nonce decode + MAC encode (also provisional under the same ruling).
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
 # Optional: derive `schemars::JsonSchema` on `QueueRow` so the MCP sidecar can
 # build a valid (object-root) tool outputSchema from the single shared type
 # instead of duplicating the row shape. Off by default — keeps this crate's
