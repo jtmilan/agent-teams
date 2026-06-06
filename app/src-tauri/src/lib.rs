@@ -1370,80 +1370,278 @@ fn verdict_from_exit(success: bool) -> &'static str {
     }
 }
 
-fn run_authoritative_tests(target: &std::path::Path) -> String {
-    let git_root = target;
-    let manifest = git_root.join("app/src-tauri/Cargo.toml");
-    if !manifest.is_file() {
-        return format!(
-            "tests not run (no {}) — pane test claims remain UNVERIFIED",
-            manifest.display()
-        );
+// ───────────────────────── 07-06 (D57): the Bridge verdict GATE ─────────────────────────
+//
+// The machine signal from the authoritative test process, derived ONLY from its exit
+// status (never tail-interpretation). `Unverified` covers every "could not establish
+// truth" case (no manifest resolved, cargo missing, spawn error, timeout) — it is NEVER
+// folded into `Pass` (the never-false-pass invariant `verdict_from_exit` enforces, lifted
+// to a typed signal the gate consumes).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TestVerdict {
+    Pass,
+    Fail,
+    Unverified,
+}
+
+/// The structured outcome of the authoritative test: the machine `verdict` (the new gate
+/// signal) + the `body` (byte-compatible with the string `run_authoritative_tests`
+/// returned before — the prompt block is unchanged).
+struct TestOutcome {
+    verdict: TestVerdict,
+    body: String,
+}
+
+/// The deterministic, machine-derived Bridge verdict — computed BEFORE the LLM synthesizes.
+/// `Pass` ships `final.md`; `Hold`/`Reject` route to `final.HELD.md`. Never-false-pass by
+/// construction: `bridge_verdict` yields `Pass` ONLY when the test SUCCEEDED and every pane
+/// truth is clean (see the exhaustive matrix below + its unit test).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BridgeVerdict {
+    Pass,
+    Hold,
+    Reject,
+}
+
+impl BridgeVerdict {
+    /// The wire/string form surfaced in the synthesis prompt's MACHINE VERDICT header.
+    fn as_str(&self) -> &'static str {
+        match self {
+            BridgeVerdict::Pass => "pass",
+            BridgeVerdict::Hold => "hold",
+            BridgeVerdict::Reject => "reject",
+        }
     }
-    // unique per invocation (process id is constant for the one app process → not unique)
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let log = std::env::temp_dir().join(format!("at-bridge-test-{}-{nonce}.log", std::process::id()));
-    let f = match std::fs::File::create(&log) {
-        Ok(f) => f,
-        Err(e) => return format!("tests not run ({e}) — UNVERIFIED"),
-    };
-    let ferr = match f.try_clone() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log);
-            return format!("tests not run ({e}) — UNVERIFIED");
-        }
-    };
-    let mut child = match std::process::Command::new("cargo")
-        .args(["test", "--manifest-path"])
-        .arg(&manifest)
-        .arg("--no-fail-fast")
-        .env("PATH", supervisor::harness_path())
-        .current_dir(git_root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(f))
-        .stderr(std::process::Stdio::from(ferr))
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log);
-            return format!("tests not run ({e}) — cargo unavailable; pane test claims UNVERIFIED");
-        }
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_file(&log);
-                    return "tests TIMED OUT (>240s, likely a cold compile) — UNVERIFIED; do NOT treat as pass or fail".into();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+}
+
+/// True iff a pane's git truth CONTRADICTS its self-report — keying ONLY on the exact stamps
+/// `gather_pane_truth` emits (:1179 worktree-not-found, :1192 base-UNKNOWN, :1197 STALE-BASE).
+/// A pane that committed its own work on current main is `behind==0` → "base is current …
+/// fresh" → NOT contradicted (R3: no false HOLD on a clean committed pane).
+fn pane_truth_contradicted(t: &PaneTruth) -> bool {
+    !t.worktree_found
+        || t.base_vs_main.contains("STALE BASE")
+        || t.base_vs_main.starts_with("base UNKNOWN")
+}
+
+/// The pure, exhaustive, never-false-pass gate. `Reject` dominates: a `Fail` test can never
+/// be rescued (there is one authoritative test); a contradicted pane can never be a `Pass`.
+/// NO input yields `Pass` unless the test SUCCEEDED **and** every `PaneTruth` is clean.
+fn bridge_verdict(test: TestVerdict, truth: &[PaneTruth]) -> BridgeVerdict {
+    match test {
+        TestVerdict::Fail => BridgeVerdict::Reject,
+        TestVerdict::Unverified => BridgeVerdict::Hold,
+        TestVerdict::Pass => {
+            if truth.iter().any(pane_truth_contradicted) {
+                BridgeVerdict::Hold
+            } else {
+                BridgeVerdict::Pass
             }
+        }
+    }
+}
+
+/// De-hardcode the test manifest (07-06 / AC-6). Resolution order:
+///   1. `<target>/bridge-tests.json` `{ "manifests": ["app/src-tauri/Cargo.toml", …] }`
+///      (each joined onto `target`; only `.is_file()` entries kept; the dropped ones are
+///      returned as notes so the body records them).
+///   2. else `<target>/app/src-tauri/Cargo.toml` when present (today's behavior, preserved).
+///   3. else empty → run_authoritative_tests reports Unverified (NEVER a silent Pass).
+/// Pure (FS reads only) → unit-testable against a temp dir.
+fn resolve_test_manifests(target: &std::path::Path) -> (Vec<PathBuf>, Vec<String>) {
+    let mut dropped: Vec<String> = Vec::new();
+    let cfg = target.join("bridge-tests.json");
+    if let Ok(body) = std::fs::read_to_string(&cfg) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(arr) = v.get("manifests").and_then(|m| m.as_array()) {
+                let mut kept: Vec<PathBuf> = Vec::new();
+                for entry in arr {
+                    if let Some(rel) = entry.as_str() {
+                        let p = target.join(rel);
+                        if p.is_file() {
+                            kept.push(p);
+                        } else {
+                            dropped.push(format!("dropped (missing): {}", p.display()));
+                        }
+                    }
+                }
+                return (kept, dropped);
+            }
+        }
+        // present but unparseable / no "manifests" array → fall through to the app-crate
+        // fallback (a malformed config must not silently disable testing).
+    }
+    let app = target.join("app/src-tauri/Cargo.toml");
+    if app.is_file() {
+        (vec![app], dropped)
+    } else {
+        (Vec::new(), dropped)
+    }
+}
+
+/// Run the authoritative test(s) for `target`, returning the structured `TestOutcome`
+/// (07-06 / AC-1). The manifest list is de-hardcoded via `resolve_test_manifests`; each
+/// resolved `Cargo.toml` is tested under ONE shared 240s budget. Verdict precedence is
+/// never-false-pass: ANY non-success exit → `Fail`; else any timeout/spawn-error/
+/// cargo-missing/no-manifest → `Unverified`; `Pass` ONLY if every resolved manifest
+/// exited SUCCESS. The `body` keeps the same prompt-shaped form (cmd + tail +
+/// verdict_from_exit line per suite).
+fn run_authoritative_tests(target: &std::path::Path) -> TestOutcome {
+    let git_root = target;
+    let (manifests, dropped) = resolve_test_manifests(git_root);
+    if manifests.is_empty() {
+        let mut body = format!(
+            "no test manifest resolved for {} — pane test claims remain UNVERIFIED",
+            git_root.display()
+        );
+        for d in &dropped {
+            body.push_str(&format!("\n{d}"));
+        }
+        return TestOutcome { verdict: TestVerdict::Unverified, body };
+    }
+    // ONE shared whole-run deadline across all resolved manifests (NOT per-suite).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    let mut body = String::new();
+    for d in &dropped {
+        body.push_str(&format!("{d}\n"));
+    }
+    let mut any_fail = false;
+    let mut any_unverified = false;
+    let mut all_success = true;
+    for manifest in &manifests {
+        // unique per invocation (process id is constant for the one app process → not unique)
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let log =
+            std::env::temp_dir().join(format!("at-bridge-test-{}-{nonce}.log", std::process::id()));
+        let f = match std::fs::File::create(&log) {
+            Ok(f) => f,
+            Err(e) => {
+                all_success = false;
+                any_unverified = true;
+                body.push_str(&format!("tests not run for {} ({e}) — UNVERIFIED\n", manifest.display()));
+                continue;
+            }
+        };
+        let ferr = match f.try_clone() {
+            Ok(c) => c,
             Err(e) => {
                 let _ = std::fs::remove_file(&log);
-                return format!("tests error ({e}) — UNVERIFIED");
+                all_success = false;
+                any_unverified = true;
+                body.push_str(&format!("tests not run for {} ({e}) — UNVERIFIED\n", manifest.display()));
+                continue;
+            }
+        };
+        let mut child = match std::process::Command::new("cargo")
+            .args(["test", "--manifest-path"])
+            .arg(manifest)
+            .arg("--no-fail-fast")
+            .env("PATH", supervisor::harness_path())
+            .current_dir(git_root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(f))
+            .stderr(std::process::Stdio::from(ferr))
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_file(&log);
+                all_success = false;
+                any_unverified = true;
+                body.push_str(&format!(
+                    "tests not run for {} ({e}) — cargo unavailable; pane test claims UNVERIFIED\n",
+                    manifest.display()
+                ));
+                continue;
+            }
+        };
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                Err(e) => {
+                    all_success = false;
+                    any_unverified = true;
+                    body.push_str(&format!("tests error for {} ({e}) — UNVERIFIED\n", manifest.display()));
+                    let _ = std::fs::remove_file(&log);
+                    break None;
+                }
+            }
+        };
+        let suite = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        match status {
+            None if std::time::Instant::now() >= deadline => {
+                all_success = false;
+                any_unverified = true;
+                body.push_str(&format!(
+                    "tests TIMED OUT (>240s, likely a cold compile) for {} — UNVERIFIED; do NOT treat as pass or fail\n",
+                    manifest.display()
+                ));
+            }
+            None => {
+                // spawn/wait error already recorded above.
+            }
+            Some(st) => {
+                if !st.success() {
+                    all_success = false;
+                    any_fail = true;
+                }
+                // bound the prompt — the tail carries this suite's "test result:" lines.
+                let lines: Vec<&str> = suite.lines().collect();
+                let start = lines.len().saturating_sub(120);
+                let verdict = verdict_from_exit(st.success());
+                body.push_str(&format!(
+                    "cmd: cargo test --manifest-path {} --no-fail-fast\n{}\n{verdict}\n",
+                    manifest.display(),
+                    lines[start..].join("\n")
+                ));
             }
         }
+    }
+    // never-false-pass precedence: Fail > Unverified > Pass.
+    let verdict = if any_fail {
+        TestVerdict::Fail
+    } else if any_unverified || !all_success {
+        TestVerdict::Unverified
+    } else {
+        TestVerdict::Pass
     };
-    let body = std::fs::read_to_string(&log).unwrap_or_default();
-    let _ = std::fs::remove_file(&log);
-    // bound the prompt — the tail carries each suite's "test result:" lines.
-    let lines: Vec<&str> = body.lines().collect();
-    let start = lines.len().saturating_sub(120);
-    // machine verdict from the EXIT STATUS so a failure (incl. a compile error that
-    // emits no "test result:" line) can never read as a pass via tail-interpretation.
-    let verdict = verdict_from_exit(status.success());
-    format!(
-        "cmd: cargo test --manifest-path app/src-tauri/Cargo.toml --no-fail-fast\n{}\n{verdict}",
-        lines[start..].join("\n")
-    )
+    TestOutcome { verdict, body: body.trim_end().to_string() }
+}
+
+/// Select the written FILENAME + the banner-prefixed body for a synthesized doc, gated on
+/// the verdict (07-06 / AC-3, the §170 proof). PURE: the caller does the `fs::write` + the
+/// stale-`final.md` removal, so this is headless-unit-testable. `Pass` → `final.md` (no
+/// banner, today's path); `Hold`/`Reject` → `final.HELD.md` with a prepended banner so the
+/// doc itself states why it was held. The filename is NEVER `final.md` on a non-Pass verdict.
+fn route_synthesis(
+    verdict: BridgeVerdict,
+    doc: &str,
+    reason: &str,
+    dir: &std::path::Path,
+) -> (PathBuf, String) {
+    match verdict {
+        BridgeVerdict::Pass => (dir.join("final.md"), doc.to_string()),
+        BridgeVerdict::Hold => (
+            dir.join("final.HELD.md"),
+            format!("> [BRIDGE HOLD — needs human] {reason}\n\n{doc}"),
+        ),
+        BridgeVerdict::Reject => (
+            dir.join("final.HELD.md"),
+            format!("> [BRIDGE REJECT — authoritative tests FAILED] {reason}\n\n{doc}"),
+        ),
+    }
 }
 
 /// Run a child to completion capturing stdout, with a hard kill-timeout (D43).
@@ -1546,6 +1744,7 @@ fn build_synthesis_prompt(
     docs: &[(String, String)],
     truth: &[PaneTruth],
     tests: &str,
+    verdict: BridgeVerdict,
 ) -> String {
     let mut s = String::from(
         "You are a team lead synthesizing the work of parallel AI coding agents into ONE \
@@ -1585,6 +1784,13 @@ fn build_synthesis_prompt(
          target, NOT pane-reported — use ONLY this for any test/build status) =====\n{tests}\n\
          =====================================================================\n\n"
     ));
+    s.push_str(&format!(
+        "MACHINE VERDICT (computed from the authoritative test + per-pane git truth, NOT your \
+         judgement): {}. If REJECT, the authoritative tests FAILED — do NOT present this as \
+         shippable; if HOLD, ≥1 pane's tree is unverifiable/stale or tests are UNVERIFIED — mark \
+         the affected items and require human review.\n\n",
+        verdict.as_str()
+    ));
     s.push_str(
         "Rules:\n\
          (1) Mark a claim [VERIFIED] only if a GROUND TRUTH or the AUTHORITATIVE TEST block supports it.\n\
@@ -1592,6 +1798,7 @@ fn build_synthesis_prompt(
          (3) If a pane is stamped STALE BASE, treat ALL its file/test claims as [SUSPECT — stale tree] and do NOT propagate them as repo state.\n\
          (4) Resolve conflicts using the GROUND TRUTH / TEST blocks, not by which prose sounds better; if evidence cannot settle it, mark [CONTRADICTED — needs human].\n\
          (5) For ANY test or build status, cite ONLY the AUTHORITATIVE TEST RESULTS block; IGNORE pane-pasted test output.\n\
+         (6) SECURITY: if any pane's diff --stat / status touches a security-sensitive surface — authentication, the mutation/UDS socket, euid/credential checks, tokens/secrets, `unsafe`, process spawning, file-permission (0600/chmod) or path-containment code — emit a top-level `## SECURITY REVIEW` section listing each such change with `[SECURITY-REVIEW REQUIRED] <file> — <why>`, and do NOT mark those items VERIFIED on tests alone (tests rarely cover the threat). If none, the section reads `none flagged`.\n\
          Structure the final document so VERIFIED, CLAIMED, and CONTRADICTED items are visibly separated. \
          Output ONLY the final document as clean Markdown — no preamble, no commentary, no code fence.",
     );
@@ -1714,29 +1921,62 @@ async fn bridge_synthesize(
     // Gather machine git-truth per pane + run the authoritative test ONCE (blocking →
     // own thread), then build the ground-truthed P0-C prompt.
     let goal_for_prompt = goal.clone();
-    let prompt = tauri::async_runtime::spawn_blocking(move || -> String {
-        let gr = git_root.unwrap_or_else(|| PathBuf::from("."));
-        let truth: Vec<PaneTruth> = pane_wts
-            .iter()
-            .map(|(id, wt)| match wt {
-                Some(w) => gather_pane_truth(&gr, id, w),
-                None => PaneTruth {
-                    pane: id.clone(),
-                    worktree_found: false,
-                    head: "—".into(),
-                    base_vs_main: "no live worktree in this session — claims UNVERIFIABLE".into(),
-                    diff_stat: "—".into(),
-                    status: "—".into(),
-                },
-            })
-            .collect();
-        // AC-5: prefer the assembled integration tree; else fall back to main (07-01).
-        let test_target = integ_target.as_deref().unwrap_or(&gr);
-        let tests = run_authoritative_tests(test_target);
-        build_synthesis_prompt(&goal_for_prompt, &docs, &truth, &tests)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    // 07-06 (D57): gather truth + the authoritative TEST VERDICT, compute the deterministic
+    // BridgeVerdict BEFORE the LLM, and return (prompt, verdict, held-reason) so the caller
+    // routes the WRITTEN FILENAME on the verdict (the gate). The doc is synthesized on EVERY
+    // verdict — the human reads it even when the run is held.
+    let (prompt, verdict, held_reason) =
+        tauri::async_runtime::spawn_blocking(move || -> (String, BridgeVerdict, String) {
+            let gr = git_root.unwrap_or_else(|| PathBuf::from("."));
+            let truth: Vec<PaneTruth> = pane_wts
+                .iter()
+                .map(|(id, wt)| match wt {
+                    Some(w) => gather_pane_truth(&gr, id, w),
+                    None => PaneTruth {
+                        pane: id.clone(),
+                        worktree_found: false,
+                        head: "—".into(),
+                        base_vs_main: "no live worktree in this session — claims UNVERIFIABLE".into(),
+                        diff_stat: "—".into(),
+                        status: "—".into(),
+                    },
+                })
+                .collect();
+            // AC-5: prefer the assembled integration tree; else fall back to main (07-01).
+            let test_target = integ_target.as_deref().unwrap_or(&gr);
+            let test_outcome = run_authoritative_tests(test_target);
+            let verdict = bridge_verdict(test_outcome.verdict, &truth);
+            // a concise, human-readable held reason for the banner (the body carries detail).
+            let held_reason = match verdict {
+                BridgeVerdict::Reject => "authoritative tests FAILED — this run is not shippable".to_string(),
+                BridgeVerdict::Hold => {
+                    let contradicted: Vec<&str> = truth
+                        .iter()
+                        .filter(|t| pane_truth_contradicted(t))
+                        .map(|t| t.pane.as_str())
+                        .collect();
+                    if !contradicted.is_empty() {
+                        format!(
+                            "tree unverifiable/stale for: {} — human review required",
+                            contradicted.join(", ")
+                        )
+                    } else {
+                        "authoritative tests are UNVERIFIED — human review required".to_string()
+                    }
+                }
+                BridgeVerdict::Pass => String::new(),
+            };
+            let prompt = build_synthesis_prompt(
+                &goal_for_prompt,
+                &docs,
+                &truth,
+                &test_outcome.body,
+                verdict,
+            );
+            (prompt, verdict, held_reason)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
     // D43: same kill-timeout as orchestrate — auto-synth (07-02) absorbs the Err
     // (clears bridgeSynthBusy, counts the auto-fail cap), so a hang can't wedge it.
     let raw = tauri::async_runtime::spawn_blocking(move || {
@@ -1753,9 +1993,20 @@ async fn bridge_synthesize(
     if result.trim().is_empty() {
         return Err("synthesis returned an empty document".into());
     }
-    let final_path = dirp.join("final.md");
-    std::fs::write(&final_path, result).map_err(|e| e.to_string())?;
-    Ok(final_path.to_string_lossy().to_string())
+    // 07-06 (D57): GATE on the verdict. Pass → final.md (today's path). Hold/Reject →
+    // final.HELD.md with a banner; the stale final.md (from a PRIOR run) is removed best-
+    // effort so the on-disk invariant holds: "final.HELD.md present + final.md absent ==
+    // the Bridge refused this run". The held path is returned as Ok (NOT Err) — a held
+    // outcome is a SUCCESSFUL synthesis with a judgment, so the existing synthesizeResults
+    // open_external surfaces the banner'd doc with no frontend change and does NOT trip
+    // bridgeAutoFails.
+    let (write_path, body) = route_synthesis(verdict, result, &held_reason, &dirp);
+    if verdict != BridgeVerdict::Pass {
+        let stale_final = dirp.join("final.md");
+        let _ = std::fs::remove_file(&stale_final); // ignore NotFound
+    }
+    std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
+    Ok(write_path.to_string_lossy().to_string())
 }
 
 // ============================ 07-04: two-wave integration ============================
@@ -1795,6 +2046,12 @@ struct IntegrationResult {
     /// dropped silently). false = nothing assembled (version gate / no committed panes /
     /// git error); the Bridge then degrades to the 07-01 main-target flow.
     ok: bool,
+    /// 07-06 (D57 / AC-5): the STRICTER clean-assemble gate the verify-wave dispatch keys on:
+    /// `pass == ok && conflicts.is_empty()` — a tree was materialized AND no co-written-file
+    /// conflict was skipped. (The assemble-stage verdict: the authoritative-test verdict is
+    /// produced later, inside bridge_synthesize, so the faithful gate here is the merge's own
+    /// no-conflict result. Every degraded `ok=false` path keeps `pass:false` via Default.)
+    pass: bool,
     /// a human-readable status line (e.g. the version-gate fallback reason) for the UI.
     note: String,
 }
@@ -2051,6 +2308,7 @@ async fn bridge_assemble_integration(
                 conflicts,
                 skipped,
                 ok: false,
+                pass: false,
                 note: "no code pane assembled (all skipped/conflicting); degraded to single-wave (main target)".into(),
             };
         }
@@ -2073,11 +2331,14 @@ async fn bridge_assemble_integration(
                     };
                 }
                 let wt_path = wt.root.to_string_lossy().to_string();
+                // compute `pass` BEFORE the literal — `conflicts` is moved by the shorthand.
+                let pass = conflicts.is_empty();
                 IntegrationResult {
                     worktree: Some(wt_path),
                     conflicts,
                     skipped,
                     ok: true,
+                    pass,
                     note: String::new(),
                 }
             }
@@ -3890,7 +4151,13 @@ mod orchestrate_tests {
                 status: String::new(),
             },
         ];
-        let p = build_synthesis_prompt("write the PRD", &docs, &truth, "test result: ok. 6 passed");
+        let p = build_synthesis_prompt(
+            "write the PRD",
+            &docs,
+            &truth,
+            "test result: ok. 6 passed",
+            BridgeVerdict::Pass,
+        );
         assert!(p.contains("write the PRD"), "goal included");
         assert!(p.contains("add /health") && p.contains("wire button"), "every doc body included");
         assert!(p.contains("BEGIN ws-p0") && p.contains("BEGIN ws-p1"), "panes delimited by id");
@@ -4638,6 +4905,208 @@ mod synth_timeout_tests {
         assert!(verdict_from_exit(false).contains("FAILURE"));
         assert!(verdict_from_exit(false).contains("CONTRADICTED"));
         assert!(!verdict_from_exit(false).contains("SUCCESS"));
+    }
+
+    // ───────────────────── 07-06 (D57): the verdict-gate proofs ─────────────────────
+
+    // A unique tempdir for an FS test (cleaned of any prior run).
+    fn fresh_dir(tag: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("at-0706-{tag}-{}-{nonce}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    // A clean PaneTruth (committed-on-main, fresh) — must NOT be flagged contradicted (R3).
+    fn clean_truth(pane: &str) -> PaneTruth {
+        PaneTruth {
+            pane: pane.into(),
+            worktree_found: true,
+            head: "abc1234".into(),
+            base_vs_main: "base is current — 0 commits behind main def5678 (HEAD abc1234) — fresh".into(),
+            diff_stat: " lib.rs | 3 +".into(),
+            status: String::new(),
+        }
+    }
+
+    // AC-2: the pure gate is never-false-pass. The ONLY Pass input is (Pass test AND every
+    // pane truth clean). A fresh committed-on-main pane is clean (R3 — no false HOLD).
+    #[test]
+    fn bridge_verdict_never_false_passes() {
+        let clean = vec![clean_truth("p0"), clean_truth("p1")];
+
+        // Fail dominates regardless of pane truth.
+        assert_eq!(bridge_verdict(TestVerdict::Fail, &[]), BridgeVerdict::Reject);
+        assert_eq!(bridge_verdict(TestVerdict::Fail, &clean), BridgeVerdict::Reject);
+
+        // Unverified → Hold (needs human), never Pass.
+        assert_eq!(bridge_verdict(TestVerdict::Unverified, &clean), BridgeVerdict::Hold);
+        assert_eq!(bridge_verdict(TestVerdict::Unverified, &[]), BridgeVerdict::Hold);
+
+        // Pass + all-clean → Pass (the ONLY Pass path). Fresh committed-on-main is clean.
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &clean), BridgeVerdict::Pass);
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &[]), BridgeVerdict::Pass);
+
+        // Pass + worktree NOT FOUND → Hold.
+        let mut gone = clean_truth("p2");
+        gone.worktree_found = false;
+        gone.base_vs_main = "worktree NOT FOUND — this pane's file/test claims are UNVERIFIABLE".into();
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &[clean_truth("p0"), gone]), BridgeVerdict::Hold);
+
+        // Pass + STALE BASE stamp → Hold.
+        let mut stale = clean_truth("p3");
+        stale.base_vs_main = "STALE BASE — 5 commits behind main def5678 (HEAD abc1234, merge-base 000); treat as SUSPECT".into();
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &[stale]), BridgeVerdict::Hold);
+
+        // Pass + base UNKNOWN → Hold.
+        let mut unknown = clean_truth("p4");
+        unknown.base_vs_main = "base UNKNOWN — could not resolve the 'main' ref; do NOT assume fresh".into();
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &[unknown]), BridgeVerdict::Hold);
+
+        // Exhaustive: across every (test × {clean, contradicted}) combination, the result is
+        // Pass IFF (test==Pass AND no contradiction). No other input may yield Pass.
+        let mut dirty = clean_truth("d");
+        dirty.worktree_found = false;
+        for test in [TestVerdict::Pass, TestVerdict::Fail, TestVerdict::Unverified] {
+            for truth in [vec![], vec![clean_truth("c")], vec![dirty.clone()]] {
+                let v = bridge_verdict(test, &truth);
+                let is_pass_input =
+                    test == TestVerdict::Pass && !truth.iter().any(pane_truth_contradicted);
+                assert_eq!(
+                    v == BridgeVerdict::Pass,
+                    is_pass_input,
+                    "Pass IFF (Pass test AND clean truth): test={test:?} truth_len={}",
+                    truth.len()
+                );
+            }
+        }
+    }
+
+    // AC-3 / §170: route_synthesis gates the FILENAME on the verdict — final.md is NEVER
+    // written on a non-Pass verdict, and the held doc carries its banner. The named probe:
+    // a Fail verdict → Reject → final.HELD.md, never final.md.
+    #[test]
+    fn route_synthesis_gates_filename_on_verdict() {
+        let dir = std::path::Path::new("/tmp/bridge-run-xyz");
+
+        // Pass → final.md, no banner.
+        let (p, body) = route_synthesis(BridgeVerdict::Pass, "DOC", "", dir);
+        assert_eq!(p.file_name().unwrap(), "final.md");
+        assert_eq!(body, "DOC", "Pass body is the doc verbatim, no banner");
+
+        // Hold → final.HELD.md + HOLD banner; NOT final.md.
+        let (p, body) = route_synthesis(BridgeVerdict::Hold, "DOC", "stale pane", dir);
+        assert_eq!(p.file_name().unwrap(), "final.HELD.md");
+        assert_ne!(p.file_name().unwrap(), "final.md");
+        assert!(body.starts_with("> [BRIDGE HOLD"), "HOLD banner prepended: {body}");
+        assert!(body.contains("stale pane") && body.contains("DOC"));
+
+        // Reject → final.HELD.md + REJECT banner; NOT final.md.
+        let (p, body) = route_synthesis(BridgeVerdict::Reject, "DOC", "tests FAILED", dir);
+        assert_eq!(p.file_name().unwrap(), "final.HELD.md");
+        assert_ne!(p.file_name().unwrap(), "final.md");
+        assert!(body.starts_with("> [BRIDGE REJECT"), "REJECT banner prepended: {body}");
+        assert!(body.contains("tests FAILED") && body.contains("DOC"));
+
+        // the named probe: a Fail authoritative test verdict routes to final.HELD.md.
+        let v = bridge_verdict(TestVerdict::Fail, &[]);
+        assert_eq!(v, BridgeVerdict::Reject);
+        let (p, _) = route_synthesis(v, "DOC", "x", dir);
+        assert_eq!(p.file_name().unwrap(), "final.HELD.md");
+        assert_ne!(p.file_name().unwrap(), "final.md");
+    }
+
+    // AC-6: resolve_test_manifests honors bridge-tests.json, falls back to the app crate,
+    // and returns empty (→ Unverified) for a bare dir.
+    #[test]
+    fn resolve_test_manifests_honors_config_then_app_fallback_then_empty() {
+        // 1. bare dir → empty (→ run_authoritative_tests reports Unverified).
+        let bare = fresh_dir("bare");
+        let (m, dropped) = resolve_test_manifests(&bare);
+        assert!(m.is_empty(), "bare dir resolves no manifest");
+        assert!(dropped.is_empty());
+
+        // 2. app-crate fallback when no config (today's behavior, preserved).
+        let app = fresh_dir("app");
+        std::fs::create_dir_all(app.join("app/src-tauri")).unwrap();
+        std::fs::write(app.join("app/src-tauri/Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        let (m, _) = resolve_test_manifests(&app);
+        assert_eq!(m, vec![app.join("app/src-tauri/Cargo.toml")]);
+
+        // 3. bridge-tests.json wins; non-existent entries are dropped (logged), kept ones joined.
+        let cfg = fresh_dir("cfg");
+        std::fs::create_dir_all(cfg.join("core/foo")).unwrap();
+        std::fs::write(cfg.join("core/foo/Cargo.toml"), "[package]\nname=\"foo\"\n").unwrap();
+        std::fs::write(
+            cfg.join("bridge-tests.json"),
+            r#"{"manifests":["core/foo/Cargo.toml","core/missing/Cargo.toml"]}"#,
+        )
+        .unwrap();
+        let (m, dropped) = resolve_test_manifests(&cfg);
+        assert_eq!(m, vec![cfg.join("core/foo/Cargo.toml")], "kept the existing manifest");
+        assert_eq!(dropped.len(), 1, "one missing entry dropped + logged");
+        assert!(dropped[0].contains("dropped (missing)") && dropped[0].contains("core/missing"));
+
+        // 4. no manifest resolved → run_authoritative_tests is Unverified (never a silent Pass).
+        let outcome = run_authoritative_tests(&bare);
+        assert_eq!(outcome.verdict, TestVerdict::Unverified);
+        assert!(outcome.body.contains("UNVERIFIED"));
+    }
+
+    // AC-5: IntegrationResult.pass == ok && conflicts.is_empty(). A degraded (ok=false) path
+    // is never pass; ok=true WITH conflicts is not pass; ok=true + no conflicts is pass.
+    #[test]
+    fn integration_result_pass_requires_clean_ok_and_no_conflicts() {
+        // degraded (Default) → pass=false even though it's a valid result.
+        let degraded = IntegrationResult::default();
+        assert!(!degraded.ok && !degraded.pass);
+
+        // ok=true + a conflict → pass=false (the verify-wave dispatch must NOT proceed).
+        let conflicts = vec![Conflict { file: "lib.rs".into(), panes: vec!["p0".into(), "p1".into()] }];
+        let pass = conflicts.is_empty();
+        let conflicted = IntegrationResult {
+            worktree: Some("/wt".into()),
+            conflicts,
+            skipped: vec![],
+            ok: true,
+            pass,
+            note: String::new(),
+        };
+        assert!(conflicted.ok && !conflicted.pass, "ok=true WITH conflicts is NOT a clean pass");
+
+        // ok=true + no conflicts → pass=true.
+        let clean_conflicts: Vec<Conflict> = vec![];
+        let pass = clean_conflicts.is_empty();
+        let clean = IntegrationResult {
+            worktree: Some("/wt".into()),
+            conflicts: clean_conflicts,
+            skipped: vec![],
+            ok: true,
+            pass,
+            note: String::new(),
+        };
+        assert!(clean.ok && clean.pass, "ok=true + no conflicts is a clean pass");
+    }
+
+    // AC-7: the synthesis prompt carries the MACHINE VERDICT header (the computed verdict)
+    // and the SECURITY-REVIEW rule.
+    #[test]
+    fn build_synthesis_prompt_carries_verdict_and_security() {
+        let docs = vec![("p0".to_string(), "## Backend".to_string())];
+        let truth = vec![clean_truth("p0")];
+
+        let reject = build_synthesis_prompt("goal", &docs, &truth, "FAILURE", BridgeVerdict::Reject);
+        assert!(reject.contains("MACHINE VERDICT"), "carries the machine-verdict header");
+        assert!(reject.contains("reject"), "the header states the computed verdict");
+        assert!(reject.contains("SECURITY REVIEW"), "carries the security-review rule");
+        assert!(reject.contains("[SECURITY-REVIEW REQUIRED]"), "the marker contract");
+
+        let pass = build_synthesis_prompt("goal", &docs, &truth, "SUCCESS", BridgeVerdict::Pass);
+        assert!(pass.contains("MACHINE VERDICT") && pass.contains("pass"));
     }
 }
 
