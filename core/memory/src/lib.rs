@@ -43,11 +43,15 @@
 //! - **path containment** — [`valid_note_id`] rejects any id outside the minted
 //!   `mem_<digits/underscores>` shape (no `/`, no `..`, no absolute path) BEFORE it
 //!   reaches [`note_path`], on get/update/delete;
-//! - **write validation / limits** — byte caps ([`MAX_TITLE_BYTES`] / [`MAX_BODY_BYTES`])
-//!   + count caps ([`MAX_TAGS`] / [`MAX_LINKS`] / [`MAX_NOTES_PER_DIR`]) on create/update;
+//! - **write validation / limits** — byte caps ([`MAX_TITLE_BYTES`] / [`MAX_BODY_BYTES`]
+//!   / per-element [`MAX_TAG_BYTES`] / [`MAX_LINK_BYTES`]) + count caps ([`MAX_TAGS`] /
+//!   [`MAX_LINKS`] / [`MAX_NOTES_PER_DIR`]) on create/update — count caps alone left an
+//!   ~80 MiB hole (MAX_TAGS × oversized strings) past MAX_BODY_BYTES;
 //! - **provenance** — [`Note::origin`] (immutable creator) + [`Note::last_writer`]
 //!   (most-recent updater), stamped from a `writer` ARG so this crate stays HERMETIC
-//!   (never reads env — the tool layer passes the pane id);
+//!   (never reads env — the tool layer passes the pane id). NOTE: provenance is an
+//!   advisory HINT (the spawn-set pane id is forgeable by the pane), NOT attestation;
+//!   consumers must not treat it as authenticated;
 //! - **bounded projection** — [`build_graph`] caps its O(n²) suggested-edge pass at
 //!   [`MAX_GRAPH_NODES`] so a large store cannot wedge the graph view.
 
@@ -143,8 +147,14 @@ pub const MAX_TITLE_BYTES: usize = 4_096;
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 /// Max number of tags on a note (drives the O(tags) suggest heuristic).
 pub const MAX_TAGS: usize = 64;
+/// Max bytes per tag. Tags are short labels — without this, MAX_TAGS oversized
+/// strings would smuggle megabytes past the MAX_BODY_BYTES backstop.
+pub const MAX_TAG_BYTES: usize = 256;
 /// Max number of outbound links on a note (drives graph edges).
 pub const MAX_LINKS: usize = 256;
+/// Max bytes per link. Links are note ids / refs — same smuggling backstop as
+/// [`MAX_TAG_BYTES`] (count cap alone left an ~80 MiB hole otherwise).
+pub const MAX_LINK_BYTES: usize = 512;
 /// Max notes per repo partition — the disk-exhaustion backstop. A pane that loops
 /// `create_memory` cannot fill the disk past this. 50k notes ≈ a very large store.
 pub const MAX_NOTES_PER_DIR: usize = 50_000;
@@ -191,6 +201,21 @@ fn validate_write(title: &str, body: &str, tags: &[String], links: &[String]) ->
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("too many links (> {MAX_LINKS})"),
+        ));
+    }
+    // Per-element byte caps — the count caps above are NOT enough: MAX_TAGS oversized
+    // strings (or MAX_LINKS) would smuggle tens of MiB past MAX_BODY_BYTES. Reject if
+    // ANY single tag/link exceeds its byte cap (no partial write).
+    if let Some(t) = tags.iter().find(|t| t.len() > MAX_TAG_BYTES) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("tag exceeds {MAX_TAG_BYTES} bytes ({} bytes)", t.len()),
+        ));
+    }
+    if let Some(l) = links.iter().find(|l| l.len() > MAX_LINK_BYTES) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("link exceeds {MAX_LINK_BYTES} bytes ({} bytes)", l.len()),
         ));
     }
     Ok(())
@@ -1117,6 +1142,29 @@ mod tests {
         let links: Vec<String> = (0..MAX_LINKS + 1).map(|i| format!("mem_{i}")).collect();
         assert_eq!(
             create_note(&dir, "t".into(), "b".into(), vec![], links, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(list_notes(&dir).len(), 0);
+    }
+
+    #[test]
+    fn oversize_tag_or_link_rejected_no_file_written() {
+        // The count caps pass (1 element each) but the per-element byte cap must reject —
+        // closes the MAX_TAGS×oversized smuggling hole past MAX_BODY_BYTES.
+        let s = Scratch::new("oversize-aux");
+        let (_sr, dir) = dir_for(&s);
+        let big_tag = "t".repeat(MAX_TAG_BYTES + 1);
+        assert_eq!(
+            create_note(&dir, "t".into(), "b".into(), vec![big_tag], vec![], None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let big_link = "x".repeat(MAX_LINK_BYTES + 1);
+        assert_eq!(
+            create_note(&dir, "t".into(), "b".into(), vec![], vec![big_link], None)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
