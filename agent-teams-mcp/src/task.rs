@@ -349,8 +349,19 @@ impl TeamServer {
         let (_store, log_path) = self.task_paths()?;
 
         // Resolve `from` = current lifecycle (fold the log); `transition()` does the
-        // validate-then-append (C5). An unknown id folds to `Created`.
+        // validate-then-append (C5).
         let log = read_transitions(&log_path);
+        // Existence guard (review T4/phantom): an unknown id folds to `Created`, so
+        // WITHOUT this a pane could transition a never-created id (phantom log line) or
+        // garbage. Require a real genesis for this id before appending. (Cross-pane
+        // transition of an EXISTING task is the wider T4 ownership case — deferred to the
+        // scope-pinning env in the enablement slice; this kills the phantom subset.)
+        if !log.iter().any(|t| t.task_id == a.id) {
+            return Err(ErrorData::invalid_params(
+                format!("task_transition: unknown task id {:?} (no genesis)", a.id),
+                None,
+            ));
+        }
         let from = current_lifecycle(&log, &a.id);
 
         transition(&log_path, &a.id, Some(from), to, pane_actor(), now_ms()).map_err(|e| {
