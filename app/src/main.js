@@ -162,6 +162,7 @@ let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
 // object so they're excluded from persistWorkspaces (in-memory only — MVP). One
 // fr per column; the user perturbs them by dragging the seam handles.
 const gridFr = {};
+const gridRowFr = {}; // parallel to gridFr: one fr per ROW (horizontal seam resize)
 let dragState = null;
 let broadcast = false; // type once → every pane in the active workspace
 
@@ -226,6 +227,14 @@ function relayout() {
     let colFr = gridFr[activeWs];
     if (!colFr || colFr.length !== cols) { colFr = Array(cols).fill(1); gridFr[activeWs] = colFr; }
     host.style.gridTemplateColumns = colFr.map((f) => `${f}fr`).join(" ");
+    // resizable rows: mirror colFr but keyed on rowCount (ceil(panes/cols)); reset to
+    // equal whenever the row count changes (same triggers as the column reset above).
+    // minmax(120px,…) floors each row track so a row can't collapse below a usable
+    // height — the grid term-pane min-height was dropped to 0 so the TRACK owns the floor.
+    const rowCount = Math.ceil(activePanes.length / cols);
+    let rowFr = gridRowFr[activeWs];
+    if (!rowFr || rowFr.length !== rowCount) { rowFr = Array(rowCount).fill(1); gridRowFr[activeWs] = rowFr; }
+    host.style.gridTemplateRows = rowFr.map((f) => `minmax(120px, ${f}fr)`).join(" ");
     if (colsSelEl) colsSelEl.style.display = "";
     for (const id of ids) {
       const show = inActive.has(id);
@@ -235,6 +244,7 @@ function relayout() {
   } else {
     host.classList.remove("grid");
     host.style.gridTemplateColumns = "";
+    host.style.gridTemplateRows = "";
     clearHandles();
     if (colsSelEl) colsSelEl.style.display = "none";
     for (const id of ids) {
@@ -277,19 +287,38 @@ function clearHandles() {
 
 function buildHandles(activePanes) {
   clearHandles();
+  if (!gridMode || activePanes.length < 2) return;
   const colFr = gridFr[activeWs];
-  if (!gridMode || !colFr || colFr.length < 2 || activePanes.length < 2) return;
-  for (let i = 0; i < colFr.length - 1; i++) {
-    const h = document.createElement("div");
-    h.className = "grid-handle";
-    h.dataset.col = String(i);
-    h.setAttribute("role", "separator");
-    h.setAttribute("aria-orientation", "vertical");
-    h.tabIndex = 0;
-    h.title = "Drag to resize · double-click to reset";
-    h.addEventListener("pointerdown", startColResize);
-    h.addEventListener("dblclick", resetPair);
-    host.appendChild(h);
+  const rowFr = gridRowFr[activeWs];
+  // vertical handles: one per column seam (.col → col-resize)
+  if (colFr && colFr.length >= 2) {
+    for (let i = 0; i < colFr.length - 1; i++) {
+      const h = document.createElement("div");
+      h.className = "grid-handle col";
+      h.dataset.col = String(i);
+      h.setAttribute("role", "separator");
+      h.setAttribute("aria-orientation", "vertical");
+      h.tabIndex = 0;
+      h.title = "Drag to resize · double-click to reset";
+      h.addEventListener("pointerdown", startColResize);
+      h.addEventListener("dblclick", resetPair);
+      host.appendChild(h);
+    }
+  }
+  // horizontal handles: one per row seam (.row → row-resize)
+  if (rowFr && rowFr.length >= 2) {
+    for (let i = 0; i < rowFr.length - 1; i++) {
+      const h = document.createElement("div");
+      h.className = "grid-handle row";
+      h.dataset.row = String(i);
+      h.setAttribute("role", "separator");
+      h.setAttribute("aria-orientation", "horizontal");
+      h.tabIndex = 0;
+      h.title = "Drag to resize · double-click to reset";
+      h.addEventListener("pointerdown", startRowResize);
+      h.addEventListener("dblclick", resetRowPair);
+      host.appendChild(h);
+    }
   }
 }
 
@@ -300,18 +329,32 @@ function positionHandles() {
   const handles = host.querySelectorAll(".grid-handle");
   if (!handles.length) return;
   const colFr = gridFr[activeWs];
-  if (!colFr) return;
-  const top = gridActivePanes().slice(0, colFr.length).map((id) => sessions[id] && sessions[id].el);
+  const cols = colFr ? colFr.length : 0;
+  const panes = gridActivePanes().map((id) => sessions[id] && sessions[id].el);
+  const firstRow = panes.slice(0, cols); // first-row panes → column seam x-coords
   const fullH = host.scrollHeight;
+  const fullW = host.scrollWidth;
   handles.forEach((h) => {
-    const i = parseInt(h.dataset.col, 10);
-    const a = top[i];
-    const b = top[i + 1];
-    if (!a || !b) { h.style.display = "none"; return; } // empty trailing column
-    h.style.display = "";
-    h.style.left = `${(a.offsetLeft + a.offsetWidth + b.offsetLeft) / 2}px`;
-    h.style.top = "0px";
-    h.style.height = `${fullH}px`;
+    if (h.classList.contains("row")) {
+      // row seam i sits between the first pane of row i and the first pane of row i+1
+      const i = parseInt(h.dataset.row, 10);
+      const a = panes[i * cols];
+      const b = panes[(i + 1) * cols];
+      if (!a || !b) { h.style.display = "none"; return; }
+      h.style.display = "";
+      h.style.top = `${(a.offsetTop + a.offsetHeight + b.offsetTop) / 2}px`;
+      h.style.left = "0px";
+      h.style.width = `${fullW}px`;
+    } else {
+      const i = parseInt(h.dataset.col, 10);
+      const a = firstRow[i];
+      const b = firstRow[i + 1];
+      if (!a || !b) { h.style.display = "none"; return; } // empty trailing column
+      h.style.display = "";
+      h.style.left = `${(a.offsetLeft + a.offsetWidth + b.offsetLeft) / 2}px`;
+      h.style.top = "0px";
+      h.style.height = `${fullH}px`;
+    }
   });
 }
 
@@ -373,6 +416,71 @@ function resetPair(e) {
   colFr[i] = sum / 2;
   colFr[i + 1] = sum / 2;
   host.style.gridTemplateColumns = colFr.map((f) => `${f}fr`).join(" ");
+  refitVisible();
+  positionHandles();
+}
+
+// ── row (horizontal seam) resize — mirror of the column path on the Y axis ───
+function startRowResize(e) {
+  e.preventDefault();
+  e.stopPropagation(); // block bubble to mount.mousedown → setActivePane
+  const rowFr = gridRowFr[activeWs];
+  const colFr = gridFr[activeWs];
+  if (!rowFr || !colFr) return;
+  const cols = colFr.length;
+  const i = parseInt(e.currentTarget.dataset.row, 10);
+  const panes = gridActivePanes().map((id) => sessions[id] && sessions[id].el);
+  const a = panes[i * cols];
+  const b = panes[(i + 1) * cols];
+  if (!a || !b) return;
+  const pairFr = rowFr[i] + rowFr[i + 1];
+  const pairPx = a.offsetHeight + b.offsetHeight;
+  dragState = {
+    handle: e.currentTarget, i, rowFr, pairFr, pairPx,
+    pxPerFr: pairPx / pairFr, aTop: a.offsetTop,
+    startY: e.clientY, startTopPx: a.offsetHeight, min: 120,
+  };
+  e.currentTarget.classList.add("dragging");
+  e.currentTarget.setPointerCapture(e.pointerId); // route move/up here even over an xterm
+  e.currentTarget.addEventListener("pointermove", onRowResizeMove);
+  e.currentTarget.addEventListener("pointerup", onRowResizeUp);
+  e.currentTarget.addEventListener("lostpointercapture", onRowResizeUp);
+  document.body.classList.add("at-resizing", "row-resize");
+}
+
+function onRowResizeMove(e) {
+  const d = dragState;
+  if (!d) return;
+  let top = d.startTopPx + (e.clientY - d.startY);
+  top = Math.max(d.min, Math.min(d.pairPx - d.min, top)); // row-height floor
+  d.rowFr[d.i] = top / d.pxPerFr;
+  d.rowFr[d.i + 1] = d.pairFr - d.rowFr[d.i];
+  host.style.gridTemplateRows = d.rowFr.map((f) => `minmax(120px, ${f}fr)`).join(" ");
+  d.handle.style.top = `${d.aTop + top}px`; // only the dragged seam moves
+}
+
+function onRowResizeUp(e) {
+  const d = dragState;
+  if (!d) return;
+  d.handle.removeEventListener("pointermove", onRowResizeMove);
+  d.handle.removeEventListener("pointerup", onRowResizeUp);
+  d.handle.removeEventListener("lostpointercapture", onRowResizeUp);
+  try { d.handle.releasePointerCapture(e.pointerId); } catch (_) {}
+  d.handle.classList.remove("dragging");
+  document.body.classList.remove("at-resizing", "row-resize");
+  dragState = null;
+  refitVisible();    // exactly ONE refit → the lastRows/lastCols guard dedups
+  positionHandles();
+}
+
+function resetRowPair(e) {
+  const rowFr = gridRowFr[activeWs];
+  if (!rowFr) return;
+  const i = parseInt(e.currentTarget.dataset.row, 10);
+  const sum = rowFr[i] + rowFr[i + 1];
+  rowFr[i] = sum / 2;
+  rowFr[i + 1] = sum / 2;
+  host.style.gridTemplateRows = rowFr.map((f) => `minmax(120px, ${f}fr)`).join(" ");
   refitVisible();
   positionHandles();
 }

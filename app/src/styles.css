@@ -239,7 +239,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 /* grid (tiled) mode */
 #terminal.grid { display: grid; gap: 6px; padding: 6px; overflow: auto; }
 #terminal.grid .term-pane {
-  position: relative; inset: auto; min-height: 200px;
+  position: relative; inset: auto; min-height: 0;
   border: 1px solid var(--line); border-radius: var(--r-3); overflow: hidden;
 }
 #terminal.grid .pane-head {
@@ -252,18 +252,27 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
    items, which would corrupt the ceil(sqrt(n)) auto-flow). Thin visual line, a
    wider transparent hit area straddling the 6px gap seam. */
 #terminal .grid-handle {
-  position: absolute; top: 0; z-index: 5;
-  width: 11px; margin-left: -5.5px;
-  cursor: col-resize; touch-action: none;
+  position: absolute; z-index: 5; touch-action: none; user-select: none;
+}
+/* vertical (column) handle: thin bar straddling the 6px gap, full grid height.
+   higher z-index so it owns the 11px cross where a row handle overlaps it. */
+#terminal .grid-handle.col {
+  top: 0; width: 11px; margin-left: -5.5px; cursor: col-resize; z-index: 6;
+}
+/* horizontal (row) handle: thin bar straddling the 6px gap, full grid width */
+#terminal .grid-handle.row {
+  left: 0; height: 11px; margin-top: -5.5px; cursor: row-resize;
 }
 #terminal .grid-handle::before {
-  content: ""; position: absolute; top: 6px; bottom: 6px; left: 4.5px; width: 2px;
-  border-radius: 1px; background: transparent;
+  content: ""; position: absolute; border-radius: 1px; background: transparent;
   transition: background var(--dur-1, 120ms) var(--ease-1, ease);
 }
+#terminal .grid-handle.col::before { top: 6px; bottom: 6px; left: 4.5px; width: 2px; }
+#terminal .grid-handle.row::before { left: 6px; right: 6px; top: 4.5px; height: 2px; }
 #terminal .grid-handle:hover::before { background: var(--line); }
 body.at-resizing .grid-handle.dragging::before { background: var(--accent); }
 body.at-resizing { cursor: col-resize !important; user-select: none; }
+body.at-resizing.row-resize { cursor: row-resize !important; }
 #placeholder {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   color: var(--muted); font-size: 13px; line-height: 1.5; text-align: center; padding: 0 40px;
