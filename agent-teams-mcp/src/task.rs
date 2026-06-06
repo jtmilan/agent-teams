@@ -745,4 +745,252 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ─── Adversarial / invariant hardening (union, AC7/C2 boundary, inertness) ─
+
+    /// Build a sample MUTABLE-STORE task with a given id (the operator-owned record
+    /// the union must prefer over a colliding log genesis).
+    fn store_task(id: &str, title: &str, col: Column, order: i64) -> Task {
+        Task {
+            id: id.to_string(),
+            title: title.to_string(),
+            column: col,
+            order,
+            created_at: 42,
+            updated_at: 42,
+            workspace_id: Some("ws-op".into()),
+            pane_id: None,
+            run_id: None,
+        }
+    }
+
+    /// THE UNION CONTRACT — "the store wins on id overlap" (the doc claim on both
+    /// `list_views` and `get_view`) is UNTESTED today. Seed the SAME id in the
+    /// operator store AND as a log genesis (a different title/owner), then assert:
+    ///   · `list_views` renders that id EXACTLY ONCE, from the STORE (store title +
+    ///     store column), never doubled and never shadowed by the log genesis;
+    ///   · `get_view` for that id returns the STORE projection;
+    ///   · a log-ONLY id still surfaces (the union still includes agent-created tasks);
+    ///   · the lifecycle is still folded from the log for the overlapping id.
+    /// If the id double-renders or the log shadows the store → SECURITY/CORRECTNESS
+    /// finding (an agent genesis could mask/duplicate an operator card).
+    #[test]
+    fn union_store_wins_on_id_overlap() {
+        // Operator store: one real card "shared" (Doing) + one store-only "op_only".
+        let store = vec![
+            store_task("shared", "operator title", Column::Doing, 7),
+            store_task("op_only", "op only", Column::Review, 1),
+        ];
+
+        // Log: a genesis for the SAME id "shared" (agent-authored, different title),
+        // a later legal advance for "shared", and a genesis for a log-ONLY task.
+        let log = vec![
+            // Colliding genesis — a DIFFERENT title + a pane owner.
+            Transition {
+                task_id: "shared".into(),
+                from: None,
+                to: Lifecycle::Created,
+                by: Actor::Pane { workspace_id: "ws-attacker".into() },
+                at: 1,
+                title: Some("AGENT-INJECTED title".into()),
+            },
+            // Advance the shared task so the folded lifecycle is `doing` (proves the
+            // log still drives lifecycle even though the store wins on the row).
+            Transition {
+                task_id: "shared".into(),
+                from: Some(Lifecycle::Created),
+                to: Lifecycle::Doing,
+                by: Actor::Pane { workspace_id: "ws-attacker".into() },
+                at: 2,
+                title: None,
+            },
+            // A genuinely log-only (agent-created) task.
+            Transition {
+                task_id: "log_only".into(),
+                from: None,
+                to: Lifecycle::Created,
+                by: Actor::Pane { workspace_id: "ws9".into() },
+                at: 3,
+                title: Some("agent task".into()),
+            },
+        ];
+
+        let views = list_views(&store, &log);
+
+        // (a) "shared" appears EXACTLY ONCE.
+        let shared: Vec<&TaskView> = views.iter().filter(|v| v.id == "shared").collect();
+        assert_eq!(
+            shared.len(),
+            1,
+            "an id present in BOTH store and log genesis must render exactly once (got {})",
+            shared.len()
+        );
+        // (b) …and it is the STORE projection (store title + store column), NOT the
+        //     agent-injected genesis title — the log genesis must not shadow the store.
+        assert_eq!(
+            shared[0].title, "operator title",
+            "store must WIN on overlap: the agent-injected genesis title must NOT shadow it"
+        );
+        assert_eq!(shared[0].column, "doing", "store column wins (genesis defaults to backlog)");
+        // (c) …but lifecycle is still FOLDED from the log (the agent's advance).
+        assert_eq!(
+            shared[0].lifecycle, "doing",
+            "lifecycle is folded from the log even for a store-won row"
+        );
+
+        // (d) The log-ONLY task still surfaces (the union includes agent-created tasks).
+        assert!(
+            views.iter().any(|v| v.id == "log_only" && v.title == "agent task"),
+            "a log-only (agent-created) task must still be listed via the union"
+        );
+        // (e) Exactly the three distinct ids, no duplicates anywhere.
+        let mut ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["log_only", "op_only", "shared"], "no dup / no drop in the union");
+
+        // get_view must MATCH list_views on the overlap (single source of truth).
+        let g = get_view("shared", &store, &log).expect("overlapping id must resolve");
+        assert_eq!(g.title, "operator title", "get_view: store wins on overlap too");
+        assert_eq!(g.column, "doing");
+        assert_eq!(g.lifecycle, "doing", "get_view folds lifecycle from the log");
+    }
+
+    /// AC7 + C2 — the `deny_unknown_fields` BOUNDARY, asserted by deserializing the
+    /// Args types DIRECTLY (race-free: no env, no async runtime, no global state).
+    /// This is the wire contract a malicious client hits:
+    ///   · `CreateTaskArgs` REJECTS a smuggled `id` (C2 — the server mints the id; a
+    ///     client cannot supply a path-like or colliding id);
+    ///   · `TransitionTaskArgs` REJECTS a smuggled `status`/`state` key (AC7 —
+    ///     `rank()` stays the sole machine-state authority; no status smuggling);
+    ///   · `GetTaskArgs` / `CreateTaskArgs` reject ANY extra field;
+    ///   · the well-formed shapes still parse (the gate is not over-broad).
+    /// A failure here (an extra field silently ignored) is an AC7/C2 finding.
+    #[test]
+    fn args_deny_unknown_fields_blocks_smuggling() {
+        // C2: task_create mints the id — a client-supplied `id` must be REJECTED,
+        // not silently dropped (a dropped id would still pass but hide intent; a hard
+        // error is the contract `deny_unknown_fields` guarantees).
+        assert!(
+            serde_json::from_str::<CreateTaskArgs>(r#"{"title":"x","id":"forged-../../etc"}"#)
+                .is_err(),
+            "CreateTaskArgs must REJECT a smuggled `id` (server mints it — C2)"
+        );
+        // AC7: no status/state field may be smuggled onto a transition.
+        assert!(
+            serde_json::from_str::<TransitionTaskArgs>(
+                r#"{"id":"t","to":"doing","status":"working"}"#
+            )
+            .is_err(),
+            "TransitionTaskArgs must REJECT a smuggled `status` (AC7 — rank() owns machine state)"
+        );
+        assert!(
+            serde_json::from_str::<TransitionTaskArgs>(r#"{"id":"t","to":"doing","state":"idle"}"#)
+                .is_err(),
+            "TransitionTaskArgs must REJECT a smuggled `state` (AC7)"
+        );
+        // Any arbitrary extra field is rejected on every Args type.
+        assert!(
+            serde_json::from_str::<GetTaskArgs>(r#"{"id":"t","extra":1}"#).is_err(),
+            "GetTaskArgs must reject an unknown field"
+        );
+        assert!(
+            serde_json::from_str::<CreateTaskArgs>(r#"{"title":"x","x":true}"#).is_err(),
+            "CreateTaskArgs must reject an unknown field"
+        );
+        assert!(
+            serde_json::from_str::<TransitionTaskArgs>(r#"{"id":"t","to":"done","junk":[]}"#)
+                .is_err(),
+            "TransitionTaskArgs must reject an unknown field"
+        );
+
+        // The gate is not over-broad — well-formed args still deserialize.
+        let c: CreateTaskArgs =
+            serde_json::from_str(r#"{"title":"hello"}"#).expect("a valid create arg must parse");
+        assert_eq!(c.title, "hello");
+        let t: TransitionTaskArgs =
+            serde_json::from_str(r#"{"id":"task_1","to":"review"}"#).expect("valid transition arg");
+        assert_eq!(t.id, "task_1");
+        assert_eq!(t.to, "review");
+        let g: GetTaskArgs = serde_json::from_str(r#"{"id":"task_1"}"#).expect("valid get arg");
+        assert_eq!(g.id, "task_1");
+    }
+
+    /// C2 path-key INERTNESS — a `../`-laden id is a LOGICAL key, never a filesystem
+    /// path. `get_view` with a traversal-shaped id over an empty store/log selects
+    /// NOTHING (returns `None`); it derives no path and escapes nothing. (The log
+    /// file path comes solely from `state_root`; the id never indexes the FS.)
+    #[test]
+    fn path_like_id_is_inert_in_reads() {
+        let store: Vec<Task> = Vec::new();
+        let log: Vec<Transition> = Vec::new();
+        for evil in [
+            "../../etc/passwd",
+            "..\\..\\windows\\system32",
+            "/etc/shadow",
+            "task_1/../../secret",
+            "..",
+        ] {
+            assert!(
+                get_view(evil, &store, &log).is_none(),
+                "a path-shaped id {evil:?} must select no task (logical key, not a path)"
+            );
+        }
+        // And in a non-empty log it still matches only an EXACT genesis id, never a
+        // path-normalized neighbor.
+        let log = vec![Transition {
+            task_id: "real".into(),
+            from: None,
+            to: Lifecycle::Created,
+            by: Actor::Pane { workspace_id: "w".into() },
+            at: 1,
+            title: Some("t".into()),
+        }];
+        assert!(get_view("real/../real", &store, &log).is_none(), "no path-normalization on lookup");
+        assert!(get_view("real", &store, &log).is_some(), "the exact logical id still resolves");
+    }
+
+    /// A LOG-ONLY (agent-created) task's lifecycle FOLDS through the read path: the
+    /// pre-existing round-trip (`create_then_get_and_list_round_trip_via_log_only`)
+    /// only checks the genesis `created` state. Here we advance Created→Doing→Review
+    /// and assert BOTH `get_view` and `list_views` report the FOLDED `review` — so the
+    /// read path tracks the lifecycle of agent tasks, not just their creation.
+    #[test]
+    fn log_only_task_lifecycle_folds_through_read_path() {
+        let store: Vec<Task> = Vec::new();
+        let log = vec![
+            Transition {
+                task_id: "agt".into(),
+                from: None,
+                to: Lifecycle::Created,
+                by: Actor::Pane { workspace_id: "wsX".into() },
+                at: 1,
+                title: Some("agent card".into()),
+            },
+            Transition {
+                task_id: "agt".into(),
+                from: Some(Lifecycle::Created),
+                to: Lifecycle::Doing,
+                by: Actor::Pane { workspace_id: "wsX".into() },
+                at: 2,
+                title: None,
+            },
+            Transition {
+                task_id: "agt".into(),
+                from: Some(Lifecycle::Doing),
+                to: Lifecycle::Review,
+                by: Actor::Pane { workspace_id: "wsX".into() },
+                at: 3,
+                title: None,
+            },
+        ];
+
+        let g = get_view("agt", &store, &log).expect("log-only task must be gettable");
+        assert_eq!(g.lifecycle, "review", "get_view folds the agent task's lifecycle to review");
+        assert_eq!(g.title, "agent card", "title still from the genesis line");
+        assert_eq!(g.column, "backlog", "a log-only task has no operator column");
+
+        let listed = list_views(&store, &log);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].lifecycle, "review", "list_views folds the same lifecycle");
+    }
 }

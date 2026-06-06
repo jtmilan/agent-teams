@@ -1036,4 +1036,225 @@ mod tests {
         assert!(t.from.is_none());
         assert_eq!(t.to, Lifecycle::Created);
     }
+
+    // ─── Adversarial / invariant hardening (C6 caps, lifecycle SSOT) ──────────
+
+    /// 19. C6 — `validate_title` bounds **BYTES, not chars** (`String::len` is the
+    ///     UTF-8 byte length). The pre-existing oversize test (16) is pure ASCII, so
+    ///     bytes == chars there and a `chars().count()` refactor would pass it while
+    ///     silently 4×-ing the real cap. This pins the byte semantics with multibyte
+    ///     corpora at and across the boundary:
+    ///     - a SMALL char-count title whose BYTE length is MAX+1 must be REJECTED;
+    ///     - exactly MAX bytes (built from 4-byte chars, char-count = MAX/4) accepts;
+    ///     - MAX+1 bytes via a 1-byte tail over a 4-byte body rejects (off-by-one).
+    #[test]
+    fn validate_title_counts_bytes_not_chars() {
+        // '𝕏' (U+1D54F MATHEMATICAL DOUBLE-STRUCK CAPITAL X) is 4 UTF-8 bytes.
+        let four_byte = '𝕏';
+        assert_eq!(four_byte.len_utf8(), 4, "corpus assumption: char is 4 bytes");
+
+        // Few CHARS, but byte length = MAX+1 → REJECTED (a char-count cap would pass).
+        let over_chars = (MAX_TASK_TITLE_BYTES / 4) + 1; // chars
+        let small_char_big_byte: String = std::iter::repeat_n(four_byte, over_chars).collect();
+        assert!(
+            small_char_big_byte.chars().count() < small_char_big_byte.len(),
+            "multibyte: char-count must be far below byte-count"
+        );
+        assert!(
+            small_char_big_byte.len() > MAX_TASK_TITLE_BYTES,
+            "corpus must exceed the byte cap"
+        );
+        assert!(
+            validate_title(&small_char_big_byte).is_err(),
+            "a small-char-count but oversize-BYTE title MUST be rejected (bytes, not chars)"
+        );
+
+        // Exactly MAX bytes, built from 4-byte chars (char-count = MAX/4) → ACCEPTED.
+        assert_eq!(MAX_TASK_TITLE_BYTES % 4, 0, "corpus assumption: MAX divisible by 4");
+        let exactly_max: String = std::iter::repeat_n(four_byte, MAX_TASK_TITLE_BYTES / 4).collect();
+        assert_eq!(exactly_max.len(), MAX_TASK_TITLE_BYTES, "exactly the byte cap");
+        assert!(exactly_max.chars().count() < MAX_TASK_TITLE_BYTES, "but far fewer chars");
+        assert!(
+            validate_title(&exactly_max).is_ok(),
+            "exactly MAX bytes (multibyte) is the accepted boundary"
+        );
+
+        // MAX-3 four-byte body + a 4-byte char = MAX+1 bytes → REJECTED (off-by-one,
+        // and a char straddling the boundary must be counted whole, not truncated).
+        let body: String = std::iter::repeat_n(four_byte, (MAX_TASK_TITLE_BYTES / 4) - 1).collect(); // MAX-4 bytes
+        let mut straddle = body;
+        straddle.push('a'); // +1 = MAX-3 bytes
+        straddle.push(four_byte); // +4 = MAX+1 bytes
+        assert_eq!(straddle.len(), MAX_TASK_TITLE_BYTES + 1, "one byte over the cap");
+        assert!(
+            validate_title(&straddle).is_err(),
+            "MAX+1 bytes must be rejected even when the overflowing char is multibyte"
+        );
+
+        // create_task must enforce the SAME byte cap (not just validate_title in
+        // isolation): the small-char/big-byte title appends NOTHING.
+        let s = Scratch::new("validatebytes");
+        let log_path = tasks_log_path(s.state_root()).unwrap();
+        let err = create_task(&log_path, "tb", &small_char_big_byte, Actor::Operator, 1)
+            .expect_err("create_task must reject an oversize-BYTE title");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_transitions(&log_path).len(),
+            0,
+            "a byte-oversize title create must append NOTHING"
+        );
+    }
+
+    /// 20. THE MARQUEE ADVERSARIAL TEST — a stateful xorshift fuzz over `transition()`
+    ///     proving the **disk == in-memory model** invariant under sustained random
+    ///     input (the axis the full truth-table (6) and the hand-rolled illegal-edge
+    ///     reject (9) do NOT cover — they are single-step / static).
+    ///
+    ///     For K rounds we draw a random target `to`; we compute the *expected* result
+    ///     from a PURE shadow model (`valid_transition(current, to)`), drive the real
+    ///     `transition()`, and assert lock-step:
+    ///     - a LEGAL edge ⇒ `Ok`, the on-disk line count grows by exactly 1, and the
+    ///       re-folded `current_lifecycle` advances to `to`;
+    ///     - an ILLEGAL edge ⇒ `Err(InvalidData)`, the on-disk line count is
+    ///       UNCHANGED, and the folded lifecycle is UNCHANGED.
+    ///
+    ///     At the end: `current_lifecycle(read_back) == model` and total lines ==
+    ///     accepted count. Deterministic (fixed seed), std-only (no `rand`/`proptest`).
+    ///     Swap the validate-then-append for an append-always and this MUST break
+    ///     (illegal edges would grow the file and desync disk from the model).
+    #[test]
+    fn transition_fuzz_disk_matches_model() {
+        use Lifecycle::*;
+
+        // std-only deterministic PRNG (xorshift64*). No new deps.
+        struct XorShift(u64);
+        impl XorShift {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                self.0 = x;
+                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+        }
+
+        let all = [Created, Assigned, Doing, Review, Done];
+        let s = Scratch::new("fuzz");
+        let path = tasks_log_path(s.state_root()).unwrap();
+
+        // Genesis (legal) so the task exists; the model starts at Created.
+        transition(&path, "f", None, Created, Actor::Operator, 0).unwrap();
+        let mut model = Created;
+        let mut accepted: usize = 1; // the genesis line counts
+        let mut legal_seen = 0usize;
+        let mut illegal_seen = 0usize;
+
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15); // fixed seed → deterministic
+        const K: usize = 4_000;
+        for round in 0..K {
+            let to = all[(rng.next_u64() as usize) % all.len()];
+            let expected_legal = valid_transition(model, to);
+
+            let res = transition(&path, "f", Some(model), to, Actor::Operator, (round + 1) as u64);
+            let lines_before_read = read_transitions(&path);
+            let line_count = lines_before_read.len();
+
+            if expected_legal {
+                legal_seen += 1;
+                res.unwrap_or_else(|e| panic!("round {round}: {model}→{to} legal but errored: {e}"));
+                accepted += 1;
+                model = to; // model advances only on an accepted edge
+                assert_eq!(
+                    line_count, accepted,
+                    "round {round}: legal {model}→{to} must append exactly one line"
+                );
+            } else {
+                illegal_seen += 1;
+                let err = res.expect_err(&format!("round {round}: {model}→{to} is illegal"));
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+                assert_eq!(
+                    line_count, accepted,
+                    "round {round}: ILLEGAL {model}→{to} must append NOTHING (disk unchanged)"
+                );
+                // model is UNCHANGED on a rejected edge.
+            }
+
+            // The load-bearing invariant: the folded on-disk lifecycle == the model,
+            // re-derived every round (no drift accumulates).
+            assert_eq!(
+                current_lifecycle(&lines_before_read, "f"),
+                model,
+                "round {round}: on-disk fold must equal the in-memory model"
+            );
+        }
+
+        // The fuzz must have actually exercised BOTH branches (else it proves nothing).
+        assert!(legal_seen > 0, "fuzz never took a legal edge — corpus too narrow");
+        assert!(illegal_seen > 0, "fuzz never took an illegal edge — reject path untested");
+
+        // Final ground truth from a cold re-read.
+        let final_log = read_transitions(&path);
+        assert_eq!(
+            final_log.len(),
+            accepted,
+            "total on-disk lines == accepted edges (every illegal edge appended nothing)"
+        );
+        assert_eq!(
+            current_lifecycle(&final_log, "f"),
+            model,
+            "cold re-read lifecycle == the model after {K} fuzzed rounds"
+        );
+    }
+
+    /// 21. C6 — `MAX_TASKS` is the genesis-count bound. Build a log of exactly
+    ///     `MAX_TASKS` distinct genesis lines IN MEMORY (no disk — this asserts the
+    ///     consts/predicate the MCP `at_task_cap` reuses) and prove `log_task_ids`
+    ///     counts genesis lines (the count the boundary caps): MAX-1 genesis ids is
+    ///     UNDER the cap, MAX is AT it. The pre-existing mcp test only covers the
+    ///     far-from-cap negative; this pins the threshold itself.
+    #[test]
+    fn log_task_ids_counts_genesis_up_to_max_tasks() {
+        // MAX-1 distinct genesis lines → under the cap.
+        let mut log: Vec<Transition> = (0..MAX_TASKS - 1)
+            .map(|i| Transition {
+                task_id: format!("t{i}"),
+                from: None,
+                to: Lifecycle::Created,
+                by: Actor::Operator,
+                at: i as u64,
+                title: None,
+            })
+            .collect();
+        // Non-genesis lines must NOT inflate the genesis count (the cap counts tasks,
+        // not transitions) — interleave a few advances for an existing task.
+        log.push(Transition {
+            task_id: "t0".into(),
+            from: Some(Lifecycle::Created),
+            to: Lifecycle::Doing,
+            by: Actor::Operator,
+            at: 1,
+            title: None,
+        });
+        assert_eq!(
+            log_task_ids(&log).len(),
+            MAX_TASKS - 1,
+            "genesis count is distinct genesis lines, ignoring non-genesis transitions"
+        );
+
+        // Add the MAX-th genesis → exactly at the cap.
+        log.push(Transition {
+            task_id: format!("t{}", MAX_TASKS - 1),
+            from: None,
+            to: Lifecycle::Created,
+            by: Actor::Operator,
+            at: 0,
+            title: None,
+        });
+        assert_eq!(
+            log_task_ids(&log).len(),
+            MAX_TASKS,
+            "genesis count reaches MAX_TASKS at the cap boundary"
+        );
+    }
 }
