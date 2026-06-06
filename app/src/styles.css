@@ -239,7 +239,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 /* grid (tiled) mode */
 #terminal.grid { display: grid; gap: 6px; padding: 6px; overflow: auto; }
 #terminal.grid .term-pane {
-  position: relative; inset: auto; min-height: 200px;
+  position: relative; inset: auto; min-height: 0;
   border: 1px solid var(--line); border-radius: var(--r-3); overflow: hidden;
 }
 #terminal.grid .pane-head {
@@ -252,18 +252,27 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
    items, which would corrupt the ceil(sqrt(n)) auto-flow). Thin visual line, a
    wider transparent hit area straddling the 6px gap seam. */
 #terminal .grid-handle {
-  position: absolute; top: 0; z-index: 5;
-  width: 11px; margin-left: -5.5px;
-  cursor: col-resize; touch-action: none;
+  position: absolute; z-index: 5; touch-action: none; user-select: none;
+}
+/* vertical (column) handle: thin bar straddling the 6px gap, full grid height.
+   higher z-index so it owns the 11px cross where a row handle overlaps it. */
+#terminal .grid-handle.col {
+  top: 0; width: 11px; margin-left: -5.5px; cursor: col-resize; z-index: 6;
+}
+/* horizontal (row) handle: thin bar straddling the 6px gap, full grid width */
+#terminal .grid-handle.row {
+  left: 0; height: 11px; margin-top: -5.5px; cursor: row-resize;
 }
 #terminal .grid-handle::before {
-  content: ""; position: absolute; top: 6px; bottom: 6px; left: 4.5px; width: 2px;
-  border-radius: 1px; background: transparent;
+  content: ""; position: absolute; border-radius: 1px; background: transparent;
   transition: background var(--dur-1, 120ms) var(--ease-1, ease);
 }
+#terminal .grid-handle.col::before { top: 6px; bottom: 6px; left: 4.5px; width: 2px; }
+#terminal .grid-handle.row::before { left: 6px; right: 6px; top: 4.5px; height: 2px; }
 #terminal .grid-handle:hover::before { background: var(--line); }
 body.at-resizing .grid-handle.dragging::before { background: var(--accent); }
 body.at-resizing { cursor: col-resize !important; user-select: none; }
+body.at-resizing.row-resize { cursor: row-resize !important; }
 #placeholder {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   color: var(--muted); font-size: 13px; line-height: 1.5; text-align: center; padding: 0 40px;
@@ -692,4 +701,206 @@ body.at-resizing { cursor: col-resize !important; user-select: none; }
 
 @media (prefers-reduced-motion: reduce) {
   .view-seg, .board-card, .board-close, .diff-close, #diff-btn, .diff-file-chip { transition: none; }
+}
+
+/* ============================================================================
+   Layout Wizard (Phase 1) — append-only block for app/src/styles.css
+   Self-contained: re-declares for #wizard specifically; does NOT touch the
+   shared `#modal, #bridge, #speak` selector or the global `.count-tile`.
+   Token-driven only — every value comes from the :root ladder in styles.css.
+   ========================================================================== */
+
+/* ---- overlay: mirror the shared `#modal, #bridge, #speak` rule (styles.css:257),
+   scoped to #wizard so the lead can append without editing the shared selector ---- */
+#wizard {
+  position: fixed; inset: 0; background: var(--scrim);
+  display: flex; align-items: center; justify-content: center;
+  animation: overlay-in var(--dur-base) var(--ease-standard);
+}
+/* .hidden (display:none !important) already wins globally; re-stated for clarity:
+   the controller toggles #wizard.hidden to open/close. */
+
+/* wider card for the harness grid + preview (cf. `#bridge .modal-card{width:520px}` :423).
+   .modal-card already supplies surface/border/radius/shadow/padding + the card-in
+   entrance animation — we only override width here. */
+#wizard .modal-card.wiz-card { width: 560px; max-width: 90vw; }
+
+/* the card can get tall (harness grid in step 3); cap + scroll the body, not the page */
+#wizard .modal-card.wiz-card { max-height: 88vh; overflow-y: auto; }
+
+/* ---- compact numbered stepper: "① Start — ② Layout — ③ Agents" ----
+   container is `nav#wiz-steps` in the DOM; dots are `.wiz-step-dot[data-step]`.
+   .active = current step; .done = a visited/completed step (controller-managed).
+   The chip number is read from data-step (order-independent, no counter bookkeeping);
+   the dot's own text ("Start"/"Layout"/"Agents") sits to its right. */
+#wiz-steps {
+  display: flex; align-items: center; gap: var(--s-2);
+  margin: 0 0 var(--s-5); flex-wrap: wrap;
+}
+.wiz-step-dot {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; line-height: 1.4; font-weight: var(--fw-medium);
+  color: var(--muted); user-select: none;
+}
+/* the leading number chip */
+.wiz-step-dot::before {
+  content: attr(data-step);
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; flex: 0 0 18px;
+  background: var(--bg); border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  font-size: 11px; font-weight: var(--fw-semibold); color: var(--muted);
+  transition: background var(--dur-fast) var(--ease-standard),
+              border-color var(--dur-fast) var(--ease-standard),
+              color var(--dur-fast) var(--ease-standard);
+}
+/* dash separator between dots (not after the last) */
+.wiz-step-dot:not(:last-child)::after {
+  content: "—"; margin-left: var(--s-2); color: var(--line-strong);
+}
+/* current step: accent ink + filled chip */
+.wiz-step-dot.active { color: var(--fg); }
+.wiz-step-dot.active::before {
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent);
+}
+/* done/visited step: a quiet success check replaces the number, still legible */
+.wiz-step-dot.done { color: var(--fg-secondary); }
+.wiz-step-dot.done::before {
+  content: "\2713"; /* ✓ */
+  background: color-mix(in srgb, var(--success) 18%, transparent);
+  border-color: color-mix(in srgb, var(--success) 45%, transparent);
+  color: var(--success);
+}
+
+/* ---- step panels: only the active (non-.hidden) section renders ---- */
+.wiz-step { display: block; }
+.wiz-step.hidden { display: none; }
+/* count tiles need a flex row + gap — the global `.count-tile{flex:1}` is inert without
+   a flex parent (mirrors `#f-count` in the legacy modal). */
+#wiz-count { display: flex; gap: var(--s-2); margin: var(--s-1) 0 var(--s-4); }
+
+/* ---- live grid-shape preview: a tiny grid of dots sized to the pane count ----
+   CONTRACT ASSUMPTION (flagged in summary): the controller sets the column count via
+   a `--wiz-cols` custom property on #wiz-grid-preview and emits one child element per
+   pane. Child-tag/class-agnostic on purpose: we style `> *` (and also `.wiz-grid-dot`
+   if the controller uses that class) so the preview renders regardless of markup;
+   only `--wiz-cols` remains as the single coupling point (defaults to 1). */
+#wiz-grid-preview {
+  display: grid;
+  grid-template-columns: repeat(var(--wiz-cols, 1), 1fr);
+  gap: 5px; justify-content: start; justify-items: start;
+  width: max-content; margin: 0 0 var(--s-5);
+  padding: var(--s-3); border: 1px solid var(--line);
+  border-radius: var(--r-3); background: var(--bg);
+}
+#wiz-grid-preview > *, .wiz-grid-dot {
+  width: 12px; height: 12px; border-radius: var(--r-1);
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+/* ---- PRESETS row: small uppercase label + wrapping chips ---- */
+.wiz-presets-label {
+  font-size: 11px; line-height: 1.4; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--muted);
+  margin: var(--s-1) 0 var(--s-2);
+}
+#wiz-presets {
+  display: flex; flex-wrap: wrap; gap: var(--s-2);
+  margin: 0 0 var(--s-5);
+}
+/* a preset chip: name + inline delete; `.active` = currently-applied preset */
+.wiz-preset {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
+  background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+  border-radius: var(--r-pill); padding: 4px var(--s-3);
+  font-size: 12px; line-height: 1.45; cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard),
+              border-color var(--dur-fast) var(--ease-standard),
+              color var(--dur-fast) var(--ease-standard);
+}
+.wiz-preset > span {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* user chips carry an inline 🗑 — tighten the right pad to make room. built-in chips
+   keep symmetric padding so the name sits centered in the pill (not shoved right). */
+.wiz-preset:has(.wiz-preset-del) { padding-right: var(--s-1); }
+.wiz-preset:hover { background: var(--bg-hover); border-color: var(--accent); }
+.wiz-preset.active {
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent);
+}
+/* inline 🗑 delete inside a chip — quiet until hover, danger on hover */
+.wiz-preset-del {
+  display: inline-flex; align-items: center; justify-content: center;
+  flex: 0 0 auto; width: 18px; height: 18px;
+  background: transparent; border: 0; border-radius: var(--r-pill);
+  color: var(--muted); cursor: pointer; font-size: 11px; line-height: 1; padding: 0;
+  transition: background var(--dur-fast) var(--ease-standard),
+              color var(--dur-fast) var(--ease-standard);
+}
+.wiz-preset-del:hover { background: var(--bg-hover); color: var(--danger); }
+/* on the active (accent-filled) chip, keep the trash legible against accent */
+.wiz-preset.active .wiz-preset-del { color: var(--on-accent); opacity: 0.7; }
+.wiz-preset.active .wiz-preset-del:hover {
+  background: color-mix(in srgb, var(--on-accent) 14%, transparent);
+  color: var(--on-accent); opacity: 1;
+}
+/* dashed "add" tile to create a new preset */
+#wiz-preset-new {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: transparent; color: var(--muted);
+  border: 1px dashed var(--line); border-radius: var(--r-pill);
+  padding: 3px var(--s-3); font-size: 12px; line-height: 1.45; cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-standard),
+              color var(--dur-fast) var(--ease-standard);
+}
+#wiz-preset-new:hover { border-color: var(--accent); color: var(--fg); }
+
+/* ---- Step 3 — per-pane harness grid: 2 columns of label+select rows ---- */
+.wiz-harness-grid {
+  display: grid; grid-template-columns: 1fr 1fr;
+  gap: var(--s-2) var(--s-3); margin: 0 0 var(--s-3);
+}
+.wiz-pane-row {
+  display: grid; grid-template-columns: auto 1fr; align-items: center; gap: var(--s-2);
+  min-width: 0;
+}
+/* the "Terminal N" label sitting beside the <select> */
+.wiz-pane-row > span {
+  font-size: 12px; line-height: 1.4; color: var(--muted); white-space: nowrap;
+}
+/* per-pane harness as a clickable SEGMENTED CONTROL (claude | cursor | bash) — a button
+   group, NOT a dropdown: active option is accent-filled, one click to switch. */
+.wiz-harness-seg {
+  display: flex; width: 100%; min-width: 0;
+  border: 1px solid var(--line); border-radius: var(--r-2);
+  overflow: hidden; background: var(--bg);
+}
+.wiz-harness-opt {
+  flex: 1 1 0; min-width: 0; padding: 5px 8px;
+  border: 0; border-right: 1px solid var(--line);
+  background: transparent; color: var(--fg-secondary);
+  font-family: inherit; font-size: 12px; line-height: 1.4; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: background var(--dur-fast) var(--ease-standard),
+              color var(--dur-fast) var(--ease-standard);
+}
+.wiz-harness-opt:last-child { border-right: 0; }
+.wiz-harness-opt:hover { background: var(--bg-hover); color: var(--fg); }
+.wiz-harness-opt.active { background: var(--accent); color: var(--on-accent); }
+
+/* ---- "Save as preset": a subtle text button (not a filled action) ---- */
+#wiz-save-preset {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: transparent; border: 0; color: var(--accent);
+  padding: var(--s-1) 0; margin: 0 0 var(--s-1);
+  font-size: 12px; font-weight: var(--fw-medium); font-family: inherit; cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-standard);
+}
+#wiz-save-preset:hover { color: var(--accent-hover); }
+
+/* ---- wizard error line: same treatment as #f-error / #br-error / #sp-error ---- */
+#wiz-error {
+  color: var(--danger); font-size: 12px; line-height: 1.45;
+  min-height: 16px; margin: var(--s-2) 0 0;
 }
