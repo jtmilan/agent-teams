@@ -179,6 +179,52 @@
       </div>
     </div>
 
+    <div id="wizard" class="hidden" role="dialog" aria-modal="true" aria-labelledby="wiz-title">
+      <div class="modal-card wiz-card">
+        <h2 id="wiz-title">Set up your workspace</h2>
+        <p class="modal-sub" id="wiz-sub">Pick a folder to start.</p>
+        <nav id="wiz-steps">
+          <span class="wiz-step-dot" data-step="1">Start</span>
+          <span class="wiz-step-dot" data-step="2">Layout</span>
+          <span class="wiz-step-dot" data-step="3">Agents</span>
+        </nav>
+        <section class="wiz-step" id="wiz-s1">
+          <label>Name<input id="wiz-name" placeholder="defaults to folder name" /></label>
+          <label>Working folder<input id="wiz-folder" placeholder="/path/to/folder" /></label>
+          <div id="wiz-recents"></div>
+        </section>
+        <section class="wiz-step hidden" id="wiz-s2">
+          <label>How many terminals? <span id="wiz-count-label"></span></label>
+          <div id="wiz-count">
+            <button type="button" class="count-tile active" data-n="1">1</button>
+            <button type="button" class="count-tile" data-n="2">2</button>
+            <button type="button" class="count-tile" data-n="4">4</button>
+            <button type="button" class="count-tile" data-n="6">6</button>
+            <button type="button" class="count-tile" data-n="9">9</button>
+            <button type="button" class="count-tile" data-n="10">10</button>
+            <button type="button" class="count-tile" data-n="12">12</button>
+          </div>
+          <div id="wiz-grid-preview"></div>
+          <div class="wiz-presets-label">⌗ PRESETS</div>
+          <div id="wiz-presets">
+            <button type="button" id="wiz-preset-new">+ NEW</button>
+          </div>
+        </section>
+        <section class="wiz-step hidden" id="wiz-s3">
+          <div id="wiz-harness-grid"></div>
+          <label>Initial prompt (optional, sent to every agent)<textarea id="wiz-prompt" rows="2"></textarea></label>
+          <button type="button" id="wiz-save-preset">＋ Save as preset</button>
+        </section>
+        <p id="wiz-error"></p>
+        <div class="modal-actions">
+          <button type="button" id="wiz-cancel">Cancel</button>
+          <button type="button" id="wiz-back">‹ Back</button>
+          <button type="button" id="wiz-noai">Open without AI</button>
+          <button type="button" id="wiz-next" class="primary">Next</button>
+        </div>
+      </div>
+    </div>
+
     <div id="update-card" class="hidden" role="dialog" aria-label="Update available">
       <button id="up-x" class="up-x" title="Dismiss" aria-label="Dismiss"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
       <div class="up-head">

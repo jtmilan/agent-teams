@@ -3,6 +3,7 @@
 // feedback loop). No bundler: ESM-vendored xterm + withGlobalTauri.
 import { Terminal } from "/vendor/xterm.mjs";
 import { FitAddon } from "/vendor/addon-fit.mjs";
+import { openWizard } from "./wizard.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -1133,11 +1134,17 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
   return id;
 }
 
-// Create a workspace with N panes and make it active.
-async function createWorkspace({ name, color, repo, harness, count, prompt }) {
+// Create a workspace with N panes and make it active. `harnesses` (optional) is a
+// per-pane harness list (a preset's "2 claude + 2 cursor"); when absent every pane
+// uses the single `harness` (the legacy path — submitModal/quickCreate). The mixed
+// seam already lives in spawnPane(harnessOverride); this just feeds it per index.
+// `ws.harness` (the workspace default used by reopen/add-agent) tracks pane 0.
+async function createWorkspace({ name, color, repo, harness, count, prompt, harnesses }) {
+  const perPane = (Array.isArray(harnesses) && harnesses.length === count) ? harnesses : Array(count).fill(harness);
   const wsId = newWsId();
-  workspaces[wsId] = { name, color, repo, harness, paneIds: [], sessionIds: [], harnesses: [], counter: 0, count, dormant: false };
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt);
+  workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], counter: 0, count, dormant: false };
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i]);
+  gridMode = count > 1; // a multi-pane workspace opens in grid view (else relayout shows one pane)
   setActiveWs(wsId);
   persistWorkspaces();
   renderWorkspaces();
@@ -1415,7 +1422,27 @@ function openAddAgent(wsId) {
 }
 function closeModal() { modal.classList.add("hidden"); }
 
-document.getElementById("new-btn").onclick = openModal;
+// Create flow → the 3-step layout wizard (Phase 1). onCreate adds color + remembers
+// last-used + spawns; the wizard owns folder/count/per-pane harness. Add-agent stays
+// on #modal (openAddAgent), so the old modal path is untouched.
+async function launchWizard() {
+  let defaultFolder = localStorage.getItem("at_last_folder") || "";
+  if (!defaultFolder && hasTauri()) { try { defaultFolder = await invoke("default_folder"); } catch (_) {} }
+  openWizard({
+    onCreate: async (args) => {
+      rememberFolder(args.repo);
+      localStorage.setItem("at_last_harness", args.harnesses[0]);
+      localStorage.setItem("at_last_count", String(args.count));
+      const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+      await createWorkspace({ ...args, color });
+    },
+    defaultFolder,
+    defaultHarness: localStorage.getItem("at_last_harness") || "claude",
+    count: parseInt(localStorage.getItem("at_last_count"), 10) || 1,
+    recents: getRecents(),
+  });
+}
+document.getElementById("new-btn").onclick = launchWizard;
 document.getElementById("f-cancel").onclick = closeModal;
 
 document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
@@ -1464,7 +1491,7 @@ document.getElementById("f-create").onclick = submitModal;
 async function quickCreate() {
   if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
   const folder = localStorage.getItem("at_last_folder");
-  if (!folder) { openModal(); return; }
+  if (!folder) { launchWizard(); return; }
   const harness = localStorage.getItem("at_last_harness") || "claude";
   const count = parseInt(localStorage.getItem("at_last_count"), 10) || 1;
   const name = folder.split("/").filter(Boolean).pop() || "workspace";
@@ -2724,7 +2751,7 @@ document.addEventListener("keydown", (e) => {
     focusTop();
   } else if (e.metaKey && (e.key === "n" || e.key === "N")) {
     e.preventDefault();
-    openModal();
+    launchWizard();
   } else if (e.metaKey && (e.key === "g" || e.key === "G")) {
     e.preventDefault();
     toggleGrid();
@@ -2829,7 +2856,7 @@ if (colsSelEl) colsSelEl.onchange = () => { gridCols = parseInt(colsSelEl.value,
 const wsQuickBtnEl = document.getElementById("ws-quick-btn");
 if (wsQuickBtnEl) wsQuickBtnEl.onclick = () => quickCreate();
 const wsNewBtnEl = document.getElementById("ws-new-btn");
-if (wsNewBtnEl) wsNewBtnEl.onclick = openModal;
+if (wsNewBtnEl) wsNewBtnEl.onclick = launchWizard;
 const wsCollapseEl = document.getElementById("ws-collapse");
 if (wsCollapseEl) wsCollapseEl.onclick = () => {
   const list = document.getElementById("workspaces");
