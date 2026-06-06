@@ -2960,6 +2960,174 @@ fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketRe
         SocketRequest::Handoff { from, to, instruction } => {
             socket_handoff(app, &from, &to, &instruction)
         }
+        // Autonomous workers (MVP, depth-1). Inherits the allow_mutations gate above;
+        // socket_delegate applies the SECOND (autonomy) gate + depth/goal/parent checks,
+        // then fast-acks (the real work runs detached app-side — no listener wedge).
+        SocketRequest::Delegate { parent_id, goal, max_workers, depth } => {
+            socket_delegate(app, &parent_id, &goal, max_workers, depth)
+        }
+    }
+}
+
+/// Pure gate decision for a `Delegate` request — EVERY refusal reason, no I/O, so the
+/// security-critical gate order is unit-testable without an `AppHandle` (mirrors how
+/// `mutation_gate` / `admit_decision` / `normalize_input` were extracted). `allow_mutations`
+/// is already enforced by `handle_socket_request` before this is reached, so it is NOT
+/// re-checked here. Returns `Ok(())` to proceed to admission, or `Err((code, detail))` to
+/// refuse with one of the canonical `response_code`s. Order: autonomy → depth → goal → parent.
+fn delegate_precheck(
+    autonomy_ceiling: u8,
+    depth: u32,
+    goal: &str,
+    parent_known: bool,
+) -> Result<(), (&'static str, &'static str)> {
+    if autonomy_ceiling < 1 {
+        return Err((
+            agent_teams_core::response_code::AUTONOMY_DISABLED,
+            "autonomy_ceiling is L0 in mcp-config.json — autonomous delegation refused (suggest-only)",
+        ));
+    }
+    // Depth/cycle guard BEFORE any spawn (FR-12): the MVP pins depth=1, no recursion.
+    if !agent_teams_core::delegate_depth_ok(depth) {
+        return Err((
+            agent_teams_core::response_code::DEPTH_EXCEEDED,
+            "depth>1 is not supported in the MVP (no recursion)",
+        ));
+    }
+    if goal.trim().is_empty() {
+        return Err((agent_teams_core::response_code::BAD_REQUEST, "empty goal"));
+    }
+    if !parent_known {
+        return Err((
+            agent_teams_core::response_code::UNKNOWN_WORKSPACE,
+            "parent_id is not a live workspace",
+        ));
+    }
+    Ok(())
+}
+
+/// `Delegate` handler (autonomous workers MVP). Gathers the runtime facts (autonomy
+/// ceiling from `mcp-config.json`, the concurrency cap, whether `parent_id` is a live
+/// pane), runs the pure [`delegate_precheck`], computes the FR-7 fairness-admitted worker
+/// count (`delegate_admit` — reserves a human slot), then dispatches the controller.
+///
+/// **Fast-ack, no wedge.** The reply returns in milliseconds carrying `{run_id, workers}`;
+/// the spawn → orchestrate → fan-in → write-back runs on a DETACHED thread and its result
+/// reaches the operator via the parent pane terminal, not this socket reply — so the
+/// serial accept loop is never blocked (unlike `socket_orchestrate`'s 180s window).
+///
+/// **Security gate (default-OFF).** The live spawn body is compiled ONLY under the
+/// `delegate-live` cargo feature, pending the P1 security review
+/// (`prototype/autonomous-workers/REVIEW-REQUEST.md`). The default build ships this gated
+/// handler + the ack contract but refuses with `DELEGATE_UNAVAILABLE` rather than spawning
+/// unreviewed workers.
+fn socket_delegate(
+    app: &tauri::AppHandle,
+    parent_id: &str,
+    goal: &str,
+    max_workers: u32,
+    depth: u32,
+) -> SocketResponse {
+    // One short critical section to read every runtime fact the gates need.
+    let (autonomy_ceiling, cap, parent_known) = {
+        let st = app.state::<AppState>();
+        let autonomy_ceiling = read_mcp_config(&st.state_root).autonomy_ceiling;
+        let cap = *st.max_concurrent.lock().unwrap();
+        let parent_known = st.sups.lock().unwrap().contains_key(parent_id);
+        (autonomy_ceiling, cap, parent_known)
+    };
+    if let Err((code, detail)) = delegate_precheck(autonomy_ceiling, depth, goal, parent_known) {
+        return SocketResponse::err(code, detail);
+    }
+    // FR-7 fairness: clamp to min(requested, cap-1, hard cap), floored at 1.
+    let workers = agent_teams_core::delegate_admit(max_workers, cap);
+
+    #[cfg(feature = "delegate-live")]
+    {
+        // run_id = the bridge run-dir label (also the ack id the caller correlates on).
+        let run_id = sanitize_run_label(&format!("delegate-{}", now_millis()));
+        let app2 = app.clone();
+        let parent2 = parent_id.to_string();
+        let goal2 = goal.to_string();
+        let run2 = run_id.clone();
+        std::thread::spawn(move || {
+            delegate_controller_scaffold(app2, &parent2, &goal2, workers, depth, &run2);
+        });
+        SocketResponse::ok("delegation accepted")
+            .with_data(agent_teams_core::SocketData::Delegate { run_id, workers })
+    }
+    #[cfg(not(feature = "delegate-live"))]
+    {
+        let _ = (workers, depth); // computed + gate-validated, but the body isn't built.
+        SocketResponse::err(
+            agent_teams_core::response_code::DELEGATE_UNAVAILABLE,
+            "delegate controller is not built in this binary — rebuild with \
+             `--features delegate-live` after the P1 security review (REVIEW-REQUEST.md)",
+        )
+    }
+}
+
+/// SCAFFOLD — the detached controller body, compiled ONLY under `delegate-live`.
+///
+/// ⚠️ UNTESTED, DESIGN-PENDING P1. This is a compile-checked skeleton that wires the SAFE
+/// harness (mint the run dir, stamp `manifest.json` with `parent_id`+`depth`, fast-write
+/// ONE line back to the parent so the end-to-end ack/write-back UX is demonstrable). It
+/// DELIBERATELY does NOT spawn real PTY workers: the spawn-first loop (`do_spawn` × workers)
+/// → `orchestrate_sync` → `send_to_panes` → poll `bridge_ready` → synthesize (`gather_pane_truth`
+/// + `build_synthesis_prompt` + `run_claude_capture`) → final `write_to_pane` is the body
+/// whose threading / fairness-preempt / cycle-guard P1 must rule on FIRST
+/// (`prototype/autonomous-workers/REVIEW-REQUEST.md`, contract §3). Do not flip the feature
+/// to "shipped" on this scaffold — it accepts a delegation but performs no autonomous work.
+#[cfg(feature = "delegate-live")]
+fn delegate_controller_scaffold(
+    app: tauri::AppHandle,
+    parent_id: &str,
+    goal: &str,
+    workers: u32,
+    depth: u32,
+    run_id: &str,
+) {
+    // Resolve the parent's repo so the run dir lands in <repo>/bridge/<run_id> (findable),
+    // falling back to the App Support sibling (bridge_new_run handles the None case).
+    let repo = {
+        let st = app.state::<AppState>();
+        let m = st.meta.lock().unwrap();
+        m.get(parent_id)
+            .and_then(|o| o.as_ref())
+            .map(|(git_root, _wt)| git_root.to_string_lossy().to_string())
+    };
+    let dir = match bridge_new_run(repo, run_id.to_string()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[delegate] scaffold: bridge_new_run failed: {e}");
+            return;
+        }
+    };
+    // Stamp the manifest with the worker ids + caller-stamp (parent_id/depth). The existing
+    // writer takes only the pane list; the parent_id/depth cycle-guard fields are reserved
+    // for the real controller (P1) to add — recorded here in the run dir for traceability.
+    let worker_ids: Vec<String> =
+        (0..workers).map(|i| format!("{run_id}-w{i}")).collect();
+    let _ = bridge_write_manifest(dir.clone(), worker_ids);
+    let _ = depth; // part of the caller-stamp the real controller persists.
+
+    // INTENDED (P1-gated) sequence — NOT executed in the scaffold:
+    //   for each worker: do_spawn(&st, &PendingSpawn{ invisible worker, own worktree })
+    //   let panes = worker PaneCtx vec; let map = orchestrate_sync(&panes, goal)?;
+    //   send_to_panes(&st, map → (id, normalize_input(task)));
+    //   poll bridge_ready(dir) until settled OR worker deadline (timed-out recorded);
+    //   let prompt = build_synthesis_prompt(goal, &worker_docs, &truth, &tests);
+    //   let final = run_claude_capture(&prompt, SYNTH_DEADLINE, None)?; write final.md;
+    //   write_to_pane(parent, normalize_input(one_line_digest(final)));  // auto-retire workers
+
+    // Demonstrate the fast-ack write-back contract with ONE honest, normalized line.
+    let digest = format!(
+        "[delegate] scaffold accepted: would spawn {workers} worker(s) for \"{goal}\" → {dir} \
+         (live controller pending security review)"
+    );
+    if let Ok(line) = normalize_input(&digest) {
+        let st = app.state::<AppState>();
+        let _ = write_to_pane(&st, parent_id, line.as_bytes());
     }
 }
 
@@ -5468,6 +5636,35 @@ mod socket_seam_tests {
     fn mutation_gate_blocks_when_off_allows_when_on() {
         assert!(mutation_gate(true).is_ok());
         assert!(mutation_gate(false).is_err());
+    }
+
+    #[test]
+    fn delegate_precheck_enforces_every_gate_in_order() {
+        use agent_teams_core::response_code;
+        // autonomy ceiling L0 (default) ⇒ refuse FIRST, before any other check.
+        assert_eq!(
+            delegate_precheck(0, 1, "ship it", true).unwrap_err().0,
+            response_code::AUTONOMY_DISABLED
+        );
+        // ceiling ok, but depth>1 ⇒ DEPTH_EXCEEDED (the recursion/cycle guard, pre-spawn).
+        assert_eq!(
+            delegate_precheck(1, 2, "ship it", true).unwrap_err().0,
+            response_code::DEPTH_EXCEEDED
+        );
+        // ceiling + depth ok, but empty/whitespace goal ⇒ BAD_REQUEST.
+        assert_eq!(
+            delegate_precheck(1, 1, "   ", true).unwrap_err().0,
+            response_code::BAD_REQUEST
+        );
+        // everything ok but parent isn't a live pane ⇒ UNKNOWN_WORKSPACE.
+        assert_eq!(
+            delegate_precheck(1, 1, "ship it", false).unwrap_err().0,
+            response_code::UNKNOWN_WORKSPACE
+        );
+        // all gates satisfied ⇒ proceed to admission.
+        assert!(delegate_precheck(1, 1, "ship it", true).is_ok());
+        // a higher ceiling still passes (MVP only distinguishes 0 vs >=1).
+        assert!(delegate_precheck(3, 1, "ship it", true).is_ok());
     }
 
     #[test]

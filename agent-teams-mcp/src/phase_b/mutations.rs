@@ -183,6 +183,26 @@ pub struct HandoffArgs {
     pub instruction: String,
 }
 
+/// Args for `team_delegate` (autonomous workers MVP, depth-1). The calling agent
+/// supplies its OWN pane id as `parent_id` (it knows it from its session env) — the
+/// sidecar does not guess, so the delegation boundary stays honest. `max_workers`
+/// (default 3) is clamped app-side to the fairness budget (`cap-1`); `depth` (default
+/// 1) is rejected app-side if >1 (no recursion in the MVP).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DelegateArgs {
+    /// The CALLER's own workspace/pane id — results fan in here as one line.
+    pub parent_id: String,
+    /// The goal the invisible workers should autonomously pursue.
+    pub goal: String,
+    /// Number of invisible PTY workers to spawn (optional, default 3). Clamped
+    /// app-side to `min(this, max_concurrent-1, 3)` so a human slot is always reserved.
+    #[serde(default)]
+    pub max_workers: Option<u32>,
+    /// Delegation depth (optional, default 1). The MVP rejects depth>1 (no recursion).
+    #[serde(default)]
+    pub depth: Option<u32>,
+}
+
 /// Acknowledgement a Context Router tool returns. Object-rooted (MCP `outputSchema`
 /// discipline) and carries the OPTIONAL typed [`SocketData`] payload — the
 /// `team_orchestrate{dispatch:false}` preview mapping or the `team_broadcast`
@@ -240,9 +260,30 @@ pub fn team_handoff(socket_path: &Path, args: HandoffArgs) -> Result<RouterAck, 
     map_router_reply(socket::dial_op(socket_path, &req))
 }
 
+/// `team_delegate` (autonomous workers MVP). Dials [`SocketRequest::Delegate`]
+/// `{parent_id,goal,max_workers,depth}`; the app's `socket_delegate` controller spawns
+/// invisible PTY workers, fans their results in, and writes ONE line back to
+/// `parent_id` — the socket reply is a FAST ack carrying `{run_id,workers}` (the real
+/// work runs detached app-side), so this dials via the per-op timeout like the other
+/// router ops. App-side double-gated: `allow_mutations` AND `autonomy_ceiling>=1`;
+/// depth>1 ⇒ DEPTH_EXCEEDED. Defaults: `max_workers`=3, `depth`=1.
+pub fn team_delegate(socket_path: &Path, args: DelegateArgs) -> Result<RouterAck, MutationError> {
+    let req = SocketRequest::Delegate {
+        parent_id: args.parent_id,
+        goal: args.goal,
+        max_workers: args.max_workers.unwrap_or(agent_teams_core::DELEGATE_MAX_WORKERS),
+        depth: args.depth.unwrap_or(1),
+    };
+    map_router_reply(socket::dial_op(socket_path, &req))
+}
+
 /// The Phase-B mutation tool names — the surface the future `#[tool_router]` will
 /// register once IPC + auth land. Listed so the shape is reviewable while unwired.
 pub const MUTATION_TOOLS: &[&str] = &["team_send_input", "team_focus_workspace"];
+
+/// The autonomous-workers tool name (registered alongside the mutation/router tools
+/// under `phase-b-mutations`, gated by `allow_mutations` + `autonomy_ceiling`).
+pub const DELEGATE_TOOLS: &[&str] = &["team_delegate"];
 
 /// The 06-03 Context Router tool names (registered alongside the mutation tools
 /// under `phase-b-mutations`). Listed so the gated surface is reviewable.

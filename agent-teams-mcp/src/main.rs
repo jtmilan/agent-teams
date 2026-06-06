@@ -346,6 +346,40 @@ impl TeamServer {
         })
         .await
     }
+
+    // ──────────── Autonomous workers (MVP, depth-1, gated) ──────────────────────
+    // The one new verb. Spawns invisible PTY workers to autonomously pursue a goal;
+    // results fan in to the caller's pane as ONE line. Double-gated app-side
+    // (allow_mutations + autonomy_ceiling>=1) on top of the allow_mutations UX gate
+    // here; depth>1 is rejected (no recursion in the MVP). The socket reply is a FAST
+    // ack ({run_id,workers}) — the spawn→orchestrate→fan-in→write-back runs detached
+    // app-side, so the serial accept loop is never wedged.
+    #[tool(
+        name = "team_delegate",
+        description = "Autonomous workers (MVP): spawn invisible PTY workers to \
+            autonomously pursue `goal`; each gets a tailored subtask, runs in its own \
+            git worktree, and the results fan in to YOUR pane terminal as one summary \
+            line. `parent_id` is your own pane id (you supply it). `max_workers` \
+            (default 3) is clamped to the fairness budget (cap-1, a human slot is \
+            always reserved). `depth` (default 1) >1 is rejected — no recursion in the \
+            MVP. Requires the app running AND allow_mutations=true AND \
+            autonomy_ceiling>=1 in mcp-config.json. Returns {run_id,workers} on accept; \
+            AUTONOMY_DISABLED / DEPTH_EXCEEDED / UNKNOWN_WORKSPACE / MUTATIONS_DISABLED \
+            / APP_NOT_RUNNING on refusal. The work result arrives in your pane, not \
+            this reply."
+    )]
+    async fn team_delegate(
+        &self,
+        Parameters(args): Parameters<phase_b::mutations::DelegateArgs>,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        self.run_router_op(phase_b::socket::SocketRequest::Delegate {
+            parent_id: args.parent_id,
+            goal: args.goal,
+            max_workers: args.max_workers.unwrap_or(agent_teams_core::DELEGATE_MAX_WORKERS),
+            depth: args.depth.unwrap_or(1),
+        })
+        .await
+    }
 }
 
 /// Phase-B mutation plumbing on `TeamServer` (plain `impl`, no `#[tool]` methods).
