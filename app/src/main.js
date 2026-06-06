@@ -1089,7 +1089,7 @@ function renderScheduler(queue) {
 // Plan 04-02: each pane carries a stable conversation id. A fresh spawn mints one
 // (claude `--session-id`); a reopen reuses the persisted id (claude `--resume`) so
 // the prior conversation continues instead of starting blank.
-async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
+async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOverride) {
   const ws = workspaces[wsId];
   if (!ws) return null;
   const idx = ws.counter++;
@@ -1103,6 +1103,13 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
   // never registered → "No conversation found".
   ws.harnesses = ws.harnesses || [];
   ws.harnesses[idx] = harness;
+  // 17-01: persist the typed ROLE PER PANE beside the harness (same lifecycle), so a
+  // reopen re-injects the persona. On reopen roleOverride is undefined → fall back to
+  // the stored ws.roles[idx]. Empty/none → undefined (omitted from the invoke → the
+  // backend's fail-soft path yields a homogeneous pane = today's behavior).
+  ws.roles = ws.roles || [];
+  const role = (roleOverride !== undefined ? roleOverride : ws.roles[idx]) || undefined;
+  ws.roles[idx] = role || null;
   let sessionId = ws.sessionIds[idx];
   if (!resume || !sessionId) {
     // create (or reopen with no tracked id) → mint a fresh one and persist by index
@@ -1113,7 +1120,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
   }
   if (hasTauri()) {
     let res;
-    try { res = await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume }); }
+    try { res = await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume, role }); }
     catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); showToast("Spawn failed: " + String(e)); return null; }
     // Scheduler (D33): over the concurrency cap the backend creates NO PTY and
     // returns { queued:true, position }. Park the pane in the Scheduler section
@@ -1134,10 +1141,12 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false) {
 }
 
 // Create a workspace with N panes and make it active.
-async function createWorkspace({ name, color, repo, harness, count, prompt }) {
+async function createWorkspace({ name, color, repo, harness, count, prompt, role }) {
   const wsId = newWsId();
-  workspaces[wsId] = { name, color, repo, harness, paneIds: [], sessionIds: [], harnesses: [], counter: 0, count, dormant: false };
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt);
+  workspaces[wsId] = { name, color, repo, harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], counter: 0, count, dormant: false };
+  // 17-01: every pane in this create gets the chosen role (per-pane picker; team
+  // presets are a follow-up). Empty/none → undefined → homogeneous panes (back-compat).
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, undefined, false, role || undefined);
   setActiveWs(wsId);
   persistWorkspaces();
   renderWorkspaces();
@@ -1154,11 +1163,12 @@ function addAgent(wsId) {
 }
 
 // Spawn N agents (with the chosen harness) into an existing workspace.
-async function addAgentsToWorkspace(wsId, { harness, count, prompt }) {
+async function addAgentsToWorkspace(wsId, { harness, count, prompt, role }) {
   const ws = workspaces[wsId];
   if (!ws) return;
   if (activeWs !== wsId) setActiveWs(wsId);
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, harness);
+  // 17-01: the added agents take the role chosen in the add modal (per-pane picker).
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, harness, false, role || undefined);
   ws.count = ws.paneIds.length;
   if (activeWs === wsId && ws.paneIds.length > 1) { gridMode = true; updateGridBtn(); }
   persistWorkspaces();
@@ -1257,7 +1267,10 @@ function persistWorkspaces() {
       // on reopen (Plan 04-02), not just respawn fresh agents.
       // harnesses[] persists the PER-PANE harness so a mixed workspace reopens
       // each pane with its own harness (not just the workspace default).
-      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length, sessionIds: ws.sessionIds || [], harnesses: ws.harnesses || [] };
+      // roles[] (17-01) persists the PER-PANE role on the same lifecycle, so a
+      // reopen after a webview reload re-injects each pane's persona (else a
+      // reopened Scout silently goes homogeneous).
+      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length, sessionIds: ws.sessionIds || [], harnesses: ws.harnesses || [], roles: ws.roles || [] };
     })
     .filter((d) => d.count > 0);
   localStorage.setItem("at_workspaces", JSON.stringify(defs));
@@ -1269,7 +1282,7 @@ function loadWorkspaces() {
   try { defs = JSON.parse(localStorage.getItem("at_workspaces") || "[]"); } catch (_) { defs = []; }
   for (const d of defs) {
     if (!d.wsId) continue;
-    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], sessionIds: Array.isArray(d.sessionIds) ? d.sessionIds : [], harnesses: Array.isArray(d.harnesses) ? d.harnesses : [], counter: 0, count: d.count || 1, dormant: true };
+    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], sessionIds: Array.isArray(d.sessionIds) ? d.sessionIds : [], harnesses: Array.isArray(d.harnesses) ? d.harnesses : [], roles: Array.isArray(d.roles) ? d.roles : [], counter: 0, count: d.count || 1, dormant: true };
   }
   renderWorkspaces();
 }
@@ -1380,6 +1393,8 @@ async function openModal() {
   document.getElementById("f-create").textContent = "Create";
   // default harness + count to last-used (faster repeat creation)
   document.getElementById("f-harness").value = localStorage.getItem("at_last_harness") || "claude";
+  // 17-01: default the role picker to last-used (none if never set) — homogeneous by default.
+  { const rEl = document.getElementById("f-role"); if (rEl) rEl.value = localStorage.getItem("at_last_role") || ""; }
   setCount(parseInt(localStorage.getItem("at_last_count"), 10) || 1);
   const repoEl = document.getElementById("f-repo");
   if (!repoEl.value) {
@@ -1407,6 +1422,8 @@ function openAddAgent(wsId) {
   document.getElementById("row-folder").style.display = "none";
   document.getElementById("f-recents").style.display = "none";
   document.getElementById("f-harness").value = ws.harness; // default to the workspace's harness
+  // 17-01: the add modal starts at role=none (operator picks per added agent).
+  { const rEl = document.getElementById("f-role"); if (rEl) rEl.value = ""; }
   document.getElementById("f-prompt").value = "";
   document.getElementById("f-create").textContent = "Add";
   setCount(1);
@@ -1425,6 +1442,9 @@ document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
 async function submitModal() {
   const harness = document.getElementById("f-harness").value;
   const prompt = document.getElementById("f-prompt").value;
+  // 17-01: the typed role from the picker ("" = none → homogeneous pane).
+  const roleEl = document.getElementById("f-role");
+  const role = (roleEl && roleEl.value) || undefined;
   const err = document.getElementById("f-error");
   if (!hasTauri()) { err.textContent = "Tauri API unavailable"; return; }
 
@@ -1432,7 +1452,7 @@ async function submitModal() {
     const wsId = modalWsId;
     closeModal();
     document.getElementById("f-prompt").value = "";
-    await addAgentsToWorkspace(wsId, { harness, count: selectedCount, prompt });
+    await addAgentsToWorkspace(wsId, { harness, count: selectedCount, prompt, role });
     return;
   }
 
@@ -1443,6 +1463,8 @@ async function submitModal() {
   // remember last harness + count so the next create (and Quick Create) repeats them
   localStorage.setItem("at_last_harness", harness);
   localStorage.setItem("at_last_count", String(selectedCount));
+  // 17-01: remember the last role too (Quick Create stays homogeneous — no role).
+  localStorage.setItem("at_last_role", role || "");
   // display name only — never feeds the machine-safe pane/branch id
   const name = nameRaw || folder.split("/").filter(Boolean).pop() || "workspace";
   const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
@@ -1450,7 +1472,7 @@ async function submitModal() {
   closeModal();
   document.getElementById("f-prompt").value = "";
   document.getElementById("f-name").value = "";
-  await createWorkspace({ name, color, repo: folder, harness, count: selectedCount, prompt });
+  await createWorkspace({ name, color, repo: folder, harness, count: selectedCount, prompt, role });
 }
 document.getElementById("f-create").onclick = submitModal;
 // Enter in the Name or Working-folder field submits (textarea prompt keeps its newline)
@@ -1824,7 +1846,11 @@ async function synthesizeBridge() {
   synthBtn.textContent = "Synthesizing…";
   resetBridgePreview();
   try {
-    const dispatch = await invoke("orchestrate", { panes, goal });
+    // 17-01: pass the active workspace's repo so a Scout/Coordinator synthesis pass
+    // runs ROOTED at the target repo (not $HOME) and can actually read it. Optional —
+    // a missing repo falls back to $HOME (today's behavior).
+    const orchRepo = (activeWs && workspaces[activeWs] && workspaces[activeWs].repo) || undefined;
+    const dispatch = await invoke("orchestrate", { panes, goal, repo: orchRepo });
     bridgePreview = Array.isArray(dispatch) ? dispatch.filter((d) => d && d.id && d.task) : [];
     if (bridgePreview.length === 0) { err.textContent = "Synthesis produced no tasks."; return; }
     const plist = document.getElementById("br-preview-list");

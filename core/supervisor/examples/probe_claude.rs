@@ -25,6 +25,7 @@ fn main() {
         worktree: dir.clone(),
         session_id: None,
         resume: false,
+        role: None,
     };
     // 16-01: point the MCP sidecar at the committed prebuilt (or AGENT_TEAMS_MCP_BIN
     // override) so a live claude/cursor probe injects the real read-only surface.

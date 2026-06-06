@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
 use state_adapter::State as AdapterState;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use supervisor::{add_worktree, freshen_worktree, remove_worktree, Harness, Supervisor, WorkspaceSpec};
 use tauri::{Emitter, Manager};
@@ -322,6 +322,9 @@ struct PendingSpawn {
     repo: String,
     session_id: Option<String>,
     resume: bool,
+    /// 17-01: typed agent role in WIRE form ("coordinator"/"builder"/"scout"/
+    /// "reviewer"). `None`/unknown → a homogeneous pane (do_spawn parses fail-soft).
+    role: Option<String>,
     enqueued_at: u64,
     /// 07-03 (D41): opt-in — freshen a REUSED worktree back to `main` at spawn (RC-2).
     /// Default false: the normal reopen keeps uncommitted files (D19). Only a future
@@ -507,12 +510,20 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
         }
     }
 
+    // 17-01: parse the wire role into a typed AgentRole (fail-soft — unknown/None →
+    // role: None, i.e. today's homogeneous pane). The supervisor injects the persona
+    // (claude --append-system-prompt; cursor .cursor/rules/agent-role.mdc; bash no-op).
+    let role = ps
+        .role
+        .as_deref()
+        .and_then(|r| r.parse::<roles::AgentRole>().ok());
     let spec = WorkspaceSpec {
         id: ps.id.clone(),
         harness: h,
         worktree: cwd,
         session_id: sess_id,
         resume: do_resume,
+        role,
     };
     let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root, &state.sidecar_bin) {
         Ok(s) => s,
@@ -578,6 +589,9 @@ fn spawn_workspace(
     // cursor (no settable id) and any older call site still work.
     session_id: Option<String>,
     resume: Option<bool>,
+    // 17-01: typed agent role in wire form. Optional/additive — Tauri ignores a
+    // missing arg, so older call sites (and reopen) spawn a homogeneous pane.
+    role: Option<String>,
 ) -> Result<SpawnResult, String> {
     let is_reopen = resume.unwrap_or(false);
     let already_live = state.sups.lock().unwrap().contains_key(&id);
@@ -609,6 +623,7 @@ fn spawn_workspace(
                     repo,
                     session_id,
                     resume: false,
+                    role,
                     enqueued_at: now_millis(),
                     fresh_from_main: false,
                 });
@@ -631,6 +646,7 @@ fn spawn_workspace(
             repo,
             session_id,
             resume: is_reopen,
+            role,
             enqueued_at: now_millis(),
             fresh_from_main: false,
         },
@@ -994,6 +1010,11 @@ struct PaneCtx {
     id: String,
     harness: String,
     focus: Option<String>,
+    /// 17-01: the pane's typed role in wire form ("scout"/"builder"/…). Request-only
+    /// (like `focus`), never persisted. When present, the orchestrator is told to
+    /// honor the role mandate (Scout recons; Coordinator decomposes; Reviewer verifies).
+    #[serde(default)]
+    role: Option<String>,
 }
 
 /// Which wave a dispatched pane belongs to (Plan 07-04, two-wave Bridge lifecycle).
@@ -1027,6 +1048,7 @@ fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx]) -> String {
         "You are a team orchestrator coordinating parallel AI coding agents.\n\
          The team has these agent panes:\n",
     );
+    let mut any_role = false;
     for p in panes {
         let focus = p
             .focus
@@ -1034,9 +1056,40 @@ fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx]) -> String {
             .map(str::trim)
             .filter(|f| !f.is_empty())
             .unwrap_or("(no specific focus)");
-        s.push_str(&format!("- id={}, harness={}, focus={}\n", p.id, p.harness, focus));
+        // 17-01: a typed role (when present) is emitted alongside id/harness/focus so
+        // the orchestrator tailors the pane's task to its mandate. Absent → unchanged.
+        let role = p
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty());
+        match role {
+            Some(r) => {
+                any_role = true;
+                s.push_str(&format!(
+                    "- id={}, harness={}, role={}, focus={}\n",
+                    p.id, p.harness, r, focus
+                ));
+            }
+            None => {
+                s.push_str(&format!("- id={}, harness={}, focus={}\n", p.id, p.harness, focus));
+            }
+        }
     }
     s.push_str(&format!("\nGoal: {goal}\n\n"));
+    if any_role {
+        // 17-01: instruct the orchestrator to HONOR each pane's role mandate. A Scout
+        // gets reconnaissance (map the repo / surface conventions+risks, no code), a
+        // Coordinator decomposes + unblocks, a Builder implements its scoped files, a
+        // Reviewer verifies correctness/security/consistency.
+        s.push_str(
+            "Some panes carry a typed ROLE. HONOR each role's mandate when assigning its task: \
+             a \"scout\" pane MAPS the repository and surfaces conventions + risks BEFORE any \
+             building (no code changes); a \"coordinator\" decomposes the goal and unblocks (no \
+             production code); a \"builder\" implements ONLY its scoped files; a \"reviewer\" \
+             checks correctness, security, and cross-file consistency.\n",
+        );
+    }
     s.push_str(
         "Assign each pane ONE specific, self-contained task toward the goal, respecting \
          each pane's focus. Cover the goal across the team without overlap. Also classify \
@@ -1089,7 +1142,7 @@ fn parse_dispatch(
 /// `#[tauri::command] orchestrate` (wrapped in `spawn_blocking`) AND the 06-03 MCP
 /// socket handler (`socket_orchestrate`, already on a std thread) call THIS — there
 /// is no second copy of the synthesis/parse logic. Never dispatches.
-fn orchestrate_sync(panes: &[PaneCtx], goal: &str) -> Result<Vec<Dispatch>, String> {
+fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Result<Vec<Dispatch>, String> {
     if goal.trim().is_empty() {
         return Err("empty goal".into());
     }
@@ -1099,7 +1152,9 @@ fn orchestrate_sync(panes: &[PaneCtx], goal: &str) -> Result<Vec<Dispatch>, Stri
     let known: std::collections::HashSet<String> = panes.iter().map(|p| p.id.clone()).collect();
     let prompt = build_orchestration_prompt(goal, panes);
     // D43: time-boxed so a hung synthesizer can't wedge the orchestrate flow.
-    let raw = run_claude_capture(&prompt, std::time::Duration::from_secs(120))?;
+    // 17-01: run rooted at the target repo (when given) so a Scout/Coordinator pass
+    // can read it; falls back to $HOME for the no-repo case (unchanged behavior).
+    let raw = run_claude_capture(&prompt, std::time::Duration::from_secs(120), repo)?;
     parse_dispatch(&raw, &known)
 }
 
@@ -1108,10 +1163,20 @@ fn orchestrate_sync(panes: &[PaneCtx], goal: &str) -> Result<Vec<Dispatch>, Stri
 /// dispatches each via send_input. Never dispatches from here. Thin async wrapper
 /// over the shared [`orchestrate_sync`] (the ONE synthesizer).
 #[tauri::command]
-async fn orchestrate(panes: Vec<PaneCtx>, goal: String) -> Result<Vec<Dispatch>, String> {
-    tauri::async_runtime::spawn_blocking(move || orchestrate_sync(&panes, &goal))
-        .await
-        .map_err(|e| e.to_string())?
+async fn orchestrate(
+    panes: Vec<PaneCtx>,
+    goal: String,
+    // 17-01: the workspace folder, so a Scout/Coordinator synthesis pass runs ROOTED
+    // at the target repo (not $HOME) and can actually read it. Optional/additive — a
+    // missing arg (older frontend) falls back to $HOME (today's behavior).
+    repo: Option<String>,
+) -> Result<Vec<Dispatch>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let repo_path = repo.as_deref().map(Path::new);
+        orchestrate_sync(&panes, &goal, repo_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Mint a fresh fan-in run directory. Lives as a SIBLING of state_root (under
@@ -1732,17 +1797,35 @@ fn run_capture_cmd(
     Ok(stdout)
 }
 
-/// Headless one-shot `claude -p` synthesizer with a kill-timeout (D43). Neutral cwd
-/// (HOME), injected PATH (D18), stdin nulled (else claude blocks ~3s on stdin).
-/// `--no-session-persistence`: a one-shot synthesizer must not leave a transcript
-/// that pollutes the conversations 04-02 resumes. Returns the raw JSON envelope.
-fn run_claude_capture(prompt: &str, deadline: std::time::Duration) -> Result<String, String> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+/// Resolve the cwd for the headless synthesizer (Plan 17-01 — the Scout repo-blind
+/// fix). A real, existing repo dir → run there so a Scout / orchestration pass can
+/// actually READ the target repo; otherwise (no repo, or a path that doesn't exist) →
+/// fall back to `$HOME`, preserving today's neutral-cwd behavior for the no-repo case.
+/// Pure → unit-tested (you cannot read `Command::current_dir` back in std, so this
+/// helper is what AC4 asserts).
+fn resolve_synth_cwd(repo: Option<&Path>) -> PathBuf {
+    repo.filter(|p| p.is_dir())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".to_string())))
+}
+
+/// Headless one-shot `claude -p` synthesizer with a kill-timeout (D43). Runs in
+/// `repo` when one exists (17-01: a Scout/orchestration pass must see the target repo,
+/// not `$HOME`) else `$HOME` (the neutral fan-in cwd). Injected PATH (D18), stdin
+/// nulled (else claude blocks ~3s on stdin). `--no-session-persistence`: a one-shot
+/// synthesizer must not leave a transcript that pollutes the conversations 04-02
+/// resumes. Returns the raw JSON envelope.
+fn run_claude_capture(
+    prompt: &str,
+    deadline: std::time::Duration,
+    repo: Option<&Path>,
+) -> Result<String, String> {
+    let cwd = resolve_synth_cwd(repo);
     let mut cmd = std::process::Command::new("claude");
     cmd.args(["-p", "--output-format", "json", "--no-session-persistence"])
         .arg(prompt)
         .env("PATH", supervisor::harness_path())
-        .current_dir(&home);
+        .current_dir(&cwd);
     run_capture_cmd(cmd, deadline)
 }
 
@@ -1991,7 +2074,10 @@ async fn bridge_synthesize(
     // D43: same kill-timeout as orchestrate — auto-synth (07-02) absorbs the Err
     // (clears bridgeSynthBusy, counts the auto-fail cap), so a hang can't wedge it.
     let raw = tauri::async_runtime::spawn_blocking(move || {
-        run_claude_capture(&prompt, std::time::Duration::from_secs(120))
+        // 17-01: fan-in synthesis is a DIFFERENT feature from orchestration — it reads
+        // pasted self-reports + machine-collected git truth, not the live repo tree —
+        // so it keeps the neutral $HOME cwd (None), unchanged by the Scout fix.
+        run_claude_capture(&prompt, std::time::Duration::from_secs(120), None)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -2648,6 +2734,9 @@ fn live_pane_ctxs(state: &AppState) -> Vec<PaneCtx> {
             id: id.clone(),
             harness: harness_wire_str(sup.harness).to_string(),
             focus: None,
+            // 17-01: role is request-only (carried by the in-app Bridge), so the
+            // socket-rebuilt PaneCtx is role-less — the prompt renders no role= line.
+            role: None,
         })
         .collect()
 }
@@ -2716,7 +2805,11 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
     }
     // The ONE synthesizer (D22/D43). Runs headless claude up to 120s — this is the
     // op the per-op `op_timeout` gives the long socket window so it isn't cut short.
-    let mapping = match orchestrate_sync(&panes, goal) {
+    // 17-01: the MCP socket path has no single workspace repo in hand (panes can span
+    // repos) → None = run at $HOME, today's behavior. Resolving a per-run repo here is
+    // a follow-up; the GUI orchestrate path (which carries ws.repo) is the one the
+    // operator verifies the Scout repo-rooted cwd on.
+    let mapping = match orchestrate_sync(&panes, goal, None) {
         Ok(m) => m,
         // parse_dispatch Err (incl. zero tasks) ⇒ dispatch NOTHING (D23 fail-safe).
         Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
@@ -4097,7 +4190,15 @@ mod orchestrate_tests {
     use super::*;
 
     fn ctx(id: &str, h: &str, focus: Option<&str>) -> PaneCtx {
-        PaneCtx { id: id.into(), harness: h.into(), focus: focus.map(|s| s.into()) }
+        PaneCtx { id: id.into(), harness: h.into(), focus: focus.map(|s| s.into()), role: None }
+    }
+    fn ctx_role(id: &str, h: &str, focus: Option<&str>, role: &str) -> PaneCtx {
+        PaneCtx {
+            id: id.into(),
+            harness: h.into(),
+            focus: focus.map(|s| s.into()),
+            role: Some(role.into()),
+        }
     }
     fn envelope(result_inner: &str) -> String {
         serde_json::json!({ "type": "result", "result": result_inner }).to_string()
@@ -4114,6 +4215,43 @@ mod orchestrate_tests {
         assert!(p.contains("backend"), "focus included");
         assert!(p.contains("ship a health endpoint"), "goal included");
         assert!(p.contains("(no specific focus)"), "None focus rendered as placeholder");
+    }
+
+    #[test]
+    fn prompt_emits_role_and_honoring_instruction_and_still_parses() {
+        // 17-01 / AC5: a role-bearing pane renders `role=scout` and the prompt carries
+        // the role-honoring instruction. A role-less pane (back-compat) renders no
+        // role= line. The resulting strict-JSON contract still parses via parse_dispatch.
+        let panes = vec![
+            ctx_role("ws-p0", "claude", Some("recon"), "scout"),
+            ctx("ws-p1", "claude", Some("backend")),
+        ];
+        let p = build_orchestration_prompt("ship a health endpoint", &panes);
+        assert!(p.contains("role=scout"), "typed role rendered on the scout pane");
+        assert!(p.contains("HONOR each role's mandate"), "role-honoring instruction present");
+        assert!(p.contains("MAPS the repository"), "scout mandate explained to the orchestrator");
+        // the role-less pane has NO role= token on its line (back-compat)
+        assert!(
+            !p.contains("id=ws-p1, harness=claude, role="),
+            "a role-less pane renders no role= field"
+        );
+        // strict-JSON output contract unchanged → parse_dispatch still accepts an envelope
+        let env = envelope(
+            "[{\"id\":\"ws-p0\",\"task\":\"map the repo\",\"wave\":\"verify\"},\
+              {\"id\":\"ws-p1\",\"task\":\"write the endpoint\",\"wave\":\"code\"}]",
+        );
+        let d = parse_dispatch(&env, &known(&["ws-p0", "ws-p1"])).unwrap();
+        assert_eq!(d.len(), 2);
+    }
+
+    #[test]
+    fn prompt_no_roles_omits_honoring_instruction() {
+        // 17-01: when NO pane has a role, the honoring block is absent — the prompt is
+        // byte-for-byte today's prompt (the role channel is purely additive).
+        let panes = vec![ctx("ws-p0", "claude", Some("backend")), ctx("ws-p1", "cursor", None)];
+        let p = build_orchestration_prompt("ship it", &panes);
+        assert!(!p.contains("HONOR each role's mandate"), "no role → no honoring block");
+        assert!(!p.contains("role="), "no role → no role= field anywhere");
     }
 
     #[test]
@@ -4828,6 +4966,29 @@ mod dictation_tests {
         let i = wav_spec_for(1, 16_000, false, 16);
         assert_eq!(i.channels, 1);
         assert!(matches!(i.sample_format, hound::SampleFormat::Int));
+    }
+
+    // 17-01 / AC4 (Scout repo-blind fix): resolve_synth_cwd runs the synthesizer ROOTED
+    // at a real repo dir when given one (so a Scout/orchestration pass can read it), and
+    // falls back to $HOME for None or a non-existent path (today's neutral-cwd behavior).
+    // (Command::current_dir can't be read back in std, so this pure helper is what we
+    // assert — cargo-green is necessary; the live pane behavior is the operator probe.)
+    #[test]
+    fn resolve_synth_cwd_uses_repo_when_real_else_home() {
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".to_string()));
+
+        // a real, existing dir → run there (the Scout repo-rooted path)
+        let real = std::env::temp_dir();
+        assert!(real.is_dir());
+        assert_eq!(resolve_synth_cwd(Some(&real)), real);
+
+        // None → $HOME (no-repo fan-in / socket path, unchanged)
+        assert_eq!(resolve_synth_cwd(None), home);
+
+        // a path that does NOT exist → $HOME (never a bogus cwd that would fail the spawn)
+        let missing = std::env::temp_dir().join("at-17-01-definitely-not-a-real-dir-xyz");
+        let _ = std::fs::remove_dir_all(&missing);
+        assert_eq!(resolve_synth_cwd(Some(&missing)), home);
     }
 
     // resolve_whisper_bin honors the env override (the dev/test seam, mirroring

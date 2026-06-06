@@ -9,7 +9,9 @@
 //! lifetime of the app process (D7). Cross-restart durability is a v1 daemon.
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use state_adapter::inject::{inject, inject_mcp_config, InjectConfig, InjectHarness};
+use state_adapter::inject::{
+    inject, inject_cursor_role, inject_mcp_config, InjectConfig, InjectHarness,
+};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -86,6 +88,11 @@ pub struct WorkspaceSpec {
     pub session_id: Option<String>,
     /// reopen an existing conversation rather than start fresh (Plan 04-02).
     pub resume: bool,
+    /// Typed agent role (Plan 17-01). `None` → a homogeneous pane (today's behavior,
+    /// no system-prompt injection — back-compat). `Some(role)` injects the persona:
+    /// claude via `--append-system-prompt`, cursor via a `.cursor/rules/agent-role.mdc`
+    /// rule file (written in the inject block), bash no-op.
+    pub role: Option<roles::AgentRole>,
 }
 
 /// Build the harness CLI args that select/resume a conversation (Plan 04-02).
@@ -324,6 +331,26 @@ impl Supervisor {
                     "[agent-teams] inject_mcp_config failed (pane will have no MCP): {e}"
                 ),
             }
+            // 17-01: a CURSOR pane with a role gets its persona as a project-local
+            // Cursor rule file (.cursor/rules/agent-role.mdc) — cursor-agent has NO
+            // --append-system-prompt flag, so a written rule is its only persistent
+            // steering. Additive sibling to the MCP block above (do NOT fold in).
+            // Claude does NOT get a rule file — it gets the --append-system-prompt
+            // CLI flag below; bash gets neither. Best-effort: a write failure degrades
+            // to "no persona in this cursor pane" rather than failing the spawn.
+            if matches!(spec.harness, Harness::Cursor) {
+                if let Some(role) = spec.role {
+                    if let Err(e) = inject_cursor_role(
+                        &spec.worktree,
+                        hooks_dir,
+                        roles::persona(role),
+                    ) {
+                        eprintln!(
+                            "[agent-teams] inject_cursor_role failed (cursor pane will have no role persona): {e}"
+                        );
+                    }
+                }
+            }
         }
 
         let pair = native_pty_system()
@@ -346,8 +373,22 @@ impl Supervisor {
         for arg in mcp_args(spec.harness, claude_mcp_cfg.as_deref()) {
             cmd.arg(arg);
         }
+        // inject the per-role persona for CLAUDE (17-01): --append-system-prompt
+        // <persona>. Appended AFTER session + mcp args (sibling to those builders,
+        // never rewriting them). Cursor's persona is a rule file (written above);
+        // bash is a no-op — role_args(false, _) returns [] for both.
+        if let Some(role) = spec.role {
+            for arg in roles::role_args(matches!(spec.harness, Harness::Claude), role) {
+                cmd.arg(arg);
+            }
+        }
         cmd.cwd(&spec.worktree);
         cmd.env("AGENT_TEAMS_STATE_DIR", state_root);
+        // Pane provenance (threat-model C2/C7): the sidecar's memory/task WRITE tools
+        // stamp Actor::Pane from this — server-set here at spawn, NEVER an agent-supplied
+        // arg. Without it every agent write attributes to the "unknown" sentinel, hollowing
+        // the audit floor. It is an advisory HINT (a pane could re-export it), not auth.
+        cmd.env("AGENT_TEAMS_PANE_ID", &spec.id);
         // a real terminal type so the harness TUIs (claude/cursor) paint
         cmd.env("TERM", "xterm-256color");
         // GUI launch loses the shell PATH → inject one so claude/cursor resolve
@@ -559,6 +600,36 @@ mod tests {
         assert!(mcp_args(Harness::Bash, None).is_empty());
         let p = PathBuf::from("/staged/x.json");
         assert!(mcp_args(Harness::Bash, Some(&p)).is_empty());
+    }
+
+    // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona
+    // arg; a cursor/bash spec yields none on the CLI (cursor → rule file; bash no-op).
+    // The arg builder is `roles::role_args` keyed on Harness::Claude — assert the
+    // composition the supervisor performs at the spec level (the PTY is the operator
+    // probe; cargo-green is necessary but not sufficient — router-bug lesson).
+    #[test]
+    fn role_args_claude_spec_appends_persona_others_do_not() {
+        // claude + role → 2-elem --append-system-prompt vec, persona payload last.
+        let a = roles::role_args(
+            matches!(Harness::Claude, Harness::Claude),
+            roles::AgentRole::Coordinator,
+        );
+        assert!(a.iter().any(|x| x == "--append-system-prompt"));
+        assert_eq!(a.last().map(String::as_str), Some(roles::persona(roles::AgentRole::Coordinator)));
+
+        // cursor spec → NO CLI role arg (its persona is the .cursor/rules file).
+        let cursor = roles::role_args(
+            matches!(Harness::Cursor, Harness::Claude),
+            roles::AgentRole::Coordinator,
+        );
+        assert!(cursor.is_empty(), "cursor gets no --append-system-prompt: {cursor:?}");
+
+        // bash spec → NO CLI role arg.
+        let bash = roles::role_args(
+            matches!(Harness::Bash, Harness::Claude),
+            roles::AgentRole::Builder,
+        );
+        assert!(bash.is_empty());
     }
 
     fn git(dir: &Path, args: &[&str]) -> std::process::Output {

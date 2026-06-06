@@ -145,6 +145,7 @@ fn spawn_injects_dev_path() {
         worktree: dir.clone(),
         session_id: None,
         resume: false,
+        role: None,
     };
     let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
     let state = std::env::temp_dir().join("at-sup-state");
@@ -181,6 +182,7 @@ fn pty_io_roundtrip_and_lifecycle() {
         worktree: dir.clone(),
         session_id: None,
         resume: false,
+        role: None,
     };
     let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
     let state = std::env::temp_dir().join("at-sup-state");
