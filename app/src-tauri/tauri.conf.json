@@ -22,11 +22,13 @@
   "bundle": {
     "active": true,
     "targets": ["app", "dmg"],
-    "externalBin": ["binaries/whisper-cli"],
+    "externalBin": ["binaries/whisper-cli", "binaries/agent-teams-mcp"],
     "resources": {
       "../../core/hooks/state-writer.sh": "hooks/state-writer.sh",
       "../../core/hooks/claude-hooks.tmpl.json": "hooks/claude-hooks.tmpl.json",
       "../../core/hooks/cursor-hooks.tmpl.json": "hooks/cursor-hooks.tmpl.json",
+      "../../core/hooks/claude-mcp.tmpl.json": "hooks/claude-mcp.tmpl.json",
+      "../../core/hooks/cursor-mcp.tmpl.json": "hooks/cursor-mcp.tmpl.json",
       "models/ggml-tiny.en.bin": "models/ggml-tiny.en.bin"
     },
     "icon": [

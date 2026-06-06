@@ -12,3 +12,10 @@ app/dist/
 agent-teams-*.png
 .playwright-mcp/
 .claude/scheduled_tasks.lock
+
+# 16-01 / D56: under `tauri dev` the hooks_dir resolves to the source-tree
+# core/hooks, so inject_mcp_config stages the per-pane claude MCP config here.
+# Pane worktrees stay clean (the config is OUTSIDE them); this only keeps the
+# dev checkout's `git status` clean. The *templates* (claude/cursor-mcp.tmpl.json)
+# ARE tracked — only the rendered per-pane configs are ignored.
+core/hooks/*-claude-mcp.json

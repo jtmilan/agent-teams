@@ -9,7 +9,7 @@
 //! lifetime of the app process (D7). Cross-restart durability is a v1 daemon.
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use state_adapter::inject::{inject, InjectConfig, InjectHarness};
+use state_adapter::inject::{inject, inject_mcp_config, InjectConfig, InjectHarness};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -109,6 +109,29 @@ fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec
         },
         Harness::Cursor if resume => vec!["--continue".into()],
         Harness::Cursor | Harness::Bash => vec![],
+    }
+}
+
+/// Build the per-harness MCP-config CLI flags for the read-only `agent-teams-mcp`
+/// sidecar (Plan 16-01, item 1 — D56). Pure + total so it is unit-tested without
+/// spawning, exactly like [`session_args`].
+///
+/// - **Claude** with a resolved config path → `--mcp-config <abs file>`. This is
+///   **ADDITIVE** — we do NOT pass `--strict-mcp-config`, so the operator's other
+///   MCP servers (context7, playwright, …) survive in the pane (D56). With no
+///   config (resolution/inject failed) → `[]`, so a missing sidecar degrades to
+///   "no MCP in the pane", NEVER a broken flag (AC-6).
+/// - **Cursor** → `--approve-mcps` (auto-approve all MCP servers; cursor discovers
+///   the in-worktree `.cursor/mcp.json` by path).
+/// - **Bash** → `[]` (the test harness gets nothing — it never injects).
+fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
+    match harness {
+        Harness::Claude => match claude_cfg {
+            Some(p) => vec!["--mcp-config".into(), p.to_string_lossy().into_owned()],
+            None => vec![],
+        },
+        Harness::Cursor => vec!["--approve-mcps".into()],
+        Harness::Bash => vec![],
     }
 }
 
@@ -272,15 +295,35 @@ pub struct Supervisor {
 impl Supervisor {
     /// Inject hooks (unless Bash test harness), open a PTY, spawn the harness in
     /// the worktree with `AGENT_TEAMS_STATE_DIR` set, and start draining output.
-    pub fn spawn(spec: &WorkspaceSpec, hooks_dir: &Path, state_root: &Path) -> std::io::Result<Self> {
+    pub fn spawn(
+        spec: &WorkspaceSpec,
+        hooks_dir: &Path,
+        state_root: &Path,
+        sidecar_bin: &Path,
+    ) -> std::io::Result<Self> {
+        // Per-pane MCP config path for claude (set by the inject block below; None
+        // for cursor/bash or if inject fails → mcp_args degrades to no flag, AC-6).
+        let mut claude_mcp_cfg: Option<PathBuf> = None;
         if let Some(ih) = spec.harness.inject_harness() {
             let cfg = InjectConfig {
                 workspace_id: spec.id.clone(),
                 repo_dir: spec.worktree.clone(),
                 writer_path: hooks_dir.join("state-writer.sh"),
                 templates_dir: hooks_dir.to_path_buf(),
+                state_root: state_root.to_path_buf(),
             };
             inject(&cfg, ih)?;
+            // Inject the read-only stdio MCP sidecar (16-01 / D56). SEPARATE from
+            // hook injection. Claude → staged sibling path (used by --mcp-config);
+            // cursor → in-worktree .cursor/mcp.json (+git-excluded) → None. A
+            // failure here is best-effort: degrade to "no MCP in the pane" rather
+            // than failing the spawn (parity with whisper being optional, AC-6).
+            match inject_mcp_config(&cfg, ih, sidecar_bin) {
+                Ok(path) => claude_mcp_cfg = path,
+                Err(e) => eprintln!(
+                    "[agent-teams] inject_mcp_config failed (pane will have no MCP): {e}"
+                ),
+            }
         }
 
         let pair = native_pty_system()
@@ -295,6 +338,12 @@ impl Supervisor {
         let mut cmd = spec.harness.command();
         // create dictates a session id; reopen resumes it (Plan 04-02)
         for arg in session_args(spec.harness, spec.session_id.as_deref(), spec.resume) {
+            cmd.arg(arg);
+        }
+        // inject the read-only MCP sidecar flags (16-01 / D56): claude additive
+        // --mcp-config <abs>, cursor --approve-mcps, bash none. Appended AFTER
+        // session_args so the existing conversation-selection argv is unchanged.
+        for arg in mcp_args(spec.harness, claude_mcp_cfg.as_deref()) {
             cmd.arg(arg);
         }
         cmd.cwd(&spec.worktree);
@@ -472,6 +521,44 @@ mod tests {
     fn session_args_bash_never() {
         assert!(session_args(Harness::Bash, Some("abc"), false).is_empty());
         assert!(session_args(Harness::Bash, Some("abc"), true).is_empty());
+    }
+
+    // 16-01 / D56: mcp_args mirrors session_args (pure, per-harness). Claude with a
+    // resolved config → additive --mcp-config (NOT --strict); cursor → --approve-mcps;
+    // bash → none; claude with None (resolution/inject failed) → none (degrade, AC-6).
+    #[test]
+    fn mcp_args_claude_additive_mcp_config() {
+        let p = PathBuf::from("/staged/ws1-claude-mcp.json");
+        assert_eq!(
+            mcp_args(Harness::Claude, Some(&p)),
+            vec!["--mcp-config", "/staged/ws1-claude-mcp.json"]
+        );
+        // never --strict (would strip the operator's other MCP servers, D56)
+        assert!(!mcp_args(Harness::Claude, Some(&p))
+            .iter()
+            .any(|a| a == "--strict-mcp-config"));
+    }
+
+    #[test]
+    fn mcp_args_claude_none_degrades_to_empty() {
+        // resolution/inject failed → no flag, never a broken spawn (AC-6).
+        assert!(mcp_args(Harness::Claude, None).is_empty());
+    }
+
+    #[test]
+    fn mcp_args_cursor_approve_mcps() {
+        // cursor discovers .cursor/mcp.json by path; the flag auto-approves it.
+        assert_eq!(mcp_args(Harness::Cursor, None), vec!["--approve-mcps"]);
+        // a claude cfg path is irrelevant to cursor (it ignores it).
+        let p = PathBuf::from("/staged/x.json");
+        assert_eq!(mcp_args(Harness::Cursor, Some(&p)), vec!["--approve-mcps"]);
+    }
+
+    #[test]
+    fn mcp_args_bash_never() {
+        assert!(mcp_args(Harness::Bash, None).is_empty());
+        let p = PathBuf::from("/staged/x.json");
+        assert!(mcp_args(Harness::Bash, Some(&p)).is_empty());
     }
 
     fn git(dir: &Path, args: &[&str]) -> std::process::Output {

@@ -27,6 +27,7 @@ fn cursor_inject_writes_config_and_keeps_git_clean() {
         repo_dir: tmp.clone(),
         writer_path: hooks_dir().join("state-writer.sh"),
         templates_dir: hooks_dir(),
+        state_root: std::env::temp_dir().join("at-inject-state"),
     };
     let out = inject(&cfg, InjectHarness::Cursor).unwrap();
 
@@ -71,6 +72,7 @@ fn cfg_for(tmp: &std::path::Path) -> InjectConfig {
         repo_dir: tmp.to_path_buf(),
         writer_path: hooks_dir().join("state-writer.sh"),
         templates_dir: hooks_dir(),
+        state_root: std::env::temp_dir().join("at-inject-state"),
     }
 }
 

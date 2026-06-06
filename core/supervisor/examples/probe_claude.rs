@@ -26,7 +26,13 @@ fn main() {
         session_id: None,
         resume: false,
     };
-    let mut sup = Supervisor::spawn(&spec, &hooks, &state).expect("spawn");
+    // 16-01: point the MCP sidecar at the committed prebuilt (or AGENT_TEAMS_MCP_BIN
+    // override) so a live claude/cursor probe injects the real read-only surface.
+    let sidecar = std::env::var("AGENT_TEAMS_MCP_BIN").map(PathBuf::from).unwrap_or_else(|_| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src-tauri/binaries/agent-teams-mcp-aarch64-apple-darwin")
+    });
+    let mut sup = Supervisor::spawn(&spec, &hooks, &state, &sidecar).expect("spawn");
     sup.resize(40, 120);
     if matches!(harness, Harness::Bash) {
         let _ = sup.write(b"echo PROBE_OK; ls\n");

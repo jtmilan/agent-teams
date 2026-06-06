@@ -25,8 +25,15 @@ pub struct InjectConfig {
     pub repo_dir: PathBuf,
     /// absolute path to the injected `state-writer.sh`
     pub writer_path: PathBuf,
-    /// `core/hooks/` — where the `*.tmpl.json` live
+    /// `core/hooks/` — where the `*.tmpl.json` live. Also where the per-pane
+    /// claude MCP config is staged (it is OUTSIDE the worktree by construction:
+    /// in the packaged app this is a sibling of `state_root`; in dev it is the
+    /// source tree's `core/hooks` — neither is inside a user worktree).
     pub templates_dir: PathBuf,
+    /// the app's `AGENT_TEAMS_STATE_DIR` — written EXPLICITLY into the injected
+    /// MCP config's `env` block so the sidecar resolves the same live state the
+    /// app does, without relying on env inheriting two hops down (D56, R6).
+    pub state_root: PathBuf,
 }
 
 impl InjectHarness {
@@ -64,6 +71,83 @@ pub fn inject(cfg: &InjectConfig, harness: InjectHarness) -> io::Result<PathBuf>
     Ok(out)
 }
 
+/// Inject the read-only `agent-teams-mcp` stdio sidecar into a pane (Plan 16-01,
+/// item 1 — D56). SEPARATE from [`inject`] (which writes hooks) so item 2
+/// (mutation/memory wiring) and 17-01 (role rule) rebase on a small, distinct
+/// touch point — do NOT fold this into `inject`.
+///
+/// Renders the per-harness `*-mcp.tmpl.json` (filling `{{SIDECAR}}` = the
+/// absolute bundled sidecar path and `{{STATE_DIR}}` = `cfg.state_root`) and:
+///
+/// - **Claude** → writes the config to a STAGED sibling OUTSIDE the worktree
+///   (`<templates_dir>/<wsid>-claude-mcp.json`) and returns `Some(path)`. The
+///   caller passes it via `--mcp-config <abs>` (additive, NOT `--strict`). No
+///   `.git/info/exclude` entry — the file is not in the worktree, so `git status`
+///   stays clean for free. Written per-pane so item 2's per-pane `env` value
+///   needs no shared-file refactor.
+/// - **Cursor** → writes `<repo_dir>/.cursor/mcp.json` IN the worktree (cursor
+///   discovers it by path), excludes it via `.git/info/exclude`, returns `None`.
+/// - **Bash** never reaches here (the supervisor skips injection for Bash).
+///
+/// `sidecar_bin` is the resolved absolute path to the bundled binary. A failed
+/// resolution is the caller's concern (degrade to "no MCP in the pane"); this fn
+/// is only called with a real path.
+pub fn inject_mcp_config(
+    cfg: &InjectConfig,
+    harness: InjectHarness,
+    sidecar_bin: &Path,
+) -> io::Result<Option<PathBuf>> {
+    let (tmpl_name, write_target) = match harness {
+        // claude → staged sibling, passed by absolute path via --mcp-config
+        InjectHarness::Claude => (
+            "claude-mcp.tmpl.json",
+            McpTarget::StagedSibling,
+        ),
+        // cursor → in-worktree .cursor/mcp.json (discovered by path) + git-exclude
+        InjectHarness::Cursor => (
+            "cursor-mcp.tmpl.json",
+            McpTarget::InWorktree(".cursor/mcp.json"),
+        ),
+    };
+
+    let tmpl = fs::read_to_string(cfg.templates_dir.join(tmpl_name))?;
+    let rendered = tmpl
+        .replace("{{SIDECAR}}", &sidecar_bin.to_string_lossy())
+        .replace("{{STATE_DIR}}", &cfg.state_root.to_string_lossy());
+
+    match write_target {
+        McpTarget::StagedSibling => {
+            // <templates_dir>/<wsid>-claude-mcp.json — outside the worktree.
+            let out = cfg
+                .templates_dir
+                .join(format!("{}-claude-mcp.json", cfg.workspace_id));
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, rendered)?;
+            Ok(Some(out))
+        }
+        McpTarget::InWorktree(rel) => {
+            let out = cfg.repo_dir.join(rel);
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, rendered)?;
+            // keep `git status` clean — generated tooling, not project source
+            exclude_from_git(&cfg.repo_dir, rel)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Where an injected MCP config lands (claude vs cursor mechanism).
+enum McpTarget {
+    /// Claude: a staged file OUTSIDE the worktree, passed by absolute path.
+    StagedSibling,
+    /// Cursor: a path relative to the worktree, discovered by the harness.
+    InWorktree(&'static str),
+}
+
 /// Append `rel` to the repo's `.git/info/exclude` (idempotent). No-op if the
 /// directory isn't a git repo.
 fn exclude_from_git(repo_dir: &Path, rel: &str) -> io::Result<()> {
@@ -82,4 +166,141 @@ fn exclude_from_git(repo_dir: &Path, rel: &str) -> io::Result<()> {
     body.push_str(rel);
     body.push('\n');
     fs::write(&exclude, body)
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    // core/hooks (where the *.tmpl.json live) relative to this crate's manifest.
+    fn templates_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks")
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("at-inject-mcp-{tag}-{nonce}"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn cfg_for(tag: &str, repo_dir: PathBuf, staged: PathBuf, state_root: PathBuf) -> InjectConfig {
+        InjectConfig {
+            workspace_id: format!("ws-{tag}"),
+            repo_dir,
+            writer_path: PathBuf::from("/unused/state-writer.sh"),
+            // route the claude staged file into an isolated dir (NOT the source
+            // core/hooks) so the test never writes into the tree — but read the
+            // real templates from `templates_dir()`.
+            templates_dir: staged,
+            state_root,
+        }
+    }
+
+    // AC-3 (claude): a staged config OUTSIDE the worktree whose `command` == the
+    // resolved sidecar path and `env.AGENT_TEAMS_STATE_DIR` == the app state_root;
+    // NO `.git/info/exclude` entry is added (the file is not in the worktree).
+    #[test]
+    fn claude_config_is_staged_outside_worktree_with_command_and_state_dir() {
+        let root = scratch("claude");
+        let repo = root.join("worktree");
+        let staged = root.join("staged-hooks");
+        let state = root.join("app-state");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        // make the worktree a git repo so an erroneous exclude would be observable
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        // seed the real templates into the staged dir (mirrors how the app stages them)
+        fs::copy(
+            templates_dir().join("claude-mcp.tmpl.json"),
+            staged.join("claude-mcp.tmpl.json"),
+        )
+        .unwrap();
+
+        let sidecar = PathBuf::from("/abs/path/to/agent-teams-mcp");
+        let cfg = cfg_for("claude", repo.clone(), staged.clone(), state.clone());
+        let out = inject_mcp_config(&cfg, InjectHarness::Claude, &sidecar)
+            .expect("inject claude")
+            .expect("claude returns Some(path)");
+
+        // the staged file is OUTSIDE the worktree
+        assert!(
+            !out.starts_with(&repo),
+            "claude config must be staged outside the worktree, got {}",
+            out.display()
+        );
+        assert_eq!(out, staged.join("ws-claude-claude-mcp.json"));
+
+        // parseable JSON with the resolved command + STATE_DIR env
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out).unwrap()).expect("parseable JSON");
+        let srv = &v["mcpServers"]["agent-teams"];
+        assert_eq!(srv["command"], "/abs/path/to/agent-teams-mcp");
+        assert_eq!(srv["env"]["AGENT_TEAMS_STATE_DIR"], state.to_string_lossy().as_ref());
+        assert!(srv["args"].as_array().unwrap().is_empty());
+
+        // NO exclude entry was added (file is not in the worktree)
+        let excl = repo.join(".git/info/exclude");
+        let body = fs::read_to_string(&excl).unwrap_or_default();
+        assert!(
+            !body.contains("claude-mcp"),
+            "claude staged file must NOT be added to .git/info/exclude: {body:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // AC-3 (cursor): writes <worktree>/.cursor/mcp.json with the same shape and
+    // appends it to .git/info/exclude exactly once (idempotent on a second call);
+    // returns None (cursor discovers it by path).
+    #[test]
+    fn cursor_config_in_worktree_and_excluded_idempotently() {
+        let root = scratch("cursor");
+        let repo = root.join("worktree");
+        let staged = root.join("staged-hooks");
+        let state = root.join("app-state");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::copy(
+            templates_dir().join("cursor-mcp.tmpl.json"),
+            staged.join("cursor-mcp.tmpl.json"),
+        )
+        .unwrap();
+
+        let sidecar = PathBuf::from("/abs/path/to/agent-teams-mcp");
+        let cfg = cfg_for("cursor", repo.clone(), staged.clone(), state.clone());
+
+        let none = inject_mcp_config(&cfg, InjectHarness::Cursor, &sidecar).expect("inject cursor");
+        assert!(none.is_none(), "cursor returns None (discovered by path)");
+
+        let written = repo.join(".cursor/mcp.json");
+        assert!(written.exists(), "cursor config in the worktree");
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&written).unwrap()).expect("parseable JSON");
+        let srv = &v["mcpServers"]["agent-teams"];
+        // cursor-agent splits the `command` string on whitespace (claude doesn't),
+        // so the bundled `/Applications/Agent Teams.app/…` path with a space makes it
+        // `spawn /Applications/Agent` → ENOENT. Wrap in `/bin/sh -c "exec '<path>'"`:
+        // the command is space-free (/bin/sh) and sh handles the quoted spaced path.
+        assert_eq!(srv["command"], "/bin/sh");
+        assert_eq!(srv["args"][0], "-c");
+        assert_eq!(srv["args"][1], "exec '/abs/path/to/agent-teams-mcp'");
+        assert_eq!(srv["env"]["AGENT_TEAMS_STATE_DIR"], state.to_string_lossy().as_ref());
+
+        // excluded exactly once, idempotent on a second inject
+        inject_mcp_config(&cfg, InjectHarness::Cursor, &sidecar).expect("inject cursor again");
+        let body = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            body.matches(".cursor/mcp.json").count(),
+            1,
+            "exclude entry must be idempotent: {body:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

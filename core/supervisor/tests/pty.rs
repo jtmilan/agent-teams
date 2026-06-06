@@ -148,8 +148,10 @@ fn spawn_injects_dev_path() {
     };
     let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
     let state = std::env::temp_dir().join("at-sup-state");
+    // Bash skips injection entirely, so the sidecar path is never read (16-01).
+    let sidecar = PathBuf::from("/unused/agent-teams-mcp");
 
-    let mut sup = Supervisor::spawn(&spec, &hooks, &state).unwrap();
+    let mut sup = Supervisor::spawn(&spec, &hooks, &state, &sidecar).unwrap();
     sup.write(b"printf 'PATHIS:%s\\n' \"$PATH\"\n").unwrap();
 
     let start = Instant::now();
@@ -182,8 +184,10 @@ fn pty_io_roundtrip_and_lifecycle() {
     };
     let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
     let state = std::env::temp_dir().join("at-sup-state");
+    // Bash skips injection entirely, so the sidecar path is never read (16-01).
+    let sidecar = PathBuf::from("/unused/agent-teams-mcp");
 
-    let mut sup = Supervisor::spawn(&spec, &hooks, &state).unwrap();
+    let mut sup = Supervisor::spawn(&spec, &hooks, &state, &sidecar).unwrap();
     assert!(sup.is_alive(), "session alive after spawn");
 
     sup.write(b"echo hello-pty-42\n").unwrap();
