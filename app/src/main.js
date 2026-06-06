@@ -1866,12 +1866,24 @@ let bridgeIntegPath = null;    // abs path of the assembled integration worktree
 let bridgeAssembling = false;  // assembly in flight (concurrency guard for the wave-1→2 step)
 let bridgeCodePaneIds = [];    // the wave-1 code pane ids (used to assemble the integ tree)
 
-// live panes of the active workspace (harness = the workspace default; per-pane
-// overrides aren't tracked in the model, so this is a best-effort hint).
+// live panes of the active workspace, each with its PER-PANE harness + role (17-01).
+// harness/role are keyed by the spawn counter encoded in the pane id (`${wsId}-p${idx}`),
+// NOT the filtered `paneIds` position — `ws.harnesses[]`/`ws.roles[]` are counter-indexed
+// (spawnPane uses `ws.counter++`) and the close path filters `paneIds` WITHOUT splicing
+// them, so a positional lookup would drift after a close. `|| ws.harness` covers a
+// pre-harnesses[] workspace; a roleless pane → null (rendered as id · harness).
 function bridgeLivePanes() {
   const ws = activeWs ? workspaces[activeWs] : null;
   if (!ws) return [];
-  return ws.paneIds.filter((id) => sessions[id]).map((id) => ({ id, harness: ws.harness }));
+  const harnesses = ws.harnesses || [];
+  const roles = ws.roles || [];
+  const idxOf = (id) => { const m = /-p(\d+)$/.exec(id); return m ? Number(m[1]) : -1; };
+  return ws.paneIds
+    .filter((id) => sessions[id])
+    .map((id) => {
+      const i = idxOf(id);
+      return { id, harness: (i >= 0 && harnesses[i]) || ws.harness, role: (i >= 0 ? roles[i] : null) || null };
+    });
 }
 
 // resets only the SYNTHESIS PREVIEW (not the fan-in run state — see restoreBridgeRun)
@@ -1953,7 +1965,11 @@ function openBridge() {
     row.className = "br-pane-row";
     const label = document.createElement("span");
     label.className = "br-pane-id";
-    label.textContent = `${p.id} · ${p.harness}`;
+    // 17-01: show the role (wire string) only when the pane carries one — roleless
+    // panes store null and render as id · harness (today's label, unchanged).
+    label.textContent = p.role
+      ? `${p.id} · ${p.harness} · ${p.role}`
+      : `${p.id} · ${p.harness}`;
     const input = document.createElement("input");
     input.className = "br-focus";
     input.dataset.id = p.id;
