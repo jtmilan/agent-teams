@@ -1965,18 +1965,21 @@ function openBridge() {
     row.className = "br-pane-row";
     const label = document.createElement("span");
     label.className = "br-pane-id";
-    // 17-01: show the role (wire string) only when the pane carries one — roleless
-    // panes store null and render as id · harness (today's label, unchanged).
-    label.textContent = p.role
-      ? `${p.id} · ${p.harness} · ${p.role}`
-      : `${p.id} · ${p.harness}`;
+    label.textContent = `${p.id} · ${p.harness}`; // role moved to its own pill (label truncates)
+    // 17-01: the per-pane ROLE as its own always-legible pill (accent when set, a muted
+    // "no role" otherwise so every pane's role slot is visible — the same role the
+    // backend honors in orchestrate). The cramped .br-pane-id label was hiding it.
+    const rolePill = document.createElement("span");
+    rolePill.className = "br-role-pill" + (p.role ? "" : " empty");
+    rolePill.textContent = p.role || "no role";
+    if (p.role) rolePill.title = `role: ${p.role}`;
     const input = document.createElement("input");
     input.className = "br-focus";
     input.dataset.id = p.id;
     input.dataset.harness = p.harness;
     input.placeholder = "focus (optional)";
     input.value = p.harness; // pre-fill with the harness as a default focus hint
-    row.append(label, input);
+    row.append(label, rolePill, input);
     list.appendChild(row);
   }
   document.getElementById("br-goal").value = "";

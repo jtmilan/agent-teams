@@ -449,8 +449,18 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 #br-error { color: var(--danger); font-size: 12px; line-height: 1.45; min-height: 16px; margin: var(--s-2) 0 0; }
 .br-section-label { font-size: 11px; line-height: 1.4; letter-spacing: 0.08em; color: var(--muted); margin: var(--s-1) 0 var(--s-2); }
 #br-panes { display: flex; flex-direction: column; gap: 6px; margin-bottom: var(--s-3); max-height: 180px; overflow-y: auto; }
-.br-pane-row { display: grid; grid-template-columns: 130px 1fr; align-items: center; gap: var(--s-2); }
+.br-pane-row { display: grid; grid-template-columns: 130px auto 1fr; align-items: center; gap: var(--s-2); }
 .br-pane-id { font-family: var(--font-mono); font-size: 11px; line-height: 1.3; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 17-01: the per-pane ROLE as its OWN always-legible pill (the .br-pane-id label is
+   width-capped + ellipsis-truncated, so an appended "· role" was invisible). Accent
+   pill when a role is set; a muted "no role" pill otherwise so the slot is unambiguous. */
+.br-role-pill {
+  font-family: var(--font-mono); font-size: 10px; line-height: 1.3; font-weight: var(--fw-medium);
+  background: var(--accent); color: var(--on-accent);
+  border-radius: var(--r-pill); padding: 2px var(--s-2);
+  white-space: nowrap; text-align: center; justify-self: start;
+}
+.br-role-pill.empty { background: var(--bg-hover); color: var(--muted); border: 1px solid var(--line); }
 .br-focus {
   width: 100%; padding: var(--s-2) var(--s-3); background: var(--bg); color: var(--fg);
   border: 1px solid var(--line); border-radius: var(--r-2); font-size: 12px; line-height: 1.4; font-family: inherit;
