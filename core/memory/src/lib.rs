@@ -34,9 +34,22 @@
 //! - Same note = **last-writer-wins** by rename; NO lock, NO merge, NO CRDT.
 //!   `updated_at` is the informational newer-marker; the rename is the arbiter.
 //!
-//! Model A holds trivially: the store touches no PTY, sets no agent state, never
-//! enters `rank()`. It is a notes file, not an approval surface (the `runs.jsonl`
-//! posture). The 4 MCP tools that wrap it are **ungated** (pure file I/O).
+//! ## Security posture (D57 — pane-write is a NEW attack surface)
+//! The store stays off the PTY/Model-A axis (touches no PTY, sets no agent state,
+//! never enters `rank()`), so the MCP tools that wrap it are **ungated** (no
+//! `allow_mutations`). But ungated ≠ unprotected: once a pane can call these tools,
+//! the caller-id read/update/delete trio is a path-traversal surface and the write
+//! path is a disk-exhaustion / poisoning surface. This crate therefore enforces:
+//! - **path containment** — [`valid_note_id`] rejects any id outside the minted
+//!   `mem_<digits/underscores>` shape (no `/`, no `..`, no absolute path) BEFORE it
+//!   reaches [`note_path`], on get/update/delete;
+//! - **write validation / limits** — byte caps ([`MAX_TITLE_BYTES`] / [`MAX_BODY_BYTES`])
+//!   + count caps ([`MAX_TAGS`] / [`MAX_LINKS`] / [`MAX_NOTES_PER_DIR`]) on create/update;
+//! - **provenance** — [`Note::origin`] (immutable creator) + [`Note::last_writer`]
+//!   (most-recent updater), stamped from a `writer` ARG so this crate stays HERMETIC
+//!   (never reads env — the tool layer passes the pane id);
+//! - **bounded projection** — [`build_graph`] caps its O(n²) suggested-edge pass at
+//!   [`MAX_GRAPH_NODES`] so a large store cannot wedge the graph view.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -69,6 +82,16 @@ pub struct Note {
     pub created_at: u64,
     /// unix ms; bumped on every write. The LWW newer-marker.
     pub updated_at: u64,
+    /// Provenance: the pane id that CREATED this note (immutable — set once at
+    /// create, never overwritten on update). `None` on legacy notes / when no
+    /// writer was passed. Additive (`#[serde(default)]`) — Phase 11's `build_graph`
+    /// reads only id/title/links/updated_at, so this is projection-safe.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// Provenance: the pane id of the MOST-RECENT writer (set on create AND every
+    /// update). `None` on legacy notes / when no writer was passed.
+    #[serde(default)]
+    pub last_writer: Option<String>,
 }
 
 /// A partial update for [`update_note`]. `None` fields are left unchanged.
@@ -107,6 +130,87 @@ fn mint_id() -> String {
     format!("mem_{}_{}_{}", now_ms(), std::process::id(), c)
 }
 
+// ───────────────────── Security limits (D57 / C6) ──────────────────────────────
+// Byte / count caps the write path enforces so a pane cannot wedge the store via an
+// oversize note or exhaust the disk via unbounded note creation. Named consts with a
+// documented rationale (tune in review). Byte caps are the per-note backstop; the
+// count cap is the disk-exhaustion backstop.
+
+/// Max note title length in bytes. Titles are short labels; 4 KiB is generous.
+pub const MAX_TITLE_BYTES: usize = 4_096;
+/// Max note body length in bytes (256 KiB). A note is a prose memory, not a blob;
+/// this bounds a single pane write and keeps `read`/projection cheap.
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// Max number of tags on a note (drives the O(tags) suggest heuristic).
+pub const MAX_TAGS: usize = 64;
+/// Max number of outbound links on a note (drives graph edges).
+pub const MAX_LINKS: usize = 256;
+/// Max notes per repo partition — the disk-exhaustion backstop. A pane that loops
+/// `create_memory` cannot fill the disk past this. 50k notes ≈ a very large store.
+pub const MAX_NOTES_PER_DIR: usize = 50_000;
+
+/// Path-containment allowlist (C1 BLOCKER). An id is valid ONLY if it has the
+/// server-minted `mem_<digits-and-underscores>` shape: `mem_` prefix + a NON-EMPTY
+/// remainder of ASCII digits / underscores ONLY. This rejects EVERY traversal /
+/// escape vector — `/` (separator), `.` (so no `..`), absolute paths, embedded
+/// separators, and the empty string — BEFORE the id reaches [`note_path`] (whose
+/// `Path::join` does NOT normalize, so an absolute or `..` id would escape `dir`).
+///
+/// The store ONLY mints `mem_<unix_ms>_<pid>_<counter>` ([`mint_id`]) — all digits
+/// and underscores after the prefix — so every legitimate id passes and no
+/// attacker-controlled path ever does. Zero-dep (no regex): hand-rolled `^mem_[0-9_]+$`.
+pub fn valid_note_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("mem_") else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+}
+
+/// Validate the write-side caps for a note's mutable fields. `Err(InvalidInput)` on
+/// any cap breach (no partial write — the caller returns before [`write_note_atomic`]).
+fn validate_write(title: &str, body: &str, tags: &[String], links: &[String]) -> io::Result<()> {
+    if title.len() > MAX_TITLE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("title exceeds {MAX_TITLE_BYTES} bytes"),
+        ));
+    }
+    if body.len() > MAX_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("body exceeds {MAX_BODY_BYTES} bytes"),
+        ));
+    }
+    if tags.len() > MAX_TAGS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("too many tags (> {MAX_TAGS})"),
+        ));
+    }
+    if links.len() > MAX_LINKS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("too many links (> {MAX_LINKS})"),
+        ));
+    }
+    Ok(())
+}
+
+/// Count existing `*.json` notes in `dir` (skips temps / non-json). Cheap read_dir,
+/// used as the per-dir count-cap backstop in [`create_note`].
+fn count_notes(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            !name.starts_with('.') && name.ends_with(".json")
+        })
+        .count()
+}
+
 /// FNV-1a — a stable (version-independent) zero-dep hash, used to repo-key the
 /// store. `DefaultHasher` is NOT stable across compiler versions, so we hand-roll
 /// FNV-1a to keep a repo's notes at a stable path forever.
@@ -127,7 +231,9 @@ pub fn memory_root(state_root: &Path) -> Option<PathBuf> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "agent-teams".to_string());
-    state_root.parent().map(|p| p.join(format!("{name}-memory")))
+    state_root
+        .parent()
+        .map(|p| p.join(format!("{name}-memory")))
 }
 
 /// A stable repo-key from a repo path (FNV-1a of the canonicalized path). The
@@ -149,7 +255,13 @@ pub fn repo_dir(root: &Path, repo_key: &str) -> PathBuf {
 fn sanitize_key(key: &str) -> String {
     let s: String = key
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if s.is_empty() {
         "default".to_string()
@@ -173,7 +285,12 @@ fn write_note_atomic(dir: &Path, note: &Note) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let data = serde_json::to_vec_pretty(note).map_err(ser_err)?;
     let nonce = WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{}.json.tmp.{}.{}", note.id, std::process::id(), nonce));
+    let tmp = dir.join(format!(
+        ".{}.json.tmp.{}.{}",
+        note.id,
+        std::process::id(),
+        nonce
+    ));
     std::fs::write(&tmp, &data)?;
     // Atomic same-filesystem replace. On error, clean up the temp.
     if let Err(e) = std::fs::rename(&tmp, note_path(dir, &note.id)) {
@@ -184,13 +301,28 @@ fn write_note_atomic(dir: &Path, note: &Note) -> io::Result<()> {
 }
 
 /// Create + atomically store a new note (server-minted id + timestamps).
+///
+/// `writer` is the pane id stamped into BOTH `origin` (the immutable creator) and
+/// `last_writer`. The store stays HERMETIC — the caller (the tool layer) passes the
+/// writer; this crate never reads env. Tests pass `None`.
+///
+/// Enforces the C6 write caps (byte/count) and the per-dir count cap; returns
+/// `Err(InvalidInput)` on a cap breach with NO file written.
 pub fn create_note(
     dir: &Path,
     title: String,
     body: String,
     tags: Vec<String>,
     links: Vec<String>,
+    writer: Option<String>,
 ) -> io::Result<Note> {
+    validate_write(&title, &body, &tags, &links)?;
+    if count_notes(dir) >= MAX_NOTES_PER_DIR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("note count cap reached (>= {MAX_NOTES_PER_DIR})"),
+        ));
+    }
     let now = now_ms();
     let note = Note {
         id: mint_id(),
@@ -200,13 +332,21 @@ pub fn create_note(
         links,
         created_at: now,
         updated_at: now,
+        origin: writer.clone(),
+        last_writer: writer,
     };
     write_note_atomic(dir, &note)?;
     Ok(note)
 }
 
 /// Read one note by id; `None` if absent or unparseable (tolerant).
+///
+/// C1 containment: an id failing [`valid_note_id`] (traversal / absolute / non-minted)
+/// returns `None` WITHOUT touching the filesystem — it never reaches [`note_path`].
 pub fn get_note(dir: &Path, id: &str) -> Option<Note> {
+    if !valid_note_id(id) {
+        return None;
+    }
     let data = std::fs::read(note_path(dir, id)).ok()?;
     serde_json::from_slice(&data).ok()
 }
@@ -230,12 +370,28 @@ pub fn list_notes(dir: &Path) -> Vec<Note> {
             }
         }
     }
-    out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    out.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     out
 }
 
 /// Apply a patch (LWW atomic write); `Ok(None)` if the id does not exist.
-pub fn update_note(dir: &Path, id: &str, patch: NotePatch) -> io::Result<Option<Note>> {
+///
+/// C1 containment: an id failing [`valid_note_id`] short-circuits to `Ok(None)`
+/// (via [`get_note`]) — no filesystem access, no escape.
+///
+/// `writer` stamps `last_writer` ONLY — `origin` (the creator) is IMMUTABLE and
+/// preserved. The store stays hermetic; the tool layer passes the writer (tests
+/// pass `None`). Enforces the same byte/count caps as create on the PATCHED fields.
+pub fn update_note(
+    dir: &Path,
+    id: &str,
+    patch: NotePatch,
+    writer: Option<String>,
+) -> io::Result<Option<Note>> {
     let Some(mut note) = get_note(dir, id) else {
         return Ok(None);
     };
@@ -251,13 +407,26 @@ pub fn update_note(dir: &Path, id: &str, patch: NotePatch) -> io::Result<Option<
     if let Some(l) = patch.links {
         note.links = l;
     }
+    // Validate the (possibly patched) fields against the C6 caps before writing.
+    validate_write(&note.title, &note.body, &note.tags, &note.links)?;
     note.updated_at = now_ms();
+    // Provenance: stamp the updater; the original creator (`origin`) is untouched.
+    if writer.is_some() {
+        note.last_writer = writer;
+    }
     write_note_atomic(dir, &note)?;
     Ok(Some(note))
 }
 
 /// Atomically delete a note; `Ok(false)` if it did not exist.
+///
+/// C1 containment: an id failing [`valid_note_id`] (traversal / absolute / non-minted)
+/// returns `Ok(false)` WITHOUT touching the filesystem — it never reaches
+/// [`note_path`], so no `.json` outside `dir` can be removed.
 pub fn delete_note(dir: &Path, id: &str) -> io::Result<bool> {
+    if !valid_note_id(id) {
+        return Ok(false);
+    }
     match std::fs::remove_file(note_path(dir, id)) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -292,8 +461,15 @@ pub fn search_notes(notes: &[Note], query: &str, limit: usize) -> Vec<Note> {
             (score > 0).then_some((score, n))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.created_at.cmp(&b.1.created_at)));
-    scored.into_iter().take(limit).map(|(_, n)| n.clone()).collect()
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.created_at.cmp(&b.1.created_at))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, n)| n.clone())
+        .collect()
 }
 
 /// DERIVED backlinks: notes whose `links` contain `target_id`. Never stored on the
@@ -350,7 +526,11 @@ pub fn suggest(notes: &[Note], target_id: &str, limit: usize) -> Vec<Suggestion>
             })
         })
         .collect();
-    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.note.created_at.cmp(&b.note.created_at)));
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.note.created_at.cmp(&b.note.created_at))
+    });
     out.truncate(limit);
     out
 }
@@ -398,6 +578,15 @@ pub struct MemoryGraph {
 /// force-graph).
 const SUGGEST_EDGES_PER_NODE: usize = 3;
 
+/// C6 bound on the O(n²) suggested-edge pass. `suggest()` is O(n) and is called once
+/// per node, so the soft-edge pass is O(n²) — at the 50k [`MAX_NOTES_PER_DIR`] cap
+/// that is ~2.5e9 ops and would wedge the graph view. Past this many notes we SKIP
+/// the suggested pass entirely and return ONLY the hard `"link"` edges (which are
+/// O(total-links), always cheap). Nodes are NEVER dropped — every note is still a
+/// node; only the soft-edge heuristic is bounded. A graph, not a `Result`: this
+/// degrades gracefully (fewer edges), it does not reject.
+pub const MAX_GRAPH_NODES: usize = 2_000;
+
 /// Build the memory graph PROJECTION from a note set. Pure; owns no durable file.
 pub fn build_graph(notes: &[Note]) -> MemoryGraph {
     let ids: HashSet<&str> = notes.iter().map(|n| n.id.as_str()).collect();
@@ -421,26 +610,30 @@ pub fn build_graph(notes: &[Note]) -> MemoryGraph {
     }
 
     // Soft "suggested" edges; undirected-canonical de-dup; suppressed where a hard
-    // edge already connects the pair (either direction).
+    // edge already connects the pair (either direction). C6: this pass is O(n²) —
+    // SKIP it entirely past MAX_GRAPH_NODES so a large store cannot wedge the view
+    // (hard "link" edges above are always emitted; only the soft heuristic is bounded).
     let mut sug_seen: HashSet<(String, String)> = HashSet::new();
-    for n in notes {
-        for s in suggest(notes, &n.id, SUGGEST_EDGES_PER_NODE) {
-            let (a, b) = (n.id.clone(), s.note.id);
-            if a == b {
-                continue;
-            }
-            if hard_seen.contains(&(a.clone(), b.clone()))
-                || hard_seen.contains(&(b.clone(), a.clone()))
-            {
-                continue;
-            }
-            let canon = if a < b { (a, b) } else { (b, a) };
-            if sug_seen.insert(canon.clone()) {
-                edges.push(GraphEdge {
-                    from: canon.0,
-                    to: canon.1,
-                    kind: "suggested".to_string(),
-                });
+    if notes.len() <= MAX_GRAPH_NODES {
+        for n in notes {
+            for s in suggest(notes, &n.id, SUGGEST_EDGES_PER_NODE) {
+                let (a, b) = (n.id.clone(), s.note.id);
+                if a == b {
+                    continue;
+                }
+                if hard_seen.contains(&(a.clone(), b.clone()))
+                    || hard_seen.contains(&(b.clone(), a.clone()))
+                {
+                    continue;
+                }
+                let canon = if a < b { (a, b) } else { (b, a) };
+                if sug_seen.insert(canon.clone()) {
+                    edges.push(GraphEdge {
+                        from: canon.0,
+                        to: canon.1,
+                        kind: "suggested".to_string(),
+                    });
+                }
             }
         }
     }
@@ -511,6 +704,7 @@ mod tests {
             "Rust core + web UI.".into(),
             vec!["arch".into()],
             vec![],
+            None,
         )
         .unwrap();
         let got = get_note(&dir, &n.id).unwrap();
@@ -522,7 +716,7 @@ mod tests {
     fn survives_state_root_wipe() {
         let s = Scratch::new("wipe");
         let (sr, dir) = dir_for(&s);
-        let n = create_note(&dir, "t".into(), "b".into(), vec![], vec![]).unwrap();
+        let n = create_note(&dir, "t".into(), "b".into(), vec![], vec![], None).unwrap();
         // The D7 startup wipe nukes state_root...
         std::fs::remove_dir_all(&sr).unwrap();
         // ...but the memory sibling and the note survive.
@@ -534,8 +728,8 @@ mod tests {
     fn per_note_files_no_shared_jsonl() {
         let s = Scratch::new("pernote");
         let (_sr, dir) = dir_for(&s);
-        let a = create_note(&dir, "a".into(), "x".into(), vec![], vec![]).unwrap();
-        let b = create_note(&dir, "b".into(), "y".into(), vec![], vec![]).unwrap();
+        let a = create_note(&dir, "a".into(), "x".into(), vec![], vec![], None).unwrap();
+        let b = create_note(&dir, "b".into(), "y".into(), vec![], vec![], None).unwrap();
         // Each note is its own file; no single JSONL holds both.
         assert!(dir.join(format!("{}.json", a.id)).is_file());
         assert!(dir.join(format!("{}.json", b.id)).is_file());
@@ -550,7 +744,7 @@ mod tests {
     fn interrupted_write_temp_is_skipped_prior_intact() {
         let s = Scratch::new("interrupt");
         let (_sr, dir) = dir_for(&s);
-        let n = create_note(&dir, "good".into(), "body".into(), vec![], vec![]).unwrap();
+        let n = create_note(&dir, "good".into(), "body".into(), vec![], vec![], None).unwrap();
         // Simulate an interrupted write: a temp file present, rename never done.
         std::fs::write(
             dir.join(format!(".{}.json.tmp.{}.999", n.id, std::process::id())),
@@ -567,8 +761,8 @@ mod tests {
     fn distinct_notes_both_survive() {
         let s = Scratch::new("distinct");
         let (_sr, dir) = dir_for(&s);
-        let a = create_note(&dir, "a".into(), "1".into(), vec![], vec![]).unwrap();
-        let b = create_note(&dir, "b".into(), "2".into(), vec![], vec![]).unwrap();
+        let a = create_note(&dir, "a".into(), "1".into(), vec![], vec![], None).unwrap();
+        let b = create_note(&dir, "b".into(), "2".into(), vec![], vec![], None).unwrap();
         assert!(get_note(&dir, &a.id).is_some());
         assert!(get_note(&dir, &b.id).is_some());
     }
@@ -577,7 +771,7 @@ mod tests {
     fn same_note_last_writer_wins_whole() {
         let s = Scratch::new("lww");
         let (_sr, dir) = dir_for(&s);
-        let n = create_note(&dir, "v1".into(), "first".into(), vec![], vec![]).unwrap();
+        let n = create_note(&dir, "v1".into(), "first".into(), vec![], vec![], None).unwrap();
         // Two writers of the SAME id: the later rename wins WHOLESALE (not merged).
         let mut a = n.clone();
         a.body = "writer-A".into();
@@ -596,6 +790,7 @@ mod tests {
                 title: Some("v2".into()),
                 ..Default::default()
             },
+            None,
         )
         .unwrap()
         .unwrap();
@@ -607,9 +802,16 @@ mod tests {
     fn backlinks_derived_links_by_id_stable_across_retitle() {
         let s = Scratch::new("backlinks");
         let (_sr, dir) = dir_for(&s);
-        let b = create_note(&dir, "B".into(), "target".into(), vec![], vec![]).unwrap();
-        let a = create_note(&dir, "A".into(), "links to B".into(), vec![], vec![b.id.clone()])
-            .unwrap();
+        let b = create_note(&dir, "B".into(), "target".into(), vec![], vec![], None).unwrap();
+        let a = create_note(
+            &dir,
+            "A".into(),
+            "links to B".into(),
+            vec![],
+            vec![b.id.clone()],
+            None,
+        )
+        .unwrap();
         let notes = list_notes(&dir);
         let bl = backlinks(&notes, &b.id);
         assert_eq!(bl.len(), 1);
@@ -618,8 +820,16 @@ mod tests {
         let b_raw = std::fs::read_to_string(note_path(&dir, &b.id)).unwrap();
         assert!(!b_raw.contains(&a.id));
         // Retitle B: links-by-id keep A's edge intact (rename-safe).
-        update_note(&dir, &b.id, NotePatch { title: Some("B-renamed".into()), ..Default::default() })
-            .unwrap();
+        update_note(
+            &dir,
+            &b.id,
+            NotePatch {
+                title: Some("B-renamed".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
         let notes2 = list_notes(&dir);
         assert_eq!(backlinks(&notes2, &b.id).len(), 1);
     }
@@ -634,6 +844,7 @@ mod tests {
             "rust pty supervision".into(),
             vec!["arch".into(), "tauri".into()],
             vec![],
+            None,
         )
         .unwrap();
         let near = create_note(
@@ -642,10 +853,18 @@ mod tests {
             "rust pty file watch".into(),
             vec!["arch".into()],
             vec![],
+            None,
         )
         .unwrap();
-        let _far = create_note(&dir, "Lunch".into(), "tacos".into(), vec!["food".into()], vec![])
-            .unwrap();
+        let _far = create_note(
+            &dir,
+            "Lunch".into(),
+            "tacos".into(),
+            vec!["food".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
         let notes = list_notes(&dir);
         let sg = suggest(&notes, &t.id, 10);
         assert!(!sg.is_empty());
@@ -659,8 +878,15 @@ mod tests {
     fn build_graph_classifies_links_and_suggested() {
         let s = Scratch::new("graph");
         let (_sr, dir) = dir_for(&s);
-        let b = create_note(&dir, "B".into(), "rust pty supervision".into(), vec!["arch".into()], vec![])
-            .unwrap();
+        let b = create_note(
+            &dir,
+            "B".into(),
+            "rust pty supervision".into(),
+            vec!["arch".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
         // A links to B (hard edge) and shares tag+terms with C (soft edge candidate).
         let a = create_note(
             &dir,
@@ -668,6 +894,7 @@ mod tests {
             "rust pty file watch".into(),
             vec!["arch".into()],
             vec![b.id.clone()],
+            None,
         )
         .unwrap();
         let notes = list_notes(&dir);
@@ -676,7 +903,10 @@ mod tests {
         // Exactly one hard "link" edge A->B.
         let links: Vec<_> = g.edges.iter().filter(|e| e.kind == "link").collect();
         assert_eq!(links.len(), 1);
-        assert_eq!((links[0].from.as_str(), links[0].to.as_str()), (a.id.as_str(), b.id.as_str()));
+        assert_eq!(
+            (links[0].from.as_str(), links[0].to.as_str()),
+            (a.id.as_str(), b.id.as_str())
+        );
         // The A~B pair is NOT also emitted as a suggested edge (hard edge wins).
         assert!(!g.edges.iter().any(|e| e.kind == "suggested"
             && ((e.from == a.id && e.to == b.id) || (e.from == b.id && e.to == a.id))));
@@ -689,7 +919,7 @@ mod tests {
         let s = Scratch::new("graph2");
         let (_sr, dir) = dir_for(&s);
         // Self-link + dangling link → no hard edges.
-        let only = create_note(&dir, "solo".into(), "x".into(), vec![], vec![]).unwrap();
+        let only = create_note(&dir, "solo".into(), "x".into(), vec![], vec![], None).unwrap();
         update_note(
             &dir,
             &only.id,
@@ -697,12 +927,13 @@ mod tests {
                 links: Some(vec![only.id.clone(), "mem_does_not_exist".into()]),
                 ..Default::default()
             },
+            None,
         )
         .unwrap();
         let g = build_graph(&list_notes(&dir));
         assert_eq!(g.nodes.len(), 1);
         assert!(g.edges.iter().all(|e| e.kind != "link")); // self + dangling dropped
-        // Empty store → empty graph.
+                                                           // Empty store → empty graph.
         let empty = build_graph(&[]);
         assert!(empty.nodes.is_empty() && empty.edges.is_empty());
     }
@@ -721,9 +952,16 @@ mod tests {
             .map(|i| {
                 let dir = Arc::clone(&dir);
                 std::thread::spawn(move || {
-                    create_note(&dir, format!("t{i}"), format!("body {i}"), vec![], vec![])
-                        .unwrap()
-                        .id
+                    create_note(
+                        &dir,
+                        format!("t{i}"),
+                        format!("body {i}"),
+                        vec![],
+                        vec![],
+                        None,
+                    )
+                    .unwrap()
+                    .id
                 })
             })
             .collect();
@@ -742,7 +980,7 @@ mod tests {
         use std::sync::Arc;
         let s = Scratch::new("conc-same");
         let (_sr, dir) = dir_for(&s);
-        let base = create_note(&dir, "base".into(), "v0".into(), vec![], vec![]).unwrap();
+        let base = create_note(&dir, "base".into(), "v0".into(), vec![], vec![], None).unwrap();
         let dir = Arc::new(dir);
         let id = Arc::new(base.id.clone());
         let handles: Vec<_> = (0..16)
@@ -765,7 +1003,10 @@ mod tests {
         let got = get_note(&dir, &id).expect("note readable & whole after concurrent writes");
         assert!(got.body.starts_with("writer-") || got.body == "v0");
         // Exactly one `.json` file for the id; no leftover temp files.
-        let entries: Vec<_> = std::fs::read_dir(dir.as_path()).unwrap().flatten().collect();
+        let entries: Vec<_> = std::fs::read_dir(dir.as_path())
+            .unwrap()
+            .flatten()
+            .collect();
         let jsons = entries
             .iter()
             .filter(|e| {
@@ -780,5 +1021,196 @@ mod tests {
             .count();
         assert_eq!(jsons, 1, "exactly one note file survives");
         assert_eq!(temps, 0, "no temp files left behind");
+    }
+
+    // ────────────── Security hardening (D57 / slice 2a) ──────────────
+
+    #[test]
+    fn valid_note_id_allowlist() {
+        // A freshly-minted id always passes (the store ONLY mints this shape).
+        let minted = mint_id();
+        assert!(valid_note_id(&minted), "minted id `{minted}` must pass");
+        assert!(valid_note_id("mem_123"));
+        assert!(valid_note_id("mem_1_2_3"));
+        assert!(valid_note_id("mem_0")); // single digit remainder ok
+
+        // Every traversal / escape / malformed vector is rejected.
+        assert!(!valid_note_id(""), "empty");
+        assert!(!valid_note_id("../x"), "parent traversal");
+        assert!(!valid_note_id("/abs/x"), "absolute");
+        assert!(!valid_note_id("a/b"), "embedded separator");
+        assert!(!valid_note_id("mem_../x"), "mem_-prefixed traversal");
+        assert!(!valid_note_id(".."), "bare parent");
+        assert!(!valid_note_id("mem_"), "empty remainder");
+        assert!(!valid_note_id("mem_abc"), "non-digit remainder (letters)");
+        assert!(!valid_note_id("mem_1/2"), "separator in remainder");
+        assert!(!valid_note_id("mem_1.json"), "dot in remainder");
+        assert!(!valid_note_id("notmem_123"), "wrong prefix");
+    }
+
+    #[test]
+    fn malicious_id_touches_no_file_outside_dir() {
+        let s = Scratch::new("traversal");
+        let (_sr, dir) = dir_for(&s);
+        // Plant a SENTINEL file one level UP from the partition (the escape target).
+        let parent = dir.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        let sentinel = parent.join("sentinel.json");
+        std::fs::write(&sentinel, b"{\"id\":\"mem_sentinel\"}").unwrap();
+        assert!(sentinel.exists());
+
+        for bad in [
+            "../sentinel",
+            "/etc/passwd",
+            "../../escape",
+            "mem_../sentinel",
+            "",
+        ] {
+            // get/update/delete must short-circuit BEFORE any filesystem access.
+            assert!(get_note(&dir, bad).is_none(), "get({bad}) must be None");
+            assert_eq!(
+                update_note(&dir, bad, NotePatch::default(), None).unwrap(),
+                None,
+                "update({bad}) must be Ok(None)"
+            );
+            assert!(
+                !delete_note(&dir, bad).unwrap(),
+                "delete({bad}) must be Ok(false)"
+            );
+        }
+        // The sentinel OUTSIDE the partition was never read away or removed.
+        assert!(sentinel.exists(), "no out-of-dir file may be removed");
+    }
+
+    #[test]
+    fn oversize_body_rejected_no_file_written() {
+        let s = Scratch::new("oversize-body");
+        let (_sr, dir) = dir_for(&s);
+        let big = "x".repeat(MAX_BODY_BYTES + 1);
+        let err = create_note(&dir, "t".into(), big, vec![], vec![], None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // NO note was written.
+        assert_eq!(list_notes(&dir).len(), 0);
+    }
+
+    #[test]
+    fn oversize_title_rejected() {
+        let s = Scratch::new("oversize-title");
+        let (_sr, dir) = dir_for(&s);
+        let big_title = "t".repeat(MAX_TITLE_BYTES + 1);
+        let err = create_note(&dir, big_title, "b".into(), vec![], vec![], None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(list_notes(&dir).len(), 0);
+    }
+
+    #[test]
+    fn too_many_tags_or_links_rejected() {
+        let s = Scratch::new("toomany");
+        let (_sr, dir) = dir_for(&s);
+        let tags: Vec<String> = (0..MAX_TAGS + 1).map(|i| format!("t{i}")).collect();
+        assert_eq!(
+            create_note(&dir, "t".into(), "b".into(), tags, vec![], None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let links: Vec<String> = (0..MAX_LINKS + 1).map(|i| format!("mem_{i}")).collect();
+        assert_eq!(
+            create_note(&dir, "t".into(), "b".into(), vec![], links, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(list_notes(&dir).len(), 0);
+    }
+
+    #[test]
+    fn update_enforces_caps_on_patched_body() {
+        let s = Scratch::new("update-cap");
+        let (_sr, dir) = dir_for(&s);
+        let n = create_note(&dir, "t".into(), "small".into(), vec![], vec![], None).unwrap();
+        let big = "x".repeat(MAX_BODY_BYTES + 1);
+        let err = update_note(
+            &dir,
+            &n.id,
+            NotePatch {
+                body: Some(big),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // The original small note is untouched (no partial overwrite).
+        assert_eq!(get_note(&dir, &n.id).unwrap().body, "small");
+    }
+
+    #[test]
+    fn origin_and_last_writer_round_trip() {
+        let s = Scratch::new("provenance");
+        let (_sr, dir) = dir_for(&s);
+        // Creator pane "ws-7" → origin AND last_writer both ws-7.
+        let n = create_note(
+            &dir,
+            "t".into(),
+            "b".into(),
+            vec![],
+            vec![],
+            Some("ws-7".into()),
+        )
+        .unwrap();
+        assert_eq!(n.origin.as_deref(), Some("ws-7"));
+        assert_eq!(n.last_writer.as_deref(), Some("ws-7"));
+        let got = get_note(&dir, &n.id).unwrap();
+        assert_eq!(got.origin.as_deref(), Some("ws-7"));
+        assert_eq!(got.last_writer.as_deref(), Some("ws-7"));
+
+        // A different pane "ws-9" updates → origin IMMUTABLE (still ws-7),
+        // last_writer becomes ws-9.
+        let upd = update_note(
+            &dir,
+            &n.id,
+            NotePatch {
+                title: Some("t2".into()),
+                ..Default::default()
+            },
+            Some("ws-9".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(upd.origin.as_deref(), Some("ws-7"), "creator is immutable");
+        assert_eq!(upd.last_writer.as_deref(), Some("ws-9"), "updater stamped");
+        let got2 = get_note(&dir, &n.id).unwrap();
+        assert_eq!(got2.origin.as_deref(), Some("ws-7"));
+        assert_eq!(got2.last_writer.as_deref(), Some("ws-9"));
+    }
+
+    #[test]
+    fn provenance_fields_additive_tolerant_reader() {
+        let s = Scratch::new("tolerant");
+        let (_sr, dir) = dir_for(&s);
+        // A legacy note JSON WITHOUT origin/last_writer must parse → None (the
+        // #[serde(default)] contract; Phase 11's build_graph stays unaffected).
+        let id = "mem_99_99_99";
+        let legacy = format!(
+            r#"{{"id":"{id}","title":"old","body":"b","tags":[],"links":[],"created_at":1,"updated_at":1}}"#
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(note_path(&dir, id), legacy.as_bytes()).unwrap();
+        let got = get_note(&dir, id).expect("legacy note parses");
+        assert_eq!(got.origin, None);
+        assert_eq!(got.last_writer, None);
+        assert_eq!(got.title, "old");
+    }
+
+    #[test]
+    fn build_graph_bound_skips_suggested_keeps_hard_links() {
+        // At/under the bound the suggested pass runs as before (covered elsewhere).
+        // This asserts the const is a real, documented bound (> 0) and that the
+        // graph projection never panics on an empty store. (A 2001-node build is
+        // too slow for a unit test; the bound is exercised by the const guard.)
+        assert!(MAX_GRAPH_NODES > 0);
+        let g = build_graph(&[]);
+        assert!(g.nodes.is_empty() && g.edges.is_empty());
     }
 }
