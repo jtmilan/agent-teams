@@ -5,6 +5,7 @@ import { Terminal } from "/vendor/xterm.mjs";
 import { FitAddon } from "/vendor/addon-fit.mjs";
 import { openWizard } from "./wizard.js";
 import { reconcilePlan, railMeta } from "./rail-core.js";
+import { paneIdx, survivorIdxList } from "./pane-reopen.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -1360,12 +1361,16 @@ function renderScheduler(queue) {
 // Plan 04-02: each pane carries a stable conversation id. A fresh spawn mints one
 // (claude `--session-id`); a reopen reuses the persisted id (claude `--resume`) so
 // the prior conversation continues instead of starting blank.
-async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOverride) {
+async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOverride, idxOverride) {
   const ws = workspaces[wsId];
   if (!ws) return null;
-  const idx = ws.counter++;
+  // D63: reopen passes the pane's ORIGINAL counter-idx so it keeps its id/worktree and
+  // reads its OWN sparse-array slot (harnesses/roles/sessionIds are idx-keyed). `!= null`
+  // so idx 0 works; keep `counter` past any explicit idx so a later add-agent can't collide.
+  const idx = idxOverride != null ? idxOverride : ws.counter++;
+  if (idxOverride != null && idx >= ws.counter) ws.counter = idx + 1;
   const id = `${wsId}-p${idx}`;
-  deadPanes.delete(id); // a reopen reuses this id (counter reset) — clear any stale death flag
+  deadPanes.delete(id); // a reopen reuses this id — clear any stale death flag
   const harness = harnessOverride || ws.harness; // per-agent harness; ws.harness stays the default
   ws.sessionIds = ws.sessionIds || [];
   // Persist the harness PER PANE (not just the workspace default): a mixed
@@ -1555,7 +1560,12 @@ function persistWorkspaces() {
       // roles[] (17-01) persists the PER-PANE role on the same lifecycle, so a
       // reopen after a webview reload re-injects each pane's persona (else a
       // reopened Scout silently goes homogeneous).
-      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length, sessionIds: ws.sessionIds || [], harnesses: ws.harnesses || [], roles: ws.roles || [] };
+      // idxList (D63): the surviving panes' ORIGINAL counter-idxs so reopen re-spawns
+      // each at its own idx (reads its own idx-keyed harness/role/conversation), instead
+      // of positional 0..count-1 (which mismapped a survivor onto a closed neighbor after
+      // a non-last-pane close). Live = derive from paneIds; dormant = carry the loaded one
+      // (NEVER read an undefined ws.idxList for a live ws).
+      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length, sessionIds: ws.sessionIds || [], harnesses: ws.harnesses || [], roles: ws.roles || [], idxList: ws.dormant ? (ws.idxList || null) : ws.paneIds.map(paneIdx) };
     })
     .filter((d) => d.count > 0);
   localStorage.setItem("at_workspaces", JSON.stringify(defs));
@@ -1567,7 +1577,7 @@ function loadWorkspaces() {
   try { defs = JSON.parse(localStorage.getItem("at_workspaces") || "[]"); } catch (_) { defs = []; }
   for (const d of defs) {
     if (!d.wsId) continue;
-    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], sessionIds: Array.isArray(d.sessionIds) ? d.sessionIds : [], harnesses: Array.isArray(d.harnesses) ? d.harnesses : [], roles: Array.isArray(d.roles) ? d.roles : [], counter: 0, count: d.count || 1, dormant: true };
+    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], sessionIds: Array.isArray(d.sessionIds) ? d.sessionIds : [], harnesses: Array.isArray(d.harnesses) ? d.harnesses : [], roles: Array.isArray(d.roles) ? d.roles : [], idxList: Array.isArray(d.idxList) ? d.idxList : null, counter: 0, count: d.count || 1, dormant: true };
   }
   renderWorkspaces();
 }
@@ -1621,11 +1631,16 @@ async function reopenWorkspace(wsId) {
   ws.paneIds = [];
   ws.sessionIds = ws.sessionIds || [];
   ws.harnesses = ws.harnesses || [];
-  const n = ws.count || 1;
-  gridMode = n > 1;
-  // reopen each pane with ITS persisted harness (falls back to the workspace
-  // default for pre-existing workspaces saved before harnesses[] was tracked).
-  for (let i = 0; i < n; i++) await spawnPane(wsId, null, ws.harnesses[i] || ws.harness, true);
+  ws.roles = ws.roles || [];
+  // D63: re-spawn each SURVIVING pane at its ORIGINAL counter-idx (the persisted idxList),
+  // NOT positional 0..count-1 — so a pane reopens with ITS OWN idx-keyed harness/role/
+  // conversation and keeps its id/worktree. closeWorkspace compacts paneIds but leaves the
+  // arrays idx-keyed, so 0..count-1 mismapped a survivor onto a closed neighbor's slot.
+  // Falls back to 0..count-1 for legacy persisted data with no idxList. spawnPane reads
+  // ws.roles[idx]/sessionIds[idx] by this idx (roleOverride undefined → its own role).
+  const idxList = (ws.idxList && ws.idxList.length) ? ws.idxList : survivorIdxList(ws.paneIds, ws.count);
+  gridMode = idxList.length > 1;
+  for (const idx of idxList) await spawnPane(wsId, null, ws.harnesses[idx] || ws.harness, true, undefined, idx);
   setActiveWs(wsId);
   persistWorkspaces();
   renderWorkspaces();
