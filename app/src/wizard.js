@@ -12,7 +12,11 @@
 // (openAddAgent in main.js) — the wizard is purely additive.
 
 import * as core from "./wizard-core.js";
-import { listPresets, savePreset, deletePreset, getPreset, KNOWN_HARNESSES } from "./presets.js";
+import { listPresets, savePreset, deletePreset, getPreset, KNOWN_HARNESSES, KNOWN_ROLES } from "./presets.js";
+
+// Compact per-pane role labels (the wire id is on dataset.role; the full name is the
+// button title). Keeps the 5-option role segment readable beside the harness segment.
+const ROLE_LABELS = { none: "none", coordinator: "coord", builder: "build", scout: "scout", reviewer: "review" };
 
 let wstate = null;      // current wizard-core state
 let onCreateCb = null;  // app callback: (createArgs) => Promise
@@ -22,7 +26,7 @@ const $ = (id) => document.getElementById(id);
 const STEP_TITLES = {
   1: ["Set up your workspace", "Pick a folder to work in."],
   2: ["Choose a layout", "How many terminals — pick a preset or set the count."],
-  3: ["Add your agents", "Assign a harness to each terminal."],
+  3: ["Add your agents", "Pick a harness — and an optional role — for each terminal."],
 };
 
 // "2 × claude + 2 × cursor" label for a per-pane harness list (preset auto-name).
@@ -181,11 +185,18 @@ function renderPresets() {
 function renderAgents() {
   const grid = $("wiz-harness-grid");
   grid.replaceChildren();
+  const roles = wstate.roles || [];
   wstate.harnesses.forEach((h, i) => {
     const rowEl = document.createElement("div");
     rowEl.className = "wiz-pane-row";
     const span = document.createElement("span");
     span.textContent = "Terminal " + (i + 1);
+
+    // harness + role segments stack vertically in a controls column (the row stays
+    // [label | controls]).
+    const controls = document.createElement("div");
+    controls.className = "wiz-pane-controls";
+
     const seg = document.createElement("div");
     seg.className = "wiz-harness-seg";
     seg.dataset.i = String(i);
@@ -200,8 +211,30 @@ function renderAgents() {
       opt.setAttribute("aria-pressed", hid === h ? "true" : "false");
       seg.appendChild(opt);
     }
+
+    // 17-01: per-pane ROLE — a segmented control (none | coord | build | scout |
+    // review), NOT a dropdown. Mirrors the harness segment; "none" = roleless.
+    const r = roles[i] || core.DEFAULT_ROLE;
+    const rseg = document.createElement("div");
+    rseg.className = "wiz-role-seg";
+    rseg.dataset.i = String(i);
+    rseg.setAttribute("role", "group");
+    rseg.setAttribute("aria-label", "Role for terminal " + (i + 1));
+    for (const rid of KNOWN_ROLES) {
+      const opt = document.createElement("button");
+      opt.type = "button";
+      opt.className = "wiz-role-opt" + (rid === r ? " active" : "");
+      opt.dataset.role = rid;
+      opt.textContent = ROLE_LABELS[rid] || rid;
+      opt.title = rid === "none" ? "no role (homogeneous)" : rid;
+      opt.setAttribute("aria-pressed", rid === r ? "true" : "false");
+      rseg.appendChild(opt);
+    }
+
+    controls.appendChild(seg);
+    controls.appendChild(rseg);
     rowEl.appendChild(span);
-    rowEl.appendChild(seg);
+    rowEl.appendChild(controls);
     grid.appendChild(rowEl);
   });
 }
@@ -249,19 +282,33 @@ function wireOnce() {
   // + NEW: jump to the agents step to build a fresh layout, then "Save as preset"
   $("wiz-preset-new").onclick = () => { wstate = core.setStep({ ...wstate, activePresetId: null }, 3); render(); };
 
-  // per-pane harness — clickable segmented buttons (delegated)
+  // per-pane harness + role — clickable segmented buttons (delegated). Both live in
+  // #wiz-harness-grid; flip active within just the clicked segment (no grid rebuild →
+  // no flicker / focus loss).
   $("wiz-harness-grid").onclick = (e) => {
-    const opt = e.target.closest(".wiz-harness-opt");
-    if (!opt) return;
-    const seg = opt.closest(".wiz-harness-seg");
-    wstate = core.setPaneHarness(wstate, parseInt(seg.dataset.i, 10), opt.dataset.h);
-    // flip active within just this segment (no grid rebuild → no flicker / focus loss)
-    seg.querySelectorAll(".wiz-harness-opt").forEach((b) => {
-      const on = b.dataset.h === opt.dataset.h;
-      b.classList.toggle("active", on);
-      b.setAttribute("aria-pressed", on ? "true" : "false");
-    });
-    renderPresets(); // a manual change desyncs the active preset → clear its highlight
+    const hOpt = e.target.closest(".wiz-harness-opt");
+    if (hOpt) {
+      const seg = hOpt.closest(".wiz-harness-seg");
+      wstate = core.setPaneHarness(wstate, parseInt(seg.dataset.i, 10), hOpt.dataset.h);
+      seg.querySelectorAll(".wiz-harness-opt").forEach((b) => {
+        const on = b.dataset.h === hOpt.dataset.h;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+      renderPresets(); // a manual harness change desyncs the active preset → clear highlight
+      return;
+    }
+    const rOpt = e.target.closest(".wiz-role-opt");
+    if (rOpt) {
+      const seg = rOpt.closest(".wiz-role-seg");
+      wstate = core.setPaneRole(wstate, parseInt(seg.dataset.i, 10), rOpt.dataset.role);
+      seg.querySelectorAll(".wiz-role-opt").forEach((b) => {
+        const on = b.dataset.role === rOpt.dataset.role;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+      // a role pick does NOT desync the active preset (presets are harness-only today).
+    }
   };
 
   // Save current layout as a user preset

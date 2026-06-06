@@ -9,20 +9,23 @@
 // State (plain object; treat as immutable — reducers spread a fresh copy):
 //   { step:1|2|3, name:string, folder:string, count:number,
 //     harnesses:string[]  (length === count, INVARIANT),
+//     roles:string[]      (length === count, INVARIANT; "none" = roleless),
 //     seedPrompt:string, activePresetId:string|null }
 //
-// INVARIANT: harnesses.length === count. count is the SSOT for the pane count;
-// harnesses is fit (padded/truncated) to it after every count/preset change via
-// fit(). (presets.js inverts this — there harnesses is the SSOT and count is
-// derived — because a stored preset is data, whereas the wizard count is a knob
-// the user turns directly.)
+// INVARIANT: harnesses.length === count === roles.length. count is the SSOT for the
+// pane count; harnesses + roles are fit (padded/truncated) to it after every
+// count/preset change via fit()/fitRoles(). (presets.js inverts this for harnesses —
+// there harnesses is the SSOT and count is derived — because a stored preset is data,
+// whereas the wizard count is a knob the user turns directly. Roles are NOT persisted
+// in a preset today — they reset to "none" on preset apply.)
 //
 // Pure module: imports ONLY ./presets.js (for KNOWN_HARNESSES, the harness-id
 // SSOT). Phase 2 swaps that for a live harness catalog.
 
-import { KNOWN_HARNESSES } from "./presets.js";
+import { KNOWN_HARNESSES, KNOWN_ROLES } from "./presets.js";
 
 export const DEFAULT_HARNESS = "claude";
+export const DEFAULT_ROLE = "none"; // 17-01: a roleless (homogeneous) pane
 export const TILE_COUNTS = [1, 2, 4, 6, 9, 10, 12]; // ruling A: keep 9
 
 // basename of a path, slash-delimited: drop empties so a trailing "/" is ignored.
@@ -36,6 +39,16 @@ function fit(harnesses, count) {
   const out = harnesses.slice(0, count);
   const pad = out.length ? out[out.length - 1] : DEFAULT_HARNESS;
   while (out.length < count) out.push(pad);
+  return out;
+}
+
+// Fit a ROLE list to exactly `count` slots: truncate when too long, else pad with
+// DEFAULT_ROLE ("none"). Unlike harness `fit` (which propagates the last value so a
+// "4 × cursor" stays cursor), a GROWN role list pads with "none" — a brand-new pane
+// is roleless until the user explicitly assigns one. Returns a NEW array.
+function fitRoles(roles, count) {
+  const out = roles.slice(0, count);
+  while (out.length < count) out.push(DEFAULT_ROLE);
   return out;
 }
 
@@ -57,6 +70,7 @@ export function createInitialState(opts = {}) {
     folder: opts.folder || "",
     count,
     harnesses: Array(count).fill(seed),
+    roles: Array(count).fill(DEFAULT_ROLE), // 17-01: per-pane role (INVARIANT: length === count)
     seedPrompt: "",
     activePresetId: null,
     cap,
@@ -91,7 +105,13 @@ export function setSeedPrompt(state, p) { return { ...state, seedPrompt: String(
 
 export function setCount(state, n) {
   const count = Math.max(1, n | 0);
-  return { ...state, count, harnesses: fit(state.harnesses, count), activePresetId: null };
+  return {
+    ...state,
+    count,
+    harnesses: fit(state.harnesses, count),
+    roles: fitRoles(state.roles || [], count),
+    activePresetId: null,
+  };
 }
 
 export function setPaneHarness(state, i, harness) {
@@ -100,6 +120,17 @@ export function setPaneHarness(state, i, harness) {
   const harnesses = state.harnesses.slice(); // clone before edit — spread is shallow
   harnesses[i] = harness;
   return { ...state, harnesses, activePresetId: null };
+}
+
+// 17-01: set one pane's ROLE (mirror setPaneHarness). Out of range = no-op. An
+// unknown role id is stored as-is (the UI only offers KNOWN_ROLES); "none" = roleless.
+// Does NOT desync the active preset — presets are harness-only today, so a role pick
+// is orthogonal to the applied preset (the highlight stays).
+export function setPaneRole(state, i, role) {
+  if (!(i >= 0 && i < state.count)) return state;
+  const roles = (state.roles || fitRoles([], state.count)).slice();
+  roles[i] = role;
+  return { ...state, roles };
 }
 
 // ---- preset / no-AI projections ---------------------------------------------
@@ -115,6 +146,9 @@ export function applyPreset(state, preset) {
     ...state,
     count,
     harnesses: fit(preset.harnesses.slice(), count),
+    // presets are harness-only today (roles not persisted) → a preset gives a fresh
+    // layout, so reset roles to "none" for its count. The user assigns roles after.
+    roles: Array(count).fill(DEFAULT_ROLE),
     folder: state.folder.trim() ? state.folder : (preset.folder || ""),
     name: state.name.trim() ? state.name : (preset.name || ""),
     seedPrompt: state.seedPrompt ? state.seedPrompt : (preset.seedPrompt || ""),
@@ -122,10 +156,15 @@ export function applyPreset(state, preset) {
   };
 }
 
-// "Open without AI" = every pane is a plain bash terminal. Keeps the current
-// count; clears the preset (the all-bash layout is not a saved preset).
+// "Open without AI" = every pane is a plain bash terminal (and roleless). Keeps the
+// current count; clears the preset (the all-bash layout is not a saved preset).
 export function openWithoutAI(state) {
-  return { ...state, harnesses: Array(state.count).fill("bash"), activePresetId: null };
+  return {
+    ...state,
+    harnesses: Array(state.count).fill("bash"),
+    roles: Array(state.count).fill(DEFAULT_ROLE),
+    activePresetId: null,
+  };
 }
 
 // ---- validation / projection -------------------------------------------------
@@ -152,6 +191,9 @@ export function toCreateArgs(state) {
     count: state.count,
     harness: state.harnesses[0],
     harnesses: state.harnesses.slice(),
+    // 17-01: per-pane roles (parallel to harnesses; "none" = roleless). createWorkspace
+    // maps "none" → undefined at spawn.
+    roles: (state.roles || fitRoles([], state.count)).slice(),
     prompt: state.seedPrompt,
   };
 }

@@ -8,6 +8,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_HARNESS,
+  DEFAULT_ROLE,
   TILE_COUNTS,
   createInitialState,
   setStep,
@@ -18,6 +19,7 @@ import {
   setSeedPrompt,
   setCount,
   setPaneHarness,
+  setPaneRole,
   applyPreset,
   openWithoutAI,
   canAdvance,
@@ -26,7 +28,7 @@ import {
   gridShape,
   overflowCount,
 } from "./wizard-core.js";
-import { KNOWN_HARNESSES } from "./presets.js";
+import { KNOWN_HARNESSES, KNOWN_ROLES } from "./presets.js";
 
 // A normalized Preset literal (presets.js shape: {id,name,count,harnesses,folder?,seedPrompt?}).
 // INVARIANT count === harnesses.length is honored — applyPreset trusts preset.count
@@ -45,13 +47,15 @@ describe("createInitialState", () => {
     expect(s.count).toBe(1);
     expect(s.harnesses).toHaveLength(s.count);
     expect(s.harnesses).toEqual([DEFAULT_HARNESS]);
+    expect(s.roles).toHaveLength(s.count);
+    expect(s.roles).toEqual([DEFAULT_ROLE]);
     expect(s.activePresetId).toBeNull();
     expect(s.seedPrompt).toBe("");
     expect(s.cap).toBeNull();   // Scheduler cap snapshot — null when unknown (no opts)
     expect(s.working).toBe(0);  // live working-count snapshot — 0 default
     // exact state shape — no stray keys (defaultHarness is an opt, NOT a state field)
     expect(Object.keys(s).sort()).toEqual(
-      ["activePresetId", "cap", "count", "folder", "harnesses", "name", "seedPrompt", "step", "working"],
+      ["activePresetId", "cap", "count", "folder", "harnesses", "name", "roles", "seedPrompt", "step", "working"],
     );
     expect("defaultHarness" in s).toBe(false);
   });
@@ -297,6 +301,63 @@ describe("gridShape", () => {
     expect(gridShape(9)).toEqual({ rows: 3, cols: 3 }); // 3x3
     expect(gridShape(10)).toEqual({ rows: 3, cols: 4 });
     expect(gridShape(12)).toEqual({ rows: 3, cols: 4 });
+  });
+});
+
+describe("per-pane roles (17-01)", () => {
+  it("createInitialState seeds roles[] to 'none', length === count", () => {
+    const s = createInitialState({ count: 3 });
+    expect(s.roles).toEqual([DEFAULT_ROLE, DEFAULT_ROLE, DEFAULT_ROLE]);
+    expect(s.roles.length).toBe(s.count);
+    expect(DEFAULT_ROLE).toBe("none");
+    expect(KNOWN_ROLES).toContain("scout");
+  });
+
+  it("setPaneRole sets one pane, leaves the rest, never mutates input", () => {
+    const s0 = createInitialState({ count: 3 });
+    const before = snap(s0);
+    const s1 = setPaneRole(s0, 1, "builder");
+    expect(s1.roles).toEqual(["none", "builder", "none"]);
+    expect(s0).toEqual(before); // input untouched (fresh array)
+    expect(setPaneRole(s1, 9, "scout")).toBe(s1); // out of range = no-op (same ref)
+    expect(setPaneRole(s1, -1, "scout")).toBe(s1);
+  });
+
+  it("setCount fits roles: pads new panes with 'none', truncates extras", () => {
+    let s = createInitialState({ count: 2 });
+    s = setPaneRole(s, 0, "coordinator");
+    s = setPaneRole(s, 1, "scout");
+    s = setCount(s, 4); // grow: existing kept, new panes 'none'
+    expect(s.roles).toEqual(["coordinator", "scout", "none", "none"]);
+    expect(s.roles.length).toBe(4);
+    s = setCount(s, 1); // shrink: truncate to count
+    expect(s.roles).toEqual(["coordinator"]);
+  });
+
+  it("toCreateArgs carries roles parallel to harnesses", () => {
+    let s = createInitialState({ count: 2, defaultHarness: "claude" });
+    s = setPaneRole(s, 0, "coordinator");
+    s = setPaneRole(s, 1, "builder");
+    const args = toCreateArgs(s);
+    expect(args.roles).toEqual(["coordinator", "builder"]);
+    expect(args.harnesses.length).toBe(args.roles.length);
+    expect(args.count).toBe(2);
+  });
+
+  it("applyPreset resets roles to 'none' for the preset count (presets are harness-only)", () => {
+    let s = createInitialState({ count: 1 });
+    s = setPaneRole(s, 0, "reviewer");
+    s = applyPreset(s, fakePreset({ count: 2, harnesses: ["claude", "cursor"] }));
+    expect(s.roles).toEqual(["none", "none"]);
+    expect(s.roles.length).toBe(s.count);
+  });
+
+  it("openWithoutAI clears roles to 'none' (bash panes are roleless)", () => {
+    let s = createInitialState({ count: 2 });
+    s = setPaneRole(s, 0, "scout");
+    s = openWithoutAI(s);
+    expect(s.harnesses).toEqual(["bash", "bash"]);
+    expect(s.roles).toEqual(["none", "none"]);
   });
 });
 

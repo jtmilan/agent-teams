@@ -1274,15 +1274,20 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
 // uses the single `harness` (the legacy path — submitModal/quickCreate). The mixed
 // seam already lives in spawnPane(harnessOverride); this just feeds it per index.
 // `ws.harness` (the workspace default used by reopen/add-agent) tracks pane 0.
-// `role` (17-01) applies the chosen role to every pane in this create.
-async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses }) {
+// `roles` (17-01, optional) is the per-pane role list from the wizard ("none" =
+// roleless); when absent the scalar `role` (the add-agent modal) applies to every pane.
+async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles }) {
   const perPane = (Array.isArray(harnesses) && harnesses.length === count) ? harnesses : Array(count).fill(harness);
+  // 17-01: per-pane roles (wizard) take precedence; map "none"/"" → undefined
+  // (homogeneous). Fall back to the single `role` (add-agent) for every pane.
+  const perRole = (Array.isArray(roles) && roles.length === count)
+    ? roles.map((r) => (r && r !== "none" ? r : undefined))
+    : Array(count).fill(role || undefined);
   const wsId = newWsId();
   workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], counter: 0, count, dormant: false };
-  // 17-01: every pane in this create gets the chosen role (per-pane picker; team
-  // presets are a follow-up). Empty/none → undefined → homogeneous panes (back-compat).
-  // Per-pane harness (wizard presets) + role compose: harness from perPane[i], role shared.
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, role || undefined);
+  // Per-pane harness (wizard presets) + per-pane role compose: harness from perPane[i],
+  // role from perRole[i]. spawnPane persists each into ws.harnesses[]/ws.roles[].
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, perRole[i]);
   gridMode = count > 1; // a multi-pane workspace opens in grid view (else relayout shows one pane)
   setActiveWs(wsId);
   persistWorkspaces();
@@ -1896,20 +1901,23 @@ let bridgeIntegPath = null;    // abs path of the assembled integration worktree
 let bridgeAssembling = false;  // assembly in flight (concurrency guard for the wave-1→2 step)
 let bridgeCodePaneIds = [];    // the wave-1 code pane ids (used to assemble the integ tree)
 
-// live panes of the active workspace. The per-pane harness AND role ARE tracked in
-// the model (spawnPane persists ws.harnesses[idx] / ws.roles[idx] at the same spawn
-// index it bakes into the id `${wsId}-p${idx}`), so map each pane to ITS harness/role
-// by that index — NOT positionally (closeWorkspace compacts paneIds without
-// reindexing harnesses/roles). The orchestrator interpolates both into the per-pane
-// task prompt (lib.rs build_orchestration_prompt), so a mislabel mis-instructs it.
+// live panes of the active workspace, each with its PER-PANE harness + role (17-01).
+// harness/role are keyed by the spawn counter encoded in the pane id (`${wsId}-p${idx}`),
+// NOT the filtered `paneIds` position — `ws.harnesses[]`/`ws.roles[]` are counter-indexed
+// (spawnPane uses `ws.counter++`) and the close path filters `paneIds` WITHOUT splicing
+// them, so a positional lookup would drift after a close. `|| ws.harness` covers a
+// pre-harnesses[] workspace; a roleless pane → null (rendered as id · harness + a pill).
 function bridgeLivePanes() {
   const ws = activeWs ? workspaces[activeWs] : null;
   if (!ws) return [];
+  const harnesses = ws.harnesses || [];
+  const roles = ws.roles || [];
+  const idxOf = (id) => { const m = /-p(\d+)$/.exec(id); return m ? Number(m[1]) : -1; };
   return ws.paneIds
     .filter((id) => sessions[id])
     .map((id) => {
-      const idx = Number(id.slice(id.lastIndexOf("-p") + 2)); // spawn index = harnesses/roles key
-      return { id, harness: (ws.harnesses && ws.harnesses[idx]) || ws.harness, role: (ws.roles && ws.roles[idx]) || undefined };
+      const i = idxOf(id);
+      return { id, harness: (i >= 0 && harnesses[i]) || ws.harness, role: (i >= 0 ? roles[i] : null) || null };
     });
 }
 
@@ -1992,7 +2000,14 @@ function openBridge() {
     row.className = "br-pane-row";
     const label = document.createElement("span");
     label.className = "br-pane-id";
-    label.textContent = p.role ? `${p.id} · ${p.harness} · ${p.role}` : `${p.id} · ${p.harness}`;
+    label.textContent = `${p.id} · ${p.harness}`; // role moved to its own pill (label truncates)
+    // 17-01: the per-pane ROLE as its own always-legible pill (accent when set, a muted
+    // "no role" otherwise so every pane's role slot is visible — the same role the
+    // backend honors in orchestrate). The cramped .br-pane-id label was hiding it.
+    const rolePill = document.createElement("span");
+    rolePill.className = "br-role-pill" + (p.role ? "" : " empty");
+    rolePill.textContent = p.role || "no role";
+    if (p.role) rolePill.title = `role: ${p.role}`;
     const input = document.createElement("input");
     input.className = "br-focus";
     input.dataset.id = p.id;
@@ -2000,7 +2015,7 @@ function openBridge() {
     input.dataset.role = p.role || ""; // carry the typed role to synthesizeBridge (→ orchestrate)
     input.placeholder = "focus (optional)";
     input.value = p.harness; // pre-fill with the harness as a default focus hint
-    row.append(label, input);
+    row.append(label, rolePill, input);
     list.appendChild(row);
   }
   document.getElementById("br-goal").value = "";

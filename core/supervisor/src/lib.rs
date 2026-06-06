@@ -354,6 +354,11 @@ pub fn workspace_key(pane_id: &str) -> &str {
 pub struct Supervisor {
     pub id: String,
     pub harness: Harness,
+    /// 17-01: the pane's typed role, captured from `spec.role` at spawn. The live,
+    /// id-keyed home for a pane's role — so orchestrate can render it role-aware even
+    /// after a pane close (the frontend's index-keyed `roles[]` drifts on close).
+    /// `None` = a homogeneous pane (today's default).
+    pub role: Option<roles::AgentRole>,
     master: Box<dyn MasterPty + Send>, // kept for resize (sync PTY size to the UI terminal)
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
@@ -498,6 +503,8 @@ impl Supervisor {
         Ok(Supervisor {
             id: spec.id.clone(),
             harness: spec.harness,
+            // 17-01: capture the role (Copy) so orchestrate can read it per live pane.
+            role: spec.role,
             master: pair.master,
             child,
             writer,
