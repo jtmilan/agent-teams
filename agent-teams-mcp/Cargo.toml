@@ -23,6 +23,10 @@ anyhow = "1"
 agent-teams-core = { path = "../core/mcp", features = ["schema"] }
 # Phase 10 / Mem-1: OFF by default (inert-first). Enabled by `memory-notes`.
 agent-teams-memory = { path = "../core/memory", features = ["schema"], optional = true }
+# Phase 14 / item 4b: OFF by default (inert-first). Enabled by `task-tools`. No
+# schema feature — core/task carries no schemars dep; task.rs projects to local
+# JsonSchema view types.
+agent-teams-task = { path = "../core/task", optional = true }
 
 [features]
 # PHASE B — INCOMPLETE. Compiles the skeleton module tree under `src/phase_b/`
@@ -38,3 +42,9 @@ phase-b-mutations = []
 # SEPARATE memory_tool_router merged in new() only under this feature, so default
 # builds do not advertise the tools. Ungated (pure file I/O, no allow_mutations).
 memory-notes = ["dep:agent-teams-memory"]
+
+# PHASE 14 / item 4b — task_* lifecycle tools. Inert-first: pulls core/task + a
+# SEPARATE task_tool_router merged in new() only under this feature. Ungated (pure
+# file I/O, no allow_mutations); creation is append-only (C4), writes carry
+# provenance (C2), advances are scope-gated (4c), and quotas are capped (C6).
+task-tools = ["dep:agent-teams-task"]

@@ -34,6 +34,17 @@ pub struct InjectConfig {
     /// MCP config's `env` block so the sidecar resolves the same live state the
     /// app does, without relying on env inheriting two hops down (D56, R6).
     pub state_root: PathBuf,
+    /// the pane's own id — written into the MCP `env` block as `AGENT_TEAMS_PANE_ID`
+    /// (enablement slice, C2 provenance). Same proven channel as `state_root`: the
+    /// sidecar reads it from its own process env, not a fragile two-hop inherit.
+    pub pane_id: String,
+    /// the team-shared memory repo-key — written as `AGENT_TEAMS_MEMORY_REPO_KEY`
+    /// (C7) so a workspace's panes share ONE memory store instead of fragmenting
+    /// per worktree cwd.
+    pub repo_key: String,
+    /// the per-pane task transition scope — written as `AGENT_TEAMS_TASK_SCOPE` (4c)
+    /// so a pane may advance only the tasks it authored.
+    pub task_scope: String,
 }
 
 impl InjectHarness {
@@ -113,7 +124,10 @@ pub fn inject_mcp_config(
     let tmpl = fs::read_to_string(cfg.templates_dir.join(tmpl_name))?;
     let rendered = tmpl
         .replace("{{SIDECAR}}", &sidecar_bin.to_string_lossy())
-        .replace("{{STATE_DIR}}", &cfg.state_root.to_string_lossy());
+        .replace("{{STATE_DIR}}", &cfg.state_root.to_string_lossy())
+        .replace("{{PANE_ID}}", &cfg.pane_id)
+        .replace("{{REPO_KEY}}", &cfg.repo_key)
+        .replace("{{TASK_SCOPE}}", &cfg.task_scope);
 
     match write_target {
         McpTarget::StagedSibling => {
@@ -231,6 +245,10 @@ mod mcp_tests {
             // real templates from `templates_dir()`.
             templates_dir: staged,
             state_root,
+            // enablement slice (C2/C7/4c) — the env vars the sidecar reads.
+            pane_id: format!("ws-{tag}-p0"),
+            repo_key: format!("ws-{tag}"),
+            task_scope: format!("ws-{tag}-p0"),
         }
     }
 
@@ -274,6 +292,11 @@ mod mcp_tests {
         let srv = &v["mcpServers"]["agent-teams"];
         assert_eq!(srv["command"], "/abs/path/to/agent-teams-mcp");
         assert_eq!(srv["env"]["AGENT_TEAMS_STATE_DIR"], state.to_string_lossy().as_ref());
+        // enablement slice: the sidecar's provenance (C2) + memory key (C7) + task
+        // scope (4c) ride the same proven env block as STATE_DIR.
+        assert_eq!(srv["env"]["AGENT_TEAMS_PANE_ID"], "ws-claude-p0");
+        assert_eq!(srv["env"]["AGENT_TEAMS_MEMORY_REPO_KEY"], "ws-claude");
+        assert_eq!(srv["env"]["AGENT_TEAMS_TASK_SCOPE"], "ws-claude-p0");
         assert!(srv["args"].as_array().unwrap().is_empty());
 
         // NO exclude entry was added (file is not in the worktree)
@@ -324,6 +347,9 @@ mod mcp_tests {
         assert_eq!(srv["args"][0], "-c");
         assert_eq!(srv["args"][1], "exec '/abs/path/to/agent-teams-mcp'");
         assert_eq!(srv["env"]["AGENT_TEAMS_STATE_DIR"], state.to_string_lossy().as_ref());
+        assert_eq!(srv["env"]["AGENT_TEAMS_PANE_ID"], "ws-cursor-p0");
+        assert_eq!(srv["env"]["AGENT_TEAMS_MEMORY_REPO_KEY"], "ws-cursor");
+        assert_eq!(srv["env"]["AGENT_TEAMS_TASK_SCOPE"], "ws-cursor-p0");
 
         // excluded exactly once, idempotent on a second inject
         inject_mcp_config(&cfg, InjectHarness::Cursor, &sidecar).expect("inject cursor again");

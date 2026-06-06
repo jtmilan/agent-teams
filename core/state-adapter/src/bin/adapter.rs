@@ -52,7 +52,7 @@ fn cmd_inject(args: &[String]) {
         .map(PathBuf::from)
         .unwrap_or_else(|_| fail("AGENT_TEAMS_HOOKS_DIR unset (point it at core/hooks/)"));
     let cfg = InjectConfig {
-        workspace_id: wsid,
+        workspace_id: wsid.clone(),
         repo_dir: repo,
         writer_path: hooks.join("state-writer.sh"),
         templates_dir: hooks,
@@ -61,6 +61,10 @@ fn cmd_inject(args: &[String]) {
         state_root: std::env::var("AGENT_TEAMS_STATE_DIR")
             .map(PathBuf::from)
             .unwrap_or_default(),
+        // Only rendered by inject_mcp_config; unused by this hook-only dogfood CLI.
+        pane_id: wsid.clone(),
+        repo_key: wsid.clone(),
+        task_scope: wsid,
     };
     match inject(&cfg, harness) {
         Ok(p) => println!("injected {} → {}", harness_str_inject(harness), p.display()),

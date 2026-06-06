@@ -288,6 +288,13 @@ pub struct Transition {
     pub by: Actor,
     /// unix-ms, caller-supplied (the core has no clock).
     pub at: u64,
+    /// The agent-supplied task title, set ONLY on the GENESIS line (`from ==
+    /// None`) by [`create_task`] — the append-only, lost-update-free home for a
+    /// task's title (C4). `None` on every non-genesis transition AND on
+    /// operator / pre-enablement genesis lines. `#[serde(default)]` ⇒ old log
+    /// lines without the field round-trip to `None` (a back-compat add).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// The transition-log path: `<state_root>/../<name>-tasks-log.jsonl` — a NEW
@@ -394,8 +401,111 @@ pub fn transition(
             to,
             by,
             at,
+            // A non-genesis edge carries no title (the title lives on the genesis
+            // line written by `create_task`). `transition` is never the create path.
+            title: None,
         },
     )
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Agent-create path + caps (item 4b enablement — C4 / C6)
+//
+// C4 — task CREATION is routed onto the append-only log, NOT the mutable store.
+// [`create_task`] appends a GENESIS `Created` line that ALSO carries the agent-
+// supplied `title`, so an agent NEVER writes the lost-update-prone `tasks.jsonl`
+// (that file stays the operator-owned kanban writer — `upsert_task`). The title
+// AND the lifecycle of an agent-created task both live in the concurrency-safe
+// log; reads fold both. This is what closes the `task_create` lost-update race.
+//
+// C6 — a title byte cap ([`validate_title`]) here, plus (enforced at the MCP tool
+// boundary, where the log is already read) a genesis-count cap ([`MAX_TASKS`]) and
+// a per-task transition-count cap ([`MAX_TRANSITIONS_PER_TASK`], which bounds the
+// `Doing↔Review` cycle). Without the per-task cap a single looping/injected agent
+// could append unbounded lines → fill the disk + quadratically degrade every read
+// (the task analog of the memory read-amplifier). The caps live as consts HERE
+// (SSOT) but the count checks run at the boundary so this crate keeps its clean
+// append-only-no-read concurrency contract.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Max bytes for an agent-supplied task title (mirrors `core/memory`'s
+/// `MAX_TITLE_BYTES`). Enforced by [`validate_title`] / [`create_task`].
+pub const MAX_TASK_TITLE_BYTES: usize = 4_096;
+
+/// Max distinct tasks (genesis lines) in one log — the count cap the MCP
+/// `task_create` enforces (it already reads the log to dedup/fold). Bounds total
+/// store growth from a create-loop.
+pub const MAX_TASKS: usize = 10_000;
+
+/// Max transition lines for a SINGLE task. The legal graph has a `Doing↔Review`
+/// cycle, so without this one task could append unbounded lines (disk + a per-read
+/// fold amplifier). Enforced by the MCP `task_transition`. Generous: a real task
+/// transitions a handful of times; 64 still allows ~30 review round-trips.
+pub const MAX_TRANSITIONS_PER_TASK: usize = 64;
+
+/// Validate an agent-supplied task title against [`MAX_TASK_TITLE_BYTES`]. PURE;
+/// returns a human error string on violation (the MCP layer renders it as a
+/// structured rejection). An EMPTY title is allowed (a placeholder card).
+pub fn validate_title(title: &str) -> Result<(), String> {
+    if title.len() > MAX_TASK_TITLE_BYTES {
+        return Err(format!(
+            "title exceeds {MAX_TASK_TITLE_BYTES} bytes ({} bytes)",
+            title.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Append a GENESIS `Created` transition carrying the agent-supplied `title` —
+/// the append-only, lost-update-free home for a task's title (C4). Does NOT touch
+/// the mutable `tasks.jsonl` store. Validates the title FIRST: an oversize title
+/// returns `Err(InvalidData)` and appends NOTHING (mirrors [`transition`]'s
+/// validate-then-append). The genesis edge is trivially legal (`None → Created`).
+pub fn create_task(
+    log_path: &Path,
+    task_id: &str,
+    title: &str,
+    by: Actor,
+    at: u64,
+) -> std::io::Result<()> {
+    validate_title(title)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    append_transition(
+        log_path,
+        &Transition {
+            task_id: task_id.to_string(),
+            from: None,
+            to: Lifecycle::Created,
+            by,
+            at,
+            title: Some(title.to_string()),
+        },
+    )
+}
+
+/// The agent-supplied title of `task_id`, read from its GENESIS line (`from ==
+/// None`), or `None` if the task has no genesis-with-title in the log (an
+/// operator-store-only task, or a pre-enablement genesis line). Does not sort
+/// (genesis is the first line for a task; append order is causal order).
+pub fn genesis_title(log: &[Transition], task_id: &str) -> Option<String> {
+    log.iter()
+        .find(|t| t.task_id == task_id && t.from.is_none())
+        .and_then(|t| t.title.clone())
+}
+
+/// Distinct task ids that have a genesis (`from == None`) line in the log, in
+/// first-seen (append/causal) order — the log-resident (agent-created) tasks,
+/// distinct from the operator-owned mutable store. A reader unions these with the
+/// store so an agent-created task (which never touches `tasks.jsonl`) is visible.
+pub fn log_task_ids(log: &[Transition]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for t in log.iter().filter(|t| t.from.is_none()) {
+        if seen.insert(t.task_id.clone()) {
+            out.push(t.task_id.clone());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -597,6 +707,7 @@ mod tests {
                 workspace_id: "ws1".into(),
             },
             at,
+            title: None,
         }
     }
 
@@ -707,6 +818,7 @@ mod tests {
                                 workspace_id: format!("ws{thread_id}"),
                             },
                             at: (thread_id * K + k) as u64,
+                            title: None,
                         },
                     )
                     .unwrap();
@@ -825,5 +937,103 @@ mod tests {
             let back: Actor = serde_json::from_str(&json).unwrap();
             assert_eq!(back, a);
         }
+    }
+
+    // ─── Agent-create path + caps (item 4b enablement — C4 / C6) ─────────────
+
+    /// 15. C4 — `create_task` appends a GENESIS line that carries the title to the
+    ///     APPEND-ONLY log (never the mutable store). `genesis_title` reads it back,
+    ///     `current_lifecycle` folds to `Created`, and NO `tasks.jsonl` is written
+    ///     (the lost-update-prone file is untouched — the race is gone).
+    #[test]
+    fn create_task_routes_title_to_log_not_store() {
+        let s = Scratch::new("createtask");
+        let log_path = tasks_log_path(s.state_root()).unwrap();
+        let store_path = tasks_path(s.state_root()).unwrap();
+
+        create_task(
+            &log_path,
+            "task_1",
+            "wire the widget",
+            Actor::Pane { workspace_id: "ws1-p0".into() },
+            1_000,
+        )
+        .unwrap();
+
+        let log = read_transitions(&log_path);
+        assert_eq!(log.len(), 1, "exactly one genesis line appended");
+        assert_eq!(genesis_title(&log, "task_1").as_deref(), Some("wire the widget"));
+        assert_eq!(current_lifecycle(&log, "task_1"), Lifecycle::Created);
+        // The mutable store was NEVER touched — C4: no full-file rewrite on create.
+        assert!(
+            !store_path.exists(),
+            "create_task must NOT write the mutable tasks.jsonl store"
+        );
+        // A non-genesis transition carries no title.
+        transition(&log_path, "task_1", Some(Lifecycle::Created), Lifecycle::Doing, Actor::Operator, 2)
+            .unwrap();
+        let log = read_transitions(&log_path);
+        assert_eq!(
+            genesis_title(&log, "task_1").as_deref(),
+            Some("wire the widget"),
+            "title stays on the genesis line; later transitions don't carry it"
+        );
+        assert!(log[1].title.is_none(), "non-genesis transition has title=None");
+    }
+
+    /// 16. C6 — `create_task` REJECTS an oversize title and appends NOTHING.
+    #[test]
+    fn create_task_rejects_oversize_title() {
+        let s = Scratch::new("oversizetitle");
+        let log_path = tasks_log_path(s.state_root()).unwrap();
+        let big = "x".repeat(MAX_TASK_TITLE_BYTES + 1);
+
+        let err = create_task(&log_path, "task_big", &big, Actor::Operator, 1)
+            .expect_err("oversize title must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_transitions(&log_path).len(),
+            0,
+            "a rejected oversize-title create must append NOTHING"
+        );
+        // The boundary value (exactly MAX) is accepted.
+        let ok = "y".repeat(MAX_TASK_TITLE_BYTES);
+        create_task(&log_path, "task_ok", &ok, Actor::Operator, 2).unwrap();
+        assert_eq!(read_transitions(&log_path).len(), 1);
+        assert!(validate_title("").is_ok(), "an empty title is allowed");
+    }
+
+    /// 17. `log_task_ids` returns the DISTINCT genesis-line task ids in first-seen
+    ///     order — the agent-created tasks a reader unions with the store.
+    #[test]
+    fn log_task_ids_lists_genesis_tasks_in_order() {
+        let s = Scratch::new("logids");
+        let log_path = tasks_log_path(s.state_root()).unwrap();
+        create_task(&log_path, "t_a", "a", Actor::Operator, 1).unwrap();
+        create_task(&log_path, "t_b", "b", Actor::Operator, 2).unwrap();
+        // A non-genesis transition for t_a must NOT add a duplicate id.
+        transition(&log_path, "t_a", Some(Lifecycle::Created), Lifecycle::Doing, Actor::Operator, 3)
+            .unwrap();
+        create_task(&log_path, "t_c", "c", Actor::Operator, 4).unwrap();
+
+        let log = read_transitions(&log_path);
+        assert_eq!(
+            log_task_ids(&log),
+            vec!["t_a".to_string(), "t_b".to_string(), "t_c".to_string()],
+            "distinct genesis ids in append order; a later transition adds no dup"
+        );
+    }
+
+    /// 18. BACK-COMPAT — a genesis line serialized in the OLD format (no `title`
+    ///     field) deserializes with `title == None` (the `#[serde(default)]`),
+    ///     so the field add never breaks an existing on-disk log.
+    #[test]
+    fn old_format_genesis_line_deserializes_to_none_title() {
+        let old = r#"{"task_id":"t_old","from":null,"to":"created","by":{"kind":"operator"},"at":7}"#;
+        let t: Transition = serde_json::from_str(old).expect("old line must still parse");
+        assert_eq!(t.task_id, "t_old");
+        assert!(t.title.is_none(), "a pre-enablement genesis line folds title→None");
+        assert!(t.from.is_none());
+        assert_eq!(t.to, Lifecycle::Created);
     }
 }
