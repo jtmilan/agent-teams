@@ -53,6 +53,10 @@ mod phase_b;
 /// under `--features memory-notes`; a separate `memory_tool_router` merged in `new()`.
 #[cfg(feature = "memory-notes")]
 mod memory;
+/// Phase 14 / item 4b — the `task_*` lifecycle tools, compiled + registered only
+/// under `--features task-tools`; a separate `task_tool_router` merged in `new()`.
+#[cfg(feature = "task-tools")]
+mod task;
 
 /// Read-only MCP server. Holds the resolved state dir + the macro-generated
 /// tool router. `Clone` is cheap (a `PathBuf` + an `Arc`-backed router).
@@ -121,6 +125,8 @@ impl TeamServer {
         router.merge(Self::mutation_tool_router());
         #[cfg(feature = "memory-notes")]
         router.merge(Self::memory_tool_router());
+        #[cfg(feature = "task-tools")]
+        router.merge(Self::task_tool_router());
         Self {
             state_dir,
             tool_router: router,
@@ -477,6 +483,15 @@ impl ServerHandler for TeamServer {
              no app required, no allow_mutations gate): create_memory, search_memories, \
              find_backlinks, suggest_connections, get_memory, list_memories, update_memory, \
              delete_memory; get_memory_graph (Phase 11 read-only {nodes,edges} projection).",
+        );
+        #[cfg(feature = "task-tools")]
+        instructions.push_str(
+            " Task tools (Phase 14, UNGATED local file I/O — no app required, no \
+             allow_mutations gate): task_list, task_get (READ the board, each row's \
+             lifecycle folded from the append-only transition log; unions the operator \
+             kanban with agent-created tasks); task_create {title} (server-minted id, \
+             append-only genesis — never the mutable store); task_transition {id,to} \
+             (advance the legal lifecycle graph; scope-gated to a pane's own tasks).",
         );
         info.instructions = Some(instructions);
         info

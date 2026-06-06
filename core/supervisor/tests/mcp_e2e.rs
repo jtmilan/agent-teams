@@ -102,6 +102,9 @@ fn claude_pane_lists_and_calls_team_get_queue() {
         writer_path: staged.join("state-writer.sh"),
         templates_dir: staged.clone(),
         state_root: state.clone(),
+        pane_id: "e2e-p0".into(),
+        repo_key: "e2e".into(),
+        task_scope: "e2e-p0".into(),
     };
     let mcp_cfg = inject_mcp_config(&cfg, InjectHarness::Claude, &sidecar_bin())
         .expect("inject claude")
@@ -150,6 +153,9 @@ fn cursor_pane_lists_and_calls_team_get_queue() {
         writer_path: staged.join("state-writer.sh"),
         templates_dir: staged.clone(),
         state_root: state.clone(),
+        pane_id: "e2e-p0".into(),
+        repo_key: "e2e".into(),
+        task_scope: "e2e-p0".into(),
     };
     // cursor injection writes <wt>/.cursor/mcp.json and returns None
     let none = inject_mcp_config(&cfg, InjectHarness::Cursor, &sidecar_bin()).expect("inject cursor");

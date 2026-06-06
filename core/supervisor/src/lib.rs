@@ -289,6 +289,21 @@ pub fn remove_worktree(repo: &Path, id: &str, path: &Path) -> std::io::Result<()
     Ok(())
 }
 
+/// Derive the WORKSPACE key shared by a team's panes from a pane id (enablement
+/// slice — C7 / 4c). Pane ids are `<workspace>-p<N>` (e.g. `ws28901x0-p3`); the
+/// workspace key is the `<workspace>` prefix, SHARED by every pane of that team.
+/// Used to pin the memory repo-key so a team's panes share ONE memory store rather
+/// than fragmenting into per-worktree (per-cwd) partitions. Falls back to the whole
+/// id when there is no `-p<digits>` suffix (degrades to per-pane = unshared, never
+/// wrong). PURE — split out so it is unit-tested and computed exactly once at spawn.
+pub fn workspace_key(pane_id: &str) -> &str {
+    pane_id
+        .rsplit_once("-p")
+        .filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        .map(|(ws, _)| ws)
+        .unwrap_or(pane_id)
+}
+
 /// A live PTY-backed agent session.
 pub struct Supervisor {
     pub id: String,
@@ -308,6 +323,10 @@ impl Supervisor {
         state_root: &Path,
         sidecar_bin: &Path,
     ) -> std::io::Result<Self> {
+        // The team-shared memory key (C7) and per-pane task scope (4c), derived ONCE
+        // so the InjectConfig env block and the cmd.env below can never disagree.
+        let ws_key = workspace_key(&spec.id).to_string();
+
         // Per-pane MCP config path for claude (set by the inject block below; None
         // for cursor/bash or if inject fails → mcp_args degrades to no flag, AC-6).
         let mut claude_mcp_cfg: Option<PathBuf> = None;
@@ -318,6 +337,14 @@ impl Supervisor {
                 writer_path: hooks_dir.join("state-writer.sh"),
                 templates_dir: hooks_dir.to_path_buf(),
                 state_root: state_root.to_path_buf(),
+                // Enablement slice (C2/C7/4c): the sidecar reads these from its OWN
+                // process env, which the harness sets from the injected mcp.json
+                // `env` block (the PROVEN channel — STATE_DIR rides it). pane_id =
+                // provenance (Actor::Pane); repo_key = the team-shared memory store;
+                // task_scope = the pane's own-task transition scope.
+                pane_id: spec.id.clone(),
+                repo_key: ws_key.clone(),
+                task_scope: spec.id.clone(),
             };
             inject(&cfg, ih)?;
             // Inject the read-only stdio MCP sidecar (16-01 / D56). SEPARATE from
@@ -389,6 +416,12 @@ impl Supervisor {
         // arg. Without it every agent write attributes to the "unknown" sentinel, hollowing
         // the audit floor. It is an advisory HINT (a pane could re-export it), not auth.
         cmd.env("AGENT_TEAMS_PANE_ID", &spec.id);
+        // Enablement slice (C7 / 4c): the team-shared memory repo-key + the per-pane
+        // task scope. Belt-and-suspenders alongside the injected mcp.json `env` block
+        // (the sidecar's authoritative channel) — set here too so an inheriting child
+        // sees them and the two never diverge (ws_key is computed once above).
+        cmd.env("AGENT_TEAMS_MEMORY_REPO_KEY", &ws_key);
+        cmd.env("AGENT_TEAMS_TASK_SCOPE", &spec.id);
         // a real terminal type so the harness TUIs (claude/cursor) paint
         cmd.env("TERM", "xterm-256color");
         // GUI launch loses the shell PATH → inject one so claude/cursor resolve
@@ -529,6 +562,26 @@ fn io_err<E: std::fmt::Display>(e: E) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `workspace_key` strips the `-p<N>` pane suffix to the team-shared key (C7),
+    /// and falls back safely when there is no digit-suffixed `-p` segment.
+    #[test]
+    fn workspace_key_strips_pane_suffix() {
+        // canonical pane id → workspace prefix (shared by every pane of the team)
+        assert_eq!(workspace_key("ws28901x0-p3"), "ws28901x0");
+        assert_eq!(workspace_key("ws96745x1-p0"), "ws96745x1");
+        assert_eq!(workspace_key("ws89069x2-p12"), "ws89069x2");
+        // a workspace id with a hyphen-p in its NAME → only the trailing pane suffix
+        // is stripped (rsplit takes the LAST "-p"; the digit filter guards the rest).
+        assert_eq!(workspace_key("my-project-p1-p0"), "my-project-p1");
+        assert_eq!(workspace_key("my-project"), "my-project"); // "-project" not digits
+        // no pane suffix → whole id (degrades to per-pane, never wrong)
+        assert_eq!(workspace_key("ws28901x0"), "ws28901x0");
+        assert_eq!(workspace_key("plain"), "plain");
+        // `-p` with a non-numeric tail is not a pane suffix
+        assert_eq!(workspace_key("ws-prod"), "ws-prod");
+        assert_eq!(workspace_key("ws-p"), "ws-p"); // empty numeric tail
+    }
 
     #[test]
     fn session_args_claude_create_dictates_id() {
