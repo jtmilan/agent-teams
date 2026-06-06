@@ -384,6 +384,11 @@ impl Supervisor {
         }
         cmd.cwd(&spec.worktree);
         cmd.env("AGENT_TEAMS_STATE_DIR", state_root);
+        // Pane provenance (threat-model C2/C7): the sidecar's memory/task WRITE tools
+        // stamp Actor::Pane from this — server-set here at spawn, NEVER an agent-supplied
+        // arg. Without it every agent write attributes to the "unknown" sentinel, hollowing
+        // the audit floor. It is an advisory HINT (a pane could re-export it), not auth.
+        cmd.env("AGENT_TEAMS_PANE_ID", &spec.id);
         // a real terminal type so the harness TUIs (claude/cursor) paint
         cmd.env("TERM", "xterm-256color");
         // GUI launch loses the shell PATH → inject one so claude/cursor resolve
