@@ -24,6 +24,15 @@ edition = "2021"
 name = "app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Autonomous workers (MVP). OFF by default: the default build ships the GATED
+# `socket_delegate` handler + the fast-ack contract but NOT the live spawn body — a
+# delegation is refused with DELEGATE_UNAVAILABLE rather than spawning unreviewed
+# workers. Flip this ON only AFTER the P1 security review signs off the controller
+# (prototype/autonomous-workers/REVIEW-REQUEST.md). The current live body is an
+# untested, design-pending scaffold (delegate_controller_scaffold).
+delegate-live = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

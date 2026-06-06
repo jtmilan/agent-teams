@@ -311,6 +311,14 @@ pub enum SocketRequest {
     /// from `from` + the operator's `instruction`) to pane `to` through the gate.
     /// ONE relay hop — NO multi-turn agent-to-agent loop, NO second synthesizer.
     Handoff { from: String, to: String, instruction: String },
+    /// Autonomous delegation (MVP spine, depth=1, UDS-only). The app's `socket_delegate`
+    /// controller, run on a DETACHED thread so the serial accept loop is never wedged:
+    /// bridge_new_run → spawn `max_workers` invisible PTY workers FIRST → orchestrate_sync
+    /// (one subtask each) → fan-in (bridge_ready / bridge_synthesize) → write_to_pane ONE
+    /// normalized summary line of final.md back to `parent_id`. Workers auto-retire.
+    /// `parent_id`+`depth` are stamped into manifest.json (forward-compat recursion guard).
+    /// depth>1 is REJECTED in the MVP. Double-gated: `allow_mutations` AND `autonomy_ceiling>=1`.
+    Delegate { parent_id: String, goal: String, max_workers: u32, depth: u32 },
 }
 
 /// The per-op read/write timeout. The SINGLE source of truth both the app
@@ -341,6 +349,31 @@ pub const FAST_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// by the SOCKET timeout before the app's OWN D43 kill-timeout can fire (the app
 /// stays the authority on when synthesis is "too long").
 pub const ORCHESTRATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+// ───────────────────── delegate fairness + depth policy (MVP) ───────────────────
+//
+// Pure, dep-free decision helpers for the autonomous `Delegate` op. The fairness
+// sub-budget + hard cap + depth guard live HERE so the app controller and the
+// prototype simulator agree on the exact admission policy.
+
+/// Hard ceiling on workers per delegation (PRD §5: max_workers ≤ 3).
+pub const DELEGATE_MAX_WORKERS: u32 = 3;
+
+/// FR-7 fairness sub-budget: workers may use at most `max_concurrent - 1` slots so at
+/// least one slot is always reserved for a human-driven pane. Never returns 0.
+pub fn delegate_worker_budget(max_concurrent: usize) -> usize {
+    max_concurrent.saturating_sub(1).max(1)
+}
+
+/// Admitted worker count = min(requested, fairness budget, hard cap), floored at 1.
+/// Mirrors the prototype `_clampWorkerSpawn` so sim and backend agree.
+pub fn delegate_admit(requested: u32, max_concurrent: usize) -> u32 {
+    let budget = delegate_worker_budget(max_concurrent) as u32;
+    requested.min(budget).min(DELEGATE_MAX_WORKERS).max(1)
+}
+
+/// MVP pins depth=1 (no recursion). True only for depth==1.
+pub fn delegate_depth_ok(depth: u32) -> bool { depth == 1 }
 
 /// One `{id, task}` entry in an `Orchestrate{dispatch:false}` preview mapping. The
 /// core mirror of the app's private `Dispatch` row — defined HERE so the structured
@@ -373,6 +406,9 @@ pub enum SocketData {
     /// `Broadcast` (and a dispatched `Orchestrate`) fan-out result: the ids that
     /// received input vs the dead panes that were skipped (never silently dropped).
     Broadcast { sent: Vec<String>, skipped: Vec<String> },
+    /// `Delegate` accepted: the controller is running detached. `run_id` is the bridge
+    /// run dir name; `workers` is the admitted worker count after the fairness clamp.
+    Delegate { run_id: String, workers: u32 },
 }
 
 /// The app's structured reply to a [`SocketRequest`] (one line of JSON). NEVER
@@ -431,6 +467,16 @@ pub mod response_code {
     pub const MUTATIONS_DISABLED: &str = "MUTATIONS_DISABLED";
     /// The request line was not a valid [`SocketRequest`].
     pub const BAD_REQUEST: &str = "BAD_REQUEST";
+    /// `autonomy_ceiling` is L0 (default) — autonomous delegation refused (suggest-only).
+    pub const AUTONOMY_DISABLED: &str = "AUTONOMY_DISABLED";
+    /// depth>1 requested — recursion is out of scope for the MVP (FR-12 deferred).
+    pub const DEPTH_EXCEEDED: &str = "DEPTH_EXCEEDED";
+    /// The Delegate request passed every gate, but the live `socket_delegate`
+    /// controller body is NOT compiled into this binary (the `delegate-live` cargo
+    /// feature is off, pending the security review). The default build ships the gated
+    /// handler + the fast-ack contract but not the spawn loop, so a delegation is
+    /// accepted-but-unavailable rather than silently spawning unreviewed workers.
+    pub const DELEGATE_UNAVAILABLE: &str = "DELEGATE_UNAVAILABLE";
 }
 
 /// MCP runtime config (SIBLING of `state_root`). SAFE defaults: every capability
@@ -468,17 +514,23 @@ pub struct McpConfig {
     /// `allow_mutations` gate inside `handle_socket_request`.
     #[serde(default)]
     pub http_enabled: bool,
+    /// Autonomy ceiling: 0 = L0 (delegate refused / suggest-only, DEFAULT), >=1 permits
+    /// `team_delegate` (FR-13 ladder; MVP only distinguishes 0 vs >=1). Default 0 ⇒ a
+    /// fresh install fails closed on autonomy even if allow_mutations is on.
+    #[serde(default)]
+    pub autonomy_ceiling: u8,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
-// OFF — is auditable at a glance for the security review, and stays `false` even
-// if a future field's type default differs. Equivalent to the derive today (two
-// `false` fields are still derivable, so clippy fires without the allow);
-// intentional.
+// OFF — is auditable at a glance for the security review, and stays at its locked
+// value even if a future field's type default differs. Equivalent to the derive
+// today (two `false` fields + a `0` `autonomy_ceiling` are still derivable, so
+// clippy fires without the allow); intentional. `autonomy_ceiling: 0` ⇒ a fresh
+// install fails closed on autonomous delegation even when `allow_mutations` is on.
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0 }
     }
 }
 
@@ -1481,6 +1533,33 @@ mod tests {
         );
     }
 
+    // ───────────────── delegate MVP wire types + policy (Lane A) ────────────────
+
+    #[test]
+    fn delegate_op_round_trips_through_the_exact_wire_contract() {
+        // delegate → {"op":"delegate","parent_id":..,"goal":..,"max_workers":..,"depth":..}
+        let d = serde_json::to_string(&SocketRequest::Delegate {
+            parent_id: "p".into(),
+            goal: "g".into(),
+            max_workers: 3,
+            depth: 1,
+        })
+        .unwrap();
+        assert_eq!(
+            d,
+            r#"{"op":"delegate","parent_id":"p","goal":"g","max_workers":3,"depth":1}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<SocketRequest>(&d).unwrap(),
+            SocketRequest::Delegate {
+                parent_id: "p".into(),
+                goal: "g".into(),
+                max_workers: 3,
+                depth: 1
+            }
+        );
+    }
+
     #[test]
     fn derive_hmac_key_fails_closed_on_bad_tokens() {
         // Valid: exactly 64 hex chars → Some(32 bytes).
@@ -1546,5 +1625,82 @@ mod tests {
 
         // A bad token (can't derive a key) ⇒ verify refuses even with a 64-hex candidate.
         assert!(!verify_challenge_mac("", nonce, &good));
+    }
+
+    #[test]
+    fn delegate_socket_data_round_trips_with_kind_tag() {
+        let ack = SocketResponse::ok("delegation accepted")
+            .with_data(SocketData::Delegate { run_id: "run-1".into(), workers: 3 });
+        let s = serde_json::to_string(&ack).unwrap();
+        // `kind`-tagged enum is unambiguous on the wire.
+        assert!(s.contains(r#""kind":"delegate""#));
+        let back: SocketResponse = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, ack);
+        match back.data.unwrap() {
+            SocketData::Delegate { run_id, workers } => {
+                assert_eq!(run_id, "run-1");
+                assert_eq!(workers, 3);
+            }
+            other => panic!("expected Delegate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn op_timeout_for_delegate_is_fast_no_listener_wedge() {
+        // Delegate acks fast (the real work runs detached) — it MUST fall in the
+        // FAST window, never the long Orchestrate one, so it can't wedge the
+        // serial listener.
+        let t = op_timeout(&SocketRequest::Delegate {
+            parent_id: "p".into(),
+            goal: "g".into(),
+            max_workers: 3,
+            depth: 1,
+        });
+        assert_eq!(t, FAST_OP_TIMEOUT);
+    }
+
+    #[test]
+    fn delegate_worker_budget_reserves_one_and_never_zero() {
+        // cap-1, but never 0 — at least one slot stays for a human-driven pane.
+        assert_eq!(delegate_worker_budget(3), 2);
+        assert_eq!(delegate_worker_budget(1), 1);
+        assert_eq!(delegate_worker_budget(0), 1);
+    }
+
+    #[test]
+    fn delegate_admit_clamps_to_budget_hard_cap_and_floor() {
+        // Clamped to the fairness budget (cap-1).
+        assert_eq!(delegate_admit(99, 3), 2);
+        assert_eq!(delegate_admit(1, 3), 1);
+        // Hard cap DELEGATE_MAX_WORKERS bites before a large concurrency budget.
+        assert_eq!(delegate_admit(3, 5), 3);
+        // Floored at 1 even when 0 requested.
+        assert_eq!(delegate_admit(0, 3), 1);
+    }
+
+    #[test]
+    fn delegate_depth_ok_only_for_depth_one() {
+        assert!(delegate_depth_ok(1));
+        assert!(!delegate_depth_ok(2));
+    }
+
+    #[test]
+    fn mcp_config_autonomy_ceiling_defaults_to_zero_and_fails_safe() {
+        // The explicit Default fails closed on autonomy.
+        assert_eq!(McpConfig::default().autonomy_ceiling, 0);
+
+        let s = Scratch::new("mcp-config-autonomy");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent ⇒ SAFE default (autonomy OFF), never fails open.
+        assert_eq!(read_mcp_config(s.path()).autonomy_ceiling, 0);
+        // Malformed ⇒ STILL the locked-down default, not enabled.
+        fs::write(&p, "{ not json").unwrap();
+        assert_eq!(read_mcp_config(s.path()).autonomy_ceiling, 0);
+        // Missing field ⇒ serde default 0 (fail safe).
+        fs::write(&p, "{}").unwrap();
+        assert_eq!(read_mcp_config(s.path()).autonomy_ceiling, 0);
+        // Explicit value parses through.
+        fs::write(&p, r#"{"autonomy_ceiling":1}"#).unwrap();
+        assert_eq!(read_mcp_config(s.path()).autonomy_ceiling, 1);
     }
 }

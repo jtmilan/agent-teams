@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Autonomous Workers · Agent Teams</title>
+
+<!--
+  SELF-CONTAINED PROTOTYPE — agent-orchestrated delegation UX.
+  Visual tokens copied VERBATIM from app/src/styles.css + prototype/bridge/* so this
+  reads as native Agent Teams chrome.
+
+  WHAT'S REAL vs SIMULATED:
+    - Layout, queue ranking, invisible-worker panel, kill-switch, and the
+      window.delegateEngine hook contract are real client surfaces you can wire.
+    - Worker spawn, fan-in, and write_to_pane are SCRIPTED via the built-in demo
+      engine. In the app these map onto team_delegate → socket_delegate → Bridge
+      round-trip (spawn-FIRST → orchestrate_sync → bridge_ready → bridge_synthesize
+      → write_to_pane ONE line).
+
+  SIMULATION ENGINE HOOK:
+    window.delegateEngine — replace or extend methods; UI listens via onStateChange().
+    See CONTRACT comment block at bottom of <script>.
+-->
+
+<style>
+* { box-sizing: border-box; }
+:root {
+  --bg:#0a0d12; --panel:#10151e; --elevated:#161c27; --overlay:#1c2433;
+  --line:#222b38; --line-strong:#33404f; --hairline-hi:#2a3340;
+  --fg:#dbe2ec; --fg-secondary:#a8b3c4; --muted:#828ea3; --disabled:#5a6473;
+  --accent:#5b9bff; --accent-hover:#74acff; --accent-strong:#3d7bf0; --on-accent:#06101f;
+  --need:#ffb340; --need-strong:#ffc266; --on-attention:#1a1205;
+  --success:#3fc97f; --danger:#ff6b6b; --warning:#f6c453; --info:#5cc8ff;
+  --selected:#1a2230; --bg-hover:#161d29;
+  --attention-bg:#2a2113; --attention-bg-hover:#33280f;
+  --r-2:6px; --r-3:8px; --r-4:12px; --r-pill:999px;
+  --font-ui:-apple-system,"SF Pro Text",Inter,system-ui,sans-serif;
+  --font-mono:"JetBrains Mono","SF Mono",Menlo,Monaco,monospace;
+  --ease-standard:cubic-bezier(0.2,0,0,1); --ease-emphasis:cubic-bezier(0.3,0,0,1);
+  --worker-ghost:rgba(91,155,255,0.08);
+  --worker-border:rgba(91,155,255,0.22);
+}
+html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+  font-family:var(--font-ui); font-size:13px; -webkit-font-smoothing:antialiased; overflow:hidden; }
+body::before {
+  content:""; position:fixed; inset:0; pointer-events:none; z-index:0;
+  background:
+    radial-gradient(900px 560px at 18% -6%, rgba(91,155,255,0.08), transparent 58%),
+    radial-gradient(700px 480px at 92% 108%, rgba(255,179,64,0.04), transparent 60%);
+}
+
+#app { position:relative; z-index:1; display:flex; height:100vh; min-width:0; }
+
+/* ---- left rail (shared needs_human queue) ---- */
+#rail {
+  width:290px; min-width:290px; background:var(--panel);
+  border-right:1px solid var(--line); display:flex; flex-direction:column;
+}
+#rail-head {
+  display:flex; align-items:center; justify-content:space-between;
+  padding:12px 16px; font-size:11px; font-weight:600; letter-spacing:.08em;
+  color:var(--fg-secondary); border-bottom:1px solid var(--line);
+}
+#rail-head .badge {
+  font-family:var(--font-mono); font-size:10px; padding:2px 8px;
+  border-radius:var(--r-pill); border:1px solid var(--line); color:var(--need);
+  background:var(--attention-bg);
+}
+#queue { list-style:none; margin:0; padding:8px; flex:1 1 0; min-height:80px; overflow-y:auto; }
+.qrow {
+  display:grid; grid-template-columns:16px 1fr; gap:4px 8px;
+  padding:8px 12px; border-radius:var(--r-3); cursor:pointer; margin-bottom:2px;
+  transition:background 120ms var(--ease-standard);
+}
+.qrow:hover { background:var(--bg-hover); }
+.qrow.active { background:var(--selected); box-shadow:inset 2px 0 0 var(--accent); }
+.qrow.needs { background:var(--attention-bg); box-shadow:inset 2px 0 0 var(--need); }
+.qrow.needs:hover { background:var(--attention-bg-hover); }
+.qrow.worker-needs .qid::after {
+  content:"worker"; margin-left:6px; font-size:9px; letter-spacing:.5px;
+  text-transform:uppercase; color:var(--need); border:1px solid color-mix(in srgb,var(--need) 40%,var(--line));
+  border-radius:var(--r-pill); padding:1px 6px; vertical-align:1px;
+}
+.mark { color:var(--need); font-weight:600; }
+.qid { font-family:var(--font-mono); font-size:13px; color:var(--fg); }
+.qmeta { grid-column:2; font-size:11px; color:var(--muted); line-height:1.45; }
+.queue-empty { padding:20px 16px; text-align:center; font-size:11px; color:var(--muted); line-height:1.5; }
+#rail-foot {
+  padding:12px 16px; border-top:1px solid var(--line);
+  font-size:11px; color:var(--muted); line-height:1.45;
+}
+
+/* ---- main: parent pane ---- */
+#main { flex:1; min-width:0; display:flex; flex-direction:column; }
+#topbar {
+  display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+  padding:8px 16px; border-bottom:1px solid var(--line); color:var(--muted);
+}
+#active-label { font-family:var(--font-mono); color:var(--fg); margin-right:auto; }
+.topbar-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.btn {
+  display:inline-flex; align-items:center; gap:6px;
+  background:var(--panel); color:var(--fg); border:1px solid var(--line);
+  border-radius:var(--r-2); padding:6px 12px; font-size:12px; font-weight:500;
+  cursor:pointer; transition:all 140ms var(--ease-standard);
+}
+.btn:hover { border-color:var(--line-strong); background:var(--bg-hover); color:var(--fg); }
+.btn:disabled { opacity:.45; cursor:not-allowed; }
+.btn.accent { background:var(--accent); border-color:var(--accent); color:var(--on-accent); }
+.btn.accent:hover { background:var(--accent-hover); border-color:var(--accent-hover); }
+.btn.danger { border-color:color-mix(in srgb,var(--danger) 50%,var(--line)); color:var(--danger); }
+.btn.danger:hover { background:rgba(255,107,107,0.08); border-color:var(--danger); }
+.btn.ghost-on { color:var(--accent); border-color:color-mix(in srgb,var(--accent) 45%,var(--line)); }
+.btn .k { font-family:var(--font-mono); font-size:10px; color:var(--muted); }
+.stepper {
+  display:inline-flex; align-items:center; gap:0;
+  border:1px solid var(--line-strong); border-radius:var(--r-2); overflow:hidden;
+  background:var(--elevated);
+}
+.stepper button {
+  background:transparent; border:0; color:var(--fg-secondary); width:28px; height:30px;
+  cursor:pointer; font-size:14px;
+}
+.stepper button:hover { background:var(--bg-hover); color:var(--fg); }
+.stepper span {
+  min-width:28px; text-align:center; font-family:var(--font-mono);
+  font-size:12px; border-left:1px solid var(--line); border-right:1px solid var(--line);
+  padding:0 4px;
+}
+
+#parent-wrap { flex:1; min-height:0; display:flex; flex-direction:column; position:relative; }
+#parent-head {
+  display:flex; align-items:center; gap:10px; padding:10px 14px;
+  background:var(--elevated); border-bottom:1px solid var(--line);
+  font-size:11px; color:var(--fg-secondary);
+}
+#parent-head .pill {
+  font-family:var(--font-mono); padding:2px 8px; border-radius:var(--r-pill);
+  border:1px solid var(--line); background:var(--panel); color:var(--fg);
+}
+#parent-head .state-dot {
+  width:7px; height:7px; border-radius:50%; background:var(--success);
+  box-shadow:0 0 8px rgba(63,201,127,0.45);
+}
+#parent-head .state-dot.delegating { background:var(--accent); box-shadow:0 0 8px rgba(91,155,255,0.5);
+  animation:pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 0%,100%{opacity:.6} 50%{opacity:1} }
+
+#terminal {
+  flex:1; min-height:0; overflow-y:auto; padding:14px 16px 20px;
+  font-family:var(--font-mono); font-size:12.5px; line-height:1.55;
+  background:var(--bg); scroll-behavior:smooth;
+}
+#terminal::-webkit-scrollbar { width:9px; }
+#terminal::-webkit-scrollbar-thumb { background:var(--line-strong); border-radius:9px; }
+.tline { margin:0 0 2px; white-space:pre-wrap; word-break:break-word; }
+.tline.dim { color:var(--muted); }
+.tline.sys { color:var(--info); }
+.tline.prompt { color:var(--accent); }
+.tline.user { color:var(--fg-secondary); }
+.tline.writeback {
+  color:var(--success); background:rgba(63,201,127,0.08);
+  border-left:3px solid var(--success); padding:6px 10px; margin:8px 0;
+  border-radius:0 var(--r-2) var(--r-2) 0;
+  animation:writein 400ms var(--ease-emphasis) both;
+}
+@keyframes writein { from{opacity:0; transform:translateX(-6px)} to{opacity:1; transform:none} }
+.tline.escalation { color:var(--need); }
+.cursor {
+  display:inline-block; width:8px; height:14px; background:var(--accent);
+  vertical-align:-2px; animation:blink 1s step-end infinite;
+}
+@keyframes blink { 50%{opacity:0} }
+
+/* ---- invisible workers panel ---- */
+#workers {
+  width:0; min-width:0; overflow:hidden;
+  background:var(--panel); border-left:0 solid var(--line);
+  display:flex; flex-direction:column;
+  transition:width 220ms var(--ease-standard), min-width 220ms var(--ease-standard), border-width 220ms;
+}
+#workers.open {
+  width:320px; min-width:320px; border-left-width:1px;
+}
+#workers-head {
+  display:flex; align-items:center; justify-content:space-between;
+  padding:12px 14px; border-bottom:1px solid var(--line);
+}
+#workers-head h2 {
+  margin:0; font-size:11px; font-weight:600; letter-spacing:.08em;
+  text-transform:uppercase; color:var(--fg-secondary);
+}
+#workers-head .count {
+  font-family:var(--font-mono); font-size:10px; color:var(--muted);
+  border:1px solid var(--line); border-radius:var(--r-pill); padding:2px 8px;
+}
+#workers-list { flex:1; overflow-y:auto; padding:10px; display:flex; flex-direction:column; gap:8px; }
+#workers-foot {
+  padding:10px 14px; border-top:1px solid var(--line);
+  font-size:11px; color:var(--muted); line-height:1.4;
+}
+.wcard {
+  position:relative; border:1px dashed var(--worker-border); border-radius:var(--r-3);
+  background:var(--worker-ghost); padding:10px 12px; overflow:hidden;
+  transition:border-color 200ms, background 200ms, opacity 200ms;
+  animation:cardin 280ms var(--ease-emphasis) both;
+}
+@keyframes cardin { from{opacity:0; transform:translateY(6px)} to{opacity:1; transform:none} }
+.wcard::before {
+  content:""; position:absolute; left:0; top:0; bottom:0; width:3px;
+  background:var(--accent); opacity:.35;
+}
+.wcard.escalated { border-color:color-mix(in srgb,var(--need) 55%,var(--worker-border));
+  background:color-mix(in srgb,var(--need) 6%,var(--panel)); }
+.wcard.escalated::before { background:var(--need); opacity:.9; }
+.wcard.done { opacity:.72; }
+.wcard.done::before { background:var(--success); }
+.wcard.killed { opacity:.4; border-style:dotted; }
+.wtop { display:flex; align-items:center; gap:8px; }
+.wid { font-family:var(--font-mono); font-size:12px; font-weight:600; }
+.wtag {
+  font-size:9px; letter-spacing:.5px; text-transform:uppercase;
+  color:var(--muted); border:1px solid var(--line); border-radius:var(--r-pill); padding:1px 6px;
+}
+.wstatus { margin-left:auto; font-size:10px; font-family:var(--font-mono);
+  letter-spacing:.4px; text-transform:uppercase; color:var(--muted); }
+.wcard.working .wstatus { color:var(--accent); }
+.wcard.escalated .wstatus { color:var(--need); }
+.wcard.done .wstatus { color:var(--success); }
+.wtask { margin-top:6px; font-size:11px; color:var(--muted); line-height:1.4; min-height:14px; }
+.wbar { position:absolute; left:0; right:0; bottom:0; height:2px; overflow:hidden; }
+.wcard.working .wbar::after {
+  content:""; position:absolute; inset:0; transform:translateX(-100%);
+  background:linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation:shimmer 1.2s linear infinite;
+}
+@keyframes shimmer { to{ transform:translateX(100%); } }
+
+/* demo chips under terminal */
+#demo-bar {
+  border-top:1px solid var(--line); padding:10px 14px;
+  display:flex; flex-wrap:wrap; gap:8px; background:rgba(16,21,30,0.55);
+}
+.chip {
+  font-size:11px; color:var(--fg-secondary); background:var(--panel);
+  border:1px solid var(--line-strong); border-radius:var(--r-pill); padding:5px 11px;
+  cursor:pointer; transition:all 140ms var(--ease-standard);
+}
+.chip:hover { color:var(--fg); border-color:var(--accent); background:var(--bg-hover); }
+
+@media (prefers-reduced-motion: reduce) {
+  .wcard.working .wbar::after, #parent-head .state-dot.delegating, .cursor { animation:none; }
+  .tline.writeback, .wcard { animation:none; }
+  #terminal { scroll-behavior:auto; }
+}
+@media (max-width: 960px) {
+  #workers.open { width:260px; min-width:260px; }
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="rail">
+    <div id="rail-head">
+      <span>WHO NEEDS YOU</span>
+      <span class="badge" id="needs-count">0</span>
+    </div>
+    <ul id="queue"></ul>
+    <div id="rail-foot">
+      Workers that defer to the harness surface here — tagged <b>worker</b> so you know the escalation came from an invisible PTY, not your parent pane.
+    </div>
+  </aside>
+
+  <main id="main">
+    <div id="topbar">
+      <span id="active-label">ws19178x0-p2 · parent</span>
+      <div class="topbar-actions">
+        <div class="stepper" title="Worker count (≤ cap − 1 human slot)">
+          <button type="button" id="w-dec" aria-label="Fewer workers">−</button>
+          <span id="w-count">3</span>
+          <button type="button" id="w-inc" aria-label="More workers">+</button>
+        </div>
+        <button type="button" class="btn accent" id="delegate-btn" title="team_delegate — spawn invisible PTY workers, fan-in, write back one line">
+          Delegate <span id="delegate-n">3</span> workers
+        </button>
+        <button type="button" class="btn" id="toggle-workers" title="Show/hide invisible worker panel">
+          <span id="toggle-workers-label">Show workers</span>
+        </button>
+        <button type="button" class="btn danger" id="kill-btn" title="Kill-switch — drop autonomy ceiling, Supervisor::kill all Agent(origin) workers">
+          Stop all workers
+        </button>
+      </div>
+    </div>
+
+    <div id="parent-wrap">
+      <div id="parent-head">
+        <span class="state-dot" id="parent-dot"></span>
+        <span>Parent pane</span>
+        <span class="pill" id="parent-id">ws19178x0-p2</span>
+        <span id="parent-phase">idle · coding</span>
+      </div>
+      <div id="terminal" aria-live="polite"></div>
+      <div id="demo-bar">
+        <span style="font-size:11px;color:var(--muted);align-self:center">Demo:</span>
+        <button type="button" class="chip" data-demo="full">Run full delegation</button>
+        <button type="button" class="chip" data-demo="escalate">Inject worker escalation</button>
+        <button type="button" class="chip" data-demo="writeback">Inject write-back line</button>
+        <button type="button" class="chip" data-demo="reset">Reset</button>
+      </div>
+    </div>
+  </main>
+
+  <aside id="workers" aria-label="Invisible workers">
+    <div id="workers-head">
+      <h2>Invisible workers</h2>
+      <span class="count" id="workers-count">0 active</span>
+    </div>
+    <div id="workers-list"></div>
+    <div id="workers-foot">
+      Not in Workspaces while invisible. PTY tier — deferrals land in the shared queue above.
+    </div>
+  </aside>
+</div>
+
+<script>
+"use strict";
+
+/* ==========================================================================
+   window.delegateEngine — simulation engine hook (replace/extend in the app)
+   --------------------------------------------------------------------------
+   Public surface the real backend should implement:
+
+     delegateEngine.getState() → {
+       parentId: string,
+       phase: "idle"|"delegating"|"fanin"|"done"|"killed",
+       workerCount: number,
+       workersVisible: boolean,
+       workers: WorkerRow[],
+       queue: QueueRow[],
+     }
+
+     delegateEngine.onStateChange(fn) → unsubscribe
+     delegateEngine.setWorkerCount(n: number)
+     delegateEngine.setWorkersVisible(v: boolean)
+     delegateEngine.delegate({ goal?: string }) → Promise<void>
+     delegateEngine.stopAllWorkers() → void
+     delegateEngine.injectWriteBack(line: string) → void   // engine → parent terminal
+     delegateEngine.injectEscalation(workerId: string, reason: string) → void
+
+   WorkerRow: { id, harness, status, task, escalated }
+   QueueRow:  { id, harness, state, reason, needs_human, isWorker }
+   ========================================================================== */
+
+const PARENT_ID = "ws19178x0-p2";
+const MAX_WORKERS = 3;
+const CAP = 3; // max_concurrent; workers use cap-1
+
+const $ = (s) => document.querySelector(s);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let state = {
+  parentId: PARENT_ID,
+  phase: "idle",
+  workerCount: 3,
+  workersVisible: false,
+  workers: [],
+  queue: [
+    { id: PARENT_ID, harness: "claude", state: "working", reason: "-", needs_human: false, isWorker: false },
+  ],
+  terminal: [
+    { cls: "dim", text: "# parent agent mid-task — cross-cutting fix across supervisor + daemon" },
+    { cls: "prompt", text: "claude> I'll fix the worktree leak. Touching supervisor, daemon, and a reaper." },
+    { cls: "dim", text: "# deciding to delegate independent slices…" },
+  ],
+  delegating: false,
+  killed: false,
+};
+
+const listeners = new Set();
+
+function emit() {
+  const snap = delegateEngine.getState();
+  listeners.forEach((fn) => { try { fn(snap); } catch (_) {} });
+  renderAll();
+}
+
+function nextWorkerId(n) {
+  const base = PARENT_ID.replace(/-p\d+$/, "");
+  return `${base}-w${n}`;
+}
+
+function rankQueue(rows) {
+  const prio = { approval: 0, question: 1, turn_end: 2 };
+  return [...rows].sort((a, b) => {
+    if (a.needs_human !== b.needs_human) return a.needs_human ? -1 : 1;
+    const pa = prio[a.reason] ?? 9;
+    const pb = prio[b.reason] ?? 9;
+    if (pa !== pb) return pa - pb;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function termLine(cls, text) {
+  state.terminal.push({ cls, text });
+  const el = document.createElement("div");
+  el.className = "tline " + cls;
+  el.textContent = text;
+  $("#terminal").appendChild(el);
+  $("#terminal").scrollTop = $("#terminal").scrollHeight;
+}
+
+function renderTerminal() {
+  const box = $("#terminal");
+  box.replaceChildren();
+  for (const line of state.terminal) {
+    const el = document.createElement("div");
+    el.className = "tline " + line.cls;
+    el.textContent = line.text;
+    box.appendChild(el);
+  }
+  if (!state.killed && state.phase !== "killed") {
+    const cur = document.createElement("div");
+    cur.className = "tline prompt";
+    cur.innerHTML = '<span class="cursor"></span>';
+    box.appendChild(cur);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderQueue() {
+  const ul = $("#queue");
+  ul.replaceChildren();
+  const rows = rankQueue(state.queue);
+  const needsN = rows.filter((r) => r.needs_human).length;
+  $("#needs-count").textContent = String(needsN);
+  if (rows.length === 0) {
+    const li = document.createElement("li");
+    li.className = "queue-empty";
+    li.textContent = "All clear — no agent needs you.";
+    ul.appendChild(li);
+    return;
+  }
+  for (const r of rows) {
+    const li = document.createElement("li");
+    li.className = "qrow" + (r.needs_human ? " needs" : "") + (r.isWorker ? " worker-needs" : "") +
+      (r.id === PARENT_ID ? " active" : "");
+    const mark = document.createElement("span");
+    mark.className = "mark";
+    mark.textContent = r.needs_human ? "►" : "";
+    const qid = document.createElement("span");
+    qid.className = "qid";
+    qid.textContent = r.id;
+    const meta = document.createElement("span");
+    meta.className = "qmeta";
+    const reason = r.reason && r.reason !== "-" ? r.reason : (r.needs_human ? "needs you" : r.state);
+    meta.textContent = `${r.harness} · ${reason}`;
+    li.append(mark, qid, meta);
+    li.onclick = () => {
+      if (r.isWorker && !state.workersVisible) delegateEngine.setWorkersVisible(true);
+    };
+    ul.appendChild(li);
+  }
+}
+
+function renderWorkers() {
+  const list = $("#workers-list");
+  list.replaceChildren();
+  const active = state.workers.filter((w) => w.status !== "killed").length;
+  $("#workers-count").textContent = `${active} active`;
+  if (state.workers.length === 0) {
+    const empty = document.createElement("div");
+    empty.style.cssText = "padding:16px 8px;font-size:11px;color:var(--muted);text-align:center;line-height:1.5";
+    empty.textContent = "No invisible workers. Delegate to spawn PTY workers off-screen.";
+    list.appendChild(empty);
+    return;
+  }
+  for (const w of state.workers) {
+    const card = document.createElement("div");
+    card.className = "wcard " + w.status + (w.escalated ? " escalated" : "");
+    card.innerHTML = `
+      <div class="wtop">
+        <span class="wid">${w.id}</span>
+        <span class="wtag">invisible · ${w.harness}</span>
+        <span class="wstatus">${w.status}</span>
+      </div>
+      <div class="wtask">${w.task || "—"}</div>
+      <div class="wbar"></div>`;
+    list.appendChild(card);
+  }
+}
+
+function renderChrome() {
+  $("#w-count").textContent = String(state.workerCount);
+  $("#delegate-n").textContent = String(state.workerCount);
+  $("#parent-id").textContent = state.parentId;
+  $("#parent-phase").textContent =
+    state.phase === "idle" ? "idle · coding" :
+    state.phase === "delegating" ? "delegating · workers running" :
+    state.phase === "fanin" ? "fan-in · synthesizing" :
+    state.phase === "done" ? "done · workers retired" :
+    state.phase === "killed" ? "killed · autonomy L0" : state.phase;
+  $("#parent-dot").classList.toggle("delegating", state.phase === "delegating" || state.phase === "fanin");
+  $("#workers").classList.toggle("open", state.workersVisible);
+  $("#toggle-workers").classList.toggle("ghost-on", state.workersVisible);
+  $("#toggle-workers-label").textContent = state.workersVisible ? "Hide workers" : "Show workers";
+  $("#delegate-btn").disabled = state.delegating || state.killed;
+  $("#kill-btn").disabled = state.workers.length === 0 && state.phase === "idle";
+  $("#w-dec").disabled = state.workerCount <= 1 || state.delegating;
+  $("#w-inc").disabled = state.workerCount >= MAX_WORKERS || state.delegating;
+}
+
+function renderAll() {
+  renderTerminal();
+  renderQueue();
+  renderWorkers();
+  renderChrome();
+}
+
+/* ---- demo simulation sequences ---- */
+async function simulateDelegate(goal) {
+  if (state.delegating || state.killed) return;
+  state.delegating = true;
+  state.phase = "delegating";
+  const n = state.workerCount;
+  const tasks = [
+    "Fix supervisor worktree leak in registry_add",
+    "Add daemon reaper for orphaned worktrees",
+    "Wire freshen_worktree on Bridge worker spawn",
+  ].slice(0, n);
+
+  termLine("user", `team_delegate { goal: "${goal || "cross-crate worktree fix"}", max_workers: ${n}, depth: 1 }`);
+  termLine("sys", `→ bridge_new_run · spawning ${n} invisible PTY workers (spawn-FIRST)`);
+  emit();
+
+  state.workers = [];
+  for (let i = 0; i < n; i++) {
+    const id = nextWorkerId(i);
+    state.workers.push({
+      id, harness: i % 2 ? "cursor" : "claude", status: "spawning",
+      task: "", escalated: false,
+    });
+    emit();
+    await sleep(380);
+    state.workers[i].status = "working";
+    state.workers[i].task = tasks[i];
+    termLine("dim", `  worker ${id} · ${tasks[i]}`);
+    emit();
+    await sleep(420);
+  }
+
+  termLine("sys", "→ orchestrate_sync · send_to_panes (one subtask per worker)");
+  await sleep(500);
+
+  // worker 1 escalates — lands in shared queue tagged worker
+  const esc = state.workers[1];
+  if (esc && !state.killed) {
+    esc.escalated = true;
+    esc.status = "escalated";
+    const row = {
+      id: esc.id, harness: esc.harness, state: "waiting", reason: "approval",
+      needs_human: true, isWorker: true,
+    };
+    state.queue = rankQueue([...state.queue.filter((q) => q.id !== esc.id), row]);
+    termLine("escalation", `  ${esc.id} deferred shell command → needs_human (approval)`);
+    emit();
+    await sleep(900);
+    // simulate human answered in worker PTY
+    esc.escalated = false;
+    esc.status = "working";
+    state.queue = state.queue.map((q) =>
+      q.id === esc.id ? { ...q, needs_human: false, state: "working", reason: "-" } : q
+    );
+    termLine("dim", `  ${esc.id} approval granted · resumed`);
+    emit();
+    await sleep(500);
+  }
+
+  for (const w of state.workers) {
+    if (w.status === "working") {
+      w.status = "done";
+      w.task = "wrote " + w.id + ".md";
+      emit();
+      await sleep(280);
+    }
+  }
+
+  state.phase = "fanin";
+  termLine("sys", "→ bridge_ready settled · bridge_synthesize → final.md");
+  emit();
+  await sleep(700);
+
+  const summary = `3 lanes done; 1 conflict in registry_add — see bridge/2026-06-06-151416/final.md`;
+  delegateEngine.injectWriteBack(summary);
+
+  state.phase = "done";
+  state.delegating = false;
+  termLine("dim", "# workers auto-retired · worktrees swept");
+  // clear worker cards after retire
+  await sleep(600);
+  state.workers = [];
+  state.phase = "idle";
+  emit();
+}
+
+function injectWriteBack(line) {
+  termLine("writeback", `◀ delegate: ${line}`);
+  emit();
+}
+
+function injectEscalation(workerId, reason) {
+  const w = state.workers.find((x) => x.id === workerId) ||
+    { id: workerId || nextWorkerId(0), harness: "claude", status: "working", task: "injected", escalated: false };
+  if (!state.workers.find((x) => x.id === w.id)) state.workers.push(w);
+  w.escalated = true;
+  w.status = "escalated";
+  const row = {
+    id: w.id, harness: w.harness, state: "waiting", reason: reason || "approval",
+    needs_human: true, isWorker: true,
+  };
+  state.queue = rankQueue([...state.queue.filter((q) => q.id !== w.id), row]);
+  termLine("escalation", `${w.id} → needs_human (${reason || "approval"})`);
+  emit();
+}
+
+function stopAllWorkers() {
+  state.killed = true;
+  state.phase = "killed";
+  state.delegating = false;
+  for (const w of state.workers) w.status = "killed";
+  state.queue = state.queue.filter((q) => !q.isWorker);
+  termLine("sys", "KILL-SWITCH · autonomy_ceiling → L0 · Supervisor::kill(Agent(origin))");
+  termLine("dim", "# human panes untouched · worker PTYs terminated");
+  emit();
+  setTimeout(() => {
+    state.workers = [];
+    state.phase = "idle";
+    state.killed = false;
+    emit();
+  }, 1200);
+}
+
+function resetDemo() {
+  state = {
+    parentId: PARENT_ID,
+    phase: "idle",
+    workerCount: 3,
+    workersVisible: false,
+    workers: [],
+    queue: [
+      { id: PARENT_ID, harness: "claude", state: "working", reason: "-", needs_human: false, isWorker: false },
+    ],
+    terminal: [
+      { cls: "dim", text: "# parent agent mid-task — cross-cutting fix across supervisor + daemon" },
+      { cls: "prompt", text: "claude> I'll fix the worktree leak. Touching supervisor, daemon, and a reaper." },
+      { cls: "dim", text: "# deciding to delegate independent slices…" },
+    ],
+    delegating: false,
+    killed: false,
+  };
+  emit();
+}
+
+const delegateEngine = {
+  getState() {
+    return {
+      parentId: state.parentId,
+      phase: state.phase,
+      workerCount: state.workerCount,
+      workersVisible: state.workersVisible,
+      workers: state.workers.map((w) => ({ ...w })),
+      queue: state.queue.map((q) => ({ ...q })),
+      delegating: state.delegating,
+      killed: state.killed,
+    };
+  },
+  onStateChange(fn) {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  },
+  setWorkerCount(n) {
+    state.workerCount = Math.max(1, Math.min(MAX_WORKERS, n | 0));
+    emit();
+  },
+  setWorkersVisible(v) {
+    state.workersVisible = !!v;
+    emit();
+  },
+  delegate(opts = {}) {
+    return simulateDelegate(opts.goal);
+  },
+  stopAllWorkers() {
+    stopAllWorkers();
+  },
+  injectWriteBack(line) {
+    injectWriteBack(line);
+  },
+  injectEscalation(workerId, reason) {
+    injectEscalation(workerId, reason);
+  },
+};
+
+window.delegateEngine = delegateEngine;
+
+/* ---- UI bindings ---- */
+$("#w-dec").onclick = () => delegateEngine.setWorkerCount(state.workerCount - 1);
+$("#w-inc").onclick = () => delegateEngine.setWorkerCount(state.workerCount + 1);
+$("#delegate-btn").onclick = () => delegateEngine.delegate({});
+$("#toggle-workers").onclick = () => delegateEngine.setWorkersVisible(!state.workersVisible);
+$("#kill-btn").onclick = () => delegateEngine.stopAllWorkers();
+
+document.querySelectorAll("[data-demo]").forEach((btn) => {
+  btn.onclick = () => {
+    const d = btn.getAttribute("data-demo");
+    if (d === "full") delegateEngine.delegate({ goal: "cross-crate worktree fix" });
+    else if (d === "escalate") {
+      if (state.workers.length === 0) {
+        state.workers.push({ id: nextWorkerId(0), harness: "claude", status: "working", task: "demo slice", escalated: false });
+        emit();
+      }
+      delegateEngine.injectEscalation(state.workers[0].id, "approval");
+    }
+    else if (d === "writeback") delegateEngine.injectWriteBack("3 lanes done; 1 conflict in registry_add");
+    else if (d === "reset") resetDemo();
+  };
+});
+
+renderAll();
+</script>
+</body>
+</html>
