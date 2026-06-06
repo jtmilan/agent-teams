@@ -600,7 +600,12 @@ pub fn bearer_token_matches(auth_header: Option<&str>, expected: &str) -> bool {
 /// comparing content (length is not secret here), but equal-length inputs are
 /// compared with a full XOR-accumulate (no early exit) so the time taken does not
 /// depend on the position of the first differing byte.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+///
+/// Exposed `pub` for the Phase-12 (D51) sidecar-dial: the client's MAC compare in
+/// [`verify_challenge_mac`] reuses THIS exact pattern rather than a second `==` or a
+/// new constant-time-compare dep, so the server's [`bearer_token_matches`] and the
+/// client's MAC check can never diverge on constant-time semantics.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -609,6 +614,123 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+// ───────────── Phase-12 (D51) sidecar-dial HMAC-SHA256 challenge SSOT ─────────────
+//
+// The PURE cryptographic primitive the verify-before-send HTTP dial needs, and the
+// SINGLE source both the app-side `identity_challenge` handler and the sidecar client
+// will call (no second copy → the two sides cannot disagree on key/MAC semantics).
+//
+// SCOPE: this is ONLY the compute+verify+derive primitive. There is NO I/O, NO socket,
+// NO HTTP listener, NO request handling here — the listener / endpoint / gate-ordering /
+// body-buffering surface (H1/H2) is the GATED half and is deliberately NOT written until
+// the 12-01-PLAN re-review. See `.paul/analysis/sidecar-dial-security-review.md`.
+//
+// ── HMAC-KEY / NONCE REPRESENTATION (the pinned SSOT — read this before changing anything)
+// The at-rest token is persisted as a 64-char ASCII-hex string (32 CSPRNG bytes,
+// `write_token_file_0600`) and read off disk `.trim()`-ed (`read_http_token`). The HMAC
+// here is keyed by the **32 HEX-DECODED bytes** of that token — NOT the 64 ASCII-hex
+// chars — and the message is the **32 HEX-DECODED bytes** of the challenge nonce — NOT
+// the 64 ASCII-hex chars. This matches the threat model (§3.2: "key = hex-decoded token
+// bytes", "msg = hex-decoded nonce") and PLAN <architecture> step 3. BOTH sides MUST use
+// THIS function so the representation can never silently diverge — a mismatch fails
+// CLOSED (MACs never match ⇒ every dial aborts), so it is a correctness/interop blocker,
+// not a security hole, but it WOULD break every dial. The `derive_hmac_key`/
+// `compute_challenge_mac` token→key→MAC known-answer test PINS this representation; the
+// RFC-4231 vectors PIN the HMAC math itself.
+
+/// The challenge nonce is exactly 32 bytes, carried on the wire as a 64-char
+/// lowercase-or-uppercase ASCII-hex string. (The MAC output is likewise 32 bytes /
+/// 64 hex chars — HMAC-SHA256 is a 256-bit tag.)
+pub const CHALLENGE_NONCE_BYTES: usize = 32;
+/// The hex-string length of a [`CHALLENGE_NONCE_BYTES`]-byte value (and of the MAC).
+pub const CHALLENGE_HEX_LEN: usize = CHALLENGE_NONCE_BYTES * 2; // 64
+
+type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+
+/// Derive the HMAC key from the on-disk token string — the pinned SSOT representation.
+///
+/// The token is the 64-char ASCII-hex contents of `agent-teams-mcp-http.token`
+/// (already `.trim()`-ed by `read_http_token`). The key is its **32 hex-decoded
+/// bytes**. Returns `None` (fail CLOSED) on an empty token, a non-hex token, or any
+/// token that does not decode to exactly [`CHALLENGE_NONCE_BYTES`] bytes — never a
+/// partial/zero key.
+///
+/// This is the ONE place the token→key representation is defined; app server and
+/// sidecar client MUST both derive their key here.
+pub fn derive_hmac_key(token: &str) -> Option<[u8; CHALLENGE_NONCE_BYTES]> {
+    // Mirror `bearer_token_matches`' empty-expected rule: never key off an empty token.
+    if token.is_empty() {
+        return None;
+    }
+    let bytes = hex::decode(token).ok()?;
+    bytes.try_into().ok()
+}
+
+/// Validate a challenge nonce's WIRE shape (before it is used as a MAC message):
+/// exactly [`CHALLENGE_HEX_LEN`] (64) ASCII-hex chars, no interior whitespace, decodes
+/// to exactly [`CHALLENGE_NONCE_BYTES`] (32) bytes. Returns the decoded bytes on
+/// success, `None` (reject) otherwise. Fails CLOSED on length, non-hex, or any decode
+/// error — so a malformed-nonce challenge can never reach the MAC computation.
+pub fn decode_challenge_nonce(nonce_hex: &str) -> Option<[u8; CHALLENGE_NONCE_BYTES]> {
+    // Strict length FIRST (length is not secret) — `hex::decode` would otherwise accept
+    // any even-length hex string; we require EXACTLY the 64-char nonce shape.
+    if nonce_hex.len() != CHALLENGE_HEX_LEN {
+        return None;
+    }
+    let bytes = hex::decode(nonce_hex).ok()?;
+    bytes.try_into().ok()
+}
+
+/// Compute the challenge MAC: `HMAC-SHA256(key = derive_hmac_key(token), msg = nonce
+/// bytes)`, returned as the 64-char lowercase-hex tag the wire carries.
+///
+/// `nonce_hex` must be a valid 64-hex nonce ([`decode_challenge_nonce`]); an invalid
+/// nonce or an underivable key ⇒ `None` (fail CLOSED — no MAC over a bad input). Both
+/// the app server (answering a challenge) and the sidecar client (computing the
+/// expected MAC) call THIS — there is no second MAC path.
+pub fn compute_challenge_mac(token: &str, nonce_hex: &str) -> Option<String> {
+    let key = derive_hmac_key(token)?;
+    let msg = decode_challenge_nonce(nonce_hex)?;
+    // `Hmac::new_from_slice` only errors on a key-length constraint HMAC itself does not
+    // impose (it accepts any key length), so this is infallible for our fixed-size key;
+    // map to None defensively rather than unwrap.
+    let mut mac = <HmacSha256 as hmac::Mac>::new_from_slice(&key).ok()?;
+    hmac::Mac::update(&mut mac, &msg);
+    let tag = hmac::Mac::finalize(mac).into_bytes();
+    Some(hex::encode(tag))
+}
+
+/// Constant-time verify of a server-returned MAC against the locally-recomputed
+/// expected MAC for `(token, nonce)`. This is the client's decision point in
+/// verify-before-send: it returns `true` ONLY when the response MAC is present,
+/// EXACTLY [`CHALLENGE_HEX_LEN`] (64) hex chars, and constant-time-equal to the MAC
+/// this side computes — the MAC match is the decision, NOT an `ok:true` flag.
+///
+/// Fails CLOSED on: a `response_mac` that is not exactly 64 hex chars (missing/empty/
+/// short/long/non-hex all reject BEFORE the compare — this is the H4 / MAC-field
+/// strictness rule baked into the primitive), an underivable key, or an invalid nonce.
+/// The byte compare reuses [`constant_time_eq`] (no `==` on MAC bytes), so it shares the
+/// server's `bearer_token_matches` constant-time semantics.
+pub fn verify_challenge_mac(token: &str, nonce_hex: &str, response_mac: &str) -> bool {
+    // Strict MAC-field shape FIRST: exactly 64 hex chars. Reject empty/short/long/non-hex
+    // before any compare so a squatter cannot pass with a missing or truncated `mac`.
+    if response_mac.len() != CHALLENGE_HEX_LEN {
+        return false;
+    }
+    let Ok(response_bytes) = hex::decode(response_mac) else {
+        return false;
+    };
+    let Some(expected_hex) = compute_challenge_mac(token, nonce_hex) else {
+        return false;
+    };
+    // `compute_challenge_mac` always returns a 64-hex string, so this decode is infallible
+    // here; both sides are raw 32-byte tags for the constant-time compare.
+    let Ok(expected_bytes) = hex::decode(&expected_hex) else {
+        return false;
+    };
+    constant_time_eq(&expected_bytes, &response_bytes)
 }
 
 #[cfg(test)]
@@ -1283,5 +1405,146 @@ mod tests {
                 "http_host_allowed({host:?}, {BOUND_PORT}) = {got}, want {want}"
             );
         }
+    }
+
+    // ───────── Phase-12 (D51) HMAC-SHA256 challenge SSOT primitive ─────────
+
+    /// Raw HMAC-SHA256(key, msg) over BYTE inputs, returned lowercase-hex. A tiny test
+    /// helper that exercises the SAME `HmacSha256` type the primitive uses, so the
+    /// PUBLISHED RFC 4231 vectors below pin the HMAC *math* directly (independent of our
+    /// token/nonce hex-decoding — those are pinned separately by the derivation KAT).
+    fn raw_hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+        let mut mac = <HmacSha256 as hmac::Mac>::new_from_slice(key).unwrap();
+        hmac::Mac::update(&mut mac, msg);
+        hex::encode(hmac::Mac::finalize(mac).into_bytes())
+    }
+
+    /// KNOWN-ANSWER: published RFC 4231 HMAC-SHA256 vectors (NOT self-generated). These
+    /// prove the HMAC primitive computes the standard algorithm — a self-made vector would
+    /// only prove self-consistency and could bake in a wrong representation on both sides.
+    #[test]
+    fn hmac_sha256_matches_rfc4231_published_vectors() {
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?".
+        assert_eq!(
+            raw_hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            "RFC 4231 Test Case 2 HMAC-SHA256 mismatch"
+        );
+        // RFC 4231 Test Case 1: key = 20 bytes of 0x0b, data = "Hi There".
+        assert_eq!(
+            raw_hmac_sha256_hex(&[0x0b_u8; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+            "RFC 4231 Test Case 1 HMAC-SHA256 mismatch"
+        );
+    }
+
+    /// KNOWN-ANSWER: pins the token→key→MAC REPRESENTATION (key = 32 hex-DECODED token
+    /// bytes; msg = 32 hex-DECODED nonce bytes). The expected MAC was computed
+    /// independently (Python `hmac`) over the DECODED bytes; the two `assert_ne!`s prove
+    /// this test would FAIL if either side wrongly keyed/messaged off the 64 ASCII-hex
+    /// chars — i.e. it actually catches the silent-mismatch the review flagged.
+    #[test]
+    fn challenge_mac_pins_hex_decoded_byte_representation() {
+        let token_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let nonce_hex = "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0";
+        let expected = "e859e9ccf8c926d30dbdd7e9f1a1256dd2ba046b67bef092a70347167be574fd";
+
+        // The SSOT helper must produce exactly the decoded-bytes MAC.
+        assert_eq!(
+            compute_challenge_mac(token_hex, nonce_hex).as_deref(),
+            Some(expected),
+            "compute_challenge_mac must key/message off the 32 hex-DECODED bytes"
+        );
+
+        // The key the helper derives is exactly the 32 decoded bytes.
+        let key = derive_hmac_key(token_hex).expect("64-hex token derives a key");
+        assert_eq!(key, hex::decode(token_hex).unwrap().as_slice());
+        let nonce_bytes = decode_challenge_nonce(nonce_hex).unwrap();
+
+        // Cross-check the helper against a from-bytes raw HMAC.
+        assert_eq!(
+            compute_challenge_mac(token_hex, nonce_hex).unwrap(),
+            raw_hmac_sha256_hex(&key, &nonce_bytes)
+        );
+
+        // Representation-trap guards: the WRONG representations produce a DIFFERENT MAC,
+        // so this KAT genuinely pins "decoded bytes" rather than passing either way.
+        assert_ne!(
+            raw_hmac_sha256_hex(token_hex.as_bytes(), &nonce_bytes),
+            expected,
+            "keying off the 64 ASCII-hex chars must NOT match the pinned MAC"
+        );
+        assert_ne!(
+            raw_hmac_sha256_hex(&key, nonce_hex.as_bytes()),
+            expected,
+            "messaging the 64 ASCII-hex nonce chars must NOT match the pinned MAC"
+        );
+    }
+
+    #[test]
+    fn derive_hmac_key_fails_closed_on_bad_tokens() {
+        // Valid: exactly 64 hex chars → Some(32 bytes).
+        let ok = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        assert!(derive_hmac_key(ok).is_some());
+        // Empty token ⇒ None (mirrors bearer_token_matches' empty-expected rule).
+        assert!(derive_hmac_key("").is_none());
+        // Non-hex chars ⇒ None.
+        assert!(derive_hmac_key(&"zz".repeat(32)).is_none());
+        // Too short / too long (wrong decoded length) ⇒ None.
+        assert!(derive_hmac_key("00112233").is_none());
+        assert!(derive_hmac_key(&"00".repeat(33)).is_none());
+        // Odd-length hex ⇒ None (cannot decode).
+        assert!(derive_hmac_key(&"0".repeat(63)).is_none());
+    }
+
+    #[test]
+    fn decode_challenge_nonce_requires_exact_64_hex() {
+        let ok = "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0";
+        assert!(decode_challenge_nonce(ok).is_some());
+        // Wrong length (63 / 66) ⇒ reject even though 66 would be even+decodable.
+        assert!(decode_challenge_nonce(&"a".repeat(63)).is_none());
+        assert!(decode_challenge_nonce(&"a".repeat(66)).is_none());
+        // Right length but non-hex ⇒ reject.
+        assert!(decode_challenge_nonce(&"zz".repeat(32)).is_none());
+        // Empty ⇒ reject.
+        assert!(decode_challenge_nonce("").is_none());
+        // compute_challenge_mac inherits the rejection (no MAC over a bad nonce).
+        let token = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        assert!(compute_challenge_mac(token, &"a".repeat(63)).is_none());
+    }
+
+    #[test]
+    fn verify_challenge_mac_is_strict_and_constant_time() {
+        let token = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let nonce = "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0";
+        let good = compute_challenge_mac(token, nonce).unwrap();
+
+        // The correct MAC verifies.
+        assert!(verify_challenge_mac(token, nonce, &good));
+
+        // H4 / MAC-field strictness: missing/empty/short/long/non-hex all REJECT — the
+        // MAC match is the decision, never an `ok:true` flag (which this primitive never
+        // even sees).
+        assert!(!verify_challenge_mac(token, nonce, ""), "empty mac must reject");
+        assert!(
+            !verify_challenge_mac(token, nonce, &good[..62]),
+            "short (62-hex) mac must reject"
+        );
+        assert!(
+            !verify_challenge_mac(token, nonce, &format!("{good}ab")),
+            "over-long (66-hex) mac must reject"
+        );
+        assert!(
+            !verify_challenge_mac(token, nonce, &"zz".repeat(32)),
+            "non-hex 64-char mac must reject"
+        );
+        // A wrong-but-valid-shape MAC (last hex nibble flipped) rejects.
+        let mut wrong = good.clone();
+        let last = wrong.pop().unwrap();
+        wrong.push(if last == '0' { '1' } else { '0' });
+        assert!(!verify_challenge_mac(token, nonce, &wrong), "altered mac must reject");
+
+        // A bad token (can't derive a key) ⇒ verify refuses even with a 64-hex candidate.
+        assert!(!verify_challenge_mac("", nonce, &good));
     }
 }
