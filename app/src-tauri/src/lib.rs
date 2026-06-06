@@ -1164,6 +1164,7 @@ fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Resul
 /// over the shared [`orchestrate_sync`] (the ONE synthesizer).
 #[tauri::command]
 async fn orchestrate(
+    state: tauri::State<'_, AppState>,
     panes: Vec<PaneCtx>,
     goal: String,
     // 17-01: the workspace folder, so a Scout/Coordinator synthesis pass runs ROOTED
@@ -1171,9 +1172,29 @@ async fn orchestrate(
     // missing arg (older frontend) falls back to $HOME (today's behavior).
     repo: Option<String>,
 ) -> Result<Vec<Dispatch>, String> {
+    // 17-01 role wiring: the pane's typed ROLE (and its authoritative HARNESS) are
+    // BACKEND-owned — set at spawn on the live `Supervisor`, keyed by pane id. We
+    // enrich each frontend-supplied PaneCtx from `state.sups` here, rather than trust
+    // the frontend's index-keyed `roles[]`/`harnesses[]` (which DRIFT when a pane is
+    // closed — `paneIds` is filtered but the parallel arrays are not). The frontend's
+    // request-only `focus` is preserved. A pane no longer live is left as-sent.
+    let enriched: Vec<PaneCtx> = {
+        let sups = state.sups.lock().unwrap();
+        panes
+            .into_iter()
+            .map(|p| match sups.get(&p.id) {
+                Some(sup) => PaneCtx {
+                    harness: harness_wire_str(sup.harness).to_string(),
+                    role: sup.role.map(|r| r.as_str().to_string()),
+                    ..p
+                },
+                None => p,
+            })
+            .collect()
+    }; // lock dropped before the await — never held across spawn_blocking
     tauri::async_runtime::spawn_blocking(move || {
         let repo_path = repo.as_deref().map(Path::new);
-        orchestrate_sync(&panes, &goal, repo_path)
+        orchestrate_sync(&enriched, &goal, repo_path)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2734,9 +2755,10 @@ fn live_pane_ctxs(state: &AppState) -> Vec<PaneCtx> {
             id: id.clone(),
             harness: harness_wire_str(sup.harness).to_string(),
             focus: None,
-            // 17-01: role is request-only (carried by the in-app Bridge), so the
-            // socket-rebuilt PaneCtx is role-less — the prompt renders no role= line.
-            role: None,
+            // 17-01: role is captured on the live `Supervisor` at spawn (id-keyed),
+            // so the socket/MCP `team_orchestrate` path is role-aware too — the prompt
+            // renders a `role=` line for any pane spawned with a typed role.
+            role: sup.role.map(|r| r.as_str().to_string()),
         })
         .collect()
 }
