@@ -179,6 +179,20 @@ pub struct WorkspaceSpec {
     /// claude via `--append-system-prompt`, cursor via a `.cursor/rules/agent-role.mdc`
     /// rule file (written in the inject block), bash no-op.
     pub role: Option<roles::AgentRole>,
+    /// Phase-16 autonomous workers: true iff this pane is a delegate WORKER. A worker
+    /// claude is spawned UNATTENDED (no human to answer an approval prompt), so it gets
+    /// restrictive permission flags ([`worker_args`]) — `--permission-mode dontAsk` (auto-
+    /// DENY, never prompt, on any non-allowlisted tool) + a tight `--allowedTools` set +
+    /// `--disallowedTools Bash(git push:*)`. Default false → a human pane stays interactive
+    /// (today's behavior, no permission flags). Cursor/bash/codex workers get nothing
+    /// (the flags are claude-specific; the MVP only spawns claude workers).
+    pub is_worker: bool,
+    /// Phase-16 workers: directories OUTSIDE the worktree cwd the worker is allowed to
+    /// write (`--add-dir`). The fan-in report lands at `<repo>/bridge/<run>/<id>.md`, a
+    /// SIBLING of the worktree — out of cwd scope, so without this the report write is
+    /// auto-denied under `dontAsk` and the run times out. Empty for humans (and ignored
+    /// unless `is_worker`).
+    pub extra_dirs: Vec<PathBuf>,
 }
 
 /// Build the harness CLI args that select/resume a conversation (Plan 04-02).
@@ -231,6 +245,60 @@ fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
         // its own config / `mcp` subcommand, not a CLI flag) → none, like bash.
         Harness::Bash | Harness::Codex | Harness::CommandCode => vec![],
     }
+}
+
+/// Build the per-worker PERMISSION CLI flags for an UNATTENDED delegate worker (Phase-16).
+/// Pure + total so it is unit-tested without spawning, exactly like [`session_args`]/[`mcp_args`].
+///
+/// A human pane stays interactive (returns `[]` for `is_worker == false`, and for any
+/// non-claude harness — the flags are claude-specific). A claude WORKER has no human to
+/// answer an approval prompt, so it MUST never hit one:
+/// - `--permission-mode dontAsk` — any tool NOT in the allow set is auto-DENIED (no prompt,
+///   so the worker fails fast and records UNVERIFIED instead of hanging to the 900s deadline).
+///   `default`/`acceptEdits`/`plan` would PROMPT and stall (verified, claude 2.1.168).
+/// - `--allowedTools <set>` — the EXACT tools the fan-in report needs: file Read/Grep/Glob +
+///   Write/Edit + read-only git + cargo. `Write` is LOAD-BEARING (no Write ⇒ no report ⇒
+///   guaranteed timeout). The set is intentionally TIGHT — anything a goal needs beyond it
+///   fails fast (recorded UNVERIFIED), never stalls; broaden later if the live-verify shows gaps.
+/// - `--disallowedTools Bash(git push:*)` — deny wins over allow (fail-fast); no network push.
+/// - `--add-dir <extra>` — extend the writable scope to the report dir (a SIBLING of the
+///   worktree cwd, else the out-of-cwd report write is denied under dontAsk).
+///
+/// MUST be composed LAST in the spawn argv (the variadic `--allowedTools` runs to the end).
+pub fn worker_args(harness: Harness, is_worker: bool, extra_dirs: &[PathBuf]) -> Vec<String> {
+    if !is_worker || !matches!(harness, Harness::Claude) {
+        return vec![];
+    }
+    let mut a: Vec<String> = vec!["--permission-mode".into(), "dontAsk".into()];
+    for d in extra_dirs {
+        a.push("--add-dir".into());
+        a.push(d.to_string_lossy().into_owned());
+    }
+    a.push("--disallowedTools".into());
+    a.push("Bash(git push:*)".into());
+    // --allowedTools LAST: it is variadic and consumes the rest of the argv. Nothing is
+    // appended after worker_args in Supervisor::spawn, so this is safe (a terminating flag
+    // would be needed only if a positional/flag followed).
+    a.push("--allowedTools".into());
+    for t in [
+        "Read",
+        "Grep",
+        "Glob",
+        "Write",
+        "Edit",
+        "Bash(git rev-parse:*)",
+        "Bash(git merge-base:*)",
+        "Bash(git diff:*)",
+        "Bash(git status:*)",
+        "Bash(git log:*)",
+        "Bash(git show:*)",
+        "Bash(cargo test:*)",
+        "Bash(cargo build:*)",
+        "Bash(cargo check:*)",
+    ] {
+        a.push(t.into());
+    }
+    a
 }
 
 /// A git worktree created for a workspace.
@@ -454,11 +522,16 @@ impl Supervisor {
             // cursor → in-worktree .cursor/mcp.json (+git-excluded) → None. A
             // failure here is best-effort: degrade to "no MCP in the pane" rather
             // than failing the spawn (parity with whisper being optional, AC-6).
-            match inject_mcp_config(&cfg, ih, sidecar_bin) {
-                Ok(path) => claude_mcp_cfg = path,
-                Err(e) => eprintln!(
-                    "[agent-teams] inject_mcp_config failed (pane will have no MCP): {e}"
-                ),
+            // Phase-16: a delegate WORKER does NOT get the sidecar — worker_args'
+            // --allowedTools excludes mcp__agent-teams__* (the worker can't call it),
+            // so injecting it would only spawn an unused sidecar process at startup.
+            if !spec.is_worker {
+                match inject_mcp_config(&cfg, ih, sidecar_bin) {
+                    Ok(path) => claude_mcp_cfg = path,
+                    Err(e) => eprintln!(
+                        "[agent-teams] inject_mcp_config failed (pane will have no MCP): {e}"
+                    ),
+                }
             }
             // 17-01: a CURSOR pane with a role gets its persona as a project-local
             // Cursor rule file (.cursor/rules/agent-role.mdc) — cursor-agent has NO
@@ -488,7 +561,10 @@ impl Supervisor {
         // cursor/codex (D56/D60). SEPARATE from hook injection (codex proved a state-blind
         // harness still gets MCP). Best-effort — a write failure degrades to "no MCP in
         // the pane", never a failed spawn (parity with the inject block above, AC-6).
-        if matches!(spec.harness, Harness::CommandCode) {
+        // Gated on `!is_worker` to mirror the inject_mcp_config gate above (PR #137 —
+        // autonomous workers skip the sidecar); commandcode panes are never workers
+        // today (workers are claude-only), so this is defensive consistency.
+        if !spec.is_worker && matches!(spec.harness, Harness::CommandCode) {
             if let Err(e) = inject_commandcode_mcp(
                 &spec.worktree,
                 hooks_dir,
@@ -538,6 +614,12 @@ impl Supervisor {
                 cmd.arg(arg);
             }
         }
+        // Phase-16: an UNATTENDED worker gets restrictive permission flags so it never
+        // hits an approval prompt no human will answer. Composed LAST (the variadic
+        // --allowedTools runs to the end of argv); a no-op (`[]`) for human panes.
+        for arg in worker_args(spec.harness, spec.is_worker, &spec.extra_dirs) {
+            cmd.arg(arg);
+        }
         cmd.cwd(&spec.worktree);
         cmd.env("AGENT_TEAMS_STATE_DIR", state_root);
         // Pane provenance (threat-model C2/C7): the sidecar's memory/task WRITE tools
@@ -583,8 +665,9 @@ impl Supervisor {
             harness: spec.harness,
             // 17-01: capture the role (Copy) so orchestrate can read it per live pane.
             role: spec.role,
-            // default human pane; do_spawn flips this for delegate workers (B5).
-            is_worker: false,
+            // Phase-16: carried from the spec at construction (B5). worker_args above
+            // already keyed the permission flags off spec.is_worker.
+            is_worker: spec.is_worker,
             master: pair.master,
             child,
             writer,
@@ -852,6 +935,38 @@ mod tests {
         assert!(mcp_args(Harness::CommandCode, None).is_empty());
         let p = PathBuf::from("/staged/x.json");
         assert!(mcp_args(Harness::CommandCode, Some(&p)).is_empty());
+    }
+
+    #[test]
+    fn worker_args_only_for_claude_workers_and_carries_the_no_stall_contract() {
+        // Human panes (is_worker=false) stay interactive — NO permission flags, any harness.
+        assert!(worker_args(Harness::Claude, false, &[]).is_empty());
+        assert!(worker_args(Harness::Cursor, false, &[]).is_empty());
+        // A non-claude worker gets nothing (the flags are claude-specific; MVP spawns claude).
+        assert!(worker_args(Harness::Bash, true, &[]).is_empty());
+        assert!(worker_args(Harness::Codex, true, &[]).is_empty());
+
+        let dir = PathBuf::from("/repo/bridge/delegate-1");
+        let a = worker_args(Harness::Claude, true, std::slice::from_ref(&dir));
+        let joined = a.join(" ");
+        // dontAsk is load-bearing: it AUTO-DENIES (no prompt) non-allowlisted tools, so an
+        // unattended worker fails fast instead of hanging — default/acceptEdits would prompt.
+        assert!(a.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "dontAsk"),
+            "worker must run --permission-mode dontAsk, got: {joined}");
+        // Write is the catastrophic-if-missing tool (no Write ⇒ no report ⇒ guaranteed timeout).
+        assert!(a.iter().any(|s| s == "Write"), "allow set MUST include Write");
+        assert!(a.iter().any(|s| s == "Read") && a.iter().any(|s| s == "Edit"));
+        // read-only git for the report's BASE/CHANGED sections; cargo for VERIFIED.
+        assert!(a.iter().any(|s| s == "Bash(git diff:*)") && a.iter().any(|s| s == "Bash(cargo test:*)"));
+        // git push is explicitly denied (deny > allow, fail-fast).
+        assert!(a.windows(2).any(|w| w[0] == "--disallowedTools" && w[1] == "Bash(git push:*)"));
+        // the report dir (sibling of the worktree) is granted as a writable scope.
+        assert!(a.windows(2).any(|w| w[0] == "--add-dir" && w[1] == "/repo/bridge/delegate-1"),
+            "worker must --add-dir the report dir, got: {joined}");
+        // --allowedTools is LAST (variadic to end-of-argv) — nothing may follow it.
+        let allow_pos = a.iter().position(|s| s == "--allowedTools").unwrap();
+        assert!(a[allow_pos + 1..].iter().all(|s| !s.starts_with("--")),
+            "no flag may follow the variadic --allowedTools");
     }
 
     // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona
