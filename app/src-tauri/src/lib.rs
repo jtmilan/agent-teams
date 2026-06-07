@@ -1036,6 +1036,8 @@ fn stage_hooks(src: &std::path::Path) -> Option<PathBuf> {
         // here (a sibling of state_root, outside any worktree).
         "claude-mcp.tmpl.json",
         "cursor-mcp.tmpl.json",
+        // commandcode's project-local .mcp.json template (inject_commandcode_mcp).
+        "commandcode-mcp.tmpl.json",
     ] {
         std::fs::copy(src.join(name), dest.join(name)).ok()?;
     }

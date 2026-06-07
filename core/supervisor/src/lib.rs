@@ -10,7 +10,8 @@
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use state_adapter::inject::{
-    inject, inject_cursor_role, inject_mcp_config, InjectConfig, InjectHarness,
+    inject, inject_commandcode_mcp, inject_cursor_role, inject_mcp_config, InjectConfig,
+    InjectHarness,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -478,6 +479,27 @@ impl Supervisor {
                         );
                     }
                 }
+            }
+        }
+
+        // commandcode is state-blind (no InjectHarness, so it skips the block above) but
+        // a first-class MCP CLIENT: write its project-local `.mcp.json` at the pane cwd
+        // (auto-discovered) so it reads the queue + the gated memory/task tools like
+        // cursor/codex (D56/D60). SEPARATE from hook injection (codex proved a state-blind
+        // harness still gets MCP). Best-effort — a write failure degrades to "no MCP in
+        // the pane", never a failed spawn (parity with the inject block above, AC-6).
+        if matches!(spec.harness, Harness::CommandCode) {
+            if let Err(e) = inject_commandcode_mcp(
+                &spec.worktree,
+                hooks_dir,
+                sidecar_bin,
+                state_root,
+                &spec.id,
+                &ws_key,
+            ) {
+                eprintln!(
+                    "[agent-teams] inject_commandcode_mcp failed (commandcode pane will have no MCP): {e}"
+                );
             }
         }
 
