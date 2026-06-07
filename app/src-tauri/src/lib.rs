@@ -1053,9 +1053,17 @@ struct PaneCtx {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
 enum Wave {
-    #[default]
-    Code,
     Verify,
+    // `#[serde(other)]` makes Code the lenient catch-all: a present-but-unrecognized wave
+    // string ("" / "Code" / garbage from the weak ORCH_MODEL) deserializes to Code instead
+    // of failing the WHOLE task array. Load-bearing for auto-role/right-size: the model emits
+    // idle panes as {task:"", wave:""}, and serde validates EVERY element before the empty-task
+    // filter drops them — so one idle pane's empty wave must not nuke a good orchestration.
+    // (`#[default]` covers the orthogonal case: an ABSENT wave field, e.g. the 07-01 envelope.)
+    // Must be LAST: serde requires the `other` variant to be the final one.
+    #[default]
+    #[serde(other)]
+    Code,
 }
 
 /// A synthesized per-pane task to dispatch.
@@ -1068,8 +1076,49 @@ struct Dispatch {
     wave: Wave,
 }
 
-/// Build the synthesis prompt: enumerate the team's panes (+focus) + the goal and
-/// demand a strict JSON array of {id, task}. Pure → unit-testable.
+/// The orchestrator's full output: a run-level `two_wave` judgment + the per-pane mapping.
+/// `two_wave` is AUTO-decided by the model (true only for real multi-writer code work that
+/// must be committed, merged, and verified together) and replaces the old manual toggle —
+/// the frontend reads it to choose the wave lifecycle. A bare `[…]` envelope (older backend
+/// or a degraded parse) maps to `two_wave:false` (single-wave, the safe default).
+#[derive(Serialize, Deserialize, Default)]
+struct Orchestration {
+    #[serde(default)]
+    two_wave: bool,
+    tasks: Vec<Dispatch>,
+}
+
+/// Per-harness capability blurb for the orchestrator's routing legend. SSOT for "what each
+/// harness is good at" — the ONLY place to add a new harness's strengths. Keep each blurb to
+/// ONE short imperative line: a verbose legend re-fixates the weak ORCH_MODEL (cf. the tools-on
+/// note at ORCH_MODEL). Returns None for harnesses with no agent (bash) so they get no legend
+/// line. (codex/gemini/opencode are not spawnable today — a future one is a one-line add here,
+/// plus a `Harness` enum variant + `parse_harness` + the JS `KNOWN_HARNESSES`.)
+fn harness_capability(harness: &str) -> Option<&'static str> {
+    match harness {
+        "claude" => Some(
+            "deep reasoning, long-context synthesis, architecture/design, writing docs, \
+             untangling tricky distributed/concurrency edge cases. Prefer claude for \
+             \"think hard / design / explain trade-offs\" work.",
+        ),
+        "cursor" => Some(
+            "fast, focused code edits across many files; mechanical refactors, renames, \
+             applying a known pattern to many call sites. Prefer cursor for \
+             \"apply this edit / refactor / rename\" work.",
+        ),
+        // "codex" => Some("self-contained algorithmic code & unit-test suites from a clear \
+        //                  spec. Prefer codex for \"implement X / write tests\" work."),
+        _ => None, // bash (no agent) and unknowns get no legend line
+    }
+}
+
+/// Build the orchestration prompt: enumerate the team's panes (+role +focus), a harness-
+/// capability legend for the harnesses actually present, the goal, the role-mandate block
+/// (when any pane carries a typed role), and the right-size/route/auto-two-wave instruction;
+/// demand a strict JSON object `{two_wave, tasks:[{id,role,task,wave}]}`. Composes 17-01's
+/// role-wire (a PINNED role is honored, never idled) with the redesign's auto-role + right-
+/// size (UNPINNED panes get an inferred role; surplus unpinned panes get an empty task that
+/// the parse filter drops). Pure → unit-testable.
 fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx]) -> String {
     let mut s = String::from(
         "You are a team orchestrator coordinating parallel AI coding agents.\n\
@@ -1103,6 +1152,23 @@ fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx]) -> String {
             }
         }
     }
+    // Harness-aware routing legend — only for harnesses actually on THIS team (a 4×claude
+    // team gets no cursor noise), de-duped, agent-harnesses only (bash → no line). Empty
+    // (e.g. an all-bash team) → block skipped, so routing degrades gracefully.
+    let mut seen = std::collections::HashSet::new();
+    let legend: Vec<String> = panes
+        .iter()
+        .filter(|p| seen.insert(p.harness.clone()))
+        .filter_map(|p| harness_capability(&p.harness).map(|c| format!("- {}: {}", p.harness, c)))
+        .collect();
+    if !legend.is_empty() {
+        s.push_str(
+            "\nEach harness has different strengths. Route work to the pane whose harness \
+             fits it best:\n",
+        );
+        s.push_str(&legend.join("\n"));
+        s.push('\n');
+    }
     s.push_str(&format!("\nGoal: {goal}\n\n"));
     if any_role {
         // 17-01: instruct the orchestrator to HONOR each pane's role mandate. A Scout
@@ -1118,13 +1184,27 @@ fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx]) -> String {
         );
     }
     s.push_str(
-        "Assign each pane ONE specific, self-contained task toward the goal, respecting \
-         each pane's focus. Cover the goal across the team without overlap. Also classify \
-         each pane into a WAVE: \"verify\" for panes whose focus is QE / testing / review / \
-         security / coordination (they check or integrate others' work), \"code\" for panes \
-         that write production code. When in doubt use \"code\". Output ONLY a JSON array, \
-         no prose and no code fence:\n\
-         [{\"id\":\"<pane id>\",\"task\":\"<imperative task for that pane>\",\"wave\":\"code|verify\"}]\n",
+        "First decide how many panes this goal actually needs — a small focused goal may \
+         need only 1-2 panes; a broad goal may use all of them. Do NOT invent busywork to \
+         fill idle panes. For each pane you USE, infer the role that best serves the goal \
+         (scout / coordinator / builder / reviewer) UNLESS the pane already carries a pinned \
+         role or focus (listed above — honor it), and give it ONE specific, self-contained \
+         task. Match each task to the pane whose HARNESS strengths fit it best (deep-\
+         reasoning/design work to claude panes; mechanical-edit/refactor work to cursor \
+         panes). Cover the goal across the USED panes with NO overlap. NEVER idle a pane \
+         that carries a pinned role or focus — always give it a task within its mandate; \
+         \"use fewer\" applies only to surplus panes with no pinned role or focus. For every \
+         pane you do NOT need, emit it with task \"\" (empty) so it stays idle. Classify \
+         each USED pane into a WAVE: \"verify\" for reviewer / coordinator / QE / testing / \
+         review / security panes (they check or integrate others' work), \"code\" for panes \
+         that write production code; when in doubt use \"code\". Also set two_wave: true ONLY \
+         IF achieving this goal requires two or more panes to WRITE and COMMIT source-code \
+         changes to a shared codebase that must then be merged and verified together; set \
+         false for goals producing research, analysis, design docs, plans, or reviews — \
+         where each pane's output is standalone and nothing is compiled or merged. Output \
+         ONLY a JSON object with ONE entry per listed pane (idle panes get task \"\"), no \
+         prose and no code fence:\n\
+         {\"two_wave\":true|false,\"tasks\":[{\"id\":\"<pane id>\",\"role\":\"scout|coordinator|builder|reviewer\",\"task\":\"<imperative task, or \\\"\\\" if idle>\",\"wave\":\"code|verify\"}]}\n",
     );
     s
 }
@@ -1137,22 +1217,45 @@ fn extract_json_array(s: &str) -> Option<&str> {
     (end > start).then(|| &s[start..=end])
 }
 
-/// Parse the claude `--output-format json` envelope → `.result` → inner [{id,task}],
-/// keeping only ids in `known`. Fail-safe: any error or zero matches → Err (the UI then
-/// dispatches NOTHING — no malformed input ever reaches an agent).
-fn parse_dispatch(
+/// Parse the claude `--output-format json` envelope → `.result` → either the new
+/// `{two_wave, tasks:[{id,task,wave,…}]}` object OR (back-compat) a bare `[…]` array, keeping
+/// only tasks whose id is in `known` with a non-empty task. The top-level shape is decided by
+/// which bracket appears FIRST: a bare array starts `[{…}`, so `find('{')` alone would find the
+/// first TASK object and mis-slice a single-element array — compare the positions instead.
+/// Fail-safe: any error / zero kept → Err (the UI dispatches NOTHING). A bare array (older
+/// backend / degraded parse) → `two_wave:false` (single-wave, the safe default).
+fn parse_orchestration(
     envelope: &str,
     known: &std::collections::HashSet<String>,
-) -> Result<Vec<Dispatch>, String> {
+) -> Result<Orchestration, String> {
     let v: serde_json::Value =
         serde_json::from_str(envelope).map_err(|e| format!("bad envelope: {e}"))?;
     let result = v
         .get("result")
         .and_then(|r| r.as_str())
         .ok_or("no .result in claude envelope")?;
-    let arr = extract_json_array(result).ok_or("no JSON array in synthesis result")?;
+    let obj_at = result.find('{');
+    let arr_at = result.find('[');
+    let is_object = match (obj_at, arr_at) {
+        (Some(o), Some(a)) => o < a, // '{' before '[' → object form
+        (Some(_), None) => true,     // only an object present
+        _ => false,                  // '[' first, or neither → bare array (back-compat)
+    };
+    let (two_wave, arr_str): (bool, String) = if is_object {
+        let end = result.rfind('}').ok_or("unterminated orchestration object")?;
+        let o: serde_json::Value = serde_json::from_str(&result[obj_at.unwrap()..=end])
+            .map_err(|e| format!("bad orchestration object: {e}"))?;
+        let tw = o.get("two_wave").and_then(|b| b.as_bool()).unwrap_or(false);
+        let tasks = o
+            .get("tasks")
+            .ok_or("orchestration object has no tasks array")?
+            .to_string();
+        (tw, tasks)
+    } else {
+        (false, extract_json_array(result).ok_or("no JSON array in synthesis result")?.to_string())
+    };
     let parsed: Vec<Dispatch> =
-        serde_json::from_str(arr).map_err(|e| format!("bad task array: {e}"))?;
+        serde_json::from_str(&arr_str).map_err(|e| format!("bad task array: {e}"))?;
     let kept: Vec<Dispatch> = parsed
         .into_iter()
         .filter(|d| known.contains(&d.id) && !d.task.trim().is_empty())
@@ -1160,7 +1263,17 @@ fn parse_dispatch(
     if kept.is_empty() {
         return Err("synthesis produced no tasks for the team's panes".into());
     }
-    Ok(kept)
+    Ok(Orchestration { two_wave, tasks: kept })
+}
+
+/// Test-only thin wrapper preserving the pre-07-04 `Vec<Dispatch>` shape so the existing
+/// parse tests read unchanged; production code calls `parse_orchestration` directly.
+#[cfg(test)]
+fn parse_dispatch(
+    envelope: &str,
+    known: &std::collections::HashSet<String>,
+) -> Result<Vec<Dispatch>, String> {
+    parse_orchestration(envelope, known).map(|o| o.tasks)
 }
 
 /// Fast model for the orchestrate split: the split needs goal-text + pane-focus only,
@@ -1176,7 +1289,7 @@ const ORCH_DEADLINE_SECS: u64 = 120;
 /// `#[tauri::command] orchestrate` (wrapped in `spawn_blocking`) AND the 06-03 MCP
 /// socket handler (`socket_orchestrate`, already on a std thread) call THIS — there
 /// is no second copy of the synthesis/parse logic. Never dispatches.
-fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Result<Vec<Dispatch>, String> {
+fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Result<Orchestration, String> {
     if goal.trim().is_empty() {
         return Err("empty goal".into());
     }
@@ -1194,7 +1307,7 @@ fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Resul
         Some(ORCH_MODEL),
         repo,
     )?;
-    parse_dispatch(&raw, &known)
+    parse_orchestration(&raw, &known)
 }
 
 /// Bridge: synthesize one tailored task per pane from a single goal, via a headless,
@@ -1210,7 +1323,7 @@ async fn orchestrate(
     // at the target repo (not $HOME) and can actually read it. Optional/additive — a
     // missing arg (older frontend) falls back to $HOME (today's behavior).
     repo: Option<String>,
-) -> Result<Vec<Dispatch>, String> {
+) -> Result<Orchestration, String> {
     // 17-01 role wiring: the pane's typed ROLE (and its authoritative HARNESS) are
     // BACKEND-owned — set at spawn on the live `Supervisor`, keyed by pane id. We
     // enrich each frontend-supplied PaneCtx from `state.sups` here, rather than trust
@@ -2890,10 +3003,13 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
         Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
     };
     // Preview vs dispatch: the pure decision. dispatch:false ⇒ writes is empty.
-    let to_write = dispatch_plan(dispatch, &mapping);
+    // (MCP-side dispatch ignores the run-level two_wave flag — two-wave dispatch lives in
+    // the webview; the socket path is unaffected. Carry it here only if MCP gains two-wave.)
+    let to_write = dispatch_plan(dispatch, &mapping.tasks);
     if to_write.is_empty() {
         // PREVIEW (D23): return the mapping, dispatch nothing.
         let tasks = mapping
+            .tasks
             .iter()
             .map(|d| DispatchEntry { id: d.id.clone(), task: d.task.clone() })
             .collect();
@@ -4536,6 +4652,140 @@ mod orchestrate_tests {
         assert!(p.contains("\"wave\""), "JSON schema includes a wave field");
         assert!(p.contains("code|verify"), "enumerates the two wave values");
         assert!(p.contains("QE") && p.contains("review"), "names the verify-focus heuristics");
+        assert!(p.contains("two_wave"), "07-04 auto: asks for the run-level two_wave flag");
+    }
+
+    #[test]
+    fn parse_reads_run_level_two_wave_flag() {
+        // 07-04 auto-two-wave: the object envelope carries a run-level two_wave the frontend reads.
+        let env = envelope(
+            "{\"two_wave\":true,\"tasks\":[{\"id\":\"a\",\"task\":\"x\",\"wave\":\"code\"},\
+              {\"id\":\"b\",\"task\":\"y\",\"wave\":\"code\"}]}",
+        );
+        let o = parse_orchestration(&env, &known(&["a", "b"])).unwrap();
+        assert!(o.two_wave);
+        assert_eq!(o.tasks.len(), 2);
+    }
+
+    #[test]
+    fn bare_array_envelope_is_single_wave_back_compat() {
+        // older backend / degraded parse emits a bare array → two_wave:false. The single-element
+        // case is the trap: the leading '[' must win over the first task object's '{'.
+        let env = envelope("[{\"id\":\"a\",\"task\":\"x\",\"wave\":\"code\"}]");
+        let o = parse_orchestration(&env, &known(&["a"])).unwrap();
+        assert!(!o.two_wave, "missing object → single-wave");
+        assert_eq!(o.tasks.len(), 1);
+    }
+
+    #[test]
+    fn parse_tolerates_idle_pane_with_empty_or_unknown_wave() {
+        // auto-role/right-size: the weak ORCH_MODEL emits idle panes as {task:"", wave:""}.
+        // serde validates EVERY array element BEFORE the empty-task filter runs, so a lenient
+        // Wave (#[serde(other)] → Code) is what keeps one idle pane's empty wave from failing
+        // the whole parse. The idle pane is then dropped; the real task survives. (Caught by
+        // the empirical haiku union test — the redesign's own wave deserialize was fragile here.)
+        let env = envelope(
+            "{\"two_wave\":false,\"tasks\":[\
+              {\"id\":\"a\",\"role\":\"builder\",\"task\":\"do x\",\"wave\":\"code\"},\
+              {\"id\":\"b\",\"role\":\"scout\",\"task\":\"\",\"wave\":\"\"}]}",
+        );
+        let o = parse_orchestration(&env, &known(&["a", "b"])).unwrap();
+        assert_eq!(o.tasks.len(), 1, "idle pane (empty task) dropped, real task kept");
+        assert_eq!(o.tasks[0].id, "a");
+        assert_eq!(o.tasks[0].wave, Wave::Code);
+        // a present-but-garbage wave on a REAL task → Code (safe default), never an Err.
+        let env2 = envelope("[{\"id\":\"a\",\"task\":\"y\",\"wave\":\"banana\"}]");
+        let o2 = parse_orchestration(&env2, &known(&["a"])).unwrap();
+        assert_eq!(o2.tasks[0].wave, Wave::Code, "unknown wave string → Code, not Err");
+    }
+
+    #[test]
+    fn prompt_includes_legend_only_for_present_agent_harnesses() {
+        let panes =
+            vec![ctx("p0", "claude", None), ctx("p1", "cursor", None), ctx("p2", "bash", None)];
+        let p = build_orchestration_prompt("goal", &panes);
+        assert!(p.contains("- claude:"), "claude legend line present");
+        assert!(p.contains("- cursor:"), "cursor legend line present");
+        assert!(!p.contains("- bash:"), "bash has no agent → no legend line");
+    }
+
+    #[test]
+    fn prompt_allows_fewer_panes_and_demands_object_schema() {
+        // auto-role/right-size: the prompt must NOT force one-task-per-pane, and MUST demand the
+        // {two_wave, tasks:[…role…]} object. These tokens are load-bearing — a merge must not
+        // silently drop them (the validated haiku behavior depends on this exact text).
+        let panes = vec![ctx("p0", "claude", None), ctx("p1", "claude", None)];
+        let p = build_orchestration_prompt("tiny goal", &panes);
+        assert!(p.contains("may need only"), "right-size instruction present");
+        assert!(p.contains("Do NOT invent busywork"), "no-busywork instruction present");
+        assert!(p.contains("use fewer"), "surplus-pane instruction present");
+        assert!(p.contains("\"two_wave\""), "object schema demands two_wave");
+        assert!(p.contains("\"role\""), "asks for an inferred role");
+    }
+
+    /// EMPIRICAL union test (07-04 redesign ⊕ 17-01 role-wire). Builds the REAL
+    /// `build_orchestration_prompt` (not a mimic) and runs it against the pinned ORCH_MODEL
+    /// (haiku), so the actual shipped prompt is what's validated. `#[ignore]` — needs the
+    /// `claude` CLI + network + auth; run with `cargo test -- --ignored union`. Treat the
+    /// asserts as a JUDGMENT gate (model variance): the robust invariants are checked, the
+    /// full mapping is printed for human review. The GENUINELY-new surface (the redesign's
+    /// own union predates role-wire) is COEXISTENCE: a pinned-role pane + unpinned panes +
+    /// a multi-writer code goal — the pinned pane must NOT be idled by right-sizing while
+    /// the unpinned ones get inferred roles, and two_wave must engage.
+    #[test]
+    #[ignore]
+    fn union_haiku_coexistence_and_two_wave() {
+        let run = |panes: &[PaneCtx], goal: &str| -> Orchestration {
+            let prompt = build_orchestration_prompt(goal, panes);
+            let known: std::collections::HashSet<String> =
+                panes.iter().map(|p| p.id.clone()).collect();
+            let raw = run_claude_capture(
+                &prompt,
+                std::time::Duration::from_secs(ORCH_DEADLINE_SECS),
+                Some(ORCH_MODEL),
+                None,
+            )
+            .expect("claude capture failed (CLI/network/auth?)");
+            parse_orchestration(&raw, &known).expect("parse failed")
+        };
+
+        // (1) COEXISTENCE: pinned scout + 3 unpinned (claude×2, cursor×1) + multi-writer code goal.
+        let panes = vec![
+            ctx_role("ws-p0", "claude", None, "scout"),
+            ctx("ws-p1", "claude", None),
+            ctx("ws-p2", "cursor", None),
+            ctx("ws-p3", "claude", None),
+        ];
+        let o = run(
+            &panes,
+            "Add a /healthz HTTP endpoint to the Rust axum service with a unit test and a \
+             README note — several files that must be committed and merged together.",
+        );
+        eprintln!(
+            "[union] coexistence two_wave={} tasks={:#?}",
+            o.two_wave,
+            o.tasks.iter().map(|d| (&d.id, &d.task, d.wave)).collect::<Vec<_>>()
+        );
+        assert!(o.two_wave, "multi-writer code goal → two_wave true");
+        assert!(
+            o.tasks.iter().any(|d| d.id == "ws-p0"),
+            "the PINNED scout pane must NOT be idled by right-sizing — it has a mandate"
+        );
+        assert!(o.tasks.len() <= 4, "never more tasks than panes");
+
+        // (2) RESEARCH goal → single-wave (nothing compiled/merged).
+        let rpanes = vec![ctx("ws-p0", "claude", None), ctx("ws-p1", "claude", None)];
+        let r = run(
+            &rpanes,
+            "Research and write a comparison of three Rust async runtimes (tokio, async-std, \
+             smol): strengths, trade-offs, and a recommendation. No code.",
+        );
+        eprintln!(
+            "[union] research two_wave={} tasks={:#?}",
+            r.two_wave,
+            r.tasks.iter().map(|d| (&d.id, &d.task, d.wave)).collect::<Vec<_>>()
+        );
+        assert!(!r.two_wave, "research/analysis goal → two_wave false");
     }
 
     #[test]
