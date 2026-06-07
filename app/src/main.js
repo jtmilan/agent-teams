@@ -6,6 +6,7 @@ import { FitAddon } from "/vendor/addon-fit.mjs";
 import { openWizard } from "./wizard.js";
 import { reconcilePlan, railMeta } from "./rail-core.js";
 import { paneIdx, survivorIdxList } from "./pane-reopen.js";
+import { expandHarnesses } from "./presets.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -1458,13 +1459,19 @@ function addAgent(wsId) {
   openAddAgent(wsId);
 }
 
-// Spawn N agents (with the chosen harness) into an existing workspace.
-async function addAgentsToWorkspace(wsId, { harness, count, prompt, role }) {
+// Spawn N agents into an existing workspace. `harnesses` (multi-select chips) is
+// round-robin'd per pane so a mixed pick alternates (claude/cursor/claude/cursor);
+// the single `harness` is the back-compat fallback when no set is passed.
+async function addAgentsToWorkspace(wsId, { harness, harnesses, count, prompt, role }) {
   const ws = workspaces[wsId];
   if (!ws) return;
   if (activeWs !== wsId) setActiveWs(wsId);
+  const perPane = expandHarnesses(
+    (Array.isArray(harnesses) && harnesses.length) ? harnesses : [harness || ws.harness || "claude"],
+    count,
+  );
   // 17-01: the added agents take the role chosen in the add modal (per-pane picker).
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, harness, false, role || undefined);
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, role || undefined);
   ws.count = ws.paneIds.length;
   if (activeWs === wsId && ws.paneIds.length > 1) { gridMode = true; updateGridBtn(); }
   persistWorkspaces();
@@ -1663,7 +1670,65 @@ function setCount(n) {
   selectedCount = n || 1;
   document.querySelectorAll("#f-count .count-tile").forEach((b) =>
     b.classList.toggle("active", parseInt(b.dataset.n, 10) === selectedCount));
+  updateHarnessPreview();
 }
+
+// ---- harness (multi-select) + role (single-select) chips (replaces the old <select>s) ----
+// Harness: the ordered list of toggled-on chips (DOM is the single source of truth — the
+// visual order is the round-robin order). Never empty — the click handler keeps ≥1 active.
+function selectedHarnesses() {
+  return [...document.querySelectorAll("#f-harness .count-tile.active")].map((b) => b.dataset.h);
+}
+// Role: the one active chip's id ("" = none → homogeneous).
+function selectedRole() {
+  const a = document.querySelector("#f-role .count-tile.active");
+  return (a && a.dataset.r) || "";
+}
+// Set the harness chips' active state from an id list (≥1; falls back to claude).
+function setHarnessChips(ids) {
+  const want = new Set((Array.isArray(ids) && ids.length ? ids : ["claude"]));
+  document.querySelectorAll("#f-harness .count-tile").forEach((b) =>
+    b.classList.toggle("active", want.has(b.dataset.h)));
+  if (!document.querySelector("#f-harness .count-tile.active")) {
+    const first = document.querySelector('#f-harness .count-tile[data-h="claude"]') || document.querySelector("#f-harness .count-tile");
+    if (first) first.classList.add("active");
+  }
+  updateHarnessPreview();
+}
+// Single-select the role chip matching id ("" = none).
+function setRoleChip(id) {
+  const r = id || "";
+  document.querySelectorAll("#f-role .count-tile").forEach((b) =>
+    b.classList.toggle("active", (b.dataset.r || "") === r));
+  if (!document.querySelector("#f-role .count-tile.active")) {
+    const none = document.querySelector('#f-role .count-tile[data-r=""]');
+    if (none) none.classList.add("active");
+  }
+}
+// Live preview of how the selected harnesses fan out across the chosen terminal count
+// (round-robin "alternate"). 1 harness → "all N: claude"; ≥2 → "p0 claude · p1 cursor · …".
+function updateHarnessPreview() {
+  const el = document.getElementById("f-harness-preview");
+  if (!el) return;
+  const sel = selectedHarnesses();
+  const n = selectedCount || 1;
+  if (sel.length <= 1) { el.textContent = `All ${n} terminal${n === 1 ? "" : "s"}: ${sel[0] || "claude"}`; return; }
+  const per = expandHarnesses(sel, n);
+  const shown = per.slice(0, 6).map((h, i) => `p${i} ${h}`).join(" · ");
+  el.textContent = shown + (per.length > 6 ? " · …" : "");
+}
+// Wire the chips once (the modal is reused; listeners live for the page lifetime).
+document.querySelectorAll("#f-harness .count-tile").forEach((btn) => {
+  btn.onclick = () => {
+    // multi-select toggle, but never let the last active chip turn off
+    if (btn.classList.contains("active") && selectedHarnesses().length === 1) return;
+    btn.classList.toggle("active");
+    updateHarnessPreview();
+  };
+});
+document.querySelectorAll("#f-role .count-tile").forEach((btn) => {
+  btn.onclick = () => setRoleChip(btn.dataset.r || "");
+});
 
 function getRecents() {
   try { return JSON.parse(localStorage.getItem("at_recent_folders") || "[]"); } catch (_) { return []; }
@@ -1699,9 +1764,9 @@ async function openModal() {
   document.getElementById("f-recents").style.display = "";
   document.getElementById("f-create").textContent = "Create";
   // default harness + count to last-used (faster repeat creation)
-  document.getElementById("f-harness").value = localStorage.getItem("at_last_harness") || "claude";
+  setHarnessChips([localStorage.getItem("at_last_harness") || "claude"]);
   // 17-01: default the role picker to last-used (none if never set) — homogeneous by default.
-  { const rEl = document.getElementById("f-role"); if (rEl) rEl.value = localStorage.getItem("at_last_role") || ""; }
+  setRoleChip(localStorage.getItem("at_last_role") || "");
   setCount(parseInt(localStorage.getItem("at_last_count"), 10) || 1);
   const repoEl = document.getElementById("f-repo");
   if (!repoEl.value) {
@@ -1728,14 +1793,15 @@ function openAddAgent(wsId) {
   document.getElementById("row-name").style.display = "none";
   document.getElementById("row-folder").style.display = "none";
   document.getElementById("f-recents").style.display = "none";
-  document.getElementById("f-harness").value = ws.harness; // default to the workspace's harness
+  setHarnessChips([ws.harness]); // default to the workspace's harness (tap to add cursor/bash)
   // 17-01: the add modal starts at role=none (operator picks per added agent).
-  { const rEl = document.getElementById("f-role"); if (rEl) rEl.value = ""; }
+  setRoleChip("");
   document.getElementById("f-prompt").value = "";
   document.getElementById("f-create").textContent = "Add";
   setCount(1);
   modal.classList.remove("hidden");
-  document.getElementById("f-harness").focus();
+  const firstChip = document.querySelector("#f-harness .count-tile");
+  if (firstChip) firstChip.focus();
 }
 function closeModal() { modal.classList.add("hidden"); }
 
@@ -1781,11 +1847,13 @@ document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
 });
 
 async function submitModal() {
-  const harness = document.getElementById("f-harness").value;
+  // multi-select harness chips → an ordered set; round-robin across the count so a
+  // mixed pick (e.g. claude + cursor) alternates per terminal. ≥1 always (chip handler).
+  const harnesses = selectedHarnesses();
+  const harness = harnesses[0] || "claude"; // single-harness paths + last-used memory
   const prompt = document.getElementById("f-prompt").value;
-  // 17-01: the typed role from the picker ("" = none → homogeneous pane).
-  const roleEl = document.getElementById("f-role");
-  const role = (roleEl && roleEl.value) || undefined;
+  // 17-01: the role from the single-select chip ("" = none → homogeneous pane).
+  const role = selectedRole() || undefined;
   const err = document.getElementById("f-error");
   if (!hasTauri()) { err.textContent = "Tauri API unavailable"; return; }
 
@@ -1793,7 +1861,7 @@ async function submitModal() {
     const wsId = modalWsId;
     closeModal();
     document.getElementById("f-prompt").value = "";
-    await addAgentsToWorkspace(wsId, { harness, count: selectedCount, prompt, role });
+    await addAgentsToWorkspace(wsId, { harnesses, count: selectedCount, prompt, role });
     return;
   }
 
@@ -1813,7 +1881,9 @@ async function submitModal() {
   closeModal();
   document.getElementById("f-prompt").value = "";
   document.getElementById("f-name").value = "";
-  await createWorkspace({ name, color, repo: folder, harness, count: selectedCount, prompt, role });
+  // round-robin the selected harness chips across the panes (createWorkspace uses the
+  // per-pane `harnesses[]` when its length === count, else falls back to `harness`).
+  await createWorkspace({ name, color, repo: folder, harness, harnesses: expandHarnesses(harnesses, selectedCount), count: selectedCount, prompt, role });
 }
 document.getElementById("f-create").onclick = submitModal;
 // Enter in the Name or Working-folder field submits (textarea prompt keeps its newline)

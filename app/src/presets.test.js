@@ -15,6 +15,7 @@ import {
   presetToCreateArgs,
   getActivePresetId,
   setActivePresetId,
+  expandHarnesses,
 } from "./presets.js";
 
 // vitest 'node' env has no DOM — give the module a fresh in-memory localStorage per test.
@@ -156,5 +157,36 @@ describe("robustness + active pointer", () => {
   });
   it("KNOWN_HARNESSES matches the app's three harnesses", () => {
     expect(KNOWN_HARNESSES).toEqual(["claude", "cursor", "bash"]);
+  });
+});
+
+describe("expandHarnesses (add-agent harness chips → per-pane round-robin)", () => {
+  it("single harness fills every pane", () => {
+    expect(expandHarnesses(["claude"], 4)).toEqual(["claude", "claude", "claude", "claude"]);
+  });
+  it("two harnesses alternate across the count", () => {
+    expect(expandHarnesses(["claude", "cursor"], 4)).toEqual(["claude", "cursor", "claude", "cursor"]);
+  });
+  it("preserves selection order (cursor first → cursor on p0)", () => {
+    expect(expandHarnesses(["cursor", "claude"], 3)).toEqual(["cursor", "claude", "cursor"]);
+  });
+  it("three harnesses round-robin", () => {
+    expect(expandHarnesses(["claude", "cursor", "bash"], 5))
+      .toEqual(["claude", "cursor", "bash", "claude", "cursor"]);
+  });
+  it("count not divisible by the set length still terminates correctly", () => {
+    expect(expandHarnesses(["claude", "cursor"], 3)).toEqual(["claude", "cursor", "claude"]);
+  });
+  it("drops unknown harness ids", () => {
+    expect(expandHarnesses(["claude", "gemini", "cursor"], 4))
+      .toEqual(["claude", "cursor", "claude", "cursor"]);
+  });
+  it("empty / invalid selection falls back to all-claude (never harness-less)", () => {
+    expect(expandHarnesses([], 2)).toEqual(["claude", "claude"]);
+    expect(expandHarnesses(null, 2)).toEqual(["claude", "claude"]);
+    expect(expandHarnesses(["gemini"], 2)).toEqual(["claude", "claude"]);
+  });
+  it("count 0 → empty array", () => {
+    expect(expandHarnesses(["claude", "cursor"], 0)).toEqual([]);
   });
 });
