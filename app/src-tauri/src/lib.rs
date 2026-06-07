@@ -885,6 +885,25 @@ fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
     compute_queue(&state.state_root, Some(&live))
 }
 
+/// Per-tick liveness sweep (D30 deterministic death): the ids whose PTY child has
+/// EXITED (`is_alive()` == false) but still LINGER in the registry. The frontend calls
+/// this every poll and marks each returned id dead AT ONCE — lighting the error dot,
+/// dropping it from the Bridge team, and stopping re-targeting — WITHOUT waiting for a
+/// send to fail. Needed because `list_queue`'s `live` set is the registry KEYS, and a
+/// dead pane lingers as a key (its `Supervisor` stays in `sups` until close), so it
+/// reads as live until a write breaks the pipe. The spawned child IS the agent binary
+/// (`CommandBuilder::new("claude"|"cursor-agent"|"bash")`, no wrapper shell), so
+/// `is_alive()` (`child.try_wait()`) flips false on agent exit. `is_alive` needs `&mut`
+/// (try_wait polls the child); `filter_map` hands each `(id, &mut sup)` by value so the
+/// `&mut` call typechecks (a `filter` closure would borrow the tuple immutably).
+#[tauri::command]
+fn dead_pane_ids(state: tauri::State<AppState>) -> Vec<String> {
+    let mut m = state.sups.lock().unwrap();
+    m.iter_mut()
+        .filter_map(|(id, sup)| (!sup.is_alive()).then(|| id.clone()))
+        .collect()
+}
+
 // ───────────────────────── live registry writer (Phase A→B seam, D37) ──────────
 //
 // The app OWNS `agent-teams-live.json` — a SIBLING of state_root via the SSOT
@@ -4262,6 +4281,7 @@ pub fn run() {
             read_output,
             list_workspaces,
             list_queue,
+            dead_pane_ids,
             orchestrate,
             bridge_new_run,
             bridge_synthesize,

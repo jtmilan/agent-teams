@@ -559,12 +559,19 @@ async function pollOutput() {
 async function pollQueue() {
   if (hasTauri()) {
     try {
-      const [queue, all] = await Promise.all([
+      const [queue, all, dead] = await Promise.all([
         invoke("list_queue"),
         invoke("list_workspaces"),
+        invoke("dead_pane_ids"),
       ]);
       _lastQueue = queue;
       _lastAll = all;
+      // D30 deterministic death: the backend sweep returns panes whose PTY child EXITED
+      // (is_alive()==false) but still linger in the registry. Mark them dead NOW so the
+      // error dot lights + the Bridge drops them — instead of only learning on a failed
+      // send. deadPanes is idempotent + cleared on close/reopen; renderWorkspaces below
+      // repaints the dot the same tick (it consults deadPanes).
+      for (const id of dead) deadPanes.add(id);
       reconcilePending(all); // reload-reconcile: adopt panes admitted while we were gone
       renderRail(queue, all);
       renderWorkspaces(queue);
@@ -2206,16 +2213,19 @@ async function synthesizeBridge() {
   const goal = document.getElementById("br-goal").value.trim();
   if (!goal) { err.textContent = "Enter a goal first."; return; }
   // re-read the listed panes from the focus inputs, then keep only those still alive.
-  // A pane drops out of `sessions` when its harness session exits (cf. delete at the
-  // pane-dispose path) — the modal may have listed it as live at open, then it died
-  // before Synthesize. Orchestrating the survivors silently makes the team SMALLER than
-  // shown (the user sees N pane rows but only the live ones get tasks), which reads as a
-  // dispatch bug. WARN, naming the dropped ids, then proceed with the live ones.
+  // A listed pane is NOT live if its session was disposed (closed → delete sessions[id])
+  // OR its PTY child exited (the 1s poll's dead_pane_ids sweep added it to deadPanes —
+  // a corpse lingers in `sessions` until close, so the deadPanes check is what catches an
+  // agent that /exit'd while the modal was open). The modal may have listed a pane as
+  // live at open, then it died before Synthesize. Orchestrating only the survivors
+  // silently makes the team SMALLER than shown (N rows, fewer tasks) — reads as a dispatch
+  // bug. WARN, naming the dropped ids, then proceed with the live ones.
+  const isLive = (p) => sessions[p.id] && !deadPanes.has(p.id);
   const listed = [...document.querySelectorAll("#br-panes .br-focus")]
     .map((i) => ({ id: i.dataset.id, harness: i.dataset.harness, role: i.dataset.role || null, focus: i.value.trim() || null }));
-  const panes = listed.filter((p) => sessions[p.id]);
+  const panes = listed.filter(isLive);
   if (panes.length === 0) { err.textContent = "No live panes to orchestrate."; return; }
-  const dropped = listed.filter((p) => !sessions[p.id]).map((p) => p.id);
+  const dropped = listed.filter((p) => !isLive(p)).map((p) => p.id);
   if (dropped.length) {
     showToast(`${dropped.length} of ${listed.length} panes not live (${dropped.join(", ")}) — re-spawn to include them. Orchestrating the ${panes.length} live one${panes.length === 1 ? "" : "s"}.`);
   }
