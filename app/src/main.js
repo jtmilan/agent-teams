@@ -573,6 +573,17 @@ async function pollQueue() {
       // send. deadPanes is idempotent + cleared on close/reopen; renderWorkspaces below
       // repaints the dot the same tick (it consults deadPanes).
       for (const id of dead) deadPanes.add(id);
+      // if the Bridge modal is open, live-prune rows for panes that just died — the list
+      // is rendered once at openBridge (bridgeLivePanes excludes deadPanes on NEXT open),
+      // so without this a pane that dies WHILE the modal sits over it would linger in the
+      // shown team until a close+reopen. Removing the dead row preserves the others' typed
+      // focus (no full re-render). Pane ids are [\w-] only → safe in the attribute selector.
+      if (dead.length && bridgeEl && !bridgeEl.classList.contains("hidden")) {
+        for (const id of dead) {
+          const inp = document.querySelector(`#br-panes .br-focus[data-id="${id}"]`);
+          if (inp) { const row = inp.closest(".br-pane-row"); if (row) row.remove(); }
+        }
+      }
       reconcilePending(all); // reload-reconcile: adopt panes admitted while we were gone
       renderRail(queue, all);
       renderWorkspaces(queue);
@@ -2160,7 +2171,11 @@ function bridgeLivePanes() {
   const roles = ws.roles || [];
   const idxOf = (id) => { const m = /-p(\d+)$/.exec(id); return m ? Number(m[1]) : -1; };
   return ws.paneIds
-    .filter((id) => sessions[id])
+    // exclude corpses: a dead PTY lingers in `sessions` (markPaneDead only flags
+    // deadPanes, never disposes the tile so its last output stays readable), so the
+    // sessions check alone would keep listing an agent that /exit'd. dead_pane_ids
+    // (1s poll) populates deadPanes, so a reopened Bridge drops the dead pane here.
+    .filter((id) => sessions[id] && !deadPanes.has(id))
     .map((id) => {
       const i = idxOf(id);
       return { id, harness: (i >= 0 && harnesses[i]) || ws.harness, role: (i >= 0 ? roles[i] : null) || null };
