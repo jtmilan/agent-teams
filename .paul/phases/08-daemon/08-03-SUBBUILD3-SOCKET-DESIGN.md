@@ -1,6 +1,6 @@
 # Phase 08 — Sub-build 3 Socket Design (role inversion + streaming)
 
-*Deep-agent design sprint, 2026-06-07.*
+*Deep-agent design sprint, 2026-06-07. **DRAFT — single read-only Explore agent's proposal; NOT yet ground-truthed.** Its claims about the existing 06-02 socket internals (`handle_socket_request`, the bind/accept seam, `SocketRequest`/`SocketResponse`) must be re-verified against current `app/src-tauri/src/lib.rs` + `core/mcp` before building Sub-build 3. Depends on Sub-build 2 landing first.*
 
 Perfect. Now I have all the grounding I need. Let me write a comprehensive Sub-build 3 socket protocol design document.
 
