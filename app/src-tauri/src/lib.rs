@@ -3412,13 +3412,10 @@ fn spawn_headless_worker(
             return Err(format!("claude spawn failed: {e}"));
         }
     };
-    // feed the wrapped task as the prompt via stdin, then close it (EOF) so headless claude
-    // begins processing. Dropping the stdin handle sends EOF.
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(wrapped_task.as_bytes());
-        // stdin dropped here → EOF.
-    }
-
+    // Drain stdout + stderr on reader threads FIRST — BEFORE writing stdin — so claude's output
+    // is always being consumed; otherwise a large prompt plus a filling stdout pipe could
+    // deadlock (main thread blocked writing stdin while the child blocks writing stdout). The
+    // wrapped task is small today, but readers-first is the correct, deadlock-proof order.
     // drain stdout → log file + UI events (one stream-json object per line).
     if let Some(out) = child.stdout.take() {
         let app2 = app.clone();
@@ -3450,11 +3447,29 @@ fn spawn_headless_worker(
             }
         });
     }
+    // Now feed the wrapped task as the prompt via stdin, flush, and close it (EOF) so headless
+    // claude begins processing. Dropping the handle sends EOF; the explicit flush makes the EOF
+    // intent auditable. Readers above are already draining stdout/stderr → no deadlock.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(wrapped_task.as_bytes());
+        let _ = stdin.flush();
+        // stdin dropped here → EOF.
+    }
 
     app.state::<AppState>().headless_workers.lock().unwrap().insert(
         wid.to_string(),
         HeadlessWorker { child, git_root: wt.git_root.clone(), worktree: wt.root.clone() },
     );
+    // Register for guard cleanup ATOMICALLY with the live-child insert (co-located here, not in
+    // the controller after return) — closes the split window where the child is live but
+    // unregistered and an early return/panic would leak it past the DelegateGuard.
+    app.state::<AppState>()
+        .worker_registry
+        .lock()
+        .unwrap()
+        .entry(run_id.to_string())
+        .or_default()
+        .push(wid.to_string());
     let _ = app.emit(
         "delegate-worker-status",
         serde_json::json!({ "run_id": run_id, "worker": wid, "status": "running", "repo": repo }),
@@ -3468,7 +3483,11 @@ fn spawn_headless_worker(
 #[cfg(feature = "delegate-live")]
 fn retire_headless_worker(app: &tauri::AppHandle, wid: &str) {
     let st = app.state::<AppState>();
-    if let Some(mut hw) = st.headless_workers.lock().unwrap().remove(wid) {
+    // Snapshot the worker OUT of the map, releasing the lock BEFORE the git subprocess
+    // (remove_worktree shells out) — never hold headless_workers across a subprocess (it would
+    // block headless_run_settled / a concurrent retire on the git call).
+    let hw = st.headless_workers.lock().unwrap().remove(wid);
+    if let Some(mut hw) = hw {
         let _ = hw.child.kill();
         let _ = hw.child.wait();
         let _ = remove_worktree(&hw.git_root, wid, &hw.worktree);
@@ -3650,16 +3669,9 @@ fn delegate_controller(
         }
         let wrapped = delegate_wrap_task(&d.task, &dir, &d.id);
         match spawn_headless_worker(&app, run_id, &d.id, &repo, &dir, &wrapped) {
-            Ok(()) => {
-                app.state::<AppState>()
-                    .worker_registry
-                    .lock()
-                    .unwrap()
-                    .entry(run_id.to_string())
-                    .or_default()
-                    .push(d.id.clone());
-                dispatched_ids.push(d.id.clone());
-            }
+            // spawn_headless_worker registers the worker in worker_registry itself (atomic with
+            // the live-child insert) — the controller only tracks dispatched_ids for the manifest.
+            Ok(()) => dispatched_ids.push(d.id.clone()),
             Err(e) => eprintln!("[delegate] worker {} spawn failed: {e}", d.id),
         }
     }

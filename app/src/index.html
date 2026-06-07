@@ -67,6 +67,7 @@
             <button id="broadcast-btn" title="Broadcast typing to all panes (⌘⇧I)"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Broadcast</button>
             <button id="speak-btn" title="Speak &amp; Send — reply to the agent at the top of who-needs-you (⌘⇧R)"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg> Speak</button>
             <button id="bridge-btn" title="Bridge — one goal → a tailored task per pane (⌘⇧O)"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg> Bridge</button>
+            <button id="delegations-btn" title="Delegations — watch delegate workers live"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Delegations<span id="dg-badge" class="dg-badge hidden"></span></button>
             <button id="browser-btn" title="Browser (⌘B)"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg> Browser</button>
           </span>
         </div>
@@ -159,6 +160,18 @@
           <button id="br-collect" class="primary hidden">Synthesize Results →</button>
         </div>
         <p id="br-error"></p>
+      </div>
+    </div>
+
+    <div id="delegations" class="hidden" role="dialog" aria-modal="true" aria-labelledby="dg-title">
+      <div class="modal-card">
+        <h2 id="dg-title"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Delegations — live workers</h2>
+        <p class="modal-sub">Headless delegate workers stream their activity here. They run in isolated worktrees and never appear in the rail.</p>
+        <div id="dg-list"></div>
+        <p id="dg-empty" class="modal-sub">No delegate workers yet. When you fire a delegation, each worker shows up here live.</p>
+        <div class="modal-actions">
+          <button id="dg-close">Close</button>
+        </div>
       </div>
     </div>
 

@@ -3226,6 +3226,8 @@ document.addEventListener("keydown", (e) => {
     closeSpeak();
   } else if (e.key === "Escape" && !bridgeEl.classList.contains("hidden")) {
     closeBridge();
+  } else if (e.key === "Escape" && delegationsEl && !delegationsEl.classList.contains("hidden")) {
+    closeDelegations();
   } else if (e.key === "Escape" && !modal.classList.contains("hidden")) {
     closeModal();
   }
@@ -3274,6 +3276,201 @@ document.getElementById("up-later")?.addEventListener("click", hideUpdateCard);
 document.getElementById("up-x")?.addEventListener("click", hideUpdateCard);
 if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("update-available", (e) => showUpdate(e && e.payload && e.payload.version));
+}
+
+// ---- Delegations panel: WATCH headless delegate workers live ----
+// Delegate workers run via `claude -p --output-format stream-json` in isolated worktrees.
+// They are NOT in list_workspaces, so they never appear in the rail (this panel is the
+// only place to observe them). The backend emits:
+//   "delegate-worker-log"    { run_id, worker, line }   — one stream-json object per line
+//   "delegate-worker-status" { run_id?, worker, status, repo? }  — running | retired
+// Two invariants drive the design:
+//   (1) Listeners are registered at module load and accumulate into `dgWorkers` even while
+//       the panel is closed — log lines can arrive BEFORE the "running" status (the stdout
+//       reader thread is spawned before the status emit), and before the user ever opens it.
+//   (2) ALL model-derived text (assistant text, tool input, raw fallback) is rendered via
+//       textContent — NEVER innerHTML — because a worker's stdout is most-untrusted model
+//       output (XSS).
+const delegationsEl = document.getElementById("delegations");
+const dgWorkers = new Map(); // worker -> { status, runId, repo, lines:[{kind,text}], finalDoc }
+const DG_MAX_LINES = 200;    // cap the in-memory + rendered feed for a long run
+let dgSeenAnyEvent = false;
+
+// Lazily create (or fetch) a worker's accumulator. Called from BOTH listeners so an early
+// log line creates the entry before the status arrives (and vice-versa).
+function dgEntry(worker) {
+  let w = dgWorkers.get(worker);
+  if (!w) { w = { status: "running", runId: null, repo: null, lines: [], finalDoc: null }; dgWorkers.set(worker, w); }
+  return w;
+}
+
+// Push a rendered feed entry (capped). `kind` ∈ "text" | "tool" | "result" | "raw".
+function dgPush(w, kind, text) {
+  w.lines.push({ kind, text });
+  if (w.lines.length > DG_MAX_LINES) w.lines.splice(0, w.lines.length - DG_MAX_LINES);
+}
+
+// Parse ONE stream-json line into zero or more feed entries appended to `w`. The blocks are
+// nested: an assistant/user line carries `message.content[]` (an array) where each block has
+// its own `.type` (text | tool_use | tool_result). A single line can therefore yield several
+// entries. On any parse failure we show the raw trimmed line (still via textContent).
+function dgIngestLine(w, rawLine) {
+  const trimmed = (rawLine || "").trim();
+  if (!trimmed) return;
+  let obj;
+  try { obj = JSON.parse(trimmed); } catch (_) { dgPush(w, "raw", trimmed.slice(0, 200)); return; }
+  if (!obj || typeof obj !== "object") { dgPush(w, "raw", trimmed.slice(0, 200)); return; }
+  const t = obj.type;
+  if (t === "assistant" || t === "user") {
+    const content = obj.message && Array.isArray(obj.message.content) ? obj.message.content : [];
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "text" && typeof block.text === "string") {
+        const s = block.text.trim();
+        if (s) dgPush(w, "text", s);
+      } else if (block.type === "tool_use") {
+        const name = typeof block.name === "string" ? block.name : "tool";
+        let inp = "";
+        try { inp = block.input != null ? JSON.stringify(block.input) : ""; } catch (_) { inp = ""; }
+        dgPush(w, "tool", `🔧 ${name}: ${inp.slice(0, 80)}`);
+      } else if (block.type === "tool_result") {
+        dgPush(w, "text", "↳ tool result");
+      }
+    }
+  } else if (t === "result") {
+    // terminal stream-json line: the run finished. Mark done; show a short ✓.
+    if (w.status !== "retired") w.status = "done";
+    dgPush(w, "result", obj.is_error ? "✗ ended with error" : "✓ done");
+  } else if (t === "system") {
+    // init/system lines are noise for an observer — skip (keeps the feed signal-dense).
+  } else {
+    dgPush(w, "raw", trimmed.slice(0, 200));
+  }
+}
+
+// Render the whole panel from `dgWorkers` (cheap — only when open or on open). Uses
+// textContent for every model-derived string.
+function renderDelegations() {
+  if (!delegationsEl) return;
+  const list = document.getElementById("dg-list");
+  const empty = document.getElementById("dg-empty");
+  if (!list) return;
+  list.replaceChildren();
+  const workers = [...dgWorkers.entries()];
+  if (empty) empty.classList.toggle("hidden", workers.length > 0);
+  for (const [id, w] of workers) {
+    const card = document.createElement("div");
+    card.className = "dg-worker";
+
+    const head = document.createElement("div");
+    head.className = "dg-worker-head";
+    const wid = document.createElement("span");
+    wid.className = "dg-worker-id";
+    wid.textContent = id; // worker id is backend-generated (delegate-…-wN) but render safely anyway
+    const pill = document.createElement("span");
+    pill.className = "dg-pill " + (w.status || "running");
+    pill.textContent = w.status || "running";
+    head.append(wid, pill);
+    card.appendChild(head);
+
+    const feed = document.createElement("div");
+    feed.className = "dg-feed";
+    if (w.lines.length === 0) {
+      const ln = document.createElement("div");
+      ln.className = "dg-line raw";
+      ln.textContent = "…waiting for first output";
+      feed.appendChild(ln);
+    } else {
+      for (const entry of w.lines) {
+        const ln = document.createElement("div");
+        ln.className = "dg-line" + (entry.kind === "tool" ? " tool" : entry.kind === "raw" ? " raw" : "");
+        ln.textContent = entry.text; // SAFE: never innerHTML of worker output
+        feed.appendChild(ln);
+      }
+    }
+    card.appendChild(feed);
+
+    // When a run completes, note the run id + the final.md path the parent pane digest names.
+    // We only surface the path string (no opener — there is no file-open command here).
+    if ((w.status === "done" || w.status === "retired") && w.runId) {
+      const fin = document.createElement("div");
+      fin.className = "dg-final";
+      fin.textContent = `final doc → bridge/${w.runId}/final.md`;
+      card.appendChild(fin);
+    }
+    list.appendChild(card);
+    // pin the feed to the newest line
+    feed.scrollTop = feed.scrollHeight;
+  }
+}
+
+// Toolbar badge: count of workers currently "running" (so a fired delegation is noticeable
+// without hijacking the screen with an auto-opened scrim modal).
+function dgUpdateBadge() {
+  const badge = document.getElementById("dg-badge");
+  if (!badge) return;
+  const open = delegationsEl && !delegationsEl.classList.contains("hidden");
+  let running = 0;
+  for (const w of dgWorkers.values()) if (w.status === "running") running++;
+  // badge only matters when the panel is CLOSED and something happened
+  if (open || (!dgSeenAnyEvent)) { badge.classList.add("hidden"); return; }
+  if (running > 0) { badge.textContent = String(running); badge.classList.remove("hidden"); }
+  else if (dgWorkers.size > 0) { badge.textContent = "✓"; badge.classList.remove("hidden"); }
+  else { badge.classList.add("hidden"); }
+}
+
+function openDelegations() {
+  if (!delegationsEl) return;
+  renderDelegations();
+  delegationsEl.classList.remove("hidden");
+  document.getElementById("delegations-btn")?.classList.add("active");
+  const badge = document.getElementById("dg-badge");
+  if (badge) badge.classList.add("hidden"); // clear the badge on open
+}
+function closeDelegations() {
+  if (!delegationsEl) return;
+  delegationsEl.classList.add("hidden");
+  document.getElementById("delegations-btn")?.classList.remove("active");
+  // prune RETIRED workers from prior runs (bound memory — review LOW) and re-arm the badge so
+  // the NEXT delegation re-alerts (dgSeenAnyEvent otherwise sticks true → badge never re-shows).
+  for (const [k, v] of dgWorkers) if (v.status === "retired") dgWorkers.delete(k);
+  dgSeenAnyEvent = false;
+  dgUpdateBadge();
+}
+
+const delegationsBtnEl = document.getElementById("delegations-btn");
+if (delegationsBtnEl) delegationsBtnEl.onclick = () => openDelegations();
+const dgCloseEl = document.getElementById("dg-close");
+if (dgCloseEl) dgCloseEl.onclick = () => closeDelegations();
+// click the scrim (outside the card) to close, mirroring nothing-special — additive nicety
+if (delegationsEl) delegationsEl.addEventListener("click", (e) => { if (e.target === delegationsEl) closeDelegations(); });
+
+// Register the two listeners at module load (NOT inside openDelegations) so the map fills
+// even when the panel is closed. Re-render only when the panel is open (cheap when closed).
+if (tauriEvent && tauriEvent.listen) {
+  tauriEvent.listen("delegate-worker-log", (e) => {
+    const p = e && e.payload;
+    if (!p || !p.worker) return;
+    dgSeenAnyEvent = true;
+    const w = dgEntry(p.worker);
+    if (p.run_id && !w.runId) w.runId = p.run_id;
+    dgIngestLine(w, typeof p.line === "string" ? p.line : "");
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
+    dgUpdateBadge();
+  });
+  tauriEvent.listen("delegate-worker-status", (e) => {
+    const p = e && e.payload;
+    if (!p || !p.worker) return;
+    dgSeenAnyEvent = true;
+    const w = dgEntry(p.worker);
+    // "retired" payload is {worker,status} only — DON'T clobber an existing runId/repo with undefined.
+    if (p.run_id) w.runId = p.run_id;
+    if (p.repo) w.repo = p.repo;
+    if (p.status === "retired") w.status = "retired";
+    else if (p.status === "running" && w.status !== "done") w.status = "running";
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
+    dgUpdateBadge();
+  });
 }
 
 // refit the active terminal on window resize (debounced; active only)
