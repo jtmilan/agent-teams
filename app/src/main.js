@@ -1695,11 +1695,15 @@ function selectedRole() {
   const a = document.querySelector("#f-role .count-tile.active");
   return (a && a.dataset.r) || "";
 }
-// Set the harness chips' active state from an id list (≥1; falls back to claude).
+// Set the harness chip — SINGLE-SELECT (one harness for the agents you add; mirrors the
+// role chips). Exactly one chip is active; tapping a chip selects ONLY that harness. A
+// mixed/alternating team is built in the layout wizard's per-pane pickers, NOT here — so
+// "tap cursor → get cursor" is unambiguous (the old multi-select 'combine' let a stale
+// pre-selected default linger and spawn the wrong harness).
 function setHarnessChips(ids) {
-  const want = new Set((Array.isArray(ids) && ids.length ? ids : ["claude"]));
+  const want = (Array.isArray(ids) && ids.length ? ids[0] : "claude");
   document.querySelectorAll("#f-harness .count-tile").forEach((b) =>
-    b.classList.toggle("active", want.has(b.dataset.h)));
+    b.classList.toggle("active", b.dataset.h === want));
   if (!document.querySelector("#f-harness .count-tile.active")) {
     const first = document.querySelector('#f-harness .count-tile[data-h="claude"]') || document.querySelector("#f-harness .count-tile");
     if (first) first.classList.add("active");
@@ -1716,26 +1720,17 @@ function setRoleChip(id) {
     if (none) none.classList.add("active");
   }
 }
-// Live preview of how the selected harnesses fan out across the chosen terminal count
-// (round-robin "alternate"). 1 harness → "all N: claude"; ≥2 → "p0 claude · p1 cursor · …".
+// Preview: single-select → every added terminal uses the one chosen harness.
 function updateHarnessPreview() {
   const el = document.getElementById("f-harness-preview");
   if (!el) return;
-  const sel = selectedHarnesses();
+  const h = selectedHarnesses()[0] || "claude";
   const n = selectedCount || 1;
-  if (sel.length <= 1) { el.textContent = `All ${n} terminal${n === 1 ? "" : "s"}: ${sel[0] || "claude"}`; return; }
-  const per = expandHarnesses(sel, n);
-  const shown = per.slice(0, 6).map((h, i) => `p${i} ${h}`).join(" · ");
-  el.textContent = shown + (per.length > 6 ? " · …" : "");
+  el.textContent = `All ${n} terminal${n === 1 ? "" : "s"}: ${h}`;
 }
 // Wire the chips once (the modal is reused; listeners live for the page lifetime).
 document.querySelectorAll("#f-harness .count-tile").forEach((btn) => {
-  btn.onclick = () => {
-    // multi-select toggle, but never let the last active chip turn off
-    if (btn.classList.contains("active") && selectedHarnesses().length === 1) return;
-    btn.classList.toggle("active");
-    updateHarnessPreview();
-  };
+  btn.onclick = () => setHarnessChips([btn.dataset.h]); // single-select: tap = exactly this harness
 });
 document.querySelectorAll("#f-role .count-tile").forEach((btn) => {
   btn.onclick = () => setRoleChip(btn.dataset.r || "");
@@ -1774,8 +1769,9 @@ async function openModal() {
   document.getElementById("row-folder").style.display = "";
   document.getElementById("f-recents").style.display = "";
   document.getElementById("f-create").textContent = "Create";
-  // default harness + count to last-used (faster repeat creation)
-  setHarnessChips([localStorage.getItem("at_last_harness") || "claude"]);
+  // ALWAYS default to claude (no sticky last-used harness — a previously-used codex/cursor
+  // must not silently pre-select and spawn the wrong harness). The operator taps to choose.
+  setHarnessChips(["claude"]);
   // 17-01: default the role picker to last-used (none if never set) — homogeneous by default.
   setRoleChip(localStorage.getItem("at_last_role") || "");
   setCount(parseInt(localStorage.getItem("at_last_count"), 10) || 1);
@@ -1840,7 +1836,7 @@ async function launchWizard() {
       await createWorkspace({ ...args, color });
     },
     defaultFolder,
-    defaultHarness: localStorage.getItem("at_last_harness") || "claude",
+    defaultHarness: "claude", // always claude (no sticky last-used → no silently-wrong default)
     count: parseInt(localStorage.getItem("at_last_count"), 10) || 1,
     // Scheduler (D33) snapshot for the wizard's overflow hint: schedMax() is the cap,
     // _schedWorking the live `working` count from the last list_queue poll. The wizard

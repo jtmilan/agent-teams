@@ -10,7 +10,7 @@ resolver = "2"
 
 [package]
 name = "app"
-version = "0.6.2"
+version = "0.6.3"
 description = "Agent Teams — desktop supervisor for parallel AI coding agents in isolated git worktrees, surfaced through one ranked who-needs-you queue."
 authors = ["Jeffry M <jtmilan@gmail.com>"]
 edition = "2021"
