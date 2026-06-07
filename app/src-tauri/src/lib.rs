@@ -3258,12 +3258,30 @@ fn socket_delegate(
     {
         // run_id = the bridge run-dir label (also the ack id the caller correlates on).
         let run_id = sanitize_run_label(&format!("delegate-{}", now_millis()));
+        // B3 (review Q1): claim the SINGLE in-flight slot BEFORE spawning the controller.
+        // If a delegation is already running, refuse — one at a time means two detached
+        // controllers can never race the shared AppState mutexes / the concurrency cap.
+        // The controller's RAII DelegateGuard releases the slot on every exit path.
+        {
+            let st = app.state::<AppState>();
+            let mut slot = st.delegation_in_flight.lock().unwrap();
+            if let Some(existing) = slot.as_ref() {
+                return SocketResponse::err(
+                    agent_teams_core::response_code::DELEGATION_IN_FLIGHT,
+                    format!("a delegation ({existing}) is already running — wait for its write-back"),
+                );
+            }
+            *slot = Some(run_id.clone());
+            // seed the cleanup manifest + clear any stale kill signal under the same claim.
+            st.worker_registry.lock().unwrap().insert(run_id.clone(), Vec::new());
+            st.delegate_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         let app2 = app.clone();
         let parent2 = parent_id.to_string();
         let goal2 = goal.to_string();
         let run2 = run_id.clone();
         std::thread::spawn(move || {
-            delegate_controller_scaffold(app2, &parent2, &goal2, workers, depth, &run2);
+            delegate_controller(app2, &parent2, &goal2, workers, depth, &run2);
         });
         SocketResponse::ok("delegation accepted")
             .with_data(agent_teams_core::SocketData::Delegate { run_id, workers })
@@ -3279,19 +3297,65 @@ fn socket_delegate(
     }
 }
 
-/// SCAFFOLD — the detached controller body, compiled ONLY under `delegate-live`.
-///
-/// ⚠️ UNTESTED, DESIGN-PENDING P1. This is a compile-checked skeleton that wires the SAFE
-/// harness (mint the run dir, stamp `manifest.json` with `parent_id`+`depth`, fast-write
-/// ONE line back to the parent so the end-to-end ack/write-back UX is demonstrable). It
-/// DELIBERATELY does NOT spawn real PTY workers: the spawn-first loop (`do_spawn` × workers)
-/// → `orchestrate_sync` → `send_to_panes` → poll `bridge_ready` → synthesize (`gather_pane_truth`
-/// + `build_synthesis_prompt` + `run_claude_capture`) → final `write_to_pane` is the body
-/// whose threading / fairness-preempt / cycle-guard P1 must rule on FIRST
-/// (`prototype/autonomous-workers/REVIEW-REQUEST.md`, contract §3). Do not flip the feature
-/// to "shipped" on this scaffold — it accepts a delegation but performs no autonomous work.
+/// Per-worker work deadline: how long the controller waits for ALL dispatched workers'
+/// reports to complete before it synthesizes whatever landed (a hung worker is recorded by
+/// absence — the ground-truthed synthesizer notes it UNVERIFIED — never wedges the run).
 #[cfg(feature = "delegate-live")]
-fn delegate_controller_scaffold(
+const DELEGATE_WORKER_DEADLINE_SECS: u64 = 900;
+/// Poll interval for the worker-completion settle loop (also the kill-switch check cadence).
+#[cfg(feature = "delegate-live")]
+const DELEGATE_POLL_SECS: u64 = 3;
+
+/// RAII cleanup for a live delegation (review Q5: NO PTY/worktree leak on ANY exit path —
+/// an early `return`, a `?`, or a panic). On drop it RETIRES every worker still recorded in
+/// `worker_registry[run_id]` (`close_workspace` → kill PTY + remove worktree + drop from the
+/// live registry), drops the registry entry, RELEASES the global in-flight slot (iff still
+/// ours), and clears the kill flag. The controller constructs this as its FIRST statement so
+/// the guard owns cleanup for the entire run. `close_workspace` is called WITHOUT holding the
+/// `worker_registry` lock (it takes `sups`/`meta`) — lock scopes stay disjoint.
+#[cfg(feature = "delegate-live")]
+struct DelegateGuard {
+    app: tauri::AppHandle,
+    run_id: String,
+}
+
+#[cfg(feature = "delegate-live")]
+impl Drop for DelegateGuard {
+    fn drop(&mut self) {
+        let st = self.app.state::<AppState>();
+        // snapshot + remove the worker list under the lock, then retire WITHOUT holding it.
+        let workers = st
+            .worker_registry
+            .lock()
+            .unwrap()
+            .remove(&self.run_id)
+            .unwrap_or_default();
+        for wid in workers {
+            let _ = close_workspace(self.app.state::<AppState>(), wid);
+        }
+        {
+            let mut slot = st.delegation_in_flight.lock().unwrap();
+            if slot.as_deref() == Some(self.run_id.as_str()) {
+                *slot = None;
+            }
+        }
+        st.delegate_cancel
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The LIVE delegate controller (Phase-16 autonomous workers), run on a DETACHED thread so
+/// it NEVER blocks the serial socket accept loop (review Q1). Sequence: resolve the parent's
+/// repo → mint a bridge run dir → spawn ≤cap-fair invisible PTY workers in ISOLATED worktrees
+/// (B1 fail-loud, B2 occupancy gate) → right-size one subtask each via the ONE orchestrator →
+/// dispatch (one normalized line each) → poll until every worker's report completes / dies /
+/// times out → fan-in through the SAME ground-truthed synthesizer the Bridge uses → write ONE
+/// normalized digest line back to the parent pane. The RAII `DelegateGuard` (FIRST line)
+/// retires all workers + releases the in-flight slot on EVERY exit incl. panic (review Q5).
+/// Honors the kill-switch (`delegate_cancel` OR `autonomy_ceiling` dialed back to L0, FR-14)
+/// at each phase boundary.
+#[cfg(feature = "delegate-live")]
+fn delegate_controller(
     app: tauri::AppHandle,
     parent_id: &str,
     goal: &str,
@@ -3299,8 +3363,29 @@ fn delegate_controller_scaffold(
     depth: u32,
     run_id: &str,
 ) {
-    // Resolve the parent's repo so the run dir lands in <repo>/bridge/<run_id> (findable),
-    // falling back to the App Support sibling (bridge_new_run handles the None case).
+    use std::sync::atomic::Ordering;
+    // FIRST line — cleanup owns the whole run (Q5): retires workers + releases the slot on
+    // every return path below and on a panic.
+    let _guard = DelegateGuard { app: app.clone(), run_id: run_id.to_string() };
+    // depth==1 is enforced at the gate (delegate_depth_ok); the MVP does not recurse.
+    let _ = depth;
+
+    // Kill-switch (FR-14): explicit cancel OR the operator dialed autonomy back to L0.
+    let cancelled = || {
+        let st = app.state::<AppState>();
+        st.delegate_cancel.load(Ordering::SeqCst)
+            || read_mcp_config(&st.state_root).autonomy_ceiling < 1
+    };
+    // ONE normalized line back to the parent pane (best-effort; the \n submits the TUI line).
+    let say_back = |msg: &str| {
+        if let Ok(line) = normalize_input(msg) {
+            let st = app.state::<AppState>();
+            let _ = write_to_pane(&st, parent_id, line.as_bytes());
+        }
+    };
+
+    // Resolve the parent's git_root → workers' worktrees branch off it; the run dir lands in
+    // <repo>/bridge/<run_id>. A parent with no git repo (bare folder) can't isolate workers.
     let repo = {
         let st = app.state::<AppState>();
         let m = st.meta.lock().unwrap();
@@ -3308,39 +3393,243 @@ fn delegate_controller_scaffold(
             .and_then(|o| o.as_ref())
             .map(|(git_root, _wt)| git_root.to_string_lossy().to_string())
     };
-    let dir = match bridge_new_run(repo, run_id.to_string()) {
+    let Some(repo) = repo else {
+        say_back("[delegate] parent has no git repo — cannot create isolated worker worktrees (refused)");
+        return;
+    };
+    let dir = match bridge_new_run(Some(repo.clone()), run_id.to_string()) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("[delegate] scaffold: bridge_new_run failed: {e}");
+            say_back(&format!("[delegate] could not create run dir: {e}"));
             return;
         }
     };
-    // Stamp the manifest with the worker ids + caller-stamp (parent_id/depth). The existing
-    // writer takes only the pane list; the parent_id/depth cycle-guard fields are reserved
-    // for the real controller (P1) to add — recorded here in the run dir for traceability.
-    let worker_ids: Vec<String> =
-        (0..workers).map(|i| format!("{run_id}-w{i}")).collect();
-    let _ = bridge_write_manifest(dir.clone(), worker_ids);
-    let _ = depth; // part of the caller-stamp the real controller persists.
-
-    // INTENDED (P1-gated) sequence — NOT executed in the scaffold:
-    //   for each worker: do_spawn(&st, &PendingSpawn{ invisible worker, own worktree })
-    //   let panes = worker PaneCtx vec; let map = orchestrate_sync(&panes, goal)?;
-    //   send_to_panes(&st, map → (id, normalize_input(task)));
-    //   poll bridge_ready(dir) until settled OR worker deadline (timed-out recorded);
-    //   let prompt = build_synthesis_prompt(goal, &worker_docs, &truth, &tests);
-    //   let final = run_claude_capture(&prompt, SYNTH_DEADLINE, None)?; write final.md;
-    //   write_to_pane(parent, normalize_input(one_line_digest(final)));  // auto-retire workers
-
-    // Demonstrate the fast-ack write-back contract with ONE honest, normalized line.
-    let digest = format!(
-        "[delegate] scaffold accepted: would spawn {workers} worker(s) for \"{goal}\" → {dir} \
-         (live controller pending security review)"
-    );
-    if let Ok(line) = normalize_input(&digest) {
-        let st = app.state::<AppState>();
-        let _ = write_to_pane(&st, parent_id, line.as_bytes());
+    let dirp = PathBuf::from(&dir);
+    if cancelled() {
+        say_back("[delegate] cancelled before spawn");
+        return;
     }
+
+    // B2 occupancy gate (review Q4): never exceed the LIVE concurrency cap, even if humans
+    // hold slots or the cap moved since admission. to_spawn = min(admitted, cap - live).
+    let to_spawn = {
+        let st = app.state::<AppState>();
+        let live = st.sups.lock().unwrap().len();
+        let cap = *st.max_concurrent.lock().unwrap();
+        (workers as usize).min(cap.saturating_sub(live))
+    };
+    if to_spawn == 0 {
+        say_back("[delegate] no free capacity (the cap reserves a slot for humans) — try again when a slot frees");
+        return;
+    }
+
+    // Spawn workers FIRST (review Q4 ordering), each in its OWN worktree (B1 require_worktree).
+    // Register each id the INSTANT it's live so the guard retires it even on a later return.
+    let mut worker_ids: Vec<String> = Vec::new();
+    for i in 0..to_spawn {
+        if cancelled() {
+            say_back("[delegate] cancelled during spawn");
+            return;
+        }
+        let wid = format!("{run_id}-w{i}");
+        let ps = PendingSpawn {
+            id: wid.clone(),
+            harness: "claude".to_string(),
+            repo: repo.clone(),
+            session_id: None,
+            resume: false,
+            role: None,
+            enqueued_at: now_millis(),
+            fresh_from_main: false,
+            require_worktree: true,
+            is_worker: true,
+        };
+        match do_spawn(app.state::<AppState>().inner(), &ps) {
+            Ok(()) => {
+                app.state::<AppState>()
+                    .worker_registry
+                    .lock()
+                    .unwrap()
+                    .entry(run_id.to_string())
+                    .or_default()
+                    .push(wid.clone());
+                worker_ids.push(wid);
+            }
+            Err(e) => eprintln!("[delegate] worker {wid} spawn failed: {e}"),
+        }
+    }
+    if worker_ids.is_empty() {
+        say_back("[delegate] no workers could be spawned (worktree creation failed?)");
+        return;
+    }
+
+    // Right-size: the ONE orchestrator decomposes the goal into ≤N subtasks (workers are
+    // claude — deep). MVP ignores two_wave (independent depth-1 subtasks, single wave).
+    let panes: Vec<PaneCtx> = worker_ids
+        .iter()
+        .map(|id| PaneCtx { id: id.clone(), harness: "claude".to_string(), focus: None, role: None })
+        .collect();
+    let mapping = match orchestrate_sync(&panes, goal, Some(Path::new(&repo))) {
+        Ok(m) => m,
+        Err(e) => {
+            say_back(&format!("[delegate] orchestration failed: {e}"));
+            return;
+        }
+    };
+    // Dispatched = workers that GOT a non-empty task; right-sized-out (idle) workers retire
+    // NOW so the settle loop never waits on them to the deadline. Manifest = dispatched set.
+    let mut dispatched: Vec<(String, String)> = Vec::new();
+    let mut dispatched_ids: Vec<String> = Vec::new();
+    for d in &mapping.tasks {
+        if d.task.trim().is_empty() || !worker_ids.contains(&d.id) {
+            continue;
+        }
+        if let Ok(line) = normalize_input(&d.task) {
+            dispatched.push((d.id.clone(), line));
+            dispatched_ids.push(d.id.clone());
+        }
+    }
+    for wid in &worker_ids {
+        if !dispatched_ids.contains(wid) {
+            let _ = close_workspace(app.state::<AppState>(), wid.clone());
+            if let Some(v) = app.state::<AppState>().worker_registry.lock().unwrap().get_mut(run_id) {
+                v.retain(|x| x != wid);
+            }
+        }
+    }
+    if dispatched_ids.is_empty() {
+        say_back("[delegate] orchestrator produced no actionable subtasks");
+        return;
+    }
+    let _ = bridge_write_manifest(dir.clone(), dispatched_ids.clone());
+    // Dispatch each subtask (one normalized line + \n; dead panes reported, not silently lost).
+    let _ = send_to_panes(app.state::<AppState>().inner(), dispatched);
+
+    // Settle loop: wait until every dispatched worker's report is complete OR its pane died,
+    // OR the work deadline elapses. Re-check the kill-switch each tick. (This poll loop is the
+    // ONLY net-new piece vs the Bridge fan-in — the JS settle-loop reimplemented in Rust.)
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(DELEGATE_WORKER_DEADLINE_SECS);
+    loop {
+        if cancelled() {
+            say_back("[delegate] cancelled — workers stopped");
+            return;
+        }
+        let ready = bridge_ready(app.state::<AppState>(), dir.clone());
+        if !ready.is_empty() && ready.iter().all(|r| r.complete || r.dead) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(DELEGATE_POLL_SECS));
+    }
+    if cancelled() {
+        say_back("[delegate] cancelled before synthesis");
+        return;
+    }
+
+    // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the
+    // controller thread is already blocking, so no async/spawn_blocking re-entry).
+    match delegate_synthesize(app.state::<AppState>().inner(), &dirp, goal) {
+        Ok(path) => say_back(&format!(
+            "[delegate] {} worker(s) done — synthesized doc: {}",
+            dispatched_ids.len(),
+            path.to_string_lossy()
+        )),
+        Err(e) => say_back(&format!("[delegate] synthesis failed: {e}")),
+    }
+    // `_guard` drops here → retires the dispatched workers + releases the in-flight slot.
+}
+
+/// SYNC fan-in for the delegate controller. Mirrors `bridge_synthesize`'s ground-truthing —
+/// read worker docs → resolve their worktrees from AppState → `gather_pane_truth` →
+/// `run_authoritative_tests` → deterministic `bridge_verdict` → `build_synthesis_prompt` →
+/// headless `run_claude_capture` → verdict-routed `route_synthesis` write — but FULLY SYNC
+/// (the controller thread is already blocking; calling the async `bridge_synthesize` command
+/// here would re-enter the tokio runtime → deadlock risk). Reuses the SAME pure primitives so
+/// the security-critical ground-truth logic cannot drift between the two callers. Returns the
+/// WRITTEN path (`final.md` on Pass, `final.HELD.md` on Hold/Reject — digest whatever returns).
+#[cfg(feature = "delegate-live")]
+fn delegate_synthesize(state: &AppState, dirp: &Path, goal: &str) -> Result<PathBuf, String> {
+    let manifest_ids = read_manifest_panes(dirp).ok_or("no manifest in run dir")?;
+    let mut docs: Vec<(String, String)> = Vec::new();
+    for id in &manifest_ids {
+        if let Ok(body) = std::fs::read_to_string(dirp.join(format!("{id}.md"))) {
+            if !body.trim().is_empty() {
+                docs.push((id.clone(), body));
+            }
+        }
+    }
+    if docs.is_empty() {
+        return Err("no worker outputs to synthesize (all timed out / empty)".into());
+    }
+    // Resolve each worker's worktree + a git_root from AppState.meta (the ~10-line State-lock
+    // prelude — duplicated rather than refactoring the async command's lifetimes).
+    let (pane_wts, git_root): (Vec<(String, Option<PathBuf>)>, Option<PathBuf>) = {
+        let m = state.meta.lock().unwrap();
+        let wts = docs
+            .iter()
+            .map(|(id, _)| (id.clone(), m.get(id).and_then(|o| o.as_ref()).map(|(_g, w)| w.clone())))
+            .collect();
+        let gr = docs
+            .iter()
+            .find_map(|(id, _)| m.get(id).and_then(|o| o.as_ref()).map(|(g, _)| g.clone()))
+            .or_else(|| dirp.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
+        (wts, gr)
+    };
+    let integ_target = read_integration_target(dirp);
+    let gr = git_root.unwrap_or_else(|| PathBuf::from("."));
+    let truth: Vec<PaneTruth> = pane_wts
+        .iter()
+        .map(|(id, wt)| match wt {
+            Some(w) => gather_pane_truth(&gr, id, w),
+            None => PaneTruth {
+                pane: id.clone(),
+                worktree_found: false,
+                head: "—".into(),
+                base_vs_main: "no live worktree in this session — claims UNVERIFIABLE".into(),
+                diff_stat: "—".into(),
+                status: "—".into(),
+            },
+        })
+        .collect();
+    let test_target = integ_target.as_deref().unwrap_or(&gr);
+    let test_outcome = run_authoritative_tests(test_target);
+    let verdict = bridge_verdict(test_outcome.verdict, &truth);
+    let held_reason = match verdict {
+        BridgeVerdict::Reject => "authoritative tests FAILED — this run is not shippable".to_string(),
+        BridgeVerdict::Hold => {
+            let contradicted: Vec<&str> = truth
+                .iter()
+                .filter(|t| pane_truth_contradicted(t))
+                .map(|t| t.pane.as_str())
+                .collect();
+            if !contradicted.is_empty() {
+                format!("tree unverifiable/stale for: {} — human review required", contradicted.join(", "))
+            } else {
+                "authoritative tests are UNVERIFIED — human review required".to_string()
+            }
+        }
+        BridgeVerdict::Pass => String::new(),
+    };
+    let prompt = build_synthesis_prompt(goal, &docs, &truth, &test_outcome.body, verdict);
+    let raw = run_claude_capture(&prompt, std::time::Duration::from_secs(SYNTH_DEADLINE_SECS), None, None)?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("bad envelope: {e}"))?;
+    let result = v
+        .get("result")
+        .and_then(|r| r.as_str())
+        .ok_or("no .result in claude envelope")?;
+    if result.trim().is_empty() {
+        return Err("synthesis returned an empty document".into());
+    }
+    let (write_path, body) = route_synthesis(verdict, result, &held_reason, dirp);
+    if verdict != BridgeVerdict::Pass {
+        let _ = std::fs::remove_file(dirp.join("final.md")); // stale prior-run final.md
+    }
+    std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
+    Ok(write_path)
 }
 
 /// Serve one accepted connection: check the peer euid, read ONE request line, route
