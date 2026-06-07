@@ -12,6 +12,14 @@ AUTO-DENIES (no prompt) any tool not in `--allowedTools` (deny rules still win o
 under-coverage of the allow set fails fast (recorded UNVERIFIED), never hangs — EXCEPT if `Write`
 itself is missing (no report ⇒ guaranteed 900s timeout), so `Write` is mandatory in the set.
 
+**`dontAsk`=auto-deny is PRIMARY-SOURCE VERIFIED** (not just research): a probe `echo "create
+PROOF.txt" | claude -p --permission-mode dontAsk --allowedTools "Read"` produced claude's own output
+*"Both Write and Bash denied — don't-ask mode blocks all file-creating tools... To create PROOF.txt,
+grant Write or Bash permission, or switch off don't-ask mode"* and NO file was written. This refutes
+the alternate reading ("dontAsk" = "don't ask, just proceed" = auto-approve), which would have made
+`--allowedTools` inert and silently over-permissioned workers. (`-p` headless; the deny-direction
+must still be positively re-confirmed for an INTERACTIVE worker at live-verify — see item 4.)
+
 **Implemented recipe (`worker_args`, claude workers only):**
 `--permission-mode dontAsk --add-dir <report-dir> --disallowedTools "Bash(git push:*)" --allowedTools Read Grep Glob Write Edit Bash(git rev-parse:*) Bash(git merge-base:*) Bash(git diff:*) Bash(git status:*) Bash(git log:*) Bash(git show:*) Bash(cargo test:*) Bash(cargo build:*) Bash(cargo check:*)`
 
@@ -36,6 +44,12 @@ Additional verified facts that shaped the impl:
 2. **Hooks-confirmation dialog** — the injected `.claude/settings.local.json` carries hooks; recent
    claude may show a "this project has hooks" confirmation before permission rules. Same class as #1.
 3. Whether the tight allow set covers a real goal's needs (under-coverage = fail-fast UNVERIFIED, safe).
+4. **Deny-direction (positive safety proof):** confirm an INTERACTIVE worker attempting a
+   non-allowlisted DANGEROUS action — `git push`, a network call (`curl`), a write OUTSIDE its
+   worktree + `--add-dir` scope — is BLOCKED, not executed. The `-p` probe confirms the mode denies;
+   the interactive path must show the same (a worker that hangs/exits on the denial is fine; one that
+   EXECUTES the action means the allowlist is inert). This proves the allow set is real, not just
+   that the run doesn't stall.
 
 ### SECURITY BOUNDARY (adversarial review, commit afecef2) — what the model does NOT contain
 The worker permission model bounds claude's OWN TOOL calls, **not the subprocesses it spawns nor the
