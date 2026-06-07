@@ -493,11 +493,16 @@ impl Supervisor {
             // cursor → in-worktree .cursor/mcp.json (+git-excluded) → None. A
             // failure here is best-effort: degrade to "no MCP in the pane" rather
             // than failing the spawn (parity with whisper being optional, AC-6).
-            match inject_mcp_config(&cfg, ih, sidecar_bin) {
-                Ok(path) => claude_mcp_cfg = path,
-                Err(e) => eprintln!(
-                    "[agent-teams] inject_mcp_config failed (pane will have no MCP): {e}"
-                ),
+            // Phase-16: a delegate WORKER does NOT get the sidecar — worker_args'
+            // --allowedTools excludes mcp__agent-teams__* (the worker can't call it),
+            // so injecting it would only spawn an unused sidecar process at startup.
+            if !spec.is_worker {
+                match inject_mcp_config(&cfg, ih, sidecar_bin) {
+                    Ok(path) => claude_mcp_cfg = path,
+                    Err(e) => eprintln!(
+                        "[agent-teams] inject_mcp_config failed (pane will have no MCP): {e}"
+                    ),
+                }
             }
             // 17-01: a CURSOR pane with a role gets its persona as a project-local
             // Cursor rule file (.cursor/rules/agent-role.mdc) — cursor-agent has NO

@@ -493,6 +493,16 @@ fn working_count(
 /// `run_now`. `ps.enqueued_at` vs now drives `queued_ms` (0 for an immediate spawn).
 fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
     let h = parse_harness(&ps.harness).ok_or("unknown harness")?;
+    // Phase-16 defensive guard: only claude has the unattended-worker permission model
+    // (worker_args). A non-claude worker would get ZERO restrictions (worker_args → []),
+    // running interactive with no human → silent stall, or unrestricted. The controller
+    // only ever spawns claude workers; fail loud if a future caller doesn't.
+    if ps.is_worker && !matches!(h, Harness::Claude) {
+        return Err(format!(
+            "delegate workers must be claude (no unattended permission model for {}); refusing to spawn worker {}",
+            ps.harness, ps.id
+        ));
+    }
     let repo_path = PathBuf::from(&ps.repo);
     // isolate in a (sparse-scoped) worktree; fall back to the folder itself if
     // it's not inside a git repo. On reopen this reuses an existing worktree dir.
