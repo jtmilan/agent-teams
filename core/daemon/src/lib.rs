@@ -30,8 +30,12 @@
 //! * [`runstate`] — the daemon's durable run-state file (sibling of `state_root`).
 //! * [`launch`]    — the launch-mechanism trait + two GATED `todo!()` impls.
 //! * [`sups`]      — the live-pane map placeholder whose `len()` feeds [`lifecycle`].
+//! * [`reattach`] — the pure re-attach-vs-cold-resume partition (AC-2/AC-6).
+//! * [`install`]  — LaunchAgent plist generation for A1 socket-activation (D45).
 
+pub mod install;
 pub mod launch;
 pub mod lifecycle;
+pub mod reattach;
 pub mod runstate;
 pub mod sups;
