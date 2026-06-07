@@ -69,6 +69,24 @@ struct AppState {
     // bind failed). mcp_http_status reports this — it's the source of truth for
     // "is the listener actually running and on what port", distinct from the config flag.
     http_port: Mutex<Option<u16>>,
+    // ── Phase-16 autonomous workers (delegate-live) ──
+    // B3 global in-flight guard: the run_id of the SINGLE delegation allowed to run at
+    // once. `socket_delegate` claims it (Some ⇒ DELEGATION_IN_FLIGHT) BEFORE spawning the
+    // detached controller; an RAII guard clears it (→ None) on EVERY controller exit path
+    // incl. panic. One-at-a-time ⇒ two controllers can never race the AppState mutexes /
+    // the concurrency cap (review Q1 re-entrancy). Inert unless `delegate-live` is built.
+    #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+    delegation_in_flight: Mutex<Option<String>>,
+    // B5 cleanup manifest: run_id → the worker pane ids that delegation spawned. The RAII
+    // guard reads this to retire (close_workspace) every worker it owns on exit — so no
+    // PTY/worktree leaks on an early-return or panic (review Q5). NOT just a marker.
+    #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+    worker_registry: Mutex<HashMap<String, Vec<String>>>,
+    // B4 kill-switch: the detached controller checks this (OR autonomy_ceiling dropping
+    // back to L0) at each phase boundary and aborts+retires if set. Shared Arc so a future
+    // kill command (or the ceiling→0 poll) can signal an in-flight run (FR-14).
+    #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+    delegate_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Control handle for an in-flight push-to-talk capture. Holds only `Send` things —
@@ -328,6 +346,15 @@ struct PendingSpawn {
     /// Default false: the normal reopen keeps uncommitted files (D19). Only a future
     /// Bridge/reopen UI affordance sets it true; until then this is inert.
     fresh_from_main: bool,
+    /// B1 (Phase-16 workers): require a REAL isolated worktree — `do_spawn` FAILS LOUD if
+    /// `add_worktree` falls back to the bare repo dir. Human spawns set false (the bare-
+    /// folder fallback for a non-git folder is intentional, ruling D); delegate WORKERS set
+    /// true so N workers can never end up editing the SAME shared repo root concurrently.
+    require_worktree: bool,
+    /// B5 (Phase-16 workers): mark the spawned `Supervisor` as a delegate worker (excludes
+    /// it from the human queue/orchestrate set; lets delegation cleanup own it). Human
+    /// spawns set false.
+    is_worker: bool,
 }
 
 /// Result of a spawn request: did it queue (cap full) and, if so, its 1-based queue
@@ -466,6 +493,17 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
     // isolate in a (sparse-scoped) worktree; fall back to the folder itself if
     // it's not inside a git repo. On reopen this reuses an existing worktree dir.
     let wt = add_worktree(&repo_path, &ps.id).ok();
+    // B1 (Phase-16 workers): a delegate WORKER must run in a real isolated worktree.
+    // `add_worktree().ok()` degrades to None (→ the bare repo dir below) for a human spawn
+    // into a non-git folder (intentional, ruling D) — but for a worker that fallback means
+    // N workers all editing the SAME repo root concurrently (corruption). Fail loud here
+    // so the controller records the failure instead of spawning a colliding worker.
+    if ps.require_worktree && wt.is_none() {
+        return Err(format!(
+            "worker {} requires an isolated git worktree but add_worktree failed (repo {})",
+            ps.id, ps.repo
+        ));
+    }
     // 07-03 (D41): if requested, freshen a REUSED worktree back to `main` before the
     // agent starts, so a Bridge pane never builds on a stale base (RC-2). No-op for a
     // just-created tree (already at main). DESTRUCTIVE (reset --hard + clean -fd) —
@@ -525,7 +563,7 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
         resume: do_resume,
         role,
     };
-    let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root, &state.sidecar_bin) {
+    let mut sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root, &state.sidecar_bin) {
         Ok(s) => s,
         Err(e) => {
             // spawn failed — don't leak the worktree we just created
@@ -535,6 +573,9 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
             return Err(e.to_string());
         }
     };
+    // B5 (Phase-16 workers): tag the live Supervisor so the human-facing surfaces can
+    // exclude it and delegation cleanup can identify the panes it owns.
+    sup.is_worker = ps.is_worker;
     // record the worktree (git_root + root) so it can be swept if this session is
     // orphaned by a crash/restart. Only when a real worktree exists — never the
     // fallback, so we never sweep the user's actual repo.
@@ -626,6 +667,8 @@ fn spawn_workspace(
                     role,
                     enqueued_at: now_millis(),
                     fresh_from_main: false,
+                    require_worktree: false,
+                    is_worker: false,
                 });
             }
             let position = pend
@@ -649,6 +692,8 @@ fn spawn_workspace(
             role,
             enqueued_at: now_millis(),
             fresh_from_main: false,
+            require_worktree: false,
+            is_worker: false,
         },
     )?;
     Ok(SpawnResult { queued: false, position: 0 })
@@ -4187,6 +4232,11 @@ pub fn run() {
                 // 06-02 Phase-B HTTP: no listener bound yet (filled by
                 // spawn_http_listener iff http_enabled).
                 http_port: Mutex::new(None),
+                // Phase-16 autonomous workers: no delegation in flight at launch; empty
+                // worker registry; cancel flag clear. All inert unless `delegate-live`.
+                delegation_in_flight: Mutex::new(None),
+                worker_registry: Mutex::new(HashMap::new()),
+                delegate_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
 
             // 05-04: pre-warm whisper once at launch (off-thread, best-effort) so the

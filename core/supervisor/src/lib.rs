@@ -375,6 +375,12 @@ pub struct Supervisor {
     /// after a pane close (the frontend's index-keyed `roles[]` drifts on close).
     /// `None` = a homogeneous pane (today's default).
     pub role: Option<roles::AgentRole>,
+    /// 16/Phase-16 autonomous workers: true iff this pane is a delegate WORKER (spawned
+    /// by `socket_delegate`'s detached controller, not a human). Default false. Set
+    /// app-side in `do_spawn` after construction (the supervisor crate has no notion of
+    /// delegation). Lets the human-facing surfaces (queue / orchestrate set) exclude
+    /// workers, and lets delegation cleanup identify the panes it owns.
+    pub is_worker: bool,
     master: Box<dyn MasterPty + Send>, // kept for resize (sync PTY size to the UI terminal)
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
@@ -521,6 +527,8 @@ impl Supervisor {
             harness: spec.harness,
             // 17-01: capture the role (Copy) so orchestrate can read it per live pane.
             role: spec.role,
+            // default human pane; do_spawn flips this for delegate workers (B5).
+            is_worker: false,
             master: pair.master,
             child,
             writer,
