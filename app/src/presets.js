@@ -31,6 +31,18 @@ export const ENVELOPE_VERSION = 1;
 export const KNOWN_HARNESSES = ["claude", "cursor", "bash"];
 export function isKnownHarness(id) { return KNOWN_HARNESSES.includes(id); }
 
+// Round-robin an ORDERED, multi-selected harness set across `count` panes: pane i takes
+// selected[i % selected.length]. This is the "alternate cursor + claude" expansion the
+// add-agent modal's harness chips feed to createWorkspace/addAgentsToWorkspace. Unknown
+// ids are dropped; an empty/invalid selection falls back to all-"claude" so a spawn is
+// never harness-less. Pure + total → unit-tested without the DOM.
+export function expandHarnesses(selected, count) {
+  const base = (Array.isArray(selected) ? selected.filter(isKnownHarness) : []);
+  const set = base.length ? base : ["claude"];
+  const n = Math.max(0, count | 0);
+  return Array.from({ length: n }, (_, i) => set[i % set.length]);
+}
+
 // Role ids the wizard can assign per pane (17-01). "none" = homogeneous (no role,
 // today's default). The other four map 1:1 to core/roles `AgentRole`
 // (coordinator/builder/scout/reviewer) — keep in sync with that enum + the app's

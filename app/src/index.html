@@ -104,22 +104,21 @@
         <label id="row-name">Name<input id="f-name" placeholder="defaults to folder name" /></label>
         <label id="row-folder">Working folder<input id="f-repo" placeholder="/path/to/folder" /></label>
         <div id="f-recents"></div>
-        <label>Harness
-          <select id="f-harness">
-            <option value="claude">claude</option>
-            <option value="cursor">cursor</option>
-            <option value="bash">bash (test)</option>
-          </select>
-        </label>
-        <label>Role
-          <select id="f-role">
-            <option value="">none (homogeneous)</option>
-            <option value="coordinator">Coordinator — decompose + unblock</option>
-            <option value="builder">Builder — scoped implement + validate</option>
-            <option value="scout">Scout — map repo, surface risks first</option>
-            <option value="reviewer">Reviewer — correctness/security/consistency</option>
-          </select>
-        </label>
+        <label>Harness <span class="modal-sub f-chip-hint">tap to combine — terminals alternate</span></label>
+        <div id="f-harness" class="chip-row">
+          <button type="button" class="count-tile active" data-h="claude">claude</button>
+          <button type="button" class="count-tile" data-h="cursor">cursor</button>
+          <button type="button" class="count-tile" data-h="bash">bash</button>
+        </div>
+        <p id="f-harness-preview" class="modal-sub"></p>
+        <label>Role</label>
+        <div id="f-role" class="chip-row">
+          <button type="button" class="count-tile active" data-r="">none</button>
+          <button type="button" class="count-tile" data-r="coordinator">coordinator</button>
+          <button type="button" class="count-tile" data-r="builder">builder</button>
+          <button type="button" class="count-tile" data-r="scout">scout</button>
+          <button type="button" class="count-tile" data-r="reviewer">reviewer</button>
+        </div>
         <label>How many terminals?</label>
         <div id="f-count">
           <button type="button" class="count-tile active" data-n="1">1</button>

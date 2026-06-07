@@ -885,6 +885,25 @@ fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
     compute_queue(&state.state_root, Some(&live))
 }
 
+/// Per-tick liveness sweep (D30 deterministic death): the ids whose PTY child has
+/// EXITED (`is_alive()` == false) but still LINGER in the registry. The frontend calls
+/// this every poll and marks each returned id dead AT ONCE — lighting the error dot,
+/// dropping it from the Bridge team, and stopping re-targeting — WITHOUT waiting for a
+/// send to fail. Needed because `list_queue`'s `live` set is the registry KEYS, and a
+/// dead pane lingers as a key (its `Supervisor` stays in `sups` until close), so it
+/// reads as live until a write breaks the pipe. The spawned child IS the agent binary
+/// (`CommandBuilder::new("claude"|"cursor-agent"|"bash")`, no wrapper shell), so
+/// `is_alive()` (`child.try_wait()`) flips false on agent exit. `is_alive` needs `&mut`
+/// (try_wait polls the child); `filter_map` hands each `(id, &mut sup)` by value so the
+/// `&mut` call typechecks (a `filter` closure would borrow the tuple immutably).
+#[tauri::command]
+fn dead_pane_ids(state: tauri::State<AppState>) -> Vec<String> {
+    let mut m = state.sups.lock().unwrap();
+    m.iter_mut()
+        .filter_map(|(id, sup)| (!sup.is_alive()).then(|| id.clone()))
+        .collect()
+}
+
 // ───────────────────────── live registry writer (Phase A→B seam, D37) ──────────
 //
 // The app OWNS `agent-teams-live.json` — a SIBLING of state_root via the SSOT
@@ -1144,6 +1163,13 @@ fn parse_dispatch(
     Ok(kept)
 }
 
+/// Fast model for the orchestrate split: the split needs goal-text + pane-focus only,
+/// not deep doc reading. Measured median ~12s (vs ~35s, p-max 95s on the default model);
+/// tools stay ON (disabling them makes the weak model fixate on the doc → no JSON).
+const ORCH_MODEL: &str = "claude-haiku-4-5";
+/// Kill-timeout margin (D43). With ORCH_MODEL the observed max is ~18s; 120s is pure safety.
+const ORCH_DEADLINE_SECS: u64 = 120;
+
 /// The SYNCHRONOUS core of the Bridge synthesizer: build the prompt → run the
 /// headless, session-less claude (D43-time-boxed) → parse the `{id,task}` mapping.
 /// Pure-ish (blocking I/O, no async). The ONE synthesizer (AC-5): both the webview
@@ -1162,7 +1188,12 @@ fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Resul
     // D43: time-boxed so a hung synthesizer can't wedge the orchestrate flow.
     // 17-01: run rooted at the target repo (when given) so a Scout/Coordinator pass
     // can read it; falls back to $HOME for the no-repo case (unchanged behavior).
-    let raw = run_claude_capture(&prompt, std::time::Duration::from_secs(120), repo)?;
+    let raw = run_claude_capture(
+        &prompt,
+        std::time::Duration::from_secs(ORCH_DEADLINE_SECS),
+        Some(ORCH_MODEL),
+        repo,
+    )?;
     parse_dispatch(&raw, &known)
 }
 
@@ -1844,15 +1875,25 @@ fn resolve_synth_cwd(repo: Option<&Path>) -> PathBuf {
 /// nulled (else claude blocks ~3s on stdin). `--no-session-persistence`: a one-shot
 /// synthesizer must not leave a transcript that pollutes the conversations 04-02
 /// resumes. Returns the raw JSON envelope.
+/// `model`: `Some("claude-haiku-4-5")` pins a fast model for the latency-sensitive
+/// orchestrate split; `None` keeps the account default (used by fan-in, which is
+/// output-bound and wants the stronger default model — see synth-timeout-fix-A §5).
+/// NOTE: `prompt` MUST stay the last arg. Never insert a variadic flag (`--tools`,
+/// `--disallowedTools`) before it — it would swallow the prompt. `--model` takes one
+/// value and is safe to insert here (verified empirically, CLI v2.1.167).
 fn run_claude_capture(
     prompt: &str,
     deadline: std::time::Duration,
+    model: Option<&str>,
     repo: Option<&Path>,
 ) -> Result<String, String> {
     let cwd = resolve_synth_cwd(repo);
     let mut cmd = std::process::Command::new("claude");
-    cmd.args(["-p", "--output-format", "json", "--no-session-persistence"])
-        .arg(prompt)
+    cmd.args(["-p", "--output-format", "json", "--no-session-persistence"]);
+    if let Some(m) = model {
+        cmd.args(["--model", m]);
+    }
+    cmd.arg(prompt) // keep LAST
         .env("PATH", supervisor::harness_path())
         .current_dir(&cwd);
     run_capture_cmd(cmd, deadline)
@@ -1976,6 +2017,12 @@ fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
     }
     out
 }
+
+/// Fan-in is OUTPUT-bound (generates a long final.md from large, already-inlined pane
+/// reports) — a weak model degrades synthesis quality and longer generation needs more
+/// wall-clock, so it keeps the account-default (stronger) model and a generous margin.
+/// Bumped 120→180 (the D43 kill is margin, not a slow-model mask as in the orchestrate split).
+const SYNTH_DEADLINE_SECS: u64 = 180;
 
 /// Fan-in: read each pane's `<dir>/<pane>.md`, synthesize them (headless claude, same
 /// invocation discipline as `orchestrate`) into one final document, write `<dir>/final.md`,
@@ -2106,7 +2153,7 @@ async fn bridge_synthesize(
         // 17-01: fan-in synthesis is a DIFFERENT feature from orchestration — it reads
         // pasted self-reports + machine-collected git truth, not the live repo tree —
         // so it keeps the neutral $HOME cwd (None), unchanged by the Scout fix.
-        run_claude_capture(&prompt, std::time::Duration::from_secs(120), None)
+        run_claude_capture(&prompt, std::time::Duration::from_secs(SYNTH_DEADLINE_SECS), None, None)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -4234,6 +4281,7 @@ pub fn run() {
             read_output,
             list_workspaces,
             list_queue,
+            dead_pane_ids,
             orchestrate,
             bridge_new_run,
             bridge_synthesize,

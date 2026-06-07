@@ -364,6 +364,12 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 }
 .count-tile:hover { border-color: var(--accent); }
 .count-tile.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+/* harness (multi-select) + role (single-select) chip rows in the add/create modal —
+   reuse .count-tile; wrap so 5 role chips never overflow the card. */
+.chip-row { display: flex; flex-wrap: wrap; gap: var(--s-2); margin: var(--s-1) 0 var(--s-3); }
+.chip-row .count-tile { flex: 1 1 auto; min-width: 64px; }
+.f-chip-hint { font-weight: var(--fw-regular); }
+#f-harness-preview { margin: calc(-1 * var(--s-2)) 0 var(--s-3); font-size: 12px; min-height: 1em; }
 #browser-btn, #broadcast-btn, #bridge-btn, #speak-btn {
   background: var(--panel); color: var(--fg); border: 1px solid var(--line);
   border-radius: var(--r-2); padding: var(--s-2) var(--s-3); font-size: 12px; font-weight: var(--fw-medium);

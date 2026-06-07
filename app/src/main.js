@@ -6,6 +6,7 @@ import { FitAddon } from "/vendor/addon-fit.mjs";
 import { openWizard } from "./wizard.js";
 import { reconcilePlan, railMeta } from "./rail-core.js";
 import { paneIdx, survivorIdxList } from "./pane-reopen.js";
+import { expandHarnesses } from "./presets.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -559,12 +560,30 @@ async function pollOutput() {
 async function pollQueue() {
   if (hasTauri()) {
     try {
-      const [queue, all] = await Promise.all([
+      const [queue, all, dead] = await Promise.all([
         invoke("list_queue"),
         invoke("list_workspaces"),
+        invoke("dead_pane_ids"),
       ]);
       _lastQueue = queue;
       _lastAll = all;
+      // D30 deterministic death: the backend sweep returns panes whose PTY child EXITED
+      // (is_alive()==false) but still linger in the registry. Mark them dead NOW so the
+      // error dot lights + the Bridge drops them — instead of only learning on a failed
+      // send. deadPanes is idempotent + cleared on close/reopen; renderWorkspaces below
+      // repaints the dot the same tick (it consults deadPanes).
+      for (const id of dead) deadPanes.add(id);
+      // if the Bridge modal is open, live-prune rows for panes that just died — the list
+      // is rendered once at openBridge (bridgeLivePanes excludes deadPanes on NEXT open),
+      // so without this a pane that dies WHILE the modal sits over it would linger in the
+      // shown team until a close+reopen. Removing the dead row preserves the others' typed
+      // focus (no full re-render). Pane ids are [\w-] only → safe in the attribute selector.
+      if (dead.length && bridgeEl && !bridgeEl.classList.contains("hidden")) {
+        for (const id of dead) {
+          const inp = document.querySelector(`#br-panes .br-focus[data-id="${id}"]`);
+          if (inp) { const row = inp.closest(".br-pane-row"); if (row) row.remove(); }
+        }
+      }
       reconcilePending(all); // reload-reconcile: adopt panes admitted while we were gone
       renderRail(queue, all);
       renderWorkspaces(queue);
@@ -1451,13 +1470,19 @@ function addAgent(wsId) {
   openAddAgent(wsId);
 }
 
-// Spawn N agents (with the chosen harness) into an existing workspace.
-async function addAgentsToWorkspace(wsId, { harness, count, prompt, role }) {
+// Spawn N agents into an existing workspace. `harnesses` (multi-select chips) is
+// round-robin'd per pane so a mixed pick alternates (claude/cursor/claude/cursor);
+// the single `harness` is the back-compat fallback when no set is passed.
+async function addAgentsToWorkspace(wsId, { harness, harnesses, count, prompt, role }) {
   const ws = workspaces[wsId];
   if (!ws) return;
   if (activeWs !== wsId) setActiveWs(wsId);
+  const perPane = expandHarnesses(
+    (Array.isArray(harnesses) && harnesses.length) ? harnesses : [harness || ws.harness || "claude"],
+    count,
+  );
   // 17-01: the added agents take the role chosen in the add modal (per-pane picker).
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, harness, false, role || undefined);
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, role || undefined);
   ws.count = ws.paneIds.length;
   if (activeWs === wsId && ws.paneIds.length > 1) { gridMode = true; updateGridBtn(); }
   persistWorkspaces();
@@ -1656,7 +1681,65 @@ function setCount(n) {
   selectedCount = n || 1;
   document.querySelectorAll("#f-count .count-tile").forEach((b) =>
     b.classList.toggle("active", parseInt(b.dataset.n, 10) === selectedCount));
+  updateHarnessPreview();
 }
+
+// ---- harness (multi-select) + role (single-select) chips (replaces the old <select>s) ----
+// Harness: the ordered list of toggled-on chips (DOM is the single source of truth — the
+// visual order is the round-robin order). Never empty — the click handler keeps ≥1 active.
+function selectedHarnesses() {
+  return [...document.querySelectorAll("#f-harness .count-tile.active")].map((b) => b.dataset.h);
+}
+// Role: the one active chip's id ("" = none → homogeneous).
+function selectedRole() {
+  const a = document.querySelector("#f-role .count-tile.active");
+  return (a && a.dataset.r) || "";
+}
+// Set the harness chips' active state from an id list (≥1; falls back to claude).
+function setHarnessChips(ids) {
+  const want = new Set((Array.isArray(ids) && ids.length ? ids : ["claude"]));
+  document.querySelectorAll("#f-harness .count-tile").forEach((b) =>
+    b.classList.toggle("active", want.has(b.dataset.h)));
+  if (!document.querySelector("#f-harness .count-tile.active")) {
+    const first = document.querySelector('#f-harness .count-tile[data-h="claude"]') || document.querySelector("#f-harness .count-tile");
+    if (first) first.classList.add("active");
+  }
+  updateHarnessPreview();
+}
+// Single-select the role chip matching id ("" = none).
+function setRoleChip(id) {
+  const r = id || "";
+  document.querySelectorAll("#f-role .count-tile").forEach((b) =>
+    b.classList.toggle("active", (b.dataset.r || "") === r));
+  if (!document.querySelector("#f-role .count-tile.active")) {
+    const none = document.querySelector('#f-role .count-tile[data-r=""]');
+    if (none) none.classList.add("active");
+  }
+}
+// Live preview of how the selected harnesses fan out across the chosen terminal count
+// (round-robin "alternate"). 1 harness → "all N: claude"; ≥2 → "p0 claude · p1 cursor · …".
+function updateHarnessPreview() {
+  const el = document.getElementById("f-harness-preview");
+  if (!el) return;
+  const sel = selectedHarnesses();
+  const n = selectedCount || 1;
+  if (sel.length <= 1) { el.textContent = `All ${n} terminal${n === 1 ? "" : "s"}: ${sel[0] || "claude"}`; return; }
+  const per = expandHarnesses(sel, n);
+  const shown = per.slice(0, 6).map((h, i) => `p${i} ${h}`).join(" · ");
+  el.textContent = shown + (per.length > 6 ? " · …" : "");
+}
+// Wire the chips once (the modal is reused; listeners live for the page lifetime).
+document.querySelectorAll("#f-harness .count-tile").forEach((btn) => {
+  btn.onclick = () => {
+    // multi-select toggle, but never let the last active chip turn off
+    if (btn.classList.contains("active") && selectedHarnesses().length === 1) return;
+    btn.classList.toggle("active");
+    updateHarnessPreview();
+  };
+});
+document.querySelectorAll("#f-role .count-tile").forEach((btn) => {
+  btn.onclick = () => setRoleChip(btn.dataset.r || "");
+});
 
 function getRecents() {
   try { return JSON.parse(localStorage.getItem("at_recent_folders") || "[]"); } catch (_) { return []; }
@@ -1692,9 +1775,9 @@ async function openModal() {
   document.getElementById("f-recents").style.display = "";
   document.getElementById("f-create").textContent = "Create";
   // default harness + count to last-used (faster repeat creation)
-  document.getElementById("f-harness").value = localStorage.getItem("at_last_harness") || "claude";
+  setHarnessChips([localStorage.getItem("at_last_harness") || "claude"]);
   // 17-01: default the role picker to last-used (none if never set) — homogeneous by default.
-  { const rEl = document.getElementById("f-role"); if (rEl) rEl.value = localStorage.getItem("at_last_role") || ""; }
+  setRoleChip(localStorage.getItem("at_last_role") || "");
   setCount(parseInt(localStorage.getItem("at_last_count"), 10) || 1);
   const repoEl = document.getElementById("f-repo");
   if (!repoEl.value) {
@@ -1721,14 +1804,15 @@ function openAddAgent(wsId) {
   document.getElementById("row-name").style.display = "none";
   document.getElementById("row-folder").style.display = "none";
   document.getElementById("f-recents").style.display = "none";
-  document.getElementById("f-harness").value = ws.harness; // default to the workspace's harness
+  setHarnessChips([ws.harness]); // default to the workspace's harness (tap to add cursor/bash)
   // 17-01: the add modal starts at role=none (operator picks per added agent).
-  { const rEl = document.getElementById("f-role"); if (rEl) rEl.value = ""; }
+  setRoleChip("");
   document.getElementById("f-prompt").value = "";
   document.getElementById("f-create").textContent = "Add";
   setCount(1);
   modal.classList.remove("hidden");
-  document.getElementById("f-harness").focus();
+  const firstChip = document.querySelector("#f-harness .count-tile");
+  if (firstChip) firstChip.focus();
 }
 function closeModal() { modal.classList.add("hidden"); }
 
@@ -1774,11 +1858,13 @@ document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
 });
 
 async function submitModal() {
-  const harness = document.getElementById("f-harness").value;
+  // multi-select harness chips → an ordered set; round-robin across the count so a
+  // mixed pick (e.g. claude + cursor) alternates per terminal. ≥1 always (chip handler).
+  const harnesses = selectedHarnesses();
+  const harness = harnesses[0] || "claude"; // single-harness paths + last-used memory
   const prompt = document.getElementById("f-prompt").value;
-  // 17-01: the typed role from the picker ("" = none → homogeneous pane).
-  const roleEl = document.getElementById("f-role");
-  const role = (roleEl && roleEl.value) || undefined;
+  // 17-01: the role from the single-select chip ("" = none → homogeneous pane).
+  const role = selectedRole() || undefined;
   const err = document.getElementById("f-error");
   if (!hasTauri()) { err.textContent = "Tauri API unavailable"; return; }
 
@@ -1786,7 +1872,7 @@ async function submitModal() {
     const wsId = modalWsId;
     closeModal();
     document.getElementById("f-prompt").value = "";
-    await addAgentsToWorkspace(wsId, { harness, count: selectedCount, prompt, role });
+    await addAgentsToWorkspace(wsId, { harnesses, count: selectedCount, prompt, role });
     return;
   }
 
@@ -1806,7 +1892,9 @@ async function submitModal() {
   closeModal();
   document.getElementById("f-prompt").value = "";
   document.getElementById("f-name").value = "";
-  await createWorkspace({ name, color, repo: folder, harness, count: selectedCount, prompt, role });
+  // round-robin the selected harness chips across the panes (createWorkspace uses the
+  // per-pane `harnesses[]` when its length === count, else falls back to `harness`).
+  await createWorkspace({ name, color, repo: folder, harness, harnesses: expandHarnesses(harnesses, selectedCount), count: selectedCount, prompt, role });
 }
 document.getElementById("f-create").onclick = submitModal;
 // Enter in the Name or Working-folder field submits (textarea prompt keeps its newline)
@@ -2051,6 +2139,18 @@ let bridgeDispatchedAt = 0;   // ms; for the stuck-pane timeout fallback
 // when ON, only CODE-wave panes dispatch first (with a commit barrier); once they settle the
 // frontend assembles a 3-way-merged integration tree and THEN dispatches the held VERIFY-wave
 // panes pointed at that assembled tree (so QE stops guessing siblings' uncommitted APIs, RC-3).
+// 06-06 migration: two-wave shipped persisted-ON for early users via an
+// "at_bridge_twowave"="1" they could not reach to uncheck — the toggle hides whenever a run
+// is in-flight (showBridgeAutoToggle), and a stuck run restores on every open, so the box was
+// permanently unreachable while the persisted ON value held the verify-wave panes every run.
+// Reset the preference to the intended default OFF exactly once; re-enabling two-wave for a
+// code-then-verify run is a single click on the (now always-reachable) box below.
+try {
+  if (localStorage.getItem("at_bridge_twowave_reset_0606") !== "1") {
+    localStorage.removeItem("at_bridge_twowave");
+    localStorage.setItem("at_bridge_twowave_reset_0606", "1");
+  }
+} catch (_) {}
 let bridgeTwoWave = (localStorage.getItem("at_bridge_twowave") === "1"); // default OFF
 let bridgeVerifyPending = [];  // held verify-wave [{id,task}] awaiting code-wave assembly
 let bridgeVerifyDispatched = false; // wave-2 already fired for this run (at-most-once)
@@ -2071,7 +2171,11 @@ function bridgeLivePanes() {
   const roles = ws.roles || [];
   const idxOf = (id) => { const m = /-p(\d+)$/.exec(id); return m ? Number(m[1]) : -1; };
   return ws.paneIds
-    .filter((id) => sessions[id])
+    // exclude corpses: a dead PTY lingers in `sessions` (markPaneDead only flags
+    // deadPanes, never disposes the tile so its last output stays readable), so the
+    // sessions check alone would keep listing an agent that /exit'd. dead_pane_ids
+    // (1s poll) populates deadPanes, so a reopened Bridge drops the dead pane here.
+    .filter((id) => sessions[id] && !deadPanes.has(id))
     .map((id) => {
       const i = idxOf(id);
       return { id, harness: (i >= 0 && harnesses[i]) || ws.harness, role: (i >= 0 ? roles[i] : null) || null };
@@ -2142,7 +2246,11 @@ function showBridgeAutoToggle(show) {
   const twWrap = document.getElementById("br-twowave-wrap");
   const twBox = document.getElementById("br-twowave");
   if (twBox) twBox.checked = bridgeTwoWave;
-  if (twWrap) twWrap.classList.toggle("hidden", show);
+  // Keep the two-wave toggle ALWAYS reachable. It is a per-NEXT-dispatch choice (read at
+  // synthesize time), so showing it during a restored/in-flight run is harmless — whereas
+  // hiding it whenever a run was live (the old `toggle("hidden", show)`) made it permanently
+  // unreachable once a stuck run restored on open, locking a persisted-ON value (06-06).
+  if (twWrap) twWrap.classList.remove("hidden");
 }
 
 function openBridge() {
@@ -2189,11 +2297,23 @@ async function synthesizeBridge() {
   err.textContent = "";
   const goal = document.getElementById("br-goal").value.trim();
   if (!goal) { err.textContent = "Enter a goal first."; return; }
-  // re-read live panes from the focus inputs; only panes still alive are sent
-  const panes = [...document.querySelectorAll("#br-panes .br-focus")]
-    .map((i) => ({ id: i.dataset.id, harness: i.dataset.harness, role: i.dataset.role || null, focus: i.value.trim() || null }))
-    .filter((p) => sessions[p.id]);
+  // re-read the listed panes from the focus inputs, then keep only those still alive.
+  // A listed pane is NOT live if its session was disposed (closed → delete sessions[id])
+  // OR its PTY child exited (the 1s poll's dead_pane_ids sweep added it to deadPanes —
+  // a corpse lingers in `sessions` until close, so the deadPanes check is what catches an
+  // agent that /exit'd while the modal was open). The modal may have listed a pane as
+  // live at open, then it died before Synthesize. Orchestrating only the survivors
+  // silently makes the team SMALLER than shown (N rows, fewer tasks) — reads as a dispatch
+  // bug. WARN, naming the dropped ids, then proceed with the live ones.
+  const isLive = (p) => sessions[p.id] && !deadPanes.has(p.id);
+  const listed = [...document.querySelectorAll("#br-panes .br-focus")]
+    .map((i) => ({ id: i.dataset.id, harness: i.dataset.harness, role: i.dataset.role || null, focus: i.value.trim() || null }));
+  const panes = listed.filter(isLive);
   if (panes.length === 0) { err.textContent = "No live panes to orchestrate."; return; }
+  const dropped = listed.filter((p) => !isLive(p)).map((p) => p.id);
+  if (dropped.length) {
+    showToast(`${dropped.length} of ${listed.length} panes not live (${dropped.join(", ")}) — re-spawn to include them. Orchestrating the ${panes.length} live one${panes.length === 1 ? "" : "s"}.`);
+  }
   if (!hasTauri()) { err.textContent = "Tauri API unavailable."; return; }
   const synthBtn = document.getElementById("br-synth");
   synthBtn.disabled = true;
