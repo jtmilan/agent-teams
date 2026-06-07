@@ -1,6 +1,6 @@
 # Phase 08 — Sub-build 2 Spec (PTY ownership → daemon)
 
-*Deep-agent design sprint, 2026-06-07.*
+*Deep-agent design sprint, 2026-06-07. **DRAFT — single read-only Explore agent's proposal; NOT yet ground-truthed.** Unlike the D45 decision + the shipped pure first-slice (whose types/seams were verified against the live code before landing), this spec's claims about how the `sups` migration / `ByteRing` swap / `write_to_pane` relocation touch the current `app/src-tauri/src/lib.rs` have NOT been checked against that file. Re-read the named seams in current `lib.rs` and adjust before building Sub-build 2.*
 
 Understood. I'll proceed with the comprehensive implementation spec based on my deep reading of the codebase.
 
