@@ -3295,6 +3295,11 @@ const delegationsEl = document.getElementById("delegations");
 const dgWorkers = new Map(); // worker -> { status, runId, repo, lines:[{kind,text}], finalDoc }
 const DG_MAX_LINES = 200;    // cap the in-memory + rendered feed for a long run
 let dgSeenAnyEvent = false;
+// run_id we've already auto-surfaced the panel for — so a delegation AUTO-OPENS the panel the
+// first time a worker goes live (the user shouldn't have to hunt for a toolbar button to see
+// their delegation running), but a manual close STICKS for that run (we don't re-pop). A NEW
+// run (new run_id) auto-opens again.
+let dgAutoOpenedRun = null;
 
 // Lazily create (or fetch) a worker's accumulator. Called from BOTH listeners so an early
 // log line creates the entry before the status arrives (and vice-versa).
@@ -3438,6 +3443,14 @@ function closeDelegations() {
   dgUpdateBadge();
 }
 
+// Auto-surface the panel ONCE per run when its run_id first becomes known (a worker went
+// live). Keyed on run_id so a manual close mid-run won't re-pop, but a fresh delegation does.
+function dgMaybeAutoOpen(w) {
+  if (!w || !w.runId || w.runId === dgAutoOpenedRun) return;
+  dgAutoOpenedRun = w.runId;
+  if (delegationsEl && delegationsEl.classList.contains("hidden")) openDelegations();
+}
+
 const delegationsBtnEl = document.getElementById("delegations-btn");
 if (delegationsBtnEl) delegationsBtnEl.onclick = () => openDelegations();
 const dgCloseEl = document.getElementById("dg-close");
@@ -3455,6 +3468,7 @@ if (tauriEvent && tauriEvent.listen) {
     const w = dgEntry(p.worker);
     if (p.run_id && !w.runId) w.runId = p.run_id;
     dgIngestLine(w, typeof p.line === "string" ? p.line : "");
+    dgMaybeAutoOpen(w);
     if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
     dgUpdateBadge();
   });
@@ -3468,6 +3482,7 @@ if (tauriEvent && tauriEvent.listen) {
     if (p.repo) w.repo = p.repo;
     if (p.status === "retired") w.status = "retired";
     else if (p.status === "running" && w.status !== "done") w.status = "running";
+    dgMaybeAutoOpen(w);
     if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
     dgUpdateBadge();
   });
