@@ -2135,23 +2135,15 @@ let bridgeAutoFails = 0;      // consecutive AUTO synth failures (caps the auto-
 let bridgePaneIds = [];       // dispatched ids being monitored
 let bridgeReadyPrev = {};     // id -> last-seen .md byte size (the size-stability check)
 let bridgeDispatchedAt = 0;   // ms; for the stuck-pane timeout fallback
-// 07-04 two-wave lifecycle (default OFF → byte-for-byte the single-wave 07-01/07-02 path):
-// when ON, only CODE-wave panes dispatch first (with a commit barrier); once they settle the
-// frontend assembles a 3-way-merged integration tree and THEN dispatches the held VERIFY-wave
-// panes pointed at that assembled tree (so QE stops guessing siblings' uncommitted APIs, RC-3).
-// 06-06 migration: two-wave shipped persisted-ON for early users via an
-// "at_bridge_twowave"="1" they could not reach to uncheck — the toggle hides whenever a run
-// is in-flight (showBridgeAutoToggle), and a stuck run restores on every open, so the box was
-// permanently unreachable while the persisted ON value held the verify-wave panes every run.
-// Reset the preference to the intended default OFF exactly once; re-enabling two-wave for a
-// code-then-verify run is a single click on the (now always-reachable) box below.
-try {
-  if (localStorage.getItem("at_bridge_twowave_reset_0606") !== "1") {
-    localStorage.removeItem("at_bridge_twowave");
-    localStorage.setItem("at_bridge_twowave_reset_0606", "1");
-  }
-} catch (_) {}
-let bridgeTwoWave = (localStorage.getItem("at_bridge_twowave") === "1"); // default OFF
+// 07-04 two-wave lifecycle is now AUTO-decided per run (no manual toggle): the orchestrator
+// emits a run-level `two_wave` flag (true only when the goal needs ≥2 panes to write+commit
+// shared source that must merge+verify together); research/analysis goals get single-wave.
+// When ON, only CODE-wave panes dispatch first (commit barrier); once they settle the frontend
+// assembles a 3-way-merged integration tree and THEN dispatches the held VERIFY-wave panes
+// pointed at it (so QE stops guessing siblings' uncommitted APIs, RC-3). `bridgeTwoWaveAuto` is
+// set by synthesizeBridge from the orchestrate envelope and read at dispatch time (like the old
+// toggle was). Replaces the old `at_bridge_twowave` localStorage toggle (removed 06-06).
+let bridgeTwoWaveAuto = false;
 let bridgeVerifyPending = [];  // held verify-wave [{id,task}] awaiting code-wave assembly
 let bridgeVerifyDispatched = false; // wave-2 already fired for this run (at-most-once)
 let bridgeIntegPath = null;    // abs path of the assembled integration worktree (when ok)
@@ -2240,17 +2232,7 @@ function showBridgeAutoToggle(show) {
   const box = document.getElementById("br-auto");
   if (box) box.checked = bridgeAuto;
   if (wrap) wrap.classList.toggle("hidden", !show);
-  // the two-wave toggle is a PRE-dispatch choice (it changes how the dispatch fans out),
-  // so it is shown BEFORE a run starts and hidden once one is live (mirrors br-auto's
-  // inverse visibility). Keep its checkbox synced to the persisted preference.
-  const twWrap = document.getElementById("br-twowave-wrap");
-  const twBox = document.getElementById("br-twowave");
-  if (twBox) twBox.checked = bridgeTwoWave;
-  // Keep the two-wave toggle ALWAYS reachable. It is a per-NEXT-dispatch choice (read at
-  // synthesize time), so showing it during a restored/in-flight run is harmless — whereas
-  // hiding it whenever a run was live (the old `toggle("hidden", show)`) made it permanently
-  // unreachable once a stuck run restored on open, locking a persisted-ON value (06-06).
-  if (twWrap) twWrap.classList.remove("hidden");
+  // (07-04 two-wave is now auto-decided per run — no toggle to sync here anymore.)
 }
 
 function openBridge() {
@@ -2278,8 +2260,11 @@ function openBridge() {
     input.dataset.id = p.id;
     input.dataset.harness = p.harness;
     input.dataset.role = p.role || ""; // carry the typed role to synthesizeBridge (→ orchestrate)
-    input.placeholder = "focus (optional)";
-    input.value = p.harness; // pre-fill with the harness as a default focus hint
+    input.placeholder = "focus / role (optional — auto-assigned)";
+    input.value = ""; // 07-04: empty by default — the orchestrator infers role+task from the
+                      // goal. A typed value is an optional PIN the prompt is told to honor
+                      // (and never idle). The old harness-name pre-fill fed `focus=claude`, a
+                      // non-signal that biased the model to full-fill every pane.
     row.append(label, rolePill, input);
     list.appendChild(row);
   }
@@ -2325,7 +2310,11 @@ async function synthesizeBridge() {
     // a missing repo falls back to $HOME (today's behavior).
     const orchRepo = (activeWs && workspaces[activeWs] && workspaces[activeWs].repo) || undefined;
     const dispatch = await invoke("orchestrate", { panes, goal, repo: orchRepo });
-    bridgePreview = Array.isArray(dispatch) ? dispatch.filter((d) => d && d.id && d.task) : [];
+    // 07-04: `orchestrate` now returns {two_wave, tasks}. Back-compat: a bare array (older
+    // backend) → two_wave=false (single-wave). Capture the run-level flag for dispatchBridge.
+    const tasks = Array.isArray(dispatch) ? dispatch : (dispatch && dispatch.tasks) || [];
+    bridgeTwoWaveAuto = !Array.isArray(dispatch) && !!(dispatch && dispatch.two_wave);
+    bridgePreview = tasks.filter((d) => d && d.id && d.task);
     if (bridgePreview.length === 0) { err.textContent = "Synthesis produced no tasks."; return; }
     const plist = document.getElementById("br-preview-list");
     plist.replaceChildren();
@@ -2386,7 +2375,7 @@ async function dispatchBridge() {
   // 07-04: two-wave needs a run dir (panes commit + assemble against it). OFF or no run
   // dir → byte-for-byte the single-wave 07-01/07-02 path (no commit barrier, dispatch ALL
   // panes now, synth vs main). A pane's wave defaults to "code" (back-compat).
-  const twoWave = bridgeTwoWave && !!bridgeRunDir;
+  const twoWave = bridgeTwoWaveAuto && !!bridgeRunDir;
   const isVerify = (d) => twoWave && d.wave === "verify";
   // 07-04 AC-2 commit barrier: a CODE-wave pane (two-wave only) commits its owned files on
   // its branch after writing <pane>.md, so the work EXISTS as a commit a sibling can read
@@ -2605,7 +2594,7 @@ async function pollBridgeReady() {
       // The verify panes then write their own reports and the NEXT settle (all panes done)
       // proceeds to synthesis — now retargeted at the assembled tree (AC-5). Gated on Auto
       // (the auto path drives the chain) so it can't fire while a manual run is paused.
-      if (allSettled && anyOutput && bridgeTwoWave && bridgeVerifyPending.length && !bridgeVerifyDispatched && bridgeAuto && !autoGaveUp) {
+      if (allSettled && anyOutput && bridgeVerifyPending.length && !bridgeVerifyDispatched && bridgeAuto && !autoGaveUp) {
         assembleAndDispatchVerify();
         setTimeout(pollBridgeReady, 2500);
         return;
@@ -2696,16 +2685,7 @@ if (brAutoEl) {
     try { localStorage.setItem("at_bridge_auto", bridgeAuto ? "1" : "0"); } catch (_) {}
   };
 }
-// 07-04: Two-wave toggle (default OFF, persisted). A PRE-dispatch choice — OFF is the
-// single-wave 07-01/07-02 path byte-for-byte (no commit barrier, dispatch all, synth vs main).
-const brTwoWaveEl = document.getElementById("br-twowave");
-if (brTwoWaveEl) {
-  brTwoWaveEl.checked = bridgeTwoWave;
-  brTwoWaveEl.onchange = () => {
-    bridgeTwoWave = brTwoWaveEl.checked;
-    try { localStorage.setItem("at_bridge_twowave", bridgeTwoWave ? "1" : "0"); } catch (_) {}
-  };
-}
+// 07-04 two-wave is auto-decided per run (orchestrator emits `two_wave`) — no toggle to wire.
 
 // ---- Speak & Send (Plan 05-03): human replies to the top who-needs-you agent ----
 // Voice + reply: speak the human's text aloud, THEN deliver it to the agent at the
