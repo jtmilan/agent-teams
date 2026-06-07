@@ -28,7 +28,7 @@ export const ENVELOPE_VERSION = 1;
 // catalog (a harness_catalog() Tauri command). Until then, keep in sync with
 // parse_harness() (app/src-tauri/src/lib.rs:235) and the #f-harness <select>
 // (app/src/index.html:108-112).
-export const KNOWN_HARNESSES = ["claude", "cursor", "bash"];
+export const KNOWN_HARNESSES = ["claude", "cursor", "bash", "codex"];
 export function isKnownHarness(id) { return KNOWN_HARNESSES.includes(id); }
 
 // Round-robin an ORDERED, multi-selected harness set across `count` panes: pane i takes
@@ -58,6 +58,7 @@ export const BUILTIN_PRESETS = [
   { id: "builtin-4-claude", name: "4 × Claude", harnesses: ["claude", "claude", "claude", "claude"], builtin: true },
   { id: "builtin-4-cursor", name: "4 × Cursor", harnesses: ["cursor", "cursor", "cursor", "cursor"], builtin: true },
   { id: "builtin-claude-cursor", name: "2 Claude + 2 Cursor", harnesses: ["claude", "claude", "cursor", "cursor"], builtin: true },
+  { id: "builtin-4-codex", name: "4 × Codex", harnesses: ["codex", "codex", "codex", "codex"], builtin: true },
 ];
 
 // ---- internals -------------------------------------------------------------

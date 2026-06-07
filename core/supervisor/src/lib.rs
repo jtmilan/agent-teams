@@ -56,6 +56,11 @@ pub enum Harness {
     Cursor,
     /// test harness — a plain shell; no hook injection
     Bash,
+    /// OpenAI Codex CLI. Spawnable (bare `codex` launches its interactive TUI), but
+    /// like bash it has NO hook mechanism today → `inject: None` → it does not report
+    /// state into the who-needs-you queue (state-blind). Deeper integration (Codex
+    /// `notify`/MCP-driven state, role persona) is a deferred follow-up.
+    Codex,
 }
 
 /// The data-driven, per-variant facts about a harness (Phase 2 / preset-wizard
@@ -104,13 +109,20 @@ impl Harness {
                 wire: "bash",
                 display: "Bash",
             },
+            Harness::Codex => HarnessDescriptor {
+                command: "codex",
+                // No hook injection today (like bash) → state-blind. See the variant doc.
+                inject: None,
+                wire: "codex",
+                display: "Codex",
+            },
         }
     }
 
     /// All variants — for enumerating in the harness catalog / wizard UI and for a
     /// table-driven `parse_harness` (no per-variant arm to forget).
-    pub fn all() -> [Harness; 3] {
-        [Harness::Claude, Harness::Cursor, Harness::Bash]
+    pub fn all() -> [Harness; 4] {
+        [Harness::Claude, Harness::Cursor, Harness::Bash, Harness::Codex]
     }
 
     fn command(self) -> CommandBuilder {
@@ -161,7 +173,9 @@ fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec
             None => vec![],
         },
         Harness::Cursor if resume => vec!["--continue".into()],
-        Harness::Cursor | Harness::Bash => vec![],
+        // codex: no settable session id + no resume flag wired → fresh spawn each time
+        // (like bash). Conversation-level resume for codex is a deferred follow-up.
+        Harness::Cursor | Harness::Bash | Harness::Codex => vec![],
     }
 }
 
@@ -184,7 +198,9 @@ fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
             None => vec![],
         },
         Harness::Cursor => vec!["--approve-mcps".into()],
-        Harness::Bash => vec![],
+        // codex: no read-only sidecar wired today (codex consumes MCP via its own
+        // `~/.codex` config / `codex mcp`, not a CLI flag) → none, like bash.
+        Harness::Bash | Harness::Codex => vec![],
     }
 }
 
@@ -670,6 +686,32 @@ mod tests {
         assert!(session_args(Harness::Bash, Some("abc"), true).is_empty());
     }
 
+    #[test]
+    fn session_args_codex_never() {
+        // codex spawns bare (no settable id, no resume flag wired) on both create + reopen.
+        assert!(session_args(Harness::Codex, Some("abc"), false).is_empty());
+        assert!(session_args(Harness::Codex, Some("abc"), true).is_empty());
+        assert!(session_args(Harness::Codex, None, true).is_empty());
+    }
+
+    #[test]
+    fn harness_catalog_includes_codex_and_is_internally_consistent() {
+        let all = Harness::all();
+        assert_eq!(all.len(), 4, "Claude, Cursor, Bash, Codex");
+        assert!(all.contains(&Harness::Codex));
+        // every descriptor is complete, wires are unique, and each round-trips through
+        // the wire id (the table-driven parse_harness keys on exactly this).
+        let mut wires: Vec<&str> = all.iter().map(|h| h.descriptor().wire).collect();
+        let n = wires.len();
+        wires.sort_unstable();
+        wires.dedup();
+        assert_eq!(wires.len(), n, "harness wire ids are unique");
+        let codex = Harness::Codex.descriptor();
+        assert_eq!(codex.command, "codex");
+        assert_eq!(codex.wire, "codex");
+        assert!(codex.inject.is_none(), "codex is state-blind today (no hook injection)");
+    }
+
     // 16-01 / D56: mcp_args mirrors session_args (pure, per-harness). Claude with a
     // resolved config → additive --mcp-config (NOT --strict); cursor → --approve-mcps;
     // bash → none; claude with None (resolution/inject failed) → none (degrade, AC-6).
@@ -706,6 +748,14 @@ mod tests {
         assert!(mcp_args(Harness::Bash, None).is_empty());
         let p = PathBuf::from("/staged/x.json");
         assert!(mcp_args(Harness::Bash, Some(&p)).is_empty());
+    }
+
+    #[test]
+    fn mcp_args_codex_never() {
+        // codex consumes MCP via its own ~/.codex config, not a spawn-time CLI flag.
+        assert!(mcp_args(Harness::Codex, None).is_empty());
+        let p = PathBuf::from("/staged/x.json");
+        assert!(mcp_args(Harness::Codex, Some(&p)).is_empty());
     }
 
     // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona

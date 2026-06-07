@@ -79,9 +79,9 @@ describe("user preset CRUD", () => {
     expect(listPresets().length).toBe(BUILTIN_PRESETS.length + 1);
   });
   it("rejects an unknown harness on save (strict), accepts it on lenient read", () => {
-    expect(() => savePreset({ name: "bad", harnesses: ["codex"] })).toThrow(/unknown harness: codex/);
+    expect(() => savePreset({ name: "bad", harnesses: ["gemini"] })).toThrow(/unknown harness: gemini/);
     // a preset stored before a harness was removed still loads, flagged unspawnable
-    const stored = { v: 1, presets: [{ id: "preset-legacy", name: "Legacy", harnesses: ["claude", "codex"] }] };
+    const stored = { v: 1, presets: [{ id: "preset-legacy", name: "Legacy", harnesses: ["claude", "gemini"] }] };
     globalThis.localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
     const legacy = getPreset("preset-legacy");
     expect(legacy).not.toBeNull();
@@ -155,8 +155,8 @@ describe("robustness + active pointer", () => {
     deletePreset(id);
     expect(getActivePresetId()).toBeNull();
   });
-  it("KNOWN_HARNESSES matches the app's three harnesses", () => {
-    expect(KNOWN_HARNESSES).toEqual(["claude", "cursor", "bash"]);
+  it("KNOWN_HARNESSES matches the app's four harnesses", () => {
+    expect(KNOWN_HARNESSES).toEqual(["claude", "cursor", "bash", "codex"]);
   });
 });
 
