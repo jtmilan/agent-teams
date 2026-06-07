@@ -135,6 +135,9 @@ pub fn mutation_error_message(e: &MutationError) -> String {
         MutationError::Rejected(code) if code == response_code::FORBIDDEN => {
             "FORBIDDEN: caller failed the same-user (euid) check".to_string()
         }
+        MutationError::Rejected(code) if code == response_code::DELEGATION_IN_FLIGHT => {
+            "DELEGATION_IN_FLIGHT: a delegation is already running (one at a time) — wait for its write-back".to_string()
+        }
         MutationError::Rejected(code) => format!("rejected by the app: {code}"),
         MutationError::Incomplete(s) => (*s).to_string(),
     }

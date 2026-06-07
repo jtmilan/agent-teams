@@ -87,10 +87,18 @@ fn ac3_fanin_reads_agent_markdown_and_writes_final_markdown() {
         rs.contains(r#"file_name().and_then(|x| x.to_str()) != Some("final.md")"#),
         "bridge_synthesize must not feed a previous final.md back into synthesis"
     );
+    // 07-06 / D57: the hardcoded `final.md` write was replaced by the verdict-gated
+    // `route_synthesis` (Pass → final.md; Hold/Reject → final.HELD.md). The synthesized
+    // doc is still written from bridge_synthesize — now via the routed (write_path, body).
     assert!(
-        rs.contains(r#"let final_path = dirp.join("final.md");"#)
-            && rs.contains("std::fs::write(&final_path, result)"),
-        "bridge_synthesize must write the synthesized final.md"
+        rs.contains("route_synthesis(verdict, result, &held_reason, &dirp)")
+            && rs.contains("std::fs::write(&write_path, &body)"),
+        "bridge_synthesize must write the synthesized doc via the verdict-routed route_synthesis"
+    );
+    // route_synthesis still guarantees the Pass path lands at final.md.
+    assert!(
+        rs.contains(r#"BridgeVerdict::Pass => (dir.join("final.md"), doc.to_string())"#),
+        "route_synthesis must write final.md on a Pass verdict"
     );
 }
 

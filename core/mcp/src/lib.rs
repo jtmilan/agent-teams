@@ -477,6 +477,11 @@ pub mod response_code {
     /// handler + the fast-ack contract but not the spawn loop, so a delegation is
     /// accepted-but-unavailable rather than silently spawning unreviewed workers.
     pub const DELEGATE_UNAVAILABLE: &str = "DELEGATE_UNAVAILABLE";
+    /// A delegation is ALREADY running. The MVP admits ONE delegation at a time (the
+    /// global in-flight guard) so two detached controllers can never race the shared
+    /// AppState mutexes / the concurrency cap (review Q1 re-entrancy). The caller should
+    /// wait for the in-flight run's write-back before delegating again.
+    pub const DELEGATION_IN_FLIGHT: &str = "DELEGATION_IN_FLIGHT";
 }
 
 /// MCP runtime config (SIBLING of `state_root`). SAFE defaults: every capability
