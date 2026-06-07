@@ -3738,17 +3738,20 @@ fn delegate_synthesize(state: &AppState, dirp: &Path, goal: &str) -> Result<Path
     if docs.is_empty() {
         return Err("no worker outputs to synthesize (all timed out / empty)".into());
     }
-    // Resolve each worker's worktree + a git_root from AppState.meta (the ~10-line State-lock
-    // prelude — duplicated rather than refactoring the async command's lifetimes).
+    // Resolve each worker's worktree + git_root from `headless_workers` (NOT `state.meta` — a
+    // headless delegate worker is NOT a PTY Supervisor, so it never lands in meta; its worktree
+    // lives in the HeadlessWorker entry, still present here because the DelegateGuard sweeps only
+    // AFTER synthesis returns). Without this the synthesizer can't find the worktrees → every
+    // pane reads "no live worktree → UNVERIFIABLE" → a false HOLD on work that actually passed.
     let (pane_wts, git_root): (Vec<(String, Option<PathBuf>)>, Option<PathBuf>) = {
-        let m = state.meta.lock().unwrap();
+        let hw = state.headless_workers.lock().unwrap();
         let wts = docs
             .iter()
-            .map(|(id, _)| (id.clone(), m.get(id).and_then(|o| o.as_ref()).map(|(_g, w)| w.clone())))
+            .map(|(id, _)| (id.clone(), hw.get(id).map(|w| w.worktree.clone())))
             .collect();
         let gr = docs
             .iter()
-            .find_map(|(id, _)| m.get(id).and_then(|o| o.as_ref()).map(|(g, _)| g.clone()))
+            .find_map(|(id, _)| hw.get(id).map(|w| w.git_root.clone()))
             .or_else(|| dirp.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
         (wts, gr)
     };
