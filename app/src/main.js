@@ -2051,6 +2051,18 @@ let bridgeDispatchedAt = 0;   // ms; for the stuck-pane timeout fallback
 // when ON, only CODE-wave panes dispatch first (with a commit barrier); once they settle the
 // frontend assembles a 3-way-merged integration tree and THEN dispatches the held VERIFY-wave
 // panes pointed at that assembled tree (so QE stops guessing siblings' uncommitted APIs, RC-3).
+// 06-06 migration: two-wave shipped persisted-ON for early users via an
+// "at_bridge_twowave"="1" they could not reach to uncheck — the toggle hides whenever a run
+// is in-flight (showBridgeAutoToggle), and a stuck run restores on every open, so the box was
+// permanently unreachable while the persisted ON value held the verify-wave panes every run.
+// Reset the preference to the intended default OFF exactly once; re-enabling two-wave for a
+// code-then-verify run is a single click on the (now always-reachable) box below.
+try {
+  if (localStorage.getItem("at_bridge_twowave_reset_0606") !== "1") {
+    localStorage.removeItem("at_bridge_twowave");
+    localStorage.setItem("at_bridge_twowave_reset_0606", "1");
+  }
+} catch (_) {}
 let bridgeTwoWave = (localStorage.getItem("at_bridge_twowave") === "1"); // default OFF
 let bridgeVerifyPending = [];  // held verify-wave [{id,task}] awaiting code-wave assembly
 let bridgeVerifyDispatched = false; // wave-2 already fired for this run (at-most-once)
@@ -2142,7 +2154,11 @@ function showBridgeAutoToggle(show) {
   const twWrap = document.getElementById("br-twowave-wrap");
   const twBox = document.getElementById("br-twowave");
   if (twBox) twBox.checked = bridgeTwoWave;
-  if (twWrap) twWrap.classList.toggle("hidden", show);
+  // Keep the two-wave toggle ALWAYS reachable. It is a per-NEXT-dispatch choice (read at
+  // synthesize time), so showing it during a restored/in-flight run is harmless — whereas
+  // hiding it whenever a run was live (the old `toggle("hidden", show)`) made it permanently
+  // unreachable once a stuck run restored on open, locking a persisted-ON value (06-06).
+  if (twWrap) twWrap.classList.remove("hidden");
 }
 
 function openBridge() {
@@ -2189,11 +2205,20 @@ async function synthesizeBridge() {
   err.textContent = "";
   const goal = document.getElementById("br-goal").value.trim();
   if (!goal) { err.textContent = "Enter a goal first."; return; }
-  // re-read live panes from the focus inputs; only panes still alive are sent
-  const panes = [...document.querySelectorAll("#br-panes .br-focus")]
-    .map((i) => ({ id: i.dataset.id, harness: i.dataset.harness, role: i.dataset.role || null, focus: i.value.trim() || null }))
-    .filter((p) => sessions[p.id]);
+  // re-read the listed panes from the focus inputs, then keep only those still alive.
+  // A pane drops out of `sessions` when its harness session exits (cf. delete at the
+  // pane-dispose path) — the modal may have listed it as live at open, then it died
+  // before Synthesize. Orchestrating the survivors silently makes the team SMALLER than
+  // shown (the user sees N pane rows but only the live ones get tasks), which reads as a
+  // dispatch bug. WARN, naming the dropped ids, then proceed with the live ones.
+  const listed = [...document.querySelectorAll("#br-panes .br-focus")]
+    .map((i) => ({ id: i.dataset.id, harness: i.dataset.harness, role: i.dataset.role || null, focus: i.value.trim() || null }));
+  const panes = listed.filter((p) => sessions[p.id]);
   if (panes.length === 0) { err.textContent = "No live panes to orchestrate."; return; }
+  const dropped = listed.filter((p) => !sessions[p.id]).map((p) => p.id);
+  if (dropped.length) {
+    showToast(`${dropped.length} of ${listed.length} panes not live (${dropped.join(", ")}) — re-spawn to include them. Orchestrating the ${panes.length} live one${panes.length === 1 ? "" : "s"}.`);
+  }
   if (!hasTauri()) { err.textContent = "Tauri API unavailable."; return; }
   const synthBtn = document.getElementById("br-synth");
   synthBtn.disabled = true;
