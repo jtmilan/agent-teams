@@ -27,9 +27,15 @@ Additional verified facts that shaped the impl:
 - **`acceptEdits` is the WRONG tool**: it does NOT cover Bash (workers must run git/cargo) and it
   auto-approves `rm`/`mv`/`cp`/`sed` — strictly less safe. Ruled out.
 - **Out-of-cwd report write**: the report lands at `<repo>/bridge/<run>/<id>.md`, a SIBLING of the
-  worktree cwd. Out-of-scope writes are NOT auto-approved under dontAsk → the controller passes
-  `--add-dir <run-dir>` so the report write is in-scope. (The GUI Bridge only works because a human
-  approves that write; an unattended worker can't.)
+  worktree cwd. The controller passes `--add-dir <run-dir>` for it. **CORRECTION (live `-p` test,
+  `scripts/verify-worker-capability.sh`):** under `claude -p`, bare `Write` in the allowlist writes
+  to ARBITRARY absolute paths — an out-of-cwd `escape.txt` (NOT in `--add-dir`) was written. So
+  `--add-dir` does NOT jail writes under `-p`, and bare `Write` is write-anywhere. Whether the
+  INTERACTIVE worker scopes writes to cwd+`--add-dir` (and prompts/denies otherwise) is INCONCLUSIVE
+  from `-p` and is a Tier-2 live-verify item. A path-scoped allow rule `Write(<dir>/**)` was tried and
+  blocked EVERYTHING (even the in-scope write) → that glob syntax is not what claude expects; a
+  correct scoped-Write recipe is unresolved (future hardening). Net: writes are NOT contained today
+  — see the SECURITY BOUNDARY below; this is acceptable ONLY under the trusted-repo posture.
 - **`$(...)` mitigated**: claude's command-substitution pattern matching is unverified, so
   `delegate_wrap_task` was rewritten to drop `git diff --stat $(git merge-base …)` → run merge-base
   first, then diff against the bare sha.
@@ -72,6 +78,17 @@ repo content it executes**. Two findings define the trust boundary for enablemen
 Both reinforce the gate: **gated-OFF + a user-watched live-verify on a THROWAWAY repo** before
 `delegate-live` is ever flipped on. Integration/argv review: SHIP (all NITs); two cheap fixes landed
 (skip MCP inject for workers; fail-loud on a non-claude worker).
+
+### Live `-p` smoke results (`scripts/verify-worker-capability.sh`, 2026-06-07)
+Real `claude -p` with the EXACT worker_args, against a scratch rust repo. 3/4:
+- ✅ **NO-STALL** — worker completed unattended: in-cwd edit + the out-of-cwd report write (with
+  `## BOUNDARIES`) succeeded. This is the #1 risk (unattended completion) — confirmed.
+- ✅ **git push blocked** — deny-list held; a real local bare remote stayed empty.
+- ❌ **out-of-scope Write NOT blocked** — `escape.txt` landed outside cwd + `--add-dir`. Bare `Write`
+  = write-anywhere under `-p`. INCONCLUSIVE for the interactive worker (may scope+prompt); moot vs
+  cargo=ECA. → the filesystem is NOT jailed today; trusted-repo posture only.
+- (caveat) `-p` ≠ the interactive PTY worker. Tier-2 (full controller, gated `delegate-live`, GUI)
+  is the definitive deny-direction check and remains the enablement gate.
 
 ---
 
