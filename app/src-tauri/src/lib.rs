@@ -355,6 +355,10 @@ struct PendingSpawn {
     /// it from the human queue/orchestrate set; lets delegation cleanup own it). Human
     /// spawns set false.
     is_worker: bool,
+    /// Phase-16 workers: dirs OUTSIDE the worktree cwd the worker may write (`--add-dir`).
+    /// The controller sets `[run_dir]` so the worker can write its fan-in report (a sibling
+    /// of the worktree); empty for humans. Threaded into `WorkspaceSpec.extra_dirs`.
+    extra_dirs: Vec<String>,
 }
 
 /// Result of a spawn request: did it queue (cap full) and, if so, its 1-based queue
@@ -562,8 +566,13 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
         session_id: sess_id,
         resume: do_resume,
         role,
+        // B5 (Phase-16): carried into the spec so Supervisor::spawn both tags the live
+        // Supervisor AND keys the worker permission flags (worker_args) off it. extra_dirs
+        // = the report dir(s) outside the worktree the worker may write (--add-dir).
+        is_worker: ps.is_worker,
+        extra_dirs: ps.extra_dirs.iter().map(PathBuf::from).collect(),
     };
-    let mut sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root, &state.sidecar_bin) {
+    let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root, &state.sidecar_bin) {
         Ok(s) => s,
         Err(e) => {
             // spawn failed — don't leak the worktree we just created
@@ -573,9 +582,6 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
             return Err(e.to_string());
         }
     };
-    // B5 (Phase-16 workers): tag the live Supervisor so the human-facing surfaces can
-    // exclude it and delegation cleanup can identify the panes it owns.
-    sup.is_worker = ps.is_worker;
     // record the worktree (git_root + root) so it can be swept if this session is
     // orphaned by a crash/restart. Only when a real worktree exists — never the
     // fallback, so we never sweep the user's actual repo.
@@ -669,6 +675,7 @@ fn spawn_workspace(
                     fresh_from_main: false,
                     require_worktree: false,
                     is_worker: false,
+                    extra_dirs: vec![],
                 });
             }
             let position = pend
@@ -694,6 +701,7 @@ fn spawn_workspace(
             fresh_from_main: false,
             require_worktree: false,
             is_worker: false,
+            extra_dirs: vec![],
         },
     )?;
     Ok(SpawnResult { queued: false, position: 0 })
@@ -3317,7 +3325,7 @@ fn delegate_wrap_task(task: &str, run_dir: &str, id: &str) -> String {
          (create parent dirs; overwrite; use EXACTLY this filename, invent no other): \
          {run_dir}/{id}.md . It MUST contain these H2 sections IN ORDER — \
          \"## BASE\": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`; \
-         \"## CHANGED\": paste `git diff --stat $(git merge-base HEAD main)` and `git status --short`; \
+         \"## CHANGED\": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`; \
          \"## VERIFIED\": for each check, the exact command and its verbatim tail output (never a result you did not run); \
          \"## CONTRACT\": every public symbol/command/event/type signature other panes depend on, exact, one per line; \
          \"## UNVERIFIED\": every claim you could NOT check and why; \
@@ -3471,6 +3479,10 @@ fn delegate_controller(
             fresh_from_main: false,
             require_worktree: true,
             is_worker: true,
+            // the worker writes its report to <run_dir>/<id>.md, a SIBLING of its worktree —
+            // grant that dir as a writable scope (--add-dir) so the out-of-cwd write isn't
+            // auto-denied under dontAsk (else the report never lands and the run times out).
+            extra_dirs: vec![dir.clone()],
         };
         match do_spawn(app.state::<AppState>().inner(), &ps) {
             Ok(()) => {
