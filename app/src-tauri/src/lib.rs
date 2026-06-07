@@ -504,7 +504,9 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
                     do_resume = false; // → session_args = [] (fresh chat)
                 }
             }
-            Harness::Bash => {}
+            // bash + codex never resume (session_args is always [] for them) → no
+            // safety-net downgrade needed; a fresh spawn is the only path.
+            Harness::Bash | Harness::Codex => {}
         }
     }
 
@@ -1106,8 +1108,10 @@ fn harness_capability(harness: &str) -> Option<&'static str> {
              applying a known pattern to many call sites. Prefer cursor for \
              \"apply this edit / refactor / rename\" work.",
         ),
-        // "codex" => Some("self-contained algorithmic code & unit-test suites from a clear \
-        //                  spec. Prefer codex for \"implement X / write tests\" work."),
+        "codex" => Some(
+            "self-contained algorithmic code & unit-test suites from a clear spec. \
+             Prefer codex for \"implement X / write tests\" work.",
+        ),
         _ => None, // bash (no agent) and unknowns get no legend line
     }
 }
