@@ -556,9 +556,9 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
                     do_resume = false; // → session_args = [] (fresh chat)
                 }
             }
-            // bash + codex never resume (session_args is always [] for them) → no
-            // safety-net downgrade needed; a fresh spawn is the only path.
-            Harness::Bash | Harness::Codex => {}
+            // bash + codex + commandcode never resume (session_args is always [] for
+            // them) → no safety-net downgrade needed; a fresh spawn is the only path.
+            Harness::Bash | Harness::Codex | Harness::CommandCode => {}
         }
     }
 
@@ -1054,6 +1054,8 @@ fn stage_hooks(src: &std::path::Path) -> Option<PathBuf> {
         // here (a sibling of state_root, outside any worktree).
         "claude-mcp.tmpl.json",
         "cursor-mcp.tmpl.json",
+        // commandcode's project-local .mcp.json template (inject_commandcode_mcp).
+        "commandcode-mcp.tmpl.json",
     ] {
         std::fs::copy(src.join(name), dest.join(name)).ok()?;
     }
@@ -1174,6 +1176,11 @@ fn harness_capability(harness: &str) -> Option<&'static str> {
         "codex" => Some(
             "self-contained algorithmic code & unit-test suites from a clear spec. \
              Prefer codex for \"implement X / write tests\" work.",
+        ),
+        "commandcode" => Some(
+            "taste-aware implementation that matches the repo's existing style/conventions; \
+             feature work where consistency with the surrounding code matters. Prefer \
+             commandcode for \"build this the way the codebase already does it\" work.",
         ),
         _ => None, // bash (no agent) and unknowns get no legend line
     }
@@ -6453,6 +6460,8 @@ mod socket_seam_tests {
         assert_eq!(harness_wire_str(Harness::Claude), "claude");
         assert_eq!(harness_wire_str(Harness::Cursor), "cursor");
         assert_eq!(harness_wire_str(Harness::Bash), "bash");
+        assert_eq!(harness_wire_str(Harness::Codex), "codex");
+        assert_eq!(harness_wire_str(Harness::CommandCode), "commandcode");
     }
 
     #[test]

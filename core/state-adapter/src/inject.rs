@@ -187,6 +187,47 @@ pub fn inject_cursor_role(
     Ok(out)
 }
 
+/// Inject the agent-teams stdio MCP sidecar into a COMMANDCODE pane as a project-local
+/// `.mcp.json` at the worktree root — Command Code auto-discovers it (verified via
+/// `commandcode mcp list`). commandcode is STATE-BLIND (no hooks) but a first-class MCP
+/// CLIENT, so it reads the queue + the gated memory/task tools like cursor/codex
+/// (D56/D60). Mirrors [`inject_mcp_config`]'s cursor branch — SAME schema, the
+/// `/bin/sh -c "exec '<path>'"` wrapper (commandcode, like cursor, would split a spaced
+/// bundle path), and the SAME provenance env block (STATE_DIR/PANE_ID/REPO_KEY/
+/// TASK_SCOPE) — but writes `<worktree>/.mcp.json` (commandcode's project scope) and has
+/// a SEPARATE entry point (commandcode has no `InjectHarness`, being `inject: None`).
+///
+/// Like cursor's `.cursor/mcp.json` it OVERWRITES + git-excludes: the worktree is
+/// disposable (`.agent-teams-worktrees/<id>`), so a repo's own committed `.mcp.json` is
+/// shadowed only inside this ephemeral pane, never the real checkout. Additive sibling
+/// to [`inject_mcp_config`] / [`inject_cursor_role`] — do NOT fold in. std-only.
+pub fn inject_commandcode_mcp(
+    repo_dir: &Path,
+    templates_dir: &Path,
+    sidecar_bin: &Path,
+    state_root: &Path,
+    pane_id: &str,
+    repo_key: &str,
+) -> io::Result<PathBuf> {
+    const REL: &str = ".mcp.json";
+    let tmpl = fs::read_to_string(templates_dir.join("commandcode-mcp.tmpl.json"))?;
+    let rendered = tmpl
+        .replace("{{SIDECAR}}", &sidecar_bin.to_string_lossy())
+        .replace("{{STATE_DIR}}", &state_root.to_string_lossy())
+        .replace("{{PANE_ID}}", pane_id)
+        .replace("{{REPO_KEY}}", repo_key)
+        .replace("{{TASK_SCOPE}}", pane_id); // 4c: own-task transition scope = pane id
+
+    let out = repo_dir.join(REL);
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&out, rendered)?;
+    // keep `git status` clean — generated tooling, not project source (idempotent)
+    exclude_from_git(repo_dir, REL)?;
+    Ok(out)
+}
+
 /// Where an injected MCP config lands (claude vs cursor mechanism).
 enum McpTarget {
     /// Claude: a staged file OUTSIDE the worktree, passed by absolute path.
@@ -356,6 +397,57 @@ mod mcp_tests {
         let body = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
         assert_eq!(
             body.matches(".cursor/mcp.json").count(),
+            1,
+            "exclude entry must be idempotent: {body:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // commandcode: a project-local `.mcp.json` at the worktree ROOT (auto-discovered),
+    // same schema + /bin/sh -c exec wrapper + provenance env as cursor, git-excluded
+    // idempotently. The state-blind harness is still a first-class MCP client.
+    #[test]
+    fn commandcode_config_at_worktree_root_and_excluded_idempotently() {
+        let root = scratch("commandcode");
+        let repo = root.join("worktree");
+        let staged = root.join("staged-hooks");
+        let state = root.join("app-state");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::copy(
+            templates_dir().join("commandcode-mcp.tmpl.json"),
+            staged.join("commandcode-mcp.tmpl.json"),
+        )
+        .unwrap();
+
+        let sidecar = PathBuf::from("/abs/path/to/agent-teams-mcp");
+        let written =
+            inject_commandcode_mcp(&repo, &staged, &sidecar, &state, "ws-cc-p0", "ws-cc")
+                .expect("inject commandcode");
+
+        // project scope = `.mcp.json` at the worktree ROOT
+        assert_eq!(written, repo.join(".mcp.json"));
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&written).unwrap()).expect("parseable JSON");
+        let srv = &v["mcpServers"]["agent-teams"];
+        // same /bin/sh -c exec wrapper as cursor (spaced bundle path safety)
+        assert_eq!(srv["command"], "/bin/sh");
+        assert_eq!(srv["args"][0], "-c");
+        assert_eq!(srv["args"][1], "exec '/abs/path/to/agent-teams-mcp'");
+        // the D56/D60 provenance env block (same channel as claude/cursor/codex)
+        assert_eq!(srv["env"]["AGENT_TEAMS_STATE_DIR"], state.to_string_lossy().as_ref());
+        assert_eq!(srv["env"]["AGENT_TEAMS_PANE_ID"], "ws-cc-p0");
+        assert_eq!(srv["env"]["AGENT_TEAMS_MEMORY_REPO_KEY"], "ws-cc");
+        assert_eq!(srv["env"]["AGENT_TEAMS_TASK_SCOPE"], "ws-cc-p0");
+
+        // excluded exactly once, idempotent on a second inject
+        inject_commandcode_mcp(&repo, &staged, &sidecar, &state, "ws-cc-p0", "ws-cc")
+            .expect("inject commandcode again");
+        let body = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            body.matches(".mcp.json").count(),
             1,
             "exclude entry must be idempotent: {body:?}"
         );

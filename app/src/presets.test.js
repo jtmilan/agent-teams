@@ -155,8 +155,8 @@ describe("robustness + active pointer", () => {
     deletePreset(id);
     expect(getActivePresetId()).toBeNull();
   });
-  it("KNOWN_HARNESSES matches the app's four harnesses (display order)", () => {
-    expect(KNOWN_HARNESSES).toEqual(["claude", "codex", "cursor", "bash"]);
+  it("KNOWN_HARNESSES matches the app's harnesses (display order)", () => {
+    expect(KNOWN_HARNESSES).toEqual(["claude", "codex", "commandcode", "cursor", "bash"]);
   });
 });
 
