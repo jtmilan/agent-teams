@@ -2966,6 +2966,10 @@ fn harness_wire_str(h: Harness) -> &'static str {
 fn live_pane_ctxs(state: &AppState) -> Vec<PaneCtx> {
     let m = state.sups.lock().unwrap();
     m.iter()
+        // B5 (Phase-16): a delegate WORKER is mid-subtask and human-invisible — exclude it
+        // so a human's `team_orchestrate`/`team_broadcast` mid-delegation can't hijack it.
+        // No-op in the default build (no worker can be is_worker without `delegate-live`).
+        .filter(|(_, sup)| !sup.is_worker)
         .map(|(id, sup)| PaneCtx {
             id: id.clone(),
             harness: harness_wire_str(sup.harness).to_string(),
@@ -3297,6 +3301,30 @@ fn socket_delegate(
     }
 }
 
+/// Wrap a worker's orchestrated subtask with the fan-in WRITE PROTOCOL — the SAME instruction
+/// the GUI Bridge appends in main.js (`buildTask`) at dispatch time. Tells the worker the EXACT
+/// absolute path to write its Markdown report to (`<run_dir>/<id>.md`) and the mandated H2
+/// sections ending in `## BOUNDARIES` (the completion sentinel `bridge_ready` polls for) — and
+/// the section set `gather_pane_truth`/`build_synthesis_prompt` ground-truth against. WITHOUT
+/// this, `orchestrate_sync` produces a bare task with no write target, so the worker never
+/// writes its report, `bridge_ready` never marks it complete, and the settle loop times out on
+/// EVERY run. Appended INLINE (no newline) so the whole prompt stays ONE line for the
+/// `\n`-submits-TUI invariant. Pure → unit-tested in the DEFAULT build.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn delegate_wrap_task(task: &str, run_dir: &str, id: &str) -> String {
+    format!(
+        "{task}  —  When finished, write your COMPLETE result as Markdown to this EXACT path \
+         (create parent dirs; overwrite; use EXACTLY this filename, invent no other): \
+         {run_dir}/{id}.md . It MUST contain these H2 sections IN ORDER — \
+         \"## BASE\": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`; \
+         \"## CHANGED\": paste `git diff --stat $(git merge-base HEAD main)` and `git status --short`; \
+         \"## VERIFIED\": for each check, the exact command and its verbatim tail output (never a result you did not run); \
+         \"## CONTRACT\": every public symbol/command/event/type signature other panes depend on, exact, one per line; \
+         \"## UNVERIFIED\": every claim you could NOT check and why; \
+         \"## BOUNDARIES\": the files you touched. An empty section is its heading plus \"none\"."
+    )
+}
+
 /// Per-worker work deadline: how long the controller waits for ALL dispatched workers'
 /// reports to complete before it synthesizes whatever landed (a hung worker is recorded by
 /// absence — the ground-truthed synthesizer notes it UNVERIFIED — never wedges the run).
@@ -3484,7 +3512,11 @@ fn delegate_controller(
         if d.task.trim().is_empty() || !worker_ids.contains(&d.id) {
             continue;
         }
-        if let Ok(line) = normalize_input(&d.task) {
+        // CRITICAL: append the fan-in write protocol so the worker writes <dir>/<id>.md
+        // ending in `## BOUNDARIES` — without it bridge_ready never sees `complete` and the
+        // settle loop times out every run (the wrapper lives in main.js for the GUI path).
+        let wrapped = delegate_wrap_task(&d.task, &dir, &d.id);
+        if let Ok(line) = normalize_input(&wrapped) {
             dispatched.push((d.id.clone(), line));
             dispatched_ids.push(d.id.clone());
         }
@@ -6306,6 +6338,24 @@ mod socket_seam_tests {
         assert!(delegate_precheck(1, 1, "ship it", true).is_ok());
         // a higher ceiling still passes (MVP only distinguishes 0 vs >=1).
         assert!(delegate_precheck(3, 1, "ship it", true).is_ok());
+    }
+
+    #[test]
+    fn delegate_wrap_task_carries_run_dir_filename_and_sentinel() {
+        // The dispatch-critical invariant: a worker's prompt MUST name its exact report
+        // path + the `## BOUNDARIES` completion sentinel, or bridge_ready never marks it
+        // complete and the settle loop times out every run. One line (\n-submits-TUI).
+        let w = delegate_wrap_task("do the thing", "/repo/bridge/delegate-1", "delegate-1-w0");
+        assert!(
+            w.contains("/repo/bridge/delegate-1/delegate-1-w0.md"),
+            "must name the EXACT report path the worker writes"
+        );
+        assert!(
+            w.contains("## BOUNDARIES"),
+            "must include the completion sentinel bridge_ready polls for"
+        );
+        assert!(w.starts_with("do the thing"), "must preserve the orchestrated task verbatim");
+        assert!(!w.contains('\n'), "must stay ONE line (the \\n-submits-TUI invariant)");
     }
 
     #[test]
