@@ -571,9 +571,9 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
                     do_resume = false; // → session_args = [] (fresh chat)
                 }
             }
-            // bash + codex + commandcode never resume (session_args is always [] for
-            // them) → no safety-net downgrade needed; a fresh spawn is the only path.
-            Harness::Bash | Harness::Codex | Harness::CommandCode => {}
+            // bash + codex + commandcode + opencode never resume (session_args is always []
+            // for them) → no safety-net downgrade needed; a fresh spawn is the only path.
+            Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode => {}
         }
     }
 
@@ -3345,7 +3345,10 @@ fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketRe
         // socket_delegate applies the SECOND (autonomy) gate + depth/goal/parent checks,
         // then fast-acks (the real work runs detached app-side — no listener wedge).
         SocketRequest::Delegate { parent_id, goal, max_workers, depth } => {
-            socket_delegate(app, &parent_id, &goal, max_workers, depth)
+            // The MCP `team_delegate` path stays claude + account-default model (the wire struct
+            // carries no harness/model). Worker harness/model selection is the in-app Flywheel
+            // button's `delegate` command, which threads the operator's choice through.
+            socket_delegate(app, &parent_id, &goal, max_workers, depth, Harness::Claude, None)
         }
     }
 }
@@ -3408,6 +3411,8 @@ fn socket_delegate(
     goal: &str,
     max_workers: u32,
     depth: u32,
+    harness: Harness,
+    model: Option<String>,
 ) -> SocketResponse {
     // One short critical section to read every runtime fact the gates need.
     let (autonomy_ceiling, cap, parent_known) = {
@@ -3449,15 +3454,16 @@ fn socket_delegate(
         let parent2 = parent_id.to_string();
         let goal2 = goal.to_string();
         let run2 = run_id.clone();
+        let model2 = model;
         std::thread::spawn(move || {
-            delegate_controller(app2, &parent2, &goal2, workers, depth, &run2);
+            delegate_controller(app2, &parent2, &goal2, workers, depth, &run2, harness, model2);
         });
         SocketResponse::ok("delegation accepted")
             .with_data(agent_teams_core::SocketData::Delegate { run_id, workers })
     }
     #[cfg(not(feature = "delegate-live"))]
     {
-        let _ = (workers, depth); // computed + gate-validated, but the body isn't built.
+        let _ = (workers, depth, harness, &model); // computed + gate-validated, but the body isn't built.
         SocketResponse::err(
             agent_teams_core::response_code::DELEGATE_UNAVAILABLE,
             "delegate controller is not built in this binary — rebuild with \
@@ -3505,6 +3511,8 @@ fn delegate(
     goal: String,
     max_workers: Option<u32>,
     depth: Option<u32>,
+    harness: Option<String>,
+    model: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let allow = {
         let st = app.state::<AppState>();
@@ -3516,7 +3524,19 @@ fn delegate(
                 .into(),
         );
     }
-    let resp = socket_delegate(&app, &parent_id, &goal, max_workers.unwrap_or(3), depth.unwrap_or(1));
+    // Worker harness (default claude) + optional model. bash is NOT an agentic worker (no model,
+    // no edit loop) → reject up front; the UI never offers it. An unknown wire string is rejected
+    // too rather than silently defaulting (the operator picked something we don't have).
+    let harness = match harness.as_deref() {
+        None => Harness::Claude,
+        Some(w) => match parse_harness(w) {
+            Some(Harness::Bash) => return Err("HARNESS_UNSUPPORTED: bash cannot be a flywheel worker (no model / no autonomous edit loop)".into()),
+            Some(h) => h,
+            None => return Err(format!("HARNESS_UNKNOWN: '{w}' is not a known harness")),
+        },
+    };
+    let model = model.filter(|m| !m.trim().is_empty());
+    let resp = socket_delegate(&app, &parent_id, &goal, max_workers.unwrap_or(3), depth.unwrap_or(1), harness, model);
     if resp.ok {
         match resp.data {
             Some(agent_teams_core::SocketData::Delegate { run_id, workers }) => {
@@ -3626,6 +3646,8 @@ fn spawn_headless_worker(
     repo: &str,
     run_dir: &str,
     wrapped_task: &str,
+    harness: Harness,
+    model: Option<&str>,
     write_mode: bool,
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Write};
@@ -3634,15 +3656,15 @@ fn spawn_headless_worker(
     let wt = add_worktree(Path::new(repo), wid).map_err(|e| format!("worktree create failed: {e}"))?;
     let log_path = PathBuf::from(run_dir).join(format!("{wid}.log"));
 
-    let mut cmd = Command::new("claude");
-    // headless one-shot, structured streaming output (stream-json requires --verbose).
-    cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]);
-    // worker permission flags (the SSOT set; --add-dir grants the out-of-cwd report dir). These
-    // end with the variadic `--allowedTools …`, so the prompt CANNOT be a trailing arg (the
-    // variadic would swallow it — verified). The prompt goes via STDIN instead (the proven path
-    // from verify-worker-capability.sh).
-    for a in supervisor::worker_args(Harness::Claude, true, write_mode, &[PathBuf::from(run_dir)]) {
-        cmd.arg(a);
+    // Per-harness headless invocation + model (supervisor::worker_spawn is the pure SSOT). For
+    // claude the prompt goes via STDIN — its variadic `--allowedTools` would swallow a trailing
+    // positional (verified) — so the prompt CANNOT be an arg; every other harness takes it as the
+    // trailing positional arg here. write_mode adds the harness's autonomous-commit posture.
+    let spec = supervisor::worker_spawn(harness, model, write_mode, &[PathBuf::from(run_dir)]);
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
+    if !spec.prompt_via_stdin {
+        cmd.arg(wrapped_task);
     }
     cmd.current_dir(&wt.cwd)
         .env("PATH", supervisor::harness_path())
@@ -3653,7 +3675,7 @@ fn spawn_headless_worker(
         Ok(c) => c,
         Err(e) => {
             let _ = remove_worktree(&wt.git_root, wid, &wt.root);
-            return Err(format!("claude spawn failed: {e}"));
+            return Err(format!("{} spawn failed: {e}", spec.program));
         }
     };
     // Drain stdout + stderr on reader threads FIRST — BEFORE writing stdin — so claude's output
@@ -3691,12 +3713,15 @@ fn spawn_headless_worker(
             }
         });
     }
-    // Now feed the wrapped task as the prompt via stdin, flush, and close it (EOF) so headless
-    // claude begins processing. Dropping the handle sends EOF; the explicit flush makes the EOF
-    // intent auditable. Readers above are already draining stdout/stderr → no deadlock.
+    // Prompt delivery: claude reads it on stdin (its variadic --allowedTools precludes a trailing
+    // positional); every other harness already received it as a positional arg above. Either way
+    // close stdin (EOF) so a headless child that waits on stdin can't hang. Readers above are
+    // already draining stdout/stderr → no deadlock.
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(wrapped_task.as_bytes());
-        let _ = stdin.flush();
+        if spec.prompt_via_stdin {
+            let _ = stdin.write_all(wrapped_task.as_bytes());
+            let _ = stdin.flush();
+        }
         // stdin dropped here → EOF.
     }
 
@@ -3884,6 +3909,8 @@ fn delegate_controller(
     workers: u32,
     depth: u32,
     run_id: &str,
+    harness: Harness,
+    model: Option<String>,
 ) {
     use std::sync::atomic::Ordering;
     // FIRST line — cleanup owns the whole run (Q5): kills+sweeps workers + releases the slot on
@@ -3951,9 +3978,10 @@ fn delegate_controller(
     // headless with its task as the launch arg — so there is no "spawn then type the task" step
     // (the step that stalled), and no idle worker to wait on.
     let planned: Vec<String> = (0..budget).map(|i| format!("{run_id}-w{i}")).collect();
+    let harness_wire = harness.descriptor().wire.to_string();
     let panes: Vec<PaneCtx> = planned
         .iter()
-        .map(|id| PaneCtx { id: id.clone(), harness: "claude".to_string(), focus: None, role: None })
+        .map(|id| PaneCtx { id: id.clone(), harness: harness_wire.clone(), focus: None, role: None })
         .collect();
     let mapping = match orchestrate_sync(&panes, goal, Some(Path::new(&repo))) {
         Ok(m) => m,
@@ -3988,7 +4016,7 @@ fn delegate_controller(
             return;
         }
         let wrapped = delegate_wrap_task(&d.task, &dir, &d.id, write_mode);
-        match spawn_headless_worker(&app, run_id, &d.id, &repo, &dir, &wrapped, write_mode) {
+        match spawn_headless_worker(&app, run_id, &d.id, &repo, &dir, &wrapped, harness, model.as_deref(), write_mode) {
             // spawn_headless_worker registers the worker in worker_registry itself (atomic with
             // the live-child insert) — the controller only tracks dispatched_ids for the manifest.
             Ok(()) => dispatched_ids.push(d.id.clone()),
@@ -4021,6 +4049,37 @@ fn delegate_controller(
     if cancelled() {
         say_back("[delegate] cancelled before synthesis");
         return;
+    }
+
+    // Fail-loud non-committer guard (esp. the experimental non-claude harnesses, which can't be
+    // live-verified without their own auth/credits): a write-mode worker's contract is to COMMIT
+    // its fix on `agent-teams/<id>`. A worker forks from HEAD, so a commit makes its branch ahead
+    // of HEAD. If a worker exited with NO commit, the fold silently gets nothing from it → a
+    // clean-looking PASS over an empty diff. Surface each non-committer per-worker so an empty
+    // fold reads as a failure (or a credentials problem), never a hollow success.
+    if write_mode {
+        let non_committers: Vec<String> = dispatched_ids
+            .iter()
+            .filter(|id| {
+                git_capture(
+                    Path::new(&repo),
+                    &["rev-list", "--count", &format!("HEAD..agent-teams/{id}")],
+                )
+                .and_then(|c| c.trim().parse::<u32>().ok())
+                .map(|n| n == 0)
+                .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        if !non_committers.is_empty() {
+            say_back(&format!(
+                "[flywheel] {} of {} worker(s) on '{}' produced NO commit (needs auth/credits, or didn't follow the fix→commit contract): {} — the fold has nothing from them",
+                non_committers.len(),
+                dispatched_ids.len(),
+                harness_wire,
+                non_committers.join(", ")
+            ));
+        }
     }
 
     // Phase 2: write-mode workers COMMITTED their fixes on `agent-teams/<id>` branches. Fold them
@@ -4155,6 +4214,12 @@ struct DelegateResult {
     usage: ClaudeUsage,
 }
 
+/// The fan-in synthesizer only SUMMARIZES the workers' structured reports into one document — it
+/// needs no frontier model. Pin it to haiku (like the orchestrator) so the once-per-run synthesis
+/// cost is small regardless of the (possibly pricier) worker model the operator picked.
+#[cfg(feature = "delegate-live")]
+const SYNTH_MODEL: &str = "claude-haiku-4-5";
+
 /// Run the headless synthesizer on `prompt` and extract the `.result` document from its JSON
 /// envelope, erroring on a bad envelope or an empty doc. Shared by the report-only and tested
 /// arms of `delegate_synthesize` so the envelope handling cannot drift between them.
@@ -4163,7 +4228,7 @@ fn run_synthesis_capture(prompt: &str) -> Result<(String, ClaudeUsage), String> 
     let raw = run_claude_capture(
         prompt,
         std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
-        None,
+        Some(SYNTH_MODEL),
         None,
     )?;
     let v: serde_json::Value =

@@ -69,6 +69,12 @@ pub enum Harness {
     /// see `spawn_args`) so an automated spawn doesn't block on taste-onboarding / the
     /// trust prompt. Conversation resume (`-r`/`-c`), MCP, role persona = deferred.
     CommandCode,
+    /// OpenCode CLI (`opencode` binary — sst/opencode, provider-agnostic). Spawnable
+    /// interactive TUI; like codex/commandcode it has NO hook mechanism today →
+    /// `inject: None` → STATE-BLIND (no who-needs-you queue report). Headless worker mode
+    /// is `opencode run [message]` with `-m provider/model` + `--dangerously-skip-permissions`
+    /// (see `worker_spawn`). Resume/MCP/role persona = deferred.
+    OpenCode,
 }
 
 /// The data-driven, per-variant facts about a harness (Phase 2 / preset-wizard
@@ -144,13 +150,31 @@ impl Harness {
                 display: "CommandCode",
                 spawn_args: &["--skip-onboarding", "-t"],
             },
+            Harness::OpenCode => HarnessDescriptor {
+                command: "opencode",
+                // State-blind like codex/commandcode (no hooks). Bare `opencode` launches
+                // the interactive TUI; no startup-suppression flags are needed for the TUI
+                // spawn (the headless WORKER path uses `opencode run …`, built in
+                // `worker_spawn`, not here).
+                inject: None,
+                wire: "opencode",
+                display: "OpenCode",
+                spawn_args: &[],
+            },
         }
     }
 
     /// All variants — for enumerating in the harness catalog / wizard UI and for a
     /// table-driven `parse_harness` (no per-variant arm to forget).
-    pub fn all() -> [Harness; 5] {
-        [Harness::Claude, Harness::Cursor, Harness::Bash, Harness::Codex, Harness::CommandCode]
+    pub fn all() -> [Harness; 6] {
+        [
+            Harness::Claude,
+            Harness::Cursor,
+            Harness::Bash,
+            Harness::Codex,
+            Harness::CommandCode,
+            Harness::OpenCode,
+        ]
     }
 
     fn command(self) -> CommandBuilder {
@@ -218,7 +242,9 @@ fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec
         // codex + commandcode: no settable session id + no resume flag wired → fresh
         // spawn each time (like bash). Conversation-level resume is a deferred follow-up.
         // (commandcode HAS -r/-c, but wiring it needs an on-disk safety net like cursor's.)
-        Harness::Cursor | Harness::Bash | Harness::Codex | Harness::CommandCode => vec![],
+        Harness::Cursor | Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode => {
+            vec![]
+        }
     }
 }
 
@@ -241,9 +267,9 @@ fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
             None => vec![],
         },
         Harness::Cursor => vec!["--approve-mcps".into()],
-        // codex + commandcode: no read-only sidecar wired today (each consumes MCP via
-        // its own config / `mcp` subcommand, not a CLI flag) → none, like bash.
-        Harness::Bash | Harness::Codex | Harness::CommandCode => vec![],
+        // codex + commandcode + opencode: no read-only sidecar wired today (each consumes MCP
+        // via its own config / `mcp` subcommand, not a CLI flag) → none, like bash.
+        Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode => vec![],
     }
 }
 
@@ -310,6 +336,141 @@ pub fn worker_args(harness: Harness, is_worker: bool, write_mode: bool, extra_di
         a.push(t.into());
     }
     a
+}
+
+/// The headless invocation for ONE flywheel/delegate worker on a given harness + optional model.
+/// PURE (no spawn, no I/O) so the per-harness argv is unit-testable. The PROMPT is NOT included:
+/// claude needs it on STDIN (its variadic `--allowedTools` would swallow a trailing positional —
+/// see `worker_args`); for every other harness we ASSUME it takes the prompt as the trailing
+/// positional arg (`prompt_via_stdin = false`).
+///
+/// ⚠️ UNVERIFIED per harness: the probe established each CLI's headless + model + commit FLAGS, not
+/// HOW it ingests the task. A CLI that instead reads the prompt from stdin (or mangles a multi-line
+/// positional) would get an empty/garbled task → no fix → no commit. That is the expected failure
+/// mode of the experimental non-claude paths, and it is caught (not hidden) by the controller's
+/// non-committer guard: a worker that produced no commit on `agent-teams/<id>` is surfaced
+/// per-worker, never folded as a hollow pass. Only the claude path is live-verifiable today.
+///
+/// `write_mode` adds the per-harness AUTONOMOUS-COMMIT posture (the flywheel needs the worker to
+/// `git commit` on its `agent-teams/<id>` branch so the controller can fold it).
+///
+/// ⚠️ SECURITY (delegate-live review owed): only **claude** gets a TIGHT allowlist (commit yes,
+/// `git push` DENIED — see `worker_args`). The non-claude autonomous modes are COARSER and CLI-
+/// flag-only: cursor `--force`+`--trust`, codex `-a never -s workspace-write`, commandcode
+/// `--permission-mode auto-accept`, opencode `--dangerously-skip-permissions`. These grant a
+/// broader command surface than claude's allowlist (potentially including push), so a non-claude
+/// worker is a BIGGER trust grant than the claude path the owed `delegate-live` security review
+/// assumed. All of this stays behind the triple gate + `delegate-live` (compiled out by default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSpawn {
+    /// binary to exec.
+    pub program: String,
+    /// argv (flags only — NOT the prompt).
+    pub args: Vec<String>,
+    /// claude=true (prompt fed on stdin); every other harness=false (prompt appended as the
+    /// trailing positional arg by the caller).
+    pub prompt_via_stdin: bool,
+}
+
+pub fn worker_spawn(
+    harness: Harness,
+    model: Option<&str>,
+    write_mode: bool,
+    extra_dirs: &[PathBuf],
+) -> WorkerSpawn {
+    let m = model.map(str::to_string);
+    match harness {
+        Harness::Claude => {
+            // headless one-shot, structured streaming (stream-json requires --verbose).
+            let mut args: Vec<String> = vec![
+                "-p".into(),
+                "--output-format".into(),
+                "stream-json".into(),
+                "--verbose".into(),
+                "--no-session-persistence".into(),
+            ];
+            if let Some(m) = &m {
+                args.push("--model".into());
+                args.push(m.clone());
+            }
+            // worker_args ends with the variadic --allowedTools, so it MUST be last.
+            args.extend(worker_args(Harness::Claude, true, write_mode, extra_dirs));
+            WorkerSpawn { program: "claude".into(), args, prompt_via_stdin: true }
+        }
+        Harness::Cursor => {
+            let mut args: Vec<String> =
+                vec!["-p".into(), "--output-format".into(), "stream-json".into()];
+            if write_mode {
+                // --force (run everything) + --trust (headless, no workspace-trust prompt).
+                args.push("--force".into());
+                args.push("--trust".into());
+            }
+            if let Some(m) = &m {
+                args.push("--model".into());
+                args.push(m.clone());
+            }
+            WorkerSpawn { program: "cursor-agent".into(), args, prompt_via_stdin: false }
+        }
+        Harness::Codex => {
+            // `codex exec` = non-interactive run-to-completion. workspace-write is INTENDED to scope
+            // edits + commit to the cwd worktree (not external push) — ASSUMED, unverified: codex
+            // may have its own project-root/sandbox notion, and a commit landing off the worktree
+            // branch would show up as "no commit on agent-teams/<id>" (the non-committer guard).
+            // -a never = no approval prompts (no human to answer in a headless worker).
+            let mut args: Vec<String> = vec!["exec".into()];
+            if let Some(m) = &m {
+                args.push("-m".into());
+                args.push(m.clone());
+            }
+            if write_mode {
+                args.push("-a".into());
+                args.push("never".into());
+                args.push("-s".into());
+                args.push("workspace-write".into());
+            }
+            WorkerSpawn { program: "codex".into(), args, prompt_via_stdin: false }
+        }
+        Harness::CommandCode => {
+            // -p = non-interactive; --skip-onboarding -t = no startup prompts; --max-turns caps a
+            // runaway loop; --permission-mode auto-accept (tighter than --yolo) lets it commit.
+            let mut args: Vec<String> = vec![
+                "-p".into(),
+                "--skip-onboarding".into(),
+                "-t".into(),
+                "--max-turns".into(),
+                "30".into(),
+            ];
+            if write_mode {
+                args.push("--permission-mode".into());
+                args.push("auto-accept".into());
+            }
+            if let Some(m) = &m {
+                args.push("-m".into());
+                args.push(m.clone());
+            }
+            WorkerSpawn { program: "commandcode".into(), args, prompt_via_stdin: false }
+        }
+        Harness::OpenCode => {
+            // `opencode run` = headless run-to-completion; --format json = machine output;
+            // --dangerously-skip-permissions = auto-approve (opencode has no finer CLI flag; its
+            // normal permission model is config-based). Model is `provider/model`.
+            let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
+            if write_mode {
+                args.push("--dangerously-skip-permissions".into());
+            }
+            if let Some(m) = &m {
+                args.push("-m".into());
+                args.push(m.clone());
+            }
+            WorkerSpawn { program: "opencode".into(), args, prompt_via_stdin: false }
+        }
+        Harness::Bash => {
+            // bash is NOT an agentic worker (no model, no edit loop). The flywheel UI must not
+            // offer it; if one slips through, this no-op exits cleanly (the controller's
+            // non-committer guard then surfaces it as "produced no commit").
+            WorkerSpawn { program: "true".into(), args: vec![], prompt_via_stdin: false }
+        }
+    }
 }
 
 /// The when-to-delegate discovery nudge appended to claude human panes (P1.8). Honest about the
@@ -921,9 +1082,14 @@ mod tests {
     #[test]
     fn harness_catalog_includes_codex_and_is_internally_consistent() {
         let all = Harness::all();
-        assert_eq!(all.len(), 5, "Claude, Cursor, Bash, Codex, CommandCode");
+        assert_eq!(all.len(), 6, "Claude, Cursor, Bash, Codex, CommandCode, OpenCode");
         assert!(all.contains(&Harness::Codex));
         assert!(all.contains(&Harness::CommandCode));
+        assert!(all.contains(&Harness::OpenCode));
+        let oc = Harness::OpenCode.descriptor();
+        assert_eq!(oc.command, "opencode");
+        assert_eq!(oc.wire, "opencode");
+        assert!(oc.inject.is_none(), "opencode is state-blind today (no hook injection)");
         // every descriptor is complete, wires are unique, and each round-trips through
         // the wire id (the table-driven parse_harness keys on exactly this).
         let mut wires: Vec<&str> = all.iter().map(|h| h.descriptor().wire).collect();
@@ -1048,6 +1214,85 @@ mod tests {
             "no flag may follow --allowedTools even in write-mode");
         // a non-worker is still empty regardless of write_mode.
         assert!(worker_args(Harness::Claude, false, true, &[]).is_empty());
+    }
+
+    #[test]
+    fn worker_spawn_claude_no_model_is_byte_identical_to_the_pre_reroute_argv() {
+        // REGRESSION GUARD: claude was rerouted from a hardcoded `Command::new("claude")` + inline
+        // args to worker_spawn. With NO model picked, the spawned argv MUST be byte-identical to the
+        // path that shipped + worked before — else claude flywheel silently breaks. Reconstruct the
+        // old hardcoded argv and assert equality for both report-only and write modes.
+        let dir = PathBuf::from("/repo/bridge/fw-1");
+        for write_mode in [false, true] {
+            let mut expected: Vec<String> = vec![
+                "-p".into(),
+                "--output-format".into(),
+                "stream-json".into(),
+                "--verbose".into(),
+                "--no-session-persistence".into(),
+            ];
+            expected.extend(worker_args(Harness::Claude, true, write_mode, std::slice::from_ref(&dir)));
+            let s = worker_spawn(Harness::Claude, None, write_mode, std::slice::from_ref(&dir));
+            assert_eq!(s.program, "claude");
+            assert!(s.prompt_via_stdin, "claude still feeds the prompt on stdin");
+            assert_eq!(
+                s.args, expected,
+                "claude no-model argv must match the pre-reroute spawn (write_mode={write_mode})"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_spawn_claude_threads_model_and_keeps_stdin_prompt_and_allowlist_last() {
+        let dir = PathBuf::from("/repo/bridge/fw-1");
+        let s = worker_spawn(
+            Harness::Claude,
+            Some("claude-haiku-4-5"),
+            true,
+            std::slice::from_ref(&dir),
+        );
+        assert_eq!(s.program, "claude");
+        assert!(s.prompt_via_stdin, "claude feeds the prompt on stdin");
+        // --model threaded.
+        assert!(
+            s.args.windows(2).any(|p| p[0] == "--model" && p[1] == "claude-haiku-4-5"),
+            "claude must carry the chosen --model"
+        );
+        // write-mode commit posture present, push still denied, --allowedTools still last.
+        assert!(s.args.iter().any(|a| a == "Bash(git commit:*)"));
+        assert!(s.args.windows(2).any(|p| p[0] == "--disallowedTools" && p[1] == "Bash(git push:*)"));
+        let allow = s.args.iter().position(|a| a == "--allowedTools").unwrap();
+        assert!(
+            s.args[allow + 1..].iter().all(|a| !a.starts_with("--")),
+            "nothing (incl --model) may follow the variadic --allowedTools"
+        );
+    }
+
+    #[test]
+    fn worker_spawn_non_claude_uses_positional_prompt_model_and_commit_posture() {
+        // Each non-claude harness: right binary, prompt NOT via stdin, --model threaded,
+        // and write_mode adds the harness's autonomous-commit mode.
+        let cases: &[(Harness, &str, &str, &[&str])] = &[
+            (Harness::Cursor, "cursor-agent", "sonnet-4", &["--force", "--trust"]),
+            (Harness::Codex, "codex", "gpt-5", &["exec", "never", "workspace-write"]),
+            (Harness::CommandCode, "commandcode", "gpt-5", &["auto-accept", "--skip-onboarding"]),
+            (Harness::OpenCode, "opencode", "anthropic/claude-haiku-4-5", &["run", "--dangerously-skip-permissions"]),
+        ];
+        for (h, prog, model, must_have) in cases {
+            let s = worker_spawn(*h, Some(model), true, &[]);
+            assert_eq!(&s.program, prog, "{prog}: program");
+            assert!(!s.prompt_via_stdin, "{prog}: non-claude takes the prompt as a positional arg");
+            assert!(
+                s.args.iter().any(|a| a == model) || s.args.windows(2).any(|p| p[1] == *model),
+                "{prog}: must carry the chosen model"
+            );
+            for tok in *must_have {
+                assert!(s.args.iter().any(|a| a == tok), "{prog}: missing autonomous-commit token {tok}");
+            }
+        }
+        // report-only (write_mode=false) drops the autonomous-commit escalation (e.g. codex -a never).
+        let ro = worker_spawn(Harness::Codex, Some("gpt-5"), false, &[]);
+        assert!(!ro.args.iter().any(|a| a == "never"), "report-only codex must not pass -a never");
     }
 
     // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona

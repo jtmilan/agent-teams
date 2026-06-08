@@ -2372,6 +2372,77 @@ if (delegateEl) delegateEl.addEventListener("mousedown", (e) => { if (e.target =
 const flywheelEl = document.getElementById("flywheel");
 let fwWorkers = 3;
 
+// Worker harness + model cascade. bash is excluded (no model / no autonomous edit loop). Only
+// CLAUDE is live-verifiable AND keeps the token/cost meter (it emits parseable usage) + a tight
+// allowlist (commit ✓ / push ✗). The others run on YOUR subscription (the meter goes blind →
+// "subscription" label) via a coarser autonomous-commit mode, and are UNVERIFIED → experimental.
+const FW_HARNESSES = ["claude", "codex", "cursor", "commandcode", "opencode"];
+const FW_HARNESS_LABEL = { claude: "Claude", codex: "Codex", cursor: "Cursor", commandcode: "CommandCode", opencode: "OpenCode" };
+// Curated quick-pick models per harness (cheap → strong). NOT exhaustive — model ids rot, so the
+// text field is the SOURCE OF TRUTH and accepts anything; "" (the "default" chip) = the harness's
+// account default (no --model passed). opencode uses provider/model form.
+const FW_MODELS = {
+  claude: ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8"],
+  codex: ["gpt-5", "gpt-5-codex", "o3"],
+  cursor: ["sonnet-4", "gpt-5", "opus-4.1"],
+  commandcode: [],
+  opencode: ["anthropic/claude-haiku-4-5", "openai/gpt-5", "google/gemini-2.5-pro"],
+};
+let fwHarness = "claude";
+function fwModelTextEl() { return document.getElementById("fw-model-text"); }
+
+function renderFlywheelModels() {
+  const row = document.getElementById("fw-model");
+  if (!row) return;
+  const txt = fwModelTextEl();
+  const cur = txt ? txt.value.trim() : "";
+  row.replaceChildren();
+  const mk = (id, label) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "count-tile" + ((id === "" ? cur === "" : cur === id) ? " active" : "");
+    b.textContent = label;
+    b.onclick = () => { if (txt) txt.value = id; renderFlywheelModels(); };
+    return b;
+  };
+  row.appendChild(mk("", "default")); // clears the override → harness account default
+  for (const m of (FW_MODELS[fwHarness] || [])) row.appendChild(mk(m, m));
+}
+
+function paintFlywheelHarnessNote() {
+  const note = document.getElementById("fw-harness-note");
+  if (!note) return;
+  if (fwHarness === "claude") {
+    note.textContent = "— token/cost meter on · commit ✓ / push ✗";
+    note.className = "fw-note";
+  } else {
+    note.textContent = `— experimental · runs on your ${FW_HARNESS_LABEL[fwHarness]} subscription (no per-token meter) · broader commit grant`;
+    note.className = "fw-note fw-note-warn";
+  }
+}
+
+function renderFlywheelHarness() {
+  const row = document.getElementById("fw-harness");
+  if (!row) return;
+  row.replaceChildren();
+  for (const h of FW_HARNESSES) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "count-tile" + (h === fwHarness ? " active" : "");
+    b.textContent = FW_HARNESS_LABEL[h] || h;
+    b.onclick = () => {
+      if (fwHarness === h) return;
+      fwHarness = h;
+      try { localStorage.setItem("at_fw_harness", h); } catch (_) {}
+      const txt = fwModelTextEl(); if (txt) txt.value = ""; // a model id is harness-specific
+      renderFlywheelHarness();
+      renderFlywheelModels();
+      paintFlywheelHarnessNote();
+    };
+    row.appendChild(b);
+  }
+}
+
 async function openFlywheel() {
   if (!flywheelEl) return;
   const err = document.getElementById("fw-error");
@@ -2382,6 +2453,13 @@ async function openFlywheel() {
   for (const t of flywheelEl.querySelectorAll("#fw-count .count-tile")) {
     t.classList.toggle("active", t.dataset.n === String(fwWorkers));
   }
+  // restore the last-picked harness (model is a fresh choice each press — ids are harness-specific).
+  try { fwHarness = localStorage.getItem("at_fw_harness") || "claude"; } catch (_) { fwHarness = "claude"; }
+  if (!FW_HARNESSES.includes(fwHarness)) fwHarness = "claude";
+  const mt = fwModelTextEl(); if (mt) mt.value = "";
+  renderFlywheelHarness();
+  renderFlywheelModels();
+  paintFlywheelHarnessNote();
   flywheelEl.classList.remove("hidden");
   document.getElementById("flywheel-btn")?.classList.add("active");
   await refreshFlywheelGate(); // paints #fw-gate + enables/disables #fw-fire from real gate state
@@ -2406,7 +2484,9 @@ async function submitFlywheel() {
   if (fire) { fire.disabled = true; fire.textContent = "Starting cycle…"; }
   try {
     // Phase 0 rides the SAME delegate command. camelCase → snake_case Rust params.
-    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1 });
+    // harness/model = the operator's per-run worker choice (blank model → harness account default).
+    const model = (fwModelTextEl()?.value || "").trim();
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1, harness: fwHarness, model: model || null });
     const runId = res && res.run_id ? res.run_id : null;
     const n = res && res.workers != null ? res.workers : fwWorkers;
     showToast(`Flywheel cycle started — ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch it in Delegations; the result card lands when it settles.`);
