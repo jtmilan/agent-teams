@@ -3803,16 +3803,22 @@ function renderDelegations() {
     meanEl.textContent = ux.mean;
     rcard.appendChild(meanEl);
 
-    // audit line — WHEN it ran + the goal, so the history reads as a trail. Goal/ts present on
-    // current-session events AND on history-rehydrated runs (from the persisted record).
+    // audit line — WHEN it ran (timestamp). Present on live events AND history-rehydrated runs.
     const ts = runTs(runId, run);
-    if (ts || run.goal) {
+    if (ts) {
       const whenEl = document.createElement("div");
       whenEl.className = "dg-result-when";
-      const when = ts ? new Date(ts).toLocaleString() : "";
-      const goal = run.goal ? (run.goal.length > 90 ? run.goal.slice(0, 90) + "…" : run.goal) : "";
-      whenEl.textContent = [when && `🕐 ${when}`, goal && `“${goal}”`].filter(Boolean).join("  ·  ");
+      whenEl.textContent = `🕐 ${new Date(ts).toLocaleString()}`;
       rcard.appendChild(whenEl);
+    }
+    // the FULL prompt that was sent — the audit value ("what did I ask + what did it cost").
+    // Shown verbatim (no truncation), selectable/copyable, scrolls if long; title repeats it.
+    if (run.goal) {
+      const goalEl = document.createElement("div");
+      goalEl.className = "dg-result-goal";
+      goalEl.textContent = `💬 ${run.goal}`;
+      goalEl.title = run.goal;
+      rcard.appendChild(goalEl);
     }
 
     // honest note — accurate per mode: a shipped run opened a PR (NEVER merged to main); a

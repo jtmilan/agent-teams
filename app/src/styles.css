@@ -598,8 +598,17 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .dg-result-note { font-size: 11px; line-height: 1.4; color: var(--muted); margin-bottom: var(--s-2); }
 /* token/cost meter — monospace, muted; the run's orchestrator+workers+synthesizer total. */
 .dg-result-cost { font-family: var(--font-mono); font-size: 11px; line-height: 1.4; color: var(--fg-secondary); margin-bottom: var(--s-2); }
-/* audit line — when the run happened + its goal (the history trail). */
+/* audit line — when the run happened (the history trail). */
 .dg-result-when { font-size: 10px; line-height: 1.4; color: var(--muted); margin-bottom: var(--s-2); }
+/* the FULL prompt sent to the flywheel — verbatim, selectable/copyable, scrolls if long so a big
+   prompt can't blow up the card. The audit value: "what did I ask, and what did it cost". */
+.dg-result-goal {
+  font-size: 11px; line-height: 1.45; color: var(--fg-secondary);
+  background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-2);
+  padding: var(--s-2); margin-bottom: var(--s-2);
+  white-space: pre-wrap; word-break: break-word;
+  max-height: 6.5em; overflow-y: auto; user-select: text; cursor: text;
+}
 .dg-result-foot { display: flex; align-items: center; gap: var(--s-2); justify-content: space-between; }
 .dg-result-path { font-family: var(--font-mono); font-size: 10px; line-height: 1.4; color: var(--muted); white-space: pre-wrap; word-break: break-all; }
 .dg-open {

@@ -4265,7 +4265,9 @@ fn delegate_controller(
                 run_id: run_id.to_string(),
                 ts_ms,
                 repo: repo.clone(),
-                goal: goal.chars().take(280).collect(),
+                // FULL prompt preserved (no truncation) — the audit trail's whole point is "what
+                // exactly did I send + what did it cost". Goals are human-typed; size is a non-issue.
+                goal: goal.to_string(),
                 verdict: res.wire.to_string(),
                 label: res.label.to_string(),
                 path: report_path.to_string_lossy().to_string(), // the DURABLE copy, not the in-repo path
