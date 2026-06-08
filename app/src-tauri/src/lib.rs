@@ -1182,6 +1182,10 @@ struct Orchestration {
     #[serde(default)]
     two_wave: bool,
     tasks: Vec<Dispatch>,
+    /// Token/cost of the orchestrator's `claude` call (set by `orchestrate_sync`; the flywheel
+    /// controller folds it into the run total). Default zeros; Bridge ignores it.
+    #[serde(default)]
+    usage: ClaudeUsage,
 }
 
 /// Per-harness capability blurb for the orchestrator's routing legend. SSOT for "what each
@@ -1366,7 +1370,7 @@ fn parse_orchestration(
     if kept.is_empty() {
         return Err("synthesis produced no tasks for the team's panes".into());
     }
-    Ok(Orchestration { two_wave, tasks: kept })
+    Ok(Orchestration { two_wave, tasks: kept, ..Default::default() })
 }
 
 /// Test-only thin wrapper preserving the pre-07-04 `Vec<Dispatch>` shape so the existing
@@ -1410,7 +1414,14 @@ fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Resul
         Some(ORCH_MODEL),
         repo,
     )?;
-    parse_orchestration(&raw, &known)
+    let mut orch = parse_orchestration(&raw, &known)?;
+    // Carry the orchestrator's own token/cost so the flywheel run total includes the split call
+    // (the envelope's usage is otherwise discarded once we extract .result). Best-effort: a
+    // bad-parse envelope → zero usage, never an error.
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+        orch.usage = ClaudeUsage::from_value(&v);
+    }
+    Ok(orch)
 }
 
 /// Bridge: synthesize one tailored task per pane from a single goal, via a headless,
@@ -2104,6 +2115,65 @@ fn resolve_synth_cwd(repo: Option<&Path>) -> PathBuf {
     repo.filter(|p| p.is_dir())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".to_string())))
+}
+
+/// Token/cost usage of ONE `claude` call, summed across a flywheel/delegate run (orchestrator +
+/// each worker + synthesizer) so the completion card can show what a cycle cost. The shape is
+/// shared by the `--output-format json` envelope (top-level `usage` + `total_cost_usd`) AND a
+/// `--output-format stream-json` worker log's final `{"type":"result", …}` line. Pure parsers →
+/// unit-testable. `#[serde(default)]` on every field so a missing/old envelope reads as zeros, not
+/// an error (the meter must never fail a run).
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq)]
+struct ClaudeUsage {
+    #[serde(default)]
+    input: u64,
+    #[serde(default)]
+    output: u64,
+    #[serde(default)]
+    cache_read: u64,
+    #[serde(default)]
+    cache_creation: u64,
+    #[serde(default)]
+    cost_usd: f64,
+}
+
+impl ClaudeUsage {
+    /// Parse from a claude result object (json envelope OR a stream-json `result` event): reads the
+    /// nested `usage` token counts + top-level `total_cost_usd`. Absent fields → 0 (never errors).
+    fn from_value(v: &serde_json::Value) -> ClaudeUsage {
+        let u = v.get("usage");
+        let g = |k: &str| u.and_then(|u| u.get(k)).and_then(|x| x.as_u64()).unwrap_or(0);
+        ClaudeUsage {
+            input: g("input_tokens"),
+            output: g("output_tokens"),
+            cache_read: g("cache_read_input_tokens"),
+            cache_creation: g("cache_creation_input_tokens"),
+            cost_usd: v.get("total_cost_usd").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        }
+    }
+    /// Parse a worker's stream-json log: the LAST `{"type":"result", …}` line carries the run's
+    /// usage. Missing file / no result line → zeros (a worker that died unrecorded costs 0 here,
+    /// which is honest — its usage was never reported).
+    #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // only the delegate controller sums these
+    fn from_stream_log(path: &std::path::Path) -> ClaudeUsage {
+        let body = std::fs::read_to_string(path).unwrap_or_default();
+        body.lines()
+            .rev()
+            .find_map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                (v.get("type").and_then(|t| t.as_str()) == Some("result")).then(|| ClaudeUsage::from_value(&v))
+            })
+            .unwrap_or_default()
+    }
+    /// Accumulate another call's usage into this running total.
+    #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // only the delegate controller sums these
+    fn add(&mut self, o: &ClaudeUsage) {
+        self.input += o.input;
+        self.output += o.output;
+        self.cache_read += o.cache_read;
+        self.cache_creation += o.cache_creation;
+        self.cost_usd += o.cost_usd;
+    }
 }
 
 /// Headless one-shot `claude -p` synthesizer with a kill-timeout (D43). Runs in
@@ -3974,12 +4044,22 @@ fn delegate_controller(
     // thread is already blocking, so no async/spawn_blocking re-entry).
     match delegate_synthesize(app.state::<AppState>().inner(), &dirp, goal) {
         Ok(res) => {
-            // Human/agent-legible outcome WORD + the REAL path (final.md on Pass/advisory,
+            // Token/cost meter: orchestrator (mapping.usage) + EVERY worker (its stream-json log's
+            // result event) + the synthesizer (res.usage), summed into ONE run total for the card.
+            let mut usage = mapping.usage;
+            for id in &dispatched_ids {
+                usage.add(&ClaudeUsage::from_stream_log(&dirp.join(format!("{id}.log"))));
+            }
+            usage.add(&res.usage);
+            // Human/agent-legible outcome WORD + run cost + the REAL path (final.md on Pass/advisory,
             // final.HELD.md on Hold/Reject) — never the old byte-identical Pass-vs-Hold line.
             let digest = format!(
-                "[delegate] {} worker(s) — {} · {}",
+                "[delegate] {} worker(s) — {} · ${:.4} ({} in / {} out tok) · {}",
                 dispatched_ids.len(),
                 res.label,
+                usage.cost_usd,
+                usage.input,
+                usage.output,
                 res.path.to_string_lossy()
             );
             // Phase 3 SHIP tail: on a CLEAN Pass of a write-mode run with ship armed, push the
@@ -4022,6 +4102,8 @@ fn delegate_controller(
                     "path": res.path.to_string_lossy(),
                     "digest": digest,
                     "pr_url": pr_url,
+                    // token/cost meter: orchestrator + workers + synthesizer for this run.
+                    "usage": usage,
                 }),
             );
             say_back(&digest);
@@ -4055,13 +4137,15 @@ struct DelegateResult {
     label: &'static str,
     /// the doc that was actually written
     path: PathBuf,
+    /// the synthesizer's `claude` token/cost (the controller adds orchestrator + worker usage).
+    usage: ClaudeUsage,
 }
 
 /// Run the headless synthesizer on `prompt` and extract the `.result` document from its JSON
 /// envelope, erroring on a bad envelope or an empty doc. Shared by the report-only and tested
 /// arms of `delegate_synthesize` so the envelope handling cannot drift between them.
 #[cfg(feature = "delegate-live")]
-fn run_synthesis_capture(prompt: &str) -> Result<String, String> {
+fn run_synthesis_capture(prompt: &str) -> Result<(String, ClaudeUsage), String> {
     let raw = run_claude_capture(
         prompt,
         std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
@@ -4077,7 +4161,7 @@ fn run_synthesis_capture(prompt: &str) -> Result<String, String> {
     if result.trim().is_empty() {
         return Err("synthesis returned an empty document".into());
     }
-    Ok(result.to_string())
+    Ok((result.to_string(), ClaudeUsage::from_value(&v)))
 }
 
 #[cfg(feature = "delegate-live")]
@@ -4141,7 +4225,7 @@ fn delegate_synthesize(
              so NO authoritative test was run. The document below is ADVISORY analysis, not a \
              tested result — mark every actionable claim [CLAIMED], never [VERIFIED].";
         let prompt = build_synthesis_prompt(goal, &docs, &truth, advisory_tests, BridgeVerdict::Pass);
-        let result = run_synthesis_capture(&prompt)?;
+        let (result, synth_usage) = run_synthesis_capture(&prompt)?;
         // User-facing wording asserts only what is ALWAYS true: the single-wave sweep applied no
         // worker change to the repo. It does NOT claim "the workers wrote no code" — the predicate's
         // documented edge (committed on an unresolvable base) can falsify that; the sweep cannot.
@@ -4152,7 +4236,7 @@ fn delegate_synthesize(
         let write_path = dirp.join("final.md");
         let _ = std::fs::remove_file(dirp.join("final.HELD.md")); // stale prior-run HELD doc
         std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
-        return Ok(DelegateResult { wire: "advisory", label: "REPORT READY", path: write_path });
+        return Ok(DelegateResult { wire: "advisory", label: "REPORT READY", path: write_path, usage: synth_usage });
     }
 
     let test_target = integ_target.as_deref().unwrap_or(&gr);
@@ -4175,7 +4259,7 @@ fn delegate_synthesize(
         BridgeVerdict::Pass => String::new(),
     };
     let prompt = build_synthesis_prompt(goal, &docs, &truth, &test_outcome.body, verdict);
-    let result = run_synthesis_capture(&prompt)?;
+    let (result, synth_usage) = run_synthesis_capture(&prompt)?;
     let (write_path, body) = route_synthesis(verdict, &result, &held_reason, dirp);
     if verdict != BridgeVerdict::Pass {
         let _ = std::fs::remove_file(dirp.join("final.md")); // stale prior-run final.md
@@ -4186,7 +4270,7 @@ fn delegate_synthesize(
         BridgeVerdict::Hold => ("hold", "HOLD"),
         BridgeVerdict::Reject => ("reject", "REJECT"),
     };
-    Ok(DelegateResult { wire, label, path: write_path })
+    Ok(DelegateResult { wire, label, path: write_path, usage: synth_usage })
 }
 
 /// Serve one accepted connection: check the peer euid, read ONE request line, route
@@ -6960,6 +7044,47 @@ mod socket_seam_tests {
         let report_at = w.find("write your COMPLETE result").expect("report instruction present");
         assert!(commit_at < report_at, "commit MUST be instructed before the report-write (settle-implies-committed)");
         assert!(!w.contains('\n'), "must stay ONE line");
+    }
+
+    // The token/cost meter parsers: a json envelope + a stream-json worker log share the usage
+    // shape; missing fields read as zeros (never error — the meter must not fail a run); `add`
+    // accumulates the orchestrator + workers + synthesizer into one run total.
+    #[test]
+    fn claude_usage_parses_both_shapes_and_sums() {
+        // --output-format json envelope: nested usage + top-level total_cost_usd.
+        let env = serde_json::json!({
+            "result": "doc",
+            "usage": { "input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 300 },
+            "total_cost_usd": 0.42
+        });
+        let a = ClaudeUsage::from_value(&env);
+        assert_eq!((a.input, a.output, a.cache_read, a.cache_creation), (100, 20, 5000, 300));
+        assert!((a.cost_usd - 0.42).abs() < 1e-9);
+
+        // absent usage/cost → all zeros, no panic.
+        let empty = ClaudeUsage::from_value(&serde_json::json!({ "result": "x" }));
+        assert_eq!(empty, ClaudeUsage::default());
+
+        // stream-json log: the LAST {"type":"result",…} line wins; non-result lines ignored.
+        let dir = std::env::temp_dir().join(format!("fw-usage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("w.log");
+        std::fs::write(
+            &log,
+            "{\"type\":\"assistant\"}\n{\"type\":\"result\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3},\"total_cost_usd\":0.01}\n",
+        )
+        .unwrap();
+        let b = ClaudeUsage::from_stream_log(&log);
+        assert_eq!((b.input, b.output), (7, 3));
+        assert!((b.cost_usd - 0.01).abs() < 1e-9);
+        // missing log file → zeros (a worker whose usage was never reported costs 0, honestly).
+        assert_eq!(ClaudeUsage::from_stream_log(&dir.join("nope.log")), ClaudeUsage::default());
+
+        // add() accumulates a run total (orchestrator + worker here).
+        let mut total = a;
+        total.add(&b);
+        assert_eq!((total.input, total.output), (107, 23));
+        assert!((total.cost_usd - 0.43).abs() < 1e-9);
     }
 
     #[test]
