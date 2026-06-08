@@ -533,6 +533,15 @@ pub struct McpConfig {
     /// autonomy_ceiling>=1 + the delegate-live build). Not LLM-settable; operator edits the file.
     #[serde(default)]
     pub flywheel_apply: bool,
+    /// Flywheel SHIP gate (Phase 3): when `true` AND a write-mode run reaches a CLEAN Pass verdict,
+    /// the controller PUSHES the integration branch + opens a PR (never merges). Default `false`,
+    /// SEPARATE from `flywheel_apply` ON PURPOSE: the outward push/PR is the highest-consequence
+    /// action in the feature, so it gets its own deliberate opt-in. This enables a STAGED
+    /// live-verify — prove the contained `flywheel_apply` half (write→commit→fold→test, inspect the
+    /// LOCAL integration branch) across runs, THEN flip `flywheel_ship` to allow the push. Both
+    /// flags are ADDITIVE to the triple-gate, never a bypass; file-only, not LLM-settable.
+    #[serde(default)]
+    pub flywheel_ship: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -544,7 +553,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false }
     }
 }
 

@@ -3399,6 +3399,9 @@ fn delegate_gate_status(state: tauri::State<AppState>) -> serde_json::Value {
         // Phase 2 flywheel WRITE-mode opt-in — its OWN line so the UI never implies "armed"
         // (L1 report) means "write-armed". ADDITIVE: write-mode still needs the full triple-gate.
         "flywheel_apply": cfg.flywheel_apply,
+        // Phase 3 SHIP opt-in (push integration branch + open a PR on a clean Pass) — SEPARATE so
+        // the contained write half can be live-verified before the outward push is enabled.
+        "flywheel_ship": cfg.flywheel_ship,
     })
 }
 
@@ -3715,6 +3718,69 @@ impl Drop for DelegateGuard {
     }
 }
 
+/// Phase 3 SHIP tail (gated by `flywheel_ship` + a CLEAN Pass): push the integration branch to
+/// `origin` and open a PR with the synthesized report as the body. HARD INVARIANTS: pushes ONLY
+/// the integration branch (explicit refspec, never `main`, never a bare push), NEVER `--force`,
+/// NEVER merges. Idempotent WITHIN a run via `gh pr list` (a double-fire reuses the existing PR;
+/// a re-press has a fresh run_id ⇒ fresh branch ⇒ a NEW PR — correct for per-press). Fail-soft:
+/// every error returns `Err` so the caller can say-back the manual command + still render the
+/// verdict card. `gh` runs with `GITHUB_TOKEN` stripped (the machine token is bad; keyring auth
+/// works) and cwd = the repo root so it targets `origin`. Refuses if the repo has no `origin`.
+#[cfg(feature = "delegate-live")]
+fn flywheel_push_and_pr(
+    repo: &Path,
+    integ_wt: &Path,
+    branch: &str,
+    body_path: &Path,
+    title: &str,
+) -> Result<String, String> {
+    // Trusted-repo / sanity: a real `origin` must exist, else there is nothing to push to.
+    git_capture(repo, &["remote", "get-url", "origin"])
+        .filter(|s| !s.is_empty())
+        .ok_or("no 'origin' remote — push/PR refused")?;
+    // Push ONLY the integration branch, explicit refspec, NEVER force. From the integration
+    // worktree (where the branch is checked out). `-u` sets upstream so `gh` finds the head.
+    let push = std::process::Command::new("git")
+        .arg("-C")
+        .arg(integ_wt)
+        .args(["push", "-u", "origin", branch])
+        .env("PATH", supervisor::harness_path())
+        .output()
+        .map_err(|e| format!("git push spawn failed: {e}"))?;
+    if !push.status.success() {
+        return Err(format!("git push failed: {}", String::from_utf8_lossy(&push.stderr).trim()));
+    }
+    // Idempotency (within-run): an existing open PR for THIS branch → reuse it, never re-create.
+    if let Ok(list) = std::process::Command::new("gh")
+        .args(["pr", "list", "--head", branch, "--base", "main", "--state", "open", "--json", "url", "--jq", ".[0].url"])
+        .current_dir(repo)
+        .env_remove("GITHUB_TOKEN")
+        .env("PATH", supervisor::harness_path())
+        .output()
+    {
+        if list.status.success() {
+            let url = String::from_utf8_lossy(&list.stdout).trim().to_string();
+            if url.starts_with("http") {
+                return Ok(url);
+            }
+        }
+    }
+    // Create the PR — base main, head the integration branch, body = the synthesized report.
+    // NEVER merges; the human reviews + merges.
+    let create = std::process::Command::new("gh")
+        .args(["pr", "create", "--base", "main", "--head", branch, "--title", title, "--body-file"])
+        .arg(body_path)
+        .current_dir(repo)
+        .env_remove("GITHUB_TOKEN")
+        .env("PATH", supervisor::harness_path())
+        .output()
+        .map_err(|e| format!("gh pr create spawn failed: {e}"))?;
+    if !create.status.success() {
+        return Err(format!("gh pr create failed: {}", String::from_utf8_lossy(&create.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&create.stdout).trim().to_string())
+}
+
 /// The LIVE delegate controller (Phase-16 autonomous workers), run on a DETACHED thread so it
 /// NEVER blocks the serial socket accept loop (review Q1). HEADLESS worker model (2026-06-07,
 /// after the PTY model stalled at startup dialogs/plan-mode + the long-task no-submit): resolve
@@ -3819,9 +3885,14 @@ fn delegate_controller(
     // ONLY when `flywheel_apply` is set in mcp-config — ADDITIVE to the triple-gate already passed
     // (allow_mutations + autonomy>=1 + delegate-live), never a bypass. Default false ⇒ report-only
     // (today's behavior, byte-for-byte). File-only opt-in; not LLM-settable.
-    let write_mode = {
+    // write_mode (flywheel_apply) = workers fix+commit + the fold/test gate. ship_mode
+    // (flywheel_ship) = ALSO push the integration branch + open a PR on a clean Pass (Phase 3).
+    // Both ADDITIVE to the triple-gate already passed; ship is a SEPARATE opt-in so the contained
+    // write half can be live-verified before the outward push is ever enabled.
+    let (write_mode, ship_mode) = {
         let st = app.state::<AppState>();
-        read_mcp_config(&st.state_root).flywheel_apply
+        let c = read_mcp_config(&st.state_root);
+        (c.flywheel_apply, c.flywheel_ship)
     };
     let mut dispatched_ids: Vec<String> = Vec::new();
     for d in &mapping.tasks {
@@ -3876,11 +3947,16 @@ fn delegate_controller(
     // MUST happen HERE, before the DelegateGuard drops on return (it sweeps the worker worktrees +
     // their branches). NO push, NO merge to main — the merged work lives only in the LOCAL
     // integration branch; opening a PR from it is Phase 3, never done here.
+    // integ_clean = the fold produced a CLEAN merged tree (ok AND no conflicts). The Phase-3 PR
+    // gate keys on THIS, not just verdict==Pass: a DEGRADED fold tests `main`, so a Pass verdict on
+    // a degraded run does NOT mean the fix is in the tested tree → it must NEVER open a PR.
+    let mut integ_clean = false;
     if write_mode && !cancelled() {
         let integ_id = format!("bridge-integ-{}", sanitize_run_label(run_id));
         let res = assemble_integration_blocking(Path::new(&repo), &integ_id, &dispatched_ids);
         match &res.worktree {
             Some(wt) => {
+                integ_clean = res.pass; // res.pass == ok && conflicts.is_empty()
                 let body = serde_json::json!({ "worktree": wt }).to_string();
                 let _ = std::fs::write(integration_marker_path(&dirp), body);
                 let note = if res.conflicts.is_empty() {
@@ -3906,6 +3982,32 @@ fn delegate_controller(
                 res.label,
                 res.path.to_string_lossy()
             );
+            // Phase 3 SHIP tail: on a CLEAN Pass of a write-mode run with ship armed, push the
+            // integration branch + open a PR (NEVER merge). Gated `write_mode && ship_mode &&
+            // wire==pass && integ_clean` — a degraded fold (integ_clean=false) tests main, so its
+            // Pass must not PR. Fail-soft: any push/PR error leaves pr_url None + says the manual
+            // command; the verdict card still renders. Runs BEFORE the guard sweeps the workers (the
+            // integration branch survives — it's not a worker). Re-pressing opens a NEW PR (fresh
+            // run_id ⇒ fresh branch); the gh-pr-list precheck only dedups a within-run double-fire.
+            let mut pr_url: Option<String> = None;
+            if write_mode && ship_mode && res.wire == "pass" && integ_clean {
+                if let Some(integ_wt) = read_integration_target(&dirp) {
+                    let branch = format!("agent-teams/bridge-integ-{}", sanitize_run_label(run_id));
+                    let title = format!("flywheel: automated fix — review required ({run_id})");
+                    match flywheel_push_and_pr(Path::new(&repo), &integ_wt, &branch, &res.path, &title) {
+                        Ok(url) if url.starts_with("http") => {
+                            say_back(&format!("[flywheel] PR opened — REVIEW + MERGE it (re-pressing opens a NEW PR): {url}"));
+                            pr_url = Some(url);
+                        }
+                        Ok(_) => say_back(&format!(
+                            "[flywheel] pushed {branch}; open the PR manually: gh pr create --base main --head {branch}"
+                        )),
+                        Err(e) => say_back(&format!(
+                            "[flywheel] auto-PR skipped ({e}). Open it manually: git push -u origin {branch} && gh pr create --base main --head {branch}"
+                        )),
+                    }
+                }
+            }
             // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
             // so the Delegations panel can surface an outcome-aware completion card + open link.
             let _ = app.emit(
@@ -3915,6 +4017,7 @@ fn delegate_controller(
                     "verdict": res.wire,
                     "path": res.path.to_string_lossy(),
                     "digest": digest,
+                    "pr_url": pr_url,
                 }),
             );
             say_back(&digest);
