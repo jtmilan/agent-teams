@@ -2657,6 +2657,81 @@ fn gc_stale_integrations(git_root: &std::path::Path) {
     }
 }
 
+/// The PURE, SYNC core of integration assembly: version-gate (git ≥2.38) → pin `main` to a SHA →
+/// 3-way-merge each pane's `agent-teams/<id>` branch via `fold_pane_branches` (skip conflicts,
+/// NEVER auto-merge) → if anything merged cleanly, GC stale integ worktrees + mint a fresh one
+/// reset onto the merged commit. Returns the typed `IntegrationResult` (ok=false degrades to the
+/// main target; conflicts/skips are surfaced, never silently shipped). Extracted so BOTH
+/// `bridge_assemble_integration` (async, via spawn_blocking) AND the SYNC flywheel controller
+/// (Phase 2) call ONE implementation — the security-critical fold must not drift between callers.
+fn assemble_integration_blocking(git_root: &Path, integ_id: &str, panes: &[String]) -> IntegrationResult {
+    // version gate (AC-6): merge-tree --write-tree needs git ≥2.38.
+    if !git_supports_merge_tree(git_root) {
+        return IntegrationResult {
+            note: "merge-tree unsupported (git <2.38); two-wave integration disabled — degraded to single-wave (main target)".into(),
+            ..Default::default()
+        };
+    }
+    // pin main → SHA once (a concurrent `main` move can't shift the merge base mid-fold).
+    let base = match git_capture(git_root, &["rev-parse", "main"]) {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            return IntegrationResult {
+                note: "cannot resolve 'main' ref — two-wave disabled, degraded to single-wave".into(),
+                ..Default::default()
+            }
+        }
+    };
+    let fold_panes: Vec<FoldPane> = panes
+        .iter()
+        .map(|id| FoldPane { pane: id.clone(), branch: format!("agent-teams/{id}") })
+        .collect();
+    let (accum, conflicts, skipped) = fold_pane_branches(git_root, &base, &fold_panes);
+    // nothing merged cleanly (accum still == base) → no tree to assemble; surface + degrade.
+    if accum == base {
+        return IntegrationResult {
+            worktree: None,
+            conflicts,
+            skipped,
+            ok: false,
+            pass: false,
+            note: "no code pane assembled (all skipped/conflicting); degraded to single-wave (main target)".into(),
+        };
+    }
+    // GC ALL prior integration worktrees (this run's + every previous run's — each is a full
+    // checkout, must not accumulate), then mint a fresh one reset onto the merged commit.
+    gc_stale_integrations(git_root);
+    match add_worktree(git_root, integ_id) {
+        Ok(wt) => {
+            if git_capture(&wt.root, &["reset", "--hard", &accum]).is_none() {
+                let _ = remove_worktree(git_root, integ_id, &wt.root);
+                return IntegrationResult {
+                    conflicts,
+                    skipped,
+                    note: "could not materialize the merged tree (reset failed) — degraded to single-wave".into(),
+                    ..Default::default()
+                };
+            }
+            let wt_path = wt.root.to_string_lossy().to_string();
+            let pass = conflicts.is_empty(); // compute BEFORE the literal moves `conflicts`.
+            IntegrationResult {
+                worktree: Some(wt_path),
+                conflicts,
+                skipped,
+                ok: true,
+                pass,
+                note: String::new(),
+            }
+        }
+        Err(e) => IntegrationResult {
+            conflicts,
+            skipped,
+            note: format!("could not create the integration worktree ({e}) — degraded to single-wave"),
+            ..Default::default()
+        },
+    }
+}
+
 /// 07-04 AC-3/AC-6: assemble the wave-1 code panes' COMMITTED branches into one integration
 /// worktree via a real 3-way merge, surfacing (never silently overwriting) co-written-file
 /// conflicts. `code_panes` are the wave-1 pane ids the frontend dispatched (from the
@@ -2686,79 +2761,10 @@ async fn bridge_assemble_integration(
     let integ_id = format!("bridge-integ-{}", sanitize_run_label(&label));
     let panes = code_panes.clone();
 
-    let result = tauri::async_runtime::spawn_blocking(move || -> IntegrationResult {
-        // version gate (AC-6): merge-tree --write-tree needs git ≥2.38.
-        if !git_supports_merge_tree(&git_root) {
-            return IntegrationResult {
-                note: "merge-tree unsupported (git <2.38); two-wave integration disabled — degraded to single-wave (main target)".into(),
-                ..Default::default()
-            };
-        }
-        // pin main → SHA once (a concurrent `main` move can't shift the merge base mid-fold).
-        let base = match git_capture(&git_root, &["rev-parse", "main"]) {
-            Some(s) if !s.is_empty() => s,
-            _ => {
-                return IntegrationResult {
-                    note: "cannot resolve 'main' ref — two-wave disabled, degraded to single-wave".into(),
-                    ..Default::default()
-                }
-            }
-        };
-        let fold_panes: Vec<FoldPane> = panes
-            .iter()
-            .map(|id| FoldPane { pane: id.clone(), branch: format!("agent-teams/{id}") })
-            .collect();
-        let (accum, conflicts, skipped) = fold_pane_branches(&git_root, &base, &fold_panes);
-
-        // nothing merged cleanly (accum still == base) → no tree to assemble. Surface the
-        // conflicts/skips but ok=false (degrade to main target).
-        if accum == base {
-            return IntegrationResult {
-                worktree: None,
-                conflicts,
-                skipped,
-                ok: false,
-                pass: false,
-                note: "no code pane assembled (all skipped/conflicting); degraded to single-wave (main target)".into(),
-            };
-        }
-
-        // GC ALL prior integration worktrees (this run's, for idempotent re-assembly, AND
-        // every PREVIOUS run's — each is a full checkout, so they must not accumulate across
-        // runs; plan Task-2 "leaving the integration worktree behind un-GC'd across runs").
-        gc_stale_integrations(&git_root);
-        // mint a fresh one forked from main and reset it onto the merged commit (materialize).
-        match add_worktree(&git_root, &integ_id) {
-            Ok(wt) => {
-                // wt.root is at main; hard-reset onto the assembled commit (materialize the tree).
-                if git_capture(&wt.root, &["reset", "--hard", &accum]).is_none() {
-                    let _ = remove_worktree(&git_root, &integ_id, &wt.root);
-                    return IntegrationResult {
-                        conflicts,
-                        skipped,
-                        note: "could not materialize the merged tree (reset failed) — degraded to single-wave".into(),
-                        ..Default::default()
-                    };
-                }
-                let wt_path = wt.root.to_string_lossy().to_string();
-                // compute `pass` BEFORE the literal — `conflicts` is moved by the shorthand.
-                let pass = conflicts.is_empty();
-                IntegrationResult {
-                    worktree: Some(wt_path),
-                    conflicts,
-                    skipped,
-                    ok: true,
-                    pass,
-                    note: String::new(),
-                }
-            }
-            Err(e) => IntegrationResult {
-                conflicts,
-                skipped,
-                note: format!("could not create the integration worktree ({e}) — degraded to single-wave"),
-                ..Default::default()
-            },
-        }
+    // The fold is blocking git I/O → run it off the async runtime. ONE shared implementation
+    // (assemble_integration_blocking) — identical to the SYNC flywheel controller's caller.
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        assemble_integration_blocking(&git_root, &integ_id, &panes)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -3390,6 +3396,9 @@ fn delegate_gate_status(state: tauri::State<AppState>) -> serde_json::Value {
         "autonomy_ceiling": cfg.autonomy_ceiling,
         "delegate_live": cfg!(feature = "delegate-live"),
         "in_flight": in_flight,
+        // Phase 2 flywheel WRITE-mode opt-in — its OWN line so the UI never implies "armed"
+        // (L1 report) means "write-armed". ADDITIVE: write-mode still needs the full triple-gate.
+        "flywheel_apply": cfg.flywheel_apply,
     })
 }
 
@@ -3476,9 +3485,24 @@ fn delegate_set_autonomy(state: tauri::State<AppState>, ceiling: u8) -> Result<(
 /// EVERY run. Appended INLINE (no newline) so the whole prompt stays ONE line for the
 /// `\n`-submits-TUI invariant. Pure → unit-tested in the DEFAULT build.
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
-fn delegate_wrap_task(task: &str, run_dir: &str, id: &str) -> String {
+fn delegate_wrap_task(task: &str, run_dir: &str, id: &str, write_mode: bool) -> String {
+    // Phase 2 write-mode: the worker FIXES code then COMMITS it on its branch BEFORE writing the
+    // report. Ordering is load-bearing (advisor): the controller's settle sentinel is `##
+    // BOUNDARIES` in the report, so the report MUST be written LAST — that way "settled" implies
+    // "committed", and the fold never races ahead of the commit and silently drops the fix.
+    let commit_step = if write_mode {
+        format!(
+            "  —  THIS IS A FIX TASK: make the minimal change in your worktree scoped to your \
+             subtask, then STAGE + COMMIT it on your branch BEFORE writing the report below — run \
+             `git add -A && git commit -m 'flywheel:{id}'`. An UNCOMMITTED change is invisible to \
+             the integration fold and your fix would be silently lost, so commit FIRST."
+        )
+    } else {
+        String::new()
+    };
+    let when = if write_mode { " (do this LAST, AFTER you have committed)" } else { "" };
     format!(
-        "{task}  —  When finished, write your COMPLETE result as Markdown to this EXACT path \
+        "{task}{commit_step}  —  When finished{when}, write your COMPLETE result as Markdown to this EXACT path \
          (create parent dirs; overwrite; use EXACTLY this filename, invent no other): \
          {run_dir}/{id}.md . It MUST contain these H2 sections IN ORDER — \
          \"## BASE\": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`; \
@@ -3515,6 +3539,7 @@ fn spawn_headless_worker(
     repo: &str,
     run_dir: &str,
     wrapped_task: &str,
+    write_mode: bool,
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
@@ -3529,7 +3554,7 @@ fn spawn_headless_worker(
     // end with the variadic `--allowedTools …`, so the prompt CANNOT be a trailing arg (the
     // variadic would swallow it — verified). The prompt goes via STDIN instead (the proven path
     // from verify-worker-capability.sh).
-    for a in supervisor::worker_args(Harness::Claude, true, &[PathBuf::from(run_dir)]) {
+    for a in supervisor::worker_args(Harness::Claude, true, write_mode, &[PathBuf::from(run_dir)]) {
         cmd.arg(a);
     }
     cmd.current_dir(&wt.cwd)
@@ -3790,6 +3815,14 @@ fn delegate_controller(
     // Spawn one HEADLESS worker per non-empty subtask. Register each id the INSTANT it spawns so
     // the guard sweeps it even on a later return. The wrapped task carries the fan-in write
     // protocol (<dir>/<id>.md + the H2 sections ending in `## BOUNDARIES`).
+    // Phase 2 WRITE-mode gate: workers FIX + COMMIT (and the controller folds + tests the merge)
+    // ONLY when `flywheel_apply` is set in mcp-config — ADDITIVE to the triple-gate already passed
+    // (allow_mutations + autonomy>=1 + delegate-live), never a bypass. Default false ⇒ report-only
+    // (today's behavior, byte-for-byte). File-only opt-in; not LLM-settable.
+    let write_mode = {
+        let st = app.state::<AppState>();
+        read_mcp_config(&st.state_root).flywheel_apply
+    };
     let mut dispatched_ids: Vec<String> = Vec::new();
     for d in &mapping.tasks {
         if d.task.trim().is_empty() || !planned.contains(&d.id) {
@@ -3799,8 +3832,8 @@ fn delegate_controller(
             say_back("[delegate] cancelled during spawn");
             return;
         }
-        let wrapped = delegate_wrap_task(&d.task, &dir, &d.id);
-        match spawn_headless_worker(&app, run_id, &d.id, &repo, &dir, &wrapped) {
+        let wrapped = delegate_wrap_task(&d.task, &dir, &d.id, write_mode);
+        match spawn_headless_worker(&app, run_id, &d.id, &repo, &dir, &wrapped, write_mode) {
             // spawn_headless_worker registers the worker in worker_registry itself (atomic with
             // the live-child insert) — the controller only tracks dispatched_ids for the manifest.
             Ok(()) => dispatched_ids.push(d.id.clone()),
@@ -3833,6 +3866,32 @@ fn delegate_controller(
     if cancelled() {
         say_back("[delegate] cancelled before synthesis");
         return;
+    }
+
+    // Phase 2: write-mode workers COMMITTED their fixes on `agent-teams/<id>` branches. Fold them
+    // into ONE integration worktree (3-way merge; conflicts SKIPPED + surfaced, NEVER merged to
+    // main) and drop the integration.json marker — delegate_synthesize then runs the authoritative
+    // test against the MERGED tree (via read_integration_target), not a single pane or main, and
+    // the committed diff makes delegate_report_only false so the test gate actually runs. The fold
+    // MUST happen HERE, before the DelegateGuard drops on return (it sweeps the worker worktrees +
+    // their branches). NO push, NO merge to main — the merged work lives only in the LOCAL
+    // integration branch; opening a PR from it is Phase 3, never done here.
+    if write_mode && !cancelled() {
+        let integ_id = format!("bridge-integ-{}", sanitize_run_label(run_id));
+        let res = assemble_integration_blocking(Path::new(&repo), &integ_id, &dispatched_ids);
+        match &res.worktree {
+            Some(wt) => {
+                let body = serde_json::json!({ "worktree": wt }).to_string();
+                let _ = std::fs::write(integration_marker_path(&dirp), body);
+                let note = if res.conflicts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {} file(s) conflicted and were skipped (see report)", res.conflicts.len())
+                };
+                say_back(&format!("[flywheel] folded {} fix(es) into an integration tree{note}", dispatched_ids.len()));
+            }
+            None => say_back(&format!("[flywheel] integration fold degraded ({}) — testing against main", res.note)),
+        }
     }
 
     // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the controller
@@ -6766,7 +6825,7 @@ mod socket_seam_tests {
         // The dispatch-critical invariant: a worker's prompt MUST name its exact report
         // path + the `## BOUNDARIES` completion sentinel, or bridge_ready never marks it
         // complete and the settle loop times out every run. One line (\n-submits-TUI).
-        let w = delegate_wrap_task("do the thing", "/repo/bridge/delegate-1", "delegate-1-w0");
+        let w = delegate_wrap_task("do the thing", "/repo/bridge/delegate-1", "delegate-1-w0", false);
         assert!(
             w.contains("/repo/bridge/delegate-1/delegate-1-w0.md"),
             "must name the EXACT report path the worker writes"
@@ -6777,6 +6836,23 @@ mod socket_seam_tests {
         );
         assert!(w.starts_with("do the thing"), "must preserve the orchestrated task verbatim");
         assert!(!w.contains('\n'), "must stay ONE line (the \\n-submits-TUI invariant)");
+        // report-only (write_mode=false) carries NO commit instruction.
+        assert!(!w.contains("git commit"), "report-only wrap must not instruct a commit");
+    }
+
+    // Phase 2 write-mode wrap: the worker must be told to COMMIT, and — load-bearing (advisor) —
+    // the commit instruction must come BEFORE the report-write so the `## BOUNDARIES` settle
+    // sentinel implies the commit already landed (else the fold races ahead + drops the fix).
+    #[test]
+    fn delegate_wrap_task_write_mode_commits_before_writing_the_report() {
+        let w = delegate_wrap_task("fix the bug", "/repo/bridge/fw-1", "fw-1-w0", true);
+        assert!(w.contains("git add -A && git commit"), "write-mode must instruct a commit");
+        assert!(w.contains("## BOUNDARIES"), "still carries the completion sentinel");
+        // ORDERING: the commit instruction precedes the report-path instruction → BOUNDARIES last.
+        let commit_at = w.find("git commit").expect("commit present");
+        let report_at = w.find("write your COMPLETE result").expect("report instruction present");
+        assert!(commit_at < report_at, "commit MUST be instructed before the report-write (settle-implies-committed)");
+        assert!(!w.contains('\n'), "must stay ONE line");
     }
 
     #[test]
