@@ -2742,20 +2742,34 @@ fn assemble_integration_blocking(git_root: &Path, integ_id: &str, panes: &[Strin
             ..Default::default()
         };
     }
-    // pin main → SHA once (a concurrent `main` move can't shift the merge base mid-fold).
-    let base = match git_capture(git_root, &["rev-parse", "main"]) {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            return IntegrationResult {
-                note: "cannot resolve 'main' ref — two-wave disabled, degraded to single-wave".into(),
-                ..Default::default()
-            }
-        }
-    };
     let fold_panes: Vec<FoldPane> = panes
         .iter()
         .map(|id| FoldPane { pane: id.clone(), branch: format!("agent-teams/{id}") })
         .collect();
+    // Base the fold on the FORK-POINT the branches share — `merge-base(all pane branches + HEAD)` —
+    // NOT hardcoded `main`. Workers/panes fork from HEAD (`add_worktree` `-B`, no start-point); a
+    // pinned `main` base dragged the WHOLE HEAD−main delta into every merge when HEAD≠main → spurious
+    // conflicts / skipped panes / a tree that wasn't "fork-point + the fixes". `merge-base(branches,
+    // HEAD)` == `main` when HEAD==main (behavior unchanged there), == the real fork-point otherwise.
+    // Latent-bug fix that ALSO corrects the shipped Bridge two-wave fold. Falls back to `main` if
+    // merge-base can't resolve. Resolved to a SHA so a concurrent ref move can't shift it mid-fold.
+    let base = {
+        let mut args: Vec<&str> = vec!["merge-base"];
+        for fp in &fold_panes {
+            args.push(&fp.branch);
+        }
+        args.push("HEAD");
+        git_capture(git_root, &args).filter(|s| !s.is_empty())
+    };
+    let base = match base.or_else(|| git_capture(git_root, &["rev-parse", "main"]).filter(|s| !s.is_empty())) {
+        Some(s) => s,
+        None => {
+            return IntegrationResult {
+                note: "cannot resolve a fold base (merge-base + 'main' both failed) — two-wave disabled, degraded to single-wave".into(),
+                ..Default::default()
+            }
+        }
+    };
     let (accum, conflicts, skipped) = fold_pane_branches(git_root, &base, &fold_panes);
     // nothing merged cleanly (accum still == base) → no tree to assemble; surface + degrade.
     if accum == base {
@@ -6002,6 +6016,52 @@ mod integration_tests {
         let b = git_capture(&root, &["show", &format!("{accum}:b.txt")]).unwrap();
         assert!(a.contains("ADDED-BY-P1"), "p1's change present: {a}");
         assert!(b.contains("ADDED-BY-P2"), "p2's change present: {b}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The fold-base fix: panes fork from HEAD, so the fold must base on the FORK-POINT
+    // (`merge-base(branches + HEAD)`), NOT hardcoded `main`. When HEAD is AHEAD of main, the old
+    // main-base dragged the HEAD−main delta into the merge; the fork-point base folds only the
+    // panes' real new work onto HEAD's state. (Latent bug — affected shipped Bridge two-wave too.)
+    #[test]
+    fn fold_bases_on_fork_point_when_head_ahead_of_main() {
+        let root = fixture();
+        // a feature branch AHEAD of main (HEAD != main): change shared.txt + commit; HEAD = feature.
+        git(&root, &["checkout", "-q", "-b", "feature", "main"]);
+        std::fs::write(root.join("shared.txt"), "FEATURE\nline2\nline3\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "feature work ahead of main"]);
+        let head = git_capture(&root, &["rev-parse", "HEAD"]).unwrap();
+        let main = git_capture(&root, &["rev-parse", "main"]).unwrap();
+        assert_ne!(head, main, "fixture must have HEAD ahead of main");
+        // two panes fork from HEAD (the feature tip), each a disjoint fix (new file).
+        for (p, f, c) in [("p1", "fix1.txt", "one\n"), ("p2", "fix2.txt", "two\n")] {
+            git(&root, &["checkout", "-q", "-B", &format!("agent-teams/{p}"), "HEAD"]);
+            std::fs::write(root.join(f), c).unwrap();
+            git(&root, &["add", "-A"]);
+            git(&root, &["commit", "-qm", &format!("flywheel:{p}")]);
+            git(&root, &["checkout", "-q", "feature"]);
+        }
+        // (1) the base the fix computes — merge-base(branches, HEAD) — is the FORK-POINT, NOT main.
+        let base = git_capture(&root, &["merge-base", "agent-teams/p1", "agent-teams/p2", "HEAD"]).unwrap();
+        assert_eq!(base, head, "fold base must be the fork-point (feature tip)");
+        assert_ne!(base, main, "fold base must NOT be main when HEAD is ahead");
+        // (2) folding onto the fork-point cleanly combines BOTH fixes on top of HEAD's feature state.
+        let fps: Vec<FoldPane> = ["p1", "p2"]
+            .iter()
+            .map(|p| FoldPane { pane: (*p).into(), branch: format!("agent-teams/{p}") })
+            .collect();
+        let (accum, conflicts, skipped) = fold_pane_branches(&root, &base, &fps);
+        assert!(conflicts.is_empty(), "disjoint fixes on a fork-point base must not conflict: {conflicts:?}");
+        assert!(skipped.is_empty(), "no pane skipped: {skipped:?}");
+        assert_ne!(accum, base, "the fold must produce a new tree (fixes applied)");
+        assert_eq!(git_capture(&root, &["show", &format!("{accum}:fix1.txt")]).as_deref(), Some("one"));
+        assert_eq!(git_capture(&root, &["show", &format!("{accum}:fix2.txt")]).as_deref(), Some("two"));
+        // the integration tree carries HEAD's feature change — it's "fork-point + fixes", not "main + …".
+        assert!(
+            git_capture(&root, &["show", &format!("{accum}:shared.txt")]).unwrap_or_default().contains("FEATURE"),
+            "integration tree must carry HEAD's feature state"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
