@@ -3990,7 +3990,11 @@ fn delegate_controller(
             // integration branch survives — it's not a worker). Re-pressing opens a NEW PR (fresh
             // run_id ⇒ fresh branch); the gh-pr-list precheck only dedups a within-run double-fire.
             let mut pr_url: Option<String> = None;
-            if write_mode && ship_mode && res.wire == "pass" && integ_clean {
+            // Re-check the kill-switch immediately before the PUSH — synthesis can run up to its
+            // deadline while the operator cancels (or dials autonomy→L0), and the push/PR is the
+            // highest-consequence action, so it must honor the same kill-switch the phase
+            // boundaries do. A cancel between synthesis and here skips the outward push.
+            if write_mode && ship_mode && res.wire == "pass" && integ_clean && !cancelled() {
                 if let Some(integ_wt) = read_integration_target(&dirp) {
                     let branch = format!("agent-teams/bridge-integ-{}", sanitize_run_label(run_id));
                     let title = format!("flywheel: automated fix — review required ({run_id})");
