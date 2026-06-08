@@ -2362,6 +2362,111 @@ const dlFireEl = document.getElementById("dl-fire");
 if (dlFireEl) dlFireEl.onclick = () => submitDelegate();
 if (delegateEl) delegateEl.addEventListener("mousedown", (e) => { if (e.target === delegateEl) closeDelegate(); });
 
+// ───────────────────────── Flywheel (Phase 0 chassis) ─────────────────────────
+// One press = one cycle, riding the SAME `delegate` backend command + triple-gate +
+// the `delegate-run-result` completion card. Phase 0 is the DISARMED chassis: it runs
+// the audit → synthesize → verdict cycle (live only in an armed delegate-live build);
+// the PR step is GUIDED (open it yourself from the result card). Autonomous code-fix +
+// auto-PR are the gated next phases — see .paul/analysis/flywheel/PLAN.md. Reuses
+// delegateParentId / delegateRefusalCopy / openDelegations so there is ONE backend path.
+const flywheelEl = document.getElementById("flywheel");
+let fwWorkers = 3;
+
+async function openFlywheel() {
+  if (!flywheelEl) return;
+  const err = document.getElementById("fw-error");
+  if (err) err.textContent = "";
+  if (!delegateParentId()) { showToast("Open a workspace with at least one live agent first"); return; }
+  // keep any prior goal so re-pressing (the per-press loop) can iterate on it.
+  fwWorkers = 3;
+  for (const t of flywheelEl.querySelectorAll("#fw-count .count-tile")) {
+    t.classList.toggle("active", t.dataset.n === String(fwWorkers));
+  }
+  flywheelEl.classList.remove("hidden");
+  document.getElementById("flywheel-btn")?.classList.add("active");
+  await refreshFlywheelGate(); // paints #fw-gate + enables/disables #fw-fire from real gate state
+  requestAnimationFrame(() => document.getElementById("fw-goal")?.focus());
+}
+
+function closeFlywheel() {
+  if (!flywheelEl) return;
+  flywheelEl.classList.add("hidden");
+  document.getElementById("flywheel-btn")?.classList.remove("active");
+}
+
+async function submitFlywheel() {
+  const err = document.getElementById("fw-error");
+  if (err) err.textContent = "";
+  const goal = (document.getElementById("fw-goal")?.value || "").trim();
+  if (!goal) { if (err) err.textContent = "Enter a goal first."; return; }
+  const parentId = delegateParentId();
+  if (!parentId) { if (err) err.textContent = "No live parent pane to start a cycle from."; return; }
+  if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  const fire = document.getElementById("fw-fire");
+  if (fire) { fire.disabled = true; fire.textContent = "Starting cycle…"; }
+  try {
+    // Phase 0 rides the SAME delegate command. camelCase → snake_case Rust params.
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1 });
+    const runId = res && res.run_id ? res.run_id : null;
+    const n = res && res.workers != null ? res.workers : fwWorkers;
+    showToast(`Flywheel cycle started — ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch it in Delegations; the result card lands when it settles.`);
+    closeFlywheel();
+    openDelegations(); // the verdict/result card surfaces here (shared dgRuns lane)
+  } catch (e) {
+    if (err) err.textContent = delegateRefusalCopy(String(e)); // same refusal taxonomy
+  } finally {
+    if (fire) { fire.disabled = false; fire.textContent = "Start cycle →"; }
+  }
+}
+
+// Paint #fw-gate + gate #fw-fire from the SAME delegate triple-gate (mutations + autonomy + delegate-live).
+async function refreshFlywheelGate() {
+  if (!hasTauri()) return;
+  let g;
+  try { g = await invoke("delegate_gate_status"); }
+  catch (_) { return; } // older backend → leave UI as-is
+  const mut = !!(g && g.allow_mutations);
+  const live = !!(g && g.delegate_live);
+  const armed = !!(g && Number(g.autonomy_ceiling) >= 1);
+  const inFlight = !!(g && g.in_flight);
+  const ready = mut && live && armed && !inFlight;
+  const strip = document.getElementById("fw-gate");
+  if (strip) {
+    let msg;
+    if (ready) msg = "✓ Ready — one press runs a cycle.";
+    else if (inFlight) msg = "A run is already going — wait for it to finish (one at a time).";
+    else if (!live) msg = "This build can't run the live cycle yet (it needs the delegate-live build).";
+    else if (!mut) msg = "Agent actions are off — set \"allow_mutations\": true in mcp-config.json, then reopen.";
+    else msg = "Not armed yet — turn on “Autonomous delegation” in Settings to enable this.";
+    strip.textContent = msg;
+    strip.classList.toggle("ready", ready);
+  }
+  const fire = document.getElementById("fw-fire");
+  if (fire) {
+    fire.disabled = !ready;
+    fire.title = ready ? "" :
+      inFlight ? "A run is already going (one at a time)." :
+      !live ? "This build can't run the cycle (needs the delegate-live build)." :
+      !mut ? "Mutations are disabled in mcp-config.json." :
+      "Autonomous delegation is disarmed — arm it in Settings.";
+  }
+}
+
+const flywheelBtnEl = document.getElementById("flywheel-btn");
+if (flywheelBtnEl) flywheelBtnEl.onclick = () => openFlywheel();
+const fwCancelEl = document.getElementById("fw-cancel");
+if (fwCancelEl) fwCancelEl.onclick = () => closeFlywheel();
+const fwFireEl = document.getElementById("fw-fire");
+if (fwFireEl) fwFireEl.onclick = () => submitFlywheel();
+const fwCountEl = document.getElementById("fw-count");
+if (fwCountEl) fwCountEl.addEventListener("click", (e) => {
+  const tile = e.target.closest(".count-tile");
+  if (!tile) return;
+  fwWorkers = parseInt(tile.dataset.n, 10) || 3;
+  for (const t of fwCountEl.querySelectorAll(".count-tile")) t.classList.toggle("active", t === tile);
+});
+if (flywheelEl) flywheelEl.addEventListener("mousedown", (e) => { if (e.target === flywheelEl) closeFlywheel(); });
+
 // P1.7: read the delegate triple-gate (C3) and paint BOTH the Delegate-modal strip and the Settings
 // arming readout. delegate_live is the compile-time cargo feature (cfg!), reported by the backend.
 async function refreshDelegateGate() {

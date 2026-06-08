@@ -392,6 +392,20 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 #delegate .modal-actions .primary:disabled { opacity: 0.5; cursor: not-allowed; filter: none; }
 #dl-error { color: var(--danger); font-size: 12px; line-height: 1.45; min-height: 16px; margin: var(--s-2) 0 0; }
 .dl-trust { color: var(--warning); }
+
+/* Flywheel (Phase 0): the per-press audit→fix→verify→PR cycle. Green accent (--success = "ship")
+   sets it apart from Delegate (--info) and Bridge (--accent). Reuses .dl-gate for #fw-gate. */
+#flywheel-btn:hover { border-color: var(--success); }
+#flywheel-btn.active { background: var(--success); border-color: var(--success); color: var(--on-attention); }
+#flywheel .modal-card { width: 560px; max-width: 92vw; }
+#flywheel .modal-card h2 { display: inline-flex; align-items: center; gap: var(--s-2); }
+#flywheel .modal-card h2 .icon { width: 15px; height: 15px; }
+#flywheel .modal-actions .primary { background: var(--success); border-color: var(--success); color: var(--on-attention); }
+#flywheel .modal-actions .primary:hover { filter: brightness(1.08); }
+#flywheel .modal-actions .primary:disabled { opacity: 0.5; cursor: not-allowed; filter: none; }
+#fw-error { color: var(--danger); font-size: 12px; line-height: 1.45; min-height: 16px; margin: var(--s-2) 0 0; }
+/* Phase-0 disclaimer: autonomous fix + auto-PR are gated; this build runs audit→verdict + guided PR. */
+.fw-phase { color: var(--info); border-left: 2px solid color-mix(in srgb, var(--info) 50%, var(--line)); padding-left: var(--s-2); }
 .dl-gate { font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: var(--muted);
   background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-2);
   padding: var(--s-2) var(--s-3); margin: var(--s-2) 0; }
