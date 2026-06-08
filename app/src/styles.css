@@ -293,7 +293,7 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 }
 
 .hidden { display: none !important; }
-#modal, #bridge, #speak {
+#modal, #bridge, #delegate, #speak {
   position: fixed; inset: 0; background: var(--scrim);
   display: flex; align-items: center; justify-content: center;
 }
@@ -370,7 +370,7 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .chip-row .count-tile { flex: 1 1 auto; min-width: 64px; }
 .f-chip-hint { font-weight: var(--fw-regular); }
 #f-harness-preview { margin: calc(-1 * var(--s-2)) 0 var(--s-3); font-size: 12px; min-height: 1em; }
-#browser-btn, #broadcast-btn, #bridge-btn, #speak-btn {
+#browser-btn, #broadcast-btn, #bridge-btn, #delegate-btn, #speak-btn {
   background: var(--panel); color: var(--fg); border: 1px solid var(--line);
   border-radius: var(--r-2); padding: var(--s-2) var(--s-3); font-size: 12px; font-weight: var(--fw-medium);
   cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
@@ -379,6 +379,30 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 #browser-btn:hover, #broadcast-btn:hover, #bridge-btn:hover, #speak-btn:hover { border-color: var(--accent); }
 #browser-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 #broadcast-btn.active { background: var(--need); border-color: var(--need); color: var(--on-attention); }
+
+/* Delegate (P1.5): spawns THROWAWAY workers — visually distinct from Bridge (which edits your panes).
+   Cyan accent (--info) vs Bridge's blue (--accent) is the at-a-glance separator (E-model §1). */
+#delegate-btn:hover { border-color: var(--info); }
+#delegate-btn.active { background: var(--info); border-color: var(--info); color: var(--on-accent); }
+#delegate .modal-card { width: 560px; max-width: 92vw; }
+#delegate .modal-card h2 { display: inline-flex; align-items: center; gap: var(--s-2); }
+#delegate .modal-card h2 .icon { width: 15px; height: 15px; }
+#delegate .modal-actions .primary { background: var(--info); border-color: var(--info); color: var(--on-accent); }
+#delegate .modal-actions .primary:hover { filter: brightness(1.08); }
+#delegate .modal-actions .primary:disabled { opacity: 0.5; cursor: not-allowed; filter: none; }
+#dl-error { color: var(--danger); font-size: 12px; line-height: 1.45; min-height: 16px; margin: var(--s-2) 0 0; }
+.dl-trust { color: var(--warning); }
+.dl-gate { font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: var(--muted);
+  background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-2);
+  padding: var(--s-2) var(--s-3); margin: var(--s-2) 0; }
+.dl-gate.ready { color: var(--success); border-color: color-mix(in srgb, var(--success) 40%, var(--line)); }
+
+/* Stop-all-workers kill-switch (P1.6): danger-styled, always present, disabled when idle.
+   .armed = the "Confirm stop?" mid-state of the two-click in-app confirm (brighter, ring). */
+.dg-stop-btn { background: var(--danger); border-color: var(--danger); color: var(--on-accent); }
+.dg-stop-btn:hover:not(:disabled) { filter: brightness(1.08); }
+.dg-stop-btn:disabled { opacity: 0.45; cursor: not-allowed; background: var(--bg); color: var(--muted); border-color: var(--line); }
+.dg-stop-btn.armed { filter: brightness(1.15); box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 45%, transparent); }
 
 /* broadcast armed: every active-workspace tile outlined so it's obvious typing fans out */
 #terminal.broadcast .term-pane {
@@ -589,7 +613,7 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 @keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes card-in { from { opacity: 0; transform: translateY(8px) scale(0.985); } to { opacity: 1; transform: none; } }
 @keyframes pane-in { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
-#modal, #bridge, #speak { animation: overlay-in var(--dur-base) var(--ease-standard); }
+#modal, #bridge, #delegate, #speak { animation: overlay-in var(--dur-base) var(--ease-standard); }
 .modal-card { animation: card-in var(--dur-slow) var(--ease-emphasis); }
 #browser { animation: pane-in var(--dur-slow) var(--ease-emphasis); }
 

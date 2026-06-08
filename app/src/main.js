@@ -2273,6 +2273,151 @@ function openBridge() {
 
 function closeBridge() { bridgeEl.classList.add("hidden"); }
 
+// ---- Delegate (P1.5/P1.7): human fires the AGENT's move — spawn throwaway workers for a goal ----
+// FORKED from openBridge but radically simpler: Bridge fans a goal over the panes YOU opened; Delegate
+// spawns NEW ephemeral workers (isolated worktrees, swept after) → one merged result. parent_id is a
+// LIVE PANE id (sups is keyed by pane id) — NOT activeWs. The webview reaches the backend via
+// invoke("delegate", …) like Bridge reaches invoke("orchestrate", …); it never dials the UDS socket.
+// Triple-gated default-OFF: a stock build's `delegate` returns a clean refusal, so we READ gate state
+// on open and disable the fire button (never fire into an error).
+const delegateEl = document.getElementById("delegate");
+let dlWorkers = 3; // selected worker count (mirrors the backend max_workers default)
+
+function delegateParentId() {
+  if (activeId && sessions[activeId] && !deadPanes.has(activeId)) return activeId;
+  const live = bridgeLivePanes(); // excludes corpses
+  return live.length ? live[0].id : null;
+}
+
+async function openDelegate() {
+  if (!delegateEl) return;
+  const err = document.getElementById("dl-error");
+  if (err) err.textContent = "";
+  if (!delegateParentId()) { showToast("Open a workspace with at least one live agent first"); return; }
+  const goalEl = document.getElementById("dl-goal");
+  if (goalEl) goalEl.value = "";
+  dlWorkers = 3;
+  for (const t of delegateEl.querySelectorAll("#dl-count .count-tile")) {
+    t.classList.toggle("active", t.dataset.n === String(dlWorkers));
+  }
+  delegateEl.classList.remove("hidden");
+  document.getElementById("delegate-btn")?.classList.add("active");
+  await refreshDelegateGate(); // paints #dl-gate + enables/disables #dl-fire from real gate state
+  requestAnimationFrame(() => document.getElementById("dl-goal")?.focus());
+}
+
+function closeDelegate() {
+  if (!delegateEl) return;
+  delegateEl.classList.add("hidden");
+  document.getElementById("delegate-btn")?.classList.remove("active");
+}
+
+async function submitDelegate() {
+  const err = document.getElementById("dl-error");
+  if (err) err.textContent = "";
+  const goal = (document.getElementById("dl-goal")?.value || "").trim();
+  if (!goal) { if (err) err.textContent = "Enter a goal first."; return; }
+  const parentId = delegateParentId();
+  if (!parentId) { if (err) err.textContent = "No live parent pane to delegate from."; return; }
+  if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  const fire = document.getElementById("dl-fire");
+  if (fire) { fire.disabled = true; fire.textContent = "Delegating…"; }
+  try {
+    // camelCase args → Tauri maps them to the snake_case Rust params (parent_id/max_workers).
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: dlWorkers, depth: 1 });
+    const runId = res && res.run_id ? res.run_id : null;
+    const n = res && res.workers != null ? res.workers : dlWorkers;
+    showToast(`Delegated to ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch them in Delegations.`);
+    closeDelegate();
+    openDelegations(); // also auto-opens on first event, but open NOW for instant feedback
+  } catch (e) {
+    if (err) err.textContent = delegateRefusalCopy(String(e));
+  } finally {
+    if (fire) { fire.disabled = false; fire.textContent = "Delegate →"; }
+  }
+}
+
+// Map a backend response_code (or raw error) to a one-line human reason.
+function delegateRefusalCopy(raw) {
+  if (raw.includes("DELEGATE_UNAVAILABLE")) return "Delegation isn't built into this app (needs the delegate-live build). See Settings → Autonomous delegation.";
+  if (raw.includes("AUTONOMY_DISABLED")) return "Autonomous delegation is disarmed. Arm it in Settings → Autonomous delegation.";
+  if (raw.includes("MUTATIONS_DISABLED")) return "Mutations are disabled in mcp-config.json — delegation can't run.";
+  if (raw.includes("DELEGATION_IN_FLIGHT")) return "A delegation is already running — wait for it to finish (one at a time).";
+  if (raw.includes("UNKNOWN_WORKSPACE")) return "The parent pane is no longer live — reopen a workspace and retry.";
+  return "Delegation failed: " + raw;
+}
+
+const dlCountEl = document.getElementById("dl-count");
+if (dlCountEl) dlCountEl.addEventListener("click", (e) => {
+  const tile = e.target.closest(".count-tile");
+  if (!tile) return;
+  dlWorkers = parseInt(tile.dataset.n, 10) || 3;
+  for (const t of dlCountEl.querySelectorAll(".count-tile")) t.classList.toggle("active", t === tile);
+});
+const delegateBtnEl = document.getElementById("delegate-btn");
+if (delegateBtnEl) delegateBtnEl.onclick = () => openDelegate();
+const dlCancelEl = document.getElementById("dl-cancel");
+if (dlCancelEl) dlCancelEl.onclick = () => closeDelegate();
+const dlFireEl = document.getElementById("dl-fire");
+if (dlFireEl) dlFireEl.onclick = () => submitDelegate();
+if (delegateEl) delegateEl.addEventListener("mousedown", (e) => { if (e.target === delegateEl) closeDelegate(); });
+
+// P1.7: read the delegate triple-gate (C3) and paint BOTH the Delegate-modal strip and the Settings
+// arming readout. delegate_live is the compile-time cargo feature (cfg!), reported by the backend.
+async function refreshDelegateGate() {
+  if (!hasTauri()) return;
+  let g;
+  try { g = await invoke("delegate_gate_status"); }
+  catch (_) { return; } // command missing (older backend) → leave UI as-is
+  const mut = !!(g && g.allow_mutations);
+  const live = !!(g && g.delegate_live);
+  const armed = !!(g && Number(g.autonomy_ceiling) >= 1);
+  const inFlight = !!(g && g.in_flight);
+  const ok = (b) => (b ? "✓" : "✗");
+
+  const st = document.getElementById("dl-gate-status");
+  if (st) st.textContent =
+    `mutations ${ok(mut)}   ·   autonomy ${armed ? "armed" : "off"}   ·   delegate-live ${ok(live)}` +
+    (inFlight ? "   ·   a delegation is running" : "");
+  const armToggle = document.getElementById("dl-arm-toggle");
+  if (armToggle) armToggle.checked = armed;
+
+  const strip = document.getElementById("dl-gate");
+  if (strip) {
+    strip.textContent =
+      `gates — mutations ${ok(mut)} · autonomy ${armed ? "armed" : "off"} · delegate-live ${ok(live)}`;
+    strip.classList.toggle("ready", mut && live && armed);
+  }
+  const fire = document.getElementById("dl-fire");
+  if (fire) {
+    const ready = mut && live && armed && !inFlight;
+    fire.disabled = !ready;
+    fire.title = ready ? "" :
+      inFlight ? "A delegation is already running (one at a time)." :
+      !live ? "This build can't delegate (needs the delegate-live build)." :
+      !mut ? "Mutations are disabled in mcp-config.json." :
+      "Autonomous delegation is disarmed — arm it in Settings.";
+  }
+}
+
+// Two-step ARM (no window.confirm — wry/WKWebView may no-op it). Checking the box REVEALS an inline
+// confirm; UNchecking disarms immediately (the safe direction, no confirm needed).
+function hideArmConfirm() { document.getElementById("dl-arm-confirm")?.classList.add("hidden"); }
+function onArmToggle(checked) {
+  if (checked) document.getElementById("dl-arm-confirm")?.classList.remove("hidden");
+  else { hideArmConfirm(); armSetAutonomy(false); }
+}
+// The ONE write (C4): flip autonomy_ceiling only — NEVER allow_mutations (blast radius beyond delegate).
+async function armSetAutonomy(arm) {
+  hideArmConfirm();
+  if (!hasTauri()) { showToast("Tauri API unavailable"); await refreshDelegateGate(); return; }
+  try {
+    await invoke("delegate_set_autonomy", { ceiling: arm ? 1 : 0 });
+    showToast(arm ? "Autonomous delegation armed (autonomy_ceiling = 1)." : "Autonomous delegation disarmed.");
+  } catch (e) { showToast(String(e)); }
+  await refreshDelegateGate(); // re-paint from backend truth (reverts the toggle if the write failed)
+}
+
 async function synthesizeBridge() {
   const err = document.getElementById("br-error");
   err.textContent = "";
@@ -3021,6 +3166,69 @@ function buildSettings() {
     "mcp-config.json. Keep this token secret — anyone who can read it controls the plane.";
   card.appendChild(warn);
 
+  // --- Autonomous delegation (arming) subsection (P1.7) ---
+  // Writes ONLY autonomy_ceiling (the delegation-specific gate); allow_mutations + delegate-live are
+  // shown READ-ONLY. allow_mutations gates EVERY Phase-B mutation tool, so it stays file-only here.
+  const dlSubLabel = document.createElement("div");
+  dlSubLabel.className = "br-section-label";
+  dlSubLabel.textContent = "Autonomous delegation (arming)";
+  card.appendChild(dlSubLabel);
+
+  const dlGateStatus = document.createElement("div");
+  dlGateStatus.id = "dl-gate-status";
+  dlGateStatus.style.cssText =
+    "font-size:12px;line-height:1.6;color:var(--muted);" +
+    "background:var(--bg);border:1px solid var(--line);border-radius:var(--r-2);" +
+    "padding:var(--s-2) var(--s-3);margin:0 0 var(--s-3);font-family:var(--font-mono);";
+  dlGateStatus.textContent = "Loading gates…";
+  card.appendChild(dlGateStatus);
+
+  const armRow = document.createElement("label");
+  armRow.style.cssText = "display:flex;align-items:center;gap:var(--s-2);";
+  const armToggle = document.createElement("input");
+  armToggle.type = "checkbox";
+  armToggle.id = "dl-arm-toggle";
+  armToggle.style.cssText = "width:auto;margin:0;";
+  const armText = document.createElement("span");
+  armText.textContent = "Arm autonomous delegation (sets autonomy_ceiling ≥ 1)";
+  armText.style.cssText = "color:var(--fg);font-size:13px;";
+  armRow.append(armToggle, armText);
+  card.appendChild(armRow);
+
+  const armConfirm = document.createElement("div");
+  armConfirm.id = "dl-arm-confirm";
+  armConfirm.className = "hidden";
+  armConfirm.style.cssText = "display:flex;align-items:center;gap:var(--s-2);margin:var(--s-2) 0;";
+  const armConfirmBtn = document.createElement("button");
+  armConfirmBtn.id = "dl-arm-confirm-btn";
+  armConfirmBtn.type = "button";
+  armConfirmBtn.textContent = "Confirm — arm it";
+  armConfirmBtn.style.cssText =
+    "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--danger);" +
+    "background:var(--danger);color:var(--on-accent);cursor:pointer;font-size:12px;font-weight:var(--fw-medium);";
+  const armCancelBtn = document.createElement("button");
+  armCancelBtn.id = "dl-arm-cancel-btn";
+  armCancelBtn.type = "button";
+  armCancelBtn.textContent = "Cancel";
+  armCancelBtn.style.cssText =
+    "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--line);" +
+    "background:var(--bg);color:var(--fg);cursor:pointer;font-size:12px;";
+  armConfirm.append(armConfirmBtn, armCancelBtn);
+  card.appendChild(armConfirm);
+
+  const armTrust = document.createElement("p");
+  armTrust.className = "modal-sub";
+  armTrust.style.cssText = "color:var(--warning);margin:var(--s-1) 0 var(--s-3);";
+  armTrust.textContent =
+    "Arming lets your agents spawn ephemeral workers unattended. Workers run your repo's build/tests in " +
+    "throwaway git worktrees, swept when done — this is NOT a sandbox (cargo runs arbitrary code). Only arm " +
+    "in a repo you trust. Arming sets ONLY autonomy_ceiling; it does NOT enable mutations or the delegate-live build.";
+  card.appendChild(armTrust);
+
+  armToggle.addEventListener("change", () => onArmToggle(armToggle.checked));
+  armConfirmBtn.addEventListener("click", () => armSetAutonomy(true));
+  armCancelBtn.addEventListener("click", () => { armToggle.checked = false; hideArmConfirm(); });
+
   // --- error + close ---
   const errP = document.createElement("p");
   errP.id = "mcp-http-error";
@@ -3102,6 +3310,8 @@ async function openSettings() {
   document.getElementById("mcp-http-launch-note")?.classList.add("hidden");
   settingsEl.classList.remove("hidden");
   await refreshMcpHttpStatus();
+  hideArmConfirm(); // P1.7: a prior session's revealed arm-confirm shouldn't persist
+  await refreshDelegateGate(); // P1.7: paint the arming readout + toggle from backend truth
 }
 
 function closeSettings() { if (settingsEl) settingsEl.classList.add("hidden"); }
@@ -3443,6 +3653,7 @@ function renderDelegations() {
     // pin the feed to the newest line
     feed.scrollTop = feed.scrollHeight;
   }
+  dgUpdateStop(); // P1.6: keep the Stop button's enabled state in sync on every (re)render
 }
 
 // Toolbar badge: count of workers currently "running" (so a fired delegation is noticeable
@@ -3476,6 +3687,7 @@ function closeDelegations() {
   // the NEXT delegation re-alerts (dgSeenAnyEvent otherwise sticks true → badge never re-shows).
   for (const [k, v] of dgWorkers) if (v.status === "retired") dgWorkers.delete(k);
   dgRuns.clear(); // P0.2: drop completion cards on close (bound memory; next run re-renders)
+  dgResetStopButton(); // P1.6: never persist a half-armed Stop across close/reopen
   dgSeenAnyEvent = false;
   dgUpdateBadge();
 }
@@ -3497,6 +3709,62 @@ async function dgOpenResult(path) {
   try { await invoke("reveal_path", { path }); }
   catch (e) { showToast(String(e)); }
 }
+
+// P1.6: the loud kill-switch. Sets the backend cancel flag (delegate_stop). HONEST copy: the
+// controller checks cancelled() at each PHASE boundary, so a worker mid-call halts at its next phase
+// (≤3s), not instantly. Two-click in-app arm→confirm (no window.confirm — a wry/WKWebView no-op risk).
+let dgStopArmed = false;
+let dgStopArmTimer = null;
+function dgResetStopButton() {
+  dgStopArmed = false;
+  clearTimeout(dgStopArmTimer);
+  const btn = document.getElementById("dg-stop");
+  if (btn) { btn.textContent = "Stop all workers"; btn.classList.remove("armed"); }
+  dgUpdateStop();
+}
+function onStopClick() {
+  if (!dgStopArmed) {
+    dgStopArmed = true;
+    const btn = document.getElementById("dg-stop");
+    if (btn) { btn.textContent = "Confirm stop?"; btn.classList.add("armed"); }
+    clearTimeout(dgStopArmTimer);
+    dgStopArmTimer = setTimeout(dgResetStopButton, 4000); // lapse → revert (no accidental kill)
+    return;
+  }
+  stopAllWorkers();
+}
+async function stopAllWorkers() {
+  clearTimeout(dgStopArmTimer);
+  dgStopArmed = false;
+  const btn = document.getElementById("dg-stop");
+  if (!hasTauri()) { showToast("Tauri API unavailable"); dgResetStopButton(); return; }
+  if (btn) { btn.disabled = true; btn.textContent = "Stopping…"; btn.classList.remove("armed"); }
+  try {
+    await invoke("delegate_stop");
+    showToast("Stopping delegation — workers halt at their next phase and are swept.");
+  } catch (e) {
+    showToast("Stop failed: " + String(e));
+  } finally {
+    if (btn) btn.textContent = "Stop all workers";
+    dgUpdateStop();
+  }
+}
+// A delegation is "in flight" if any worker is running, OR events seen but no completion card yet
+// (the orchestrate dead-window before the first worker status). Enable Stop exactly then.
+function dgRunInFlight() {
+  for (const w of dgWorkers.values()) if (w.status === "running") return true;
+  if (dgSeenAnyEvent && dgRuns.size === 0) {
+    for (const w of dgWorkers.values()) if (w.status !== "retired") return true;
+    if (dgWorkers.size === 0) return true; // events arrived but no worker entry yet (very early)
+  }
+  return false;
+}
+function dgUpdateStop() {
+  const btn = document.getElementById("dg-stop");
+  if (btn) btn.disabled = !dgRunInFlight();
+}
+const dgStopEl = document.getElementById("dg-stop");
+if (dgStopEl) dgStopEl.onclick = () => onStopClick(); // two-click arm→confirm (no window.confirm)
 
 const delegationsBtnEl = document.getElementById("delegations-btn");
 if (delegationsBtnEl) delegationsBtnEl.onclick = () => openDelegations();

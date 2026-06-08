@@ -301,6 +301,44 @@ pub fn worker_args(harness: Harness, is_worker: bool, extra_dirs: &[PathBuf]) ->
     a
 }
 
+/// The when-to-delegate discovery nudge appended to claude human panes (P1.8). Honest about the
+/// gate ("when available" — `team_delegate` is absent until the triple gate is armed) and the
+/// use-case trigger (≥2 INDEPENDENT slices). STATIC SSOT — no untrusted text templated in.
+const DELEGATE_NUDGE: &str = "When the `team_delegate` MCP tool is available, reach for it the \
+moment a task splits into 2 or more INDEPENDENT slices you would otherwise do serially (e.g. \
+compare/audit/survey N things, or check M call-sites). Call it with just a goal — \
+`team_delegate{goal}` — and keep working; results return as ONE summarized line. It spawns \
+throwaway workers in isolated worktrees that are swept when done, so it fits judgment-not-the-diff \
+fan-out, NOT sequential or dependent subtasks (do those inline).";
+
+/// Build claude's `--append-system-prompt` argv: the 17-01 role persona + the P1.8 when-to-delegate
+/// nudge, composed into ONE flag. claude's `--append-system-prompt` is LAST-WINS (a 2nd flag
+/// silently drops the 1st — verified), so the persona and the nudge MUST share a single flag or one
+/// clobbers the other. CLAUDE ONLY: cursor's persona is a rule file, bash/codex/commandcode have no
+/// CLI system-prompt channel → `[]` (parity with the old `role_args(false, _)` == `[]`). The nudge
+/// is appended for NON-worker panes only — a worker must never be told to recurse (depth>1 is
+/// rejected and a worker has no sidecar anyway). Pure → unit-tested below.
+fn append_system_prompt_args(is_claude: bool, role: Option<roles::AgentRole>, is_worker: bool) -> Vec<String> {
+    if !is_claude {
+        return Vec::new();
+    }
+    let mut payload = String::new();
+    if let Some(r) = role {
+        payload.push_str(roles::persona(r)); // persona FIRST so the role framing leads
+    }
+    if !is_worker {
+        if !payload.is_empty() {
+            payload.push_str("\n\n");
+        }
+        payload.push_str(DELEGATE_NUDGE);
+    }
+    if payload.is_empty() {
+        Vec::new()
+    } else {
+        vec!["--append-system-prompt".to_string(), payload]
+    }
+}
+
 /// A git worktree created for a workspace.
 pub struct Worktree {
     /// where the agent runs — the selected subfolder inside the worktree, or
@@ -605,14 +643,17 @@ impl Supervisor {
         for arg in mcp_args(spec.harness, claude_mcp_cfg.as_deref()) {
             cmd.arg(arg);
         }
-        // inject the per-role persona for CLAUDE (17-01): --append-system-prompt
-        // <persona>. Appended AFTER session + mcp args (sibling to those builders,
-        // never rewriting them). Cursor's persona is a rule file (written above);
-        // bash is a no-op — role_args(false, _) returns [] for both.
-        if let Some(role) = spec.role {
-            for arg in roles::role_args(matches!(spec.harness, Harness::Claude), role) {
-                cmd.arg(arg);
-            }
+        // inject the per-role persona (17-01) + the P1.8 when-to-delegate nudge for CLAUDE as ONE
+        // --append-system-prompt (claude's flag is LAST-WINS — a 2nd flag would silently clobber the
+        // 1st, so persona+nudge MUST share a single flag). Appended AFTER session + mcp args (sibling
+        // to those builders, never rewriting them). Cursor's persona is a rule file (written above);
+        // bash/codex/commandcode are no-ops → []. The nudge is for non-worker panes only.
+        for arg in append_system_prompt_args(
+            matches!(spec.harness, Harness::Claude),
+            spec.role,
+            spec.is_worker,
+        ) {
+            cmd.arg(arg);
         }
         // Phase-16: an UNATTENDED worker gets restrictive permission flags so it never
         // hits an approval prompt no human will answer. Composed LAST (the variadic
@@ -997,6 +1038,44 @@ mod tests {
             roles::AgentRole::Builder,
         );
         assert!(bash.is_empty());
+    }
+
+    // P1.8: the combined --append-system-prompt builder. claude's flag is LAST-WINS, so the persona
+    // and the when-to-delegate nudge MUST ride in ONE flag (these tests guard that regression).
+    #[test]
+    fn append_prompt_claude_noworker_norole_is_nudge_only() {
+        let a = append_system_prompt_args(true, None, false);
+        assert_eq!(a.len(), 2, "exactly one --append-system-prompt flag (k/v): {a:?}");
+        assert_eq!(a[0], "--append-system-prompt");
+        assert!(a[1].contains("team_delegate"), "payload carries the nudge: {}", a[1]);
+    }
+
+    #[test]
+    fn append_prompt_claude_noworker_role_has_both_persona_and_nudge() {
+        // The regression guard: a role'd claude pane must keep its persona AND gain the nudge in the
+        // SINGLE flag (last-wins would otherwise drop one).
+        let a = append_system_prompt_args(true, Some(roles::AgentRole::Coordinator), false);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0], "--append-system-prompt");
+        assert!(a[1].contains(roles::persona(roles::AgentRole::Coordinator)),
+            "persona preserved (not clobbered): {}", a[1]);
+        assert!(a[1].contains("team_delegate"), "nudge present: {}", a[1]);
+    }
+
+    #[test]
+    fn append_prompt_claude_worker_has_persona_not_nudge() {
+        // A worker keeps its persona but is NEVER nudged to delegate (no recursion).
+        let a = append_system_prompt_args(true, Some(roles::AgentRole::Builder), true);
+        assert_eq!(a[0], "--append-system-prompt");
+        assert!(a[1].contains(roles::persona(roles::AgentRole::Builder)));
+        assert!(!a[1].contains("team_delegate"), "worker is NOT nudged: {}", a[1]);
+    }
+
+    #[test]
+    fn append_prompt_nonclaude_is_empty() {
+        // cursor/bash/codex/commandcode have no CLI system-prompt channel → no flag, no nudge.
+        assert!(append_system_prompt_args(false, Some(roles::AgentRole::Scout), false).is_empty());
+        assert!(append_system_prompt_args(false, None, false).is_empty());
     }
 
     fn git(dir: &Path, args: &[&str]) -> std::process::Output {

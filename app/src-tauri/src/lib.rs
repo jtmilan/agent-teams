@@ -3355,6 +3355,96 @@ fn socket_delegate(
     }
 }
 
+/// P1.7 read-side: the delegate triple-gate state for the Delegate modal + the Settings arming UI.
+/// `delegate_live` is the BUILD gate — `cfg!` is a runtime bool here because the feature is defined
+/// in THIS crate's Cargo.toml, so the webview shows/disables controls with no conditional frontend
+/// compilation. `in_flight` lets the UI know a run is live even during the pre-worker orchestrate
+/// window. REPORTS only — never flips a gate. `read_mcp_config` fails SAFE (absent ⇒ all-OFF).
+#[tauri::command]
+fn delegate_gate_status(state: tauri::State<AppState>) -> serde_json::Value {
+    let cfg = read_mcp_config(&state.state_root);
+    let in_flight = state.delegation_in_flight.lock().unwrap().is_some();
+    serde_json::json!({
+        "allow_mutations": cfg.allow_mutations,
+        "autonomy_ceiling": cfg.autonomy_ceiling,
+        "delegate_live": cfg!(feature = "delegate-live"),
+        "in_flight": in_flight,
+    })
+}
+
+/// P1.5: the human "Delegate" toolbar button → spawn ephemeral workers. The webview reaches the
+/// backend via `invoke()` (like Bridge → `orchestrate`); it does NOT dial the UDS socket. `parent_id`
+/// is the ACTIVE PANE id the frontend tracks (the button is disabled when there is no live pane).
+///
+/// SECURITY: re-checks `allow_mutations` HERE (mirroring `handle_socket_request`) because this path
+/// BYPASSES the socket handler — without it the GUI button would skip the capability gate the
+/// agent/socket `team_delegate` path enforces, collapsing the triple gate to a double gate on the
+/// button path. `socket_delegate` then applies the autonomy + depth/goal/parent gates, and a
+/// non-`delegate-live` build returns `DELEGATE_UNAVAILABLE`. The full triple gate is preserved.
+#[tauri::command]
+fn delegate(
+    app: tauri::AppHandle,
+    parent_id: String,
+    goal: String,
+    max_workers: Option<u32>,
+    depth: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let allow = {
+        let st = app.state::<AppState>();
+        read_mcp_config(&st.state_root).allow_mutations
+    };
+    if mutation_gate(allow).is_err() {
+        return Err(
+            "MUTATIONS_DISABLED: allow_mutations is false in mcp-config.json — arm delegation first"
+                .into(),
+        );
+    }
+    let resp = socket_delegate(&app, &parent_id, &goal, max_workers.unwrap_or(3), depth.unwrap_or(1));
+    if resp.ok {
+        match resp.data {
+            Some(agent_teams_core::SocketData::Delegate { run_id, workers }) => {
+                Ok(serde_json::json!({ "run_id": run_id, "workers": workers }))
+            }
+            _ => Ok(serde_json::json!({})),
+        }
+    } else {
+        // Friendly "CODE: detail" the JS maps to human copy (delegateRefusalCopy).
+        Err(format!("{}: {}", resp.code, resp.detail))
+    }
+}
+
+/// P1.6: "Stop all workers" — the loud, always-reachable kill-switch (FR-14). Sets the shared
+/// `delegate_cancel` flag the detached controller checks at each phase boundary; on the next check it
+/// returns and its RAII `DelegateGuard` kills every `claude -p` child + sweeps worktrees + releases
+/// the in-flight slot. Sets ONLY the flag — `DelegateGuard` is the single owner of cleanup, so racing
+/// it with a direct child-kill would double-sweep. No-op if nothing is running. Always compiled: a
+/// default build has no controller to observe the flag.
+#[tauri::command]
+fn delegate_stop(state: tauri::State<AppState>) -> Result<(), String> {
+    state
+        .delegate_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// P1.7 write-side: arm/disarm autonomous delegation by writing `autonomy_ceiling` — the
+/// DELEGATION-SPECIFIC gate (only `delegate_precheck` + the controller's `cancelled()` read it), so
+/// this changes exactly what its "Arm autonomous delegation" label claims, nothing else. Read-modify-
+/// write the WHOLE `McpConfig` (mirroring `mcp_http_set_enabled`) so `allow_mutations`/`http_enabled`
+/// survive untouched. 0 = L0 (refused), >=1 = armed. Setting 0 on a LIVE run also halts it (the
+/// controller's `cancelled()` OR-arm re-reads this each phase). NEVER touches `allow_mutations` —
+/// that gate has blast radius beyond delegation, so it stays file-only by design in this slice.
+#[tauri::command]
+fn delegate_set_autonomy(state: tauri::State<AppState>, ceiling: u8) -> Result<(), String> {
+    let mut cfg: McpConfig = read_mcp_config(&state.state_root);
+    cfg.autonomy_ceiling = ceiling;
+    let path = mcp_config_path(&state.state_root)
+        .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
+    let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Wrap a worker's orchestrated subtask with the fan-in WRITE PROTOCOL — the SAME instruction
 /// the GUI Bridge appends in main.js (`buildTask`) at dispatch time. Tells the worker the EXACT
 /// absolute path to write its Markdown report to (`<run_dir>/<id>.md`) and the mandated H2
@@ -4963,6 +5053,14 @@ pub fn run() {
             capture_region,
             open_external,
             reveal_path,
+            // Phase-16 delegation UI (P1). Always compiled; the frontend gates visibility on
+            // delegate_gate_status().delegate_live, and socket_delegate self-refuses with
+            // DELEGATE_UNAVAILABLE in a default build. delegate re-checks allow_mutations (the
+            // GUI path bypasses handle_socket_request's gate).
+            delegate_gate_status,
+            delegate,
+            delegate_stop,
+            delegate_set_autonomy,
             send_input,
             resize_pty,
             read_output,
