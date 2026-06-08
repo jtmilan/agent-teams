@@ -187,6 +187,47 @@ pub fn inject_cursor_role(
     Ok(out)
 }
 
+/// Inject the agent-teams stdio MCP sidecar into a COMMANDCODE pane as a project-local
+/// `.mcp.json` at the worktree root — Command Code auto-discovers it (verified via
+/// `commandcode mcp list`). commandcode is STATE-BLIND (no hooks) but a first-class MCP
+/// CLIENT, so it reads the queue + the gated memory/task tools like cursor/codex
+/// (D56/D60). Mirrors [`inject_mcp_config`]'s cursor branch — SAME schema, the
+/// `/bin/sh -c "exec '<path>'"` wrapper (commandcode, like cursor, would split a spaced
+/// bundle path), and the SAME provenance env block (STATE_DIR/PANE_ID/REPO_KEY/
+/// TASK_SCOPE) — but writes `<worktree>/.mcp.json` (commandcode's project scope) and has
+/// a SEPARATE entry point (commandcode has no `InjectHarness`, being `inject: None`).
+///
+/// Like cursor's `.cursor/mcp.json` it OVERWRITES + git-excludes: the worktree is
+/// disposable (`.agent-teams-worktrees/<id>`), so a repo's own committed `.mcp.json` is
+/// shadowed only inside this ephemeral pane, never the real checkout. Additive sibling
+/// to [`inject_mcp_config`] / [`inject_cursor_role`] — do NOT fold in. std-only.
+pub fn inject_commandcode_mcp(
+    repo_dir: &Path,
+    templates_dir: &Path,
+    sidecar_bin: &Path,
+    state_root: &Path,
+    pane_id: &str,
+    repo_key: &str,
+) -> io::Result<PathBuf> {
+    const REL: &str = ".mcp.json";
+    let tmpl = fs::read_to_string(templates_dir.join("commandcode-mcp.tmpl.json"))?;
+    let rendered = tmpl
+        .replace("{{SIDECAR}}", &sidecar_bin.to_string_lossy())
+        .replace("{{STATE_DIR}}", &state_root.to_string_lossy())
+        .replace("{{PANE_ID}}", pane_id)
+        .replace("{{REPO_KEY}}", repo_key)
+        .replace("{{TASK_SCOPE}}", pane_id); // 4c: own-task transition scope = pane id
+
+    let out = repo_dir.join(REL);
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&out, rendered)?;
+    // keep `git status` clean — generated tooling, not project source (idempotent)
+    exclude_from_git(repo_dir, REL)?;
+    Ok(out)
+}
+
 /// Where an injected MCP config lands (claude vs cursor mechanism).
 enum McpTarget {
     /// Claude: a staged file OUTSIDE the worktree, passed by absolute path.
@@ -197,15 +238,52 @@ enum McpTarget {
 
 /// Append `rel` to the repo's `.git/info/exclude` (idempotent). No-op if the
 /// directory isn't a git repo.
-fn exclude_from_git(repo_dir: &Path, rel: &str) -> io::Result<()> {
-    let info_dir = repo_dir.join(".git/info");
-    if !info_dir.exists() {
-        return Ok(()); // not a git repo (or no .git/info) — nothing to exclude
+/// Resolve the `info/exclude` file git ACTUALLY reads for `repo_dir` — std-only,
+/// matching `git rev-parse --git-path info/exclude`:
+/// - normal repo (`<repo>/.git` is a DIR) → `<repo>/.git/info/exclude`.
+/// - linked WORKTREE (`<repo>/.git` is a FILE `gitdir: <gitdir>`) → the SHARED exclude
+///   in the common dir (`<gitdir>/<commondir>/info/exclude`, e.g. `../..` → `<main>/.git`).
+///   `info/exclude` lives in the common dir, NOT the per-worktree gitdir.
+/// Returns `None` when `repo_dir` is not a git repo (nothing to exclude).
+fn git_exclude_path(repo_dir: &Path) -> Option<PathBuf> {
+    let dotgit = repo_dir.join(".git");
+    let meta = fs::symlink_metadata(&dotgit).ok()?;
+    if meta.is_dir() {
+        return Some(dotgit.join("info").join("exclude"));
     }
-    let exclude = info_dir.join("exclude");
+    // linked worktree: `.git` is a file → `gitdir: <abs per-worktree gitdir>`
+    let content = fs::read_to_string(&dotgit).ok()?;
+    let gitdir = content.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let gitdir = PathBuf::from(gitdir);
+    // `<gitdir>/commondir` points to the common dir (relative to gitdir, or absolute);
+    // absent ⇒ the gitdir IS the common dir.
+    let common = match fs::read_to_string(gitdir.join("commondir")) {
+        Ok(s) => {
+            let rel = Path::new(s.trim()).to_path_buf();
+            if rel.is_absolute() { rel } else { gitdir.join(rel) }
+        }
+        Err(_) => gitdir.clone(),
+    };
+    Some(common.join("info").join("exclude"))
+}
+
+/// Append `rel` to the repo's real `info/exclude` (idempotent, exact-LINE match). No-op
+/// if `repo_dir` isn't a git repo OR the resolved `info/` dir is absent (a non-git
+/// fixture). Worktree-aware (D70 follow-up): the prior `<repo>/.git/info` join silently
+/// no-op'd in a linked worktree (`.git` is a FILE there) → injected `.mcp.json` /
+/// `.cursor/mcp.json` were NOT actually excluded → a bridge `git add -A` (D42) could
+/// commit a machine-specific config. `git_exclude_path` resolves the common-dir exclude.
+fn exclude_from_git(repo_dir: &Path, rel: &str) -> io::Result<()> {
+    let Some(exclude) = git_exclude_path(repo_dir) else {
+        return Ok(()); // not a git repo — nothing to exclude
+    };
+    match exclude.parent() {
+        Some(d) if d.exists() => {}
+        _ => return Ok(()), // resolved info/ dir absent (non-git fixture) — nothing to do
+    }
     let mut body = fs::read_to_string(&exclude).unwrap_or_default();
-    if body.contains(rel) {
-        return Ok(());
+    if body.lines().any(|l| l == rel) {
+        return Ok(()); // already excluded (exact line, not a substring)
     }
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
@@ -359,6 +437,102 @@ mod mcp_tests {
             1,
             "exclude entry must be idempotent: {body:?}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // commandcode: a project-local `.mcp.json` at the worktree ROOT (auto-discovered),
+    // same schema + /bin/sh -c exec wrapper + provenance env as cursor, git-excluded
+    // idempotently. The state-blind harness is still a first-class MCP client.
+    #[test]
+    fn commandcode_config_at_worktree_root_and_excluded_idempotently() {
+        let root = scratch("commandcode");
+        let repo = root.join("worktree");
+        let staged = root.join("staged-hooks");
+        let state = root.join("app-state");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::copy(
+            templates_dir().join("commandcode-mcp.tmpl.json"),
+            staged.join("commandcode-mcp.tmpl.json"),
+        )
+        .unwrap();
+
+        let sidecar = PathBuf::from("/abs/path/to/agent-teams-mcp");
+        let written =
+            inject_commandcode_mcp(&repo, &staged, &sidecar, &state, "ws-cc-p0", "ws-cc")
+                .expect("inject commandcode");
+
+        // project scope = `.mcp.json` at the worktree ROOT
+        assert_eq!(written, repo.join(".mcp.json"));
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&written).unwrap()).expect("parseable JSON");
+        let srv = &v["mcpServers"]["agent-teams"];
+        // same /bin/sh -c exec wrapper as cursor (spaced bundle path safety)
+        assert_eq!(srv["command"], "/bin/sh");
+        assert_eq!(srv["args"][0], "-c");
+        assert_eq!(srv["args"][1], "exec '/abs/path/to/agent-teams-mcp'");
+        // the D56/D60 provenance env block (same channel as claude/cursor/codex)
+        assert_eq!(srv["env"]["AGENT_TEAMS_STATE_DIR"], state.to_string_lossy().as_ref());
+        assert_eq!(srv["env"]["AGENT_TEAMS_PANE_ID"], "ws-cc-p0");
+        assert_eq!(srv["env"]["AGENT_TEAMS_MEMORY_REPO_KEY"], "ws-cc");
+        assert_eq!(srv["env"]["AGENT_TEAMS_TASK_SCOPE"], "ws-cc-p0");
+
+        // excluded exactly once, idempotent on a second inject
+        inject_commandcode_mcp(&repo, &staged, &sidecar, &state, "ws-cc-p0", "ws-cc")
+            .expect("inject commandcode again");
+        let body = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            body.matches(".mcp.json").count(),
+            1,
+            "exclude entry must be idempotent: {body:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // D70 follow-up: the bug only reproduces in a REAL linked worktree (`.git` is a FILE
+    // → `<repo>/.git/info` doesn't exist), which the faked fixtures above mask. Use real
+    // `git worktree add` and assert the exclude lands in the COMMON dir (what git reads).
+    #[test]
+    fn exclude_from_git_is_worktree_aware_writes_common_dir_exclude() {
+        let root = scratch("wt-exclude");
+        let main = root.join("main");
+        fs::create_dir_all(&main).unwrap();
+        let git = |args: &[&str], cwd: &std::path::Path| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        };
+        git(&["init", "-q"], &main);
+        git(&["config", "user.email", "t@t"], &main);
+        git(&["config", "user.name", "t"], &main);
+        fs::write(main.join("README"), "x").unwrap();
+        git(&["add", "-A"], &main);
+        git(&["commit", "-qm", "init"], &main);
+        let wt = root.join("wt");
+        git(&["worktree", "add", "-q", wt.to_str().unwrap()], &main);
+
+        // precondition: a linked worktree's `.git` is a FILE (the bug's root cause)
+        assert!(wt.join(".git").is_file(), "linked worktree .git must be a file");
+        // OLD behavior would no-op (no `<wt>/.git/info`); NEW lands in the common exclude.
+        assert!(!wt.join(".git/info").exists(), "no per-worktree .git/info dir");
+
+        exclude_from_git(&wt, ".mcp.json").expect("exclude in worktree");
+        let common_exclude = main.join(".git/info/exclude");
+        let body = fs::read_to_string(&common_exclude).expect("common exclude written");
+        assert!(
+            body.lines().any(|l| l == ".mcp.json"),
+            "pattern must land in the COMMON dir exclude (what git reads): {body:?}"
+        );
+        // idempotent across a second inject (exact-line dedup)
+        exclude_from_git(&wt, ".mcp.json").expect("exclude again");
+        let body2 = fs::read_to_string(&common_exclude).unwrap();
+        assert_eq!(body2.matches(".mcp.json").count(), 1, "idempotent: {body2:?}");
 
         let _ = fs::remove_dir_all(&root);
     }

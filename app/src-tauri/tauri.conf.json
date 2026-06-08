@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Agent Teams",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "identifier": "com.jeffrymilan.agentteams",
   "build": {
     "frontendDist": "../src"
@@ -29,6 +29,7 @@
       "../../core/hooks/cursor-hooks.tmpl.json": "hooks/cursor-hooks.tmpl.json",
       "../../core/hooks/claude-mcp.tmpl.json": "hooks/claude-mcp.tmpl.json",
       "../../core/hooks/cursor-mcp.tmpl.json": "hooks/cursor-mcp.tmpl.json",
+      "../../core/hooks/commandcode-mcp.tmpl.json": "hooks/commandcode-mcp.tmpl.json",
       "../../core/hooks/cursor-role.tmpl.md": "hooks/cursor-role.tmpl.md",
       "models/ggml-tiny.en.bin": "models/ggml-tiny.en.bin"
     },

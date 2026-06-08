@@ -10,7 +10,8 @@
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use state_adapter::inject::{
-    inject, inject_cursor_role, inject_mcp_config, InjectConfig, InjectHarness,
+    inject, inject_commandcode_mcp, inject_cursor_role, inject_mcp_config, InjectConfig,
+    InjectHarness,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,6 +62,13 @@ pub enum Harness {
     /// state into the who-needs-you queue (state-blind). Deeper integration (Codex
     /// `notify`/MCP-driven state, role persona) is a deferred follow-up.
     Codex,
+    /// Command Code CLI (`commandcode` binary — an account-based "learns your taste"
+    /// coding agent). Spawnable interactive TUI, but like codex/bash it has NO hook
+    /// mechanism today → `inject: None` → STATE-BLIND (no who-needs-you queue report).
+    /// Unlike codex it needs static startup-suppression flags (`--skip-onboarding -t`,
+    /// see `spawn_args`) so an automated spawn doesn't block on taste-onboarding / the
+    /// trust prompt. Conversation resume (`-r`/`-c`), MCP, role persona = deferred.
+    CommandCode,
 }
 
 /// The data-driven, per-variant facts about a harness (Phase 2 / preset-wizard
@@ -84,6 +92,11 @@ pub struct HarnessDescriptor {
     pub wire: &'static str,
     /// human display label for the wizard dropdown / harness grid (`"Claude"`).
     pub display: &'static str,
+    /// static CLI args appended to EVERY spawn of this variant — a pure constant
+    /// (NOT runtime state, so it lives here, not in `session_args`). Empty for most;
+    /// state-blind harnesses may need startup-suppression flags (commandcode:
+    /// `--skip-onboarding -t`). `&'static [&'static str]` keeps the `Copy` derive.
+    pub spawn_args: &'static [&'static str],
 }
 
 impl Harness {
@@ -96,18 +109,21 @@ impl Harness {
                 inject: Some(InjectHarness::Claude),
                 wire: "claude",
                 display: "Claude",
+                spawn_args: &[],
             },
             Harness::Cursor => HarnessDescriptor {
                 command: "cursor-agent",
                 inject: Some(InjectHarness::Cursor),
                 wire: "cursor",
                 display: "Cursor",
+                spawn_args: &[],
             },
             Harness::Bash => HarnessDescriptor {
                 command: "bash",
                 inject: None,
                 wire: "bash",
                 display: "Bash",
+                spawn_args: &[],
             },
             Harness::Codex => HarnessDescriptor {
                 command: "codex",
@@ -115,14 +131,26 @@ impl Harness {
                 inject: None,
                 wire: "codex",
                 display: "Codex",
+                spawn_args: &[],
+            },
+            Harness::CommandCode => HarnessDescriptor {
+                command: "commandcode",
+                // State-blind like codex (no hooks). `--skip-onboarding` skips the taste
+                // onboarding and `-t`/--trust auto-trusts the project, so an automated
+                // spawn never blocks on a startup prompt (these suppress STARTUP only —
+                // mid-session tool prompts are still answered live in the TUI, Model-A).
+                inject: None,
+                wire: "commandcode",
+                display: "CommandCode",
+                spawn_args: &["--skip-onboarding", "-t"],
             },
         }
     }
 
     /// All variants — for enumerating in the harness catalog / wizard UI and for a
     /// table-driven `parse_harness` (no per-variant arm to forget).
-    pub fn all() -> [Harness; 4] {
-        [Harness::Claude, Harness::Cursor, Harness::Bash, Harness::Codex]
+    pub fn all() -> [Harness; 5] {
+        [Harness::Claude, Harness::Cursor, Harness::Bash, Harness::Codex, Harness::CommandCode]
     }
 
     fn command(self) -> CommandBuilder {
@@ -187,9 +215,10 @@ fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec
             None => vec![],
         },
         Harness::Cursor if resume => vec!["--continue".into()],
-        // codex: no settable session id + no resume flag wired → fresh spawn each time
-        // (like bash). Conversation-level resume for codex is a deferred follow-up.
-        Harness::Cursor | Harness::Bash | Harness::Codex => vec![],
+        // codex + commandcode: no settable session id + no resume flag wired → fresh
+        // spawn each time (like bash). Conversation-level resume is a deferred follow-up.
+        // (commandcode HAS -r/-c, but wiring it needs an on-disk safety net like cursor's.)
+        Harness::Cursor | Harness::Bash | Harness::Codex | Harness::CommandCode => vec![],
     }
 }
 
@@ -212,9 +241,9 @@ fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
             None => vec![],
         },
         Harness::Cursor => vec!["--approve-mcps".into()],
-        // codex: no read-only sidecar wired today (codex consumes MCP via its own
-        // `~/.codex` config / `codex mcp`, not a CLI flag) → none, like bash.
-        Harness::Bash | Harness::Codex => vec![],
+        // codex + commandcode: no read-only sidecar wired today (each consumes MCP via
+        // its own config / `mcp` subcommand, not a CLI flag) → none, like bash.
+        Harness::Bash | Harness::Codex | Harness::CommandCode => vec![],
     }
 }
 
@@ -526,6 +555,30 @@ impl Supervisor {
             }
         }
 
+        // commandcode is state-blind (no InjectHarness, so it skips the block above) but
+        // a first-class MCP CLIENT: write its project-local `.mcp.json` at the pane cwd
+        // (auto-discovered) so it reads the queue + the gated memory/task tools like
+        // cursor/codex (D56/D60). SEPARATE from hook injection (codex proved a state-blind
+        // harness still gets MCP). Best-effort — a write failure degrades to "no MCP in
+        // the pane", never a failed spawn (parity with the inject block above, AC-6).
+        // Gated on `!is_worker` to mirror the inject_mcp_config gate above (PR #137 —
+        // autonomous workers skip the sidecar); commandcode panes are never workers
+        // today (workers are claude-only), so this is defensive consistency.
+        if !spec.is_worker && matches!(spec.harness, Harness::CommandCode) {
+            if let Err(e) = inject_commandcode_mcp(
+                &spec.worktree,
+                hooks_dir,
+                sidecar_bin,
+                state_root,
+                &spec.id,
+                &ws_key,
+            ) {
+                eprintln!(
+                    "[agent-teams] inject_commandcode_mcp failed (commandcode pane will have no MCP): {e}"
+                );
+            }
+        }
+
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -538,6 +591,12 @@ impl Supervisor {
         let mut cmd = spec.harness.command();
         // create dictates a session id; reopen resumes it (Plan 04-02)
         for arg in session_args(spec.harness, spec.session_id.as_deref(), spec.resume) {
+            cmd.arg(arg);
+        }
+        // per-harness static spawn flags (commandcode --skip-onboarding -t). A pure
+        // constant of the variant (descriptor), appended AFTER session_args so the
+        // conversation-selection argv is unchanged; [] for every other harness.
+        for arg in spec.harness.descriptor().spawn_args {
             cmd.arg(arg);
         }
         // inject the read-only MCP sidecar flags (16-01 / D56): claude additive
@@ -783,10 +842,34 @@ mod tests {
     }
 
     #[test]
+    fn session_args_commandcode_never() {
+        // commandcode resume is deferred → no session/resume args (like codex). Its
+        // startup-suppression flags live in descriptor().spawn_args, NOT here.
+        assert!(session_args(Harness::CommandCode, Some("abc"), false).is_empty());
+        assert!(session_args(Harness::CommandCode, Some("abc"), true).is_empty());
+        assert!(session_args(Harness::CommandCode, None, true).is_empty());
+    }
+
+    #[test]
+    fn commandcode_descriptor_spawn_args_suppress_startup() {
+        // the ONE thing that distinguishes commandcode from codex: static spawn flags.
+        let cc = Harness::CommandCode.descriptor();
+        assert_eq!(cc.command, "commandcode");
+        assert_eq!(cc.wire, "commandcode");
+        assert!(cc.inject.is_none(), "commandcode is state-blind (no hook injection)");
+        assert_eq!(cc.spawn_args, &["--skip-onboarding", "-t"]);
+        // every OTHER harness has no static spawn args (so the spawn loop is a no-op).
+        for h in [Harness::Claude, Harness::Cursor, Harness::Bash, Harness::Codex] {
+            assert!(h.descriptor().spawn_args.is_empty(), "{h:?} has no spawn_args");
+        }
+    }
+
+    #[test]
     fn harness_catalog_includes_codex_and_is_internally_consistent() {
         let all = Harness::all();
-        assert_eq!(all.len(), 4, "Claude, Cursor, Bash, Codex");
+        assert_eq!(all.len(), 5, "Claude, Cursor, Bash, Codex, CommandCode");
         assert!(all.contains(&Harness::Codex));
+        assert!(all.contains(&Harness::CommandCode));
         // every descriptor is complete, wires are unique, and each round-trips through
         // the wire id (the table-driven parse_harness keys on exactly this).
         let mut wires: Vec<&str> = all.iter().map(|h| h.descriptor().wire).collect();
@@ -844,6 +927,14 @@ mod tests {
         assert!(mcp_args(Harness::Codex, None).is_empty());
         let p = PathBuf::from("/staged/x.json");
         assert!(mcp_args(Harness::Codex, Some(&p)).is_empty());
+    }
+
+    #[test]
+    fn mcp_args_commandcode_never() {
+        // commandcode consumes MCP via its own config, not a spawn-time CLI flag.
+        assert!(mcp_args(Harness::CommandCode, None).is_empty());
+        let p = PathBuf::from("/staged/x.json");
+        assert!(mcp_args(Harness::CommandCode, Some(&p)).is_empty());
     }
 
     #[test]
