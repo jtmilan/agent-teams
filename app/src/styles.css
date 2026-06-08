@@ -598,6 +598,13 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .dg-result-note { font-size: 11px; line-height: 1.4; color: var(--muted); margin-bottom: var(--s-2); }
 /* token/cost meter — monospace, muted; the run's orchestrator+workers+synthesizer total. */
 .dg-result-cost { font-family: var(--font-mono); font-size: 11px; line-height: 1.4; color: var(--fg-secondary); margin-bottom: var(--s-2); }
+/* section header inside the Delegations panel — "Run history · N" / "Live workers · M". */
+.dg-section {
+  font-size: 11px; font-weight: var(--fw-semibold); letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--fg-secondary); margin: var(--s-3) 0 var(--s-2); padding-bottom: var(--s-1);
+  border-bottom: 1px solid var(--line);
+}
+.dg-section:first-child { margin-top: 0; }
 /* audit line — when the run happened (the history trail). */
 .dg-result-when { font-size: 10px; line-height: 1.4; color: var(--muted); margin-bottom: var(--s-2); }
 /* the FULL prompt sent to the flywheel — verbatim, selectable/copyable, scrolls if long so a big

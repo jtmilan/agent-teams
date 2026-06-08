@@ -3772,6 +3772,14 @@ function renderDelegations() {
   // run_id (delegate-<unix-ms>). Live + history-rehydrated runs sort together.
   const runTs = (id, r) => (r && r.ts_ms) || parseInt(String(id).replace(/^delegate-/, ""), 10) || 0;
   const runsSorted = [...dgRuns.entries()].sort((a, b) => runTs(b[0], b[1]) - runTs(a[0], a[1]));
+  // Labeled section so the persistent run cards READ as the audit trail (they survive restart),
+  // not as transient "live worker" output.
+  if (runsSorted.length) {
+    const h = document.createElement("div");
+    h.className = "dg-section";
+    h.textContent = `Run history · ${runsSorted.length}`;
+    list.appendChild(h);
+  }
   for (const [runId, run] of runsSorted) {
     const v = (run.verdict || "").toLowerCase();
     const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory";
@@ -3877,6 +3885,12 @@ function renderDelegations() {
   }
   const workers = [...dgWorkers.entries()];
   if (empty) empty.classList.toggle("hidden", workers.length > 0 || dgRuns.size > 0);
+  if (workers.length) {
+    const h = document.createElement("div");
+    h.className = "dg-section";
+    h.textContent = `Live workers · ${workers.length}`;
+    list.appendChild(h);
+  }
   for (const [id, w] of workers) {
     const card = document.createElement("div");
     card.className = "dg-worker";
