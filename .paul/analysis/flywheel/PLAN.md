@@ -78,6 +78,30 @@ controller + bridge fold + the verdict primitives.
 - **Phase 3 — gated PR tail, human-merge-ONLY (full flywheel).** Controller opens a PR on Pass.
   Ships to users ONLY after the extended security review + throwaway-repo live-verify clear.
 
+## Phase 2 — live-verify prereqs (HARD acceptance criteria, found by review)
+
+The write→commit→fold→test FLOW has ZERO executable coverage. Before arming `flywheel_apply`
+on a throwaway repo, TWO setup conditions must hold or the run false-REJECTs and reads as "the
+fix was bad" when it wasn't:
+
+1. **`bridge-tests.json` MUST be on the fold base (`main`), not just the feature branch.** The
+   integration tree is `main`-based (`assemble_integration_blocking` pins `base = rev-parse main`),
+   so `delegate_synthesize` → `resolve_test_manifests(<integ>)` reads `<integ>/bridge-tests.json`
+   = main's copy. It currently lives on `feat/flywheel-phase0` only → on main it falls back to the
+   app crate → fresh worktree lacks the gitignored `ggml-tiny.en.bin` → build-fail → REJECT every
+   run (the exact false-REJECT the file prevents). **Verify-check:** `git show main:bridge-tests.json`
+   succeeds on the live-verify repo before arming. (Merge the flywheel chain to main first, or seed
+   the file on the throwaway repo's main.)
+
+2. **Run the live-verify from a `HEAD == main` checkout** (or land stale-base sync first).
+   `add_worktree` forks workers from **HEAD** (`git worktree add -B <branch>` with no start-point),
+   but the fold pins `--merge-base=main`. If HEAD ≠ main, `merge-tree` pulls the ENTIRE HEAD−main
+   delta into the integration tree, not just the fix → garbage merge. **Verify-check:**
+   `git rev-parse HEAD == git rev-parse main` on the parent pane's repo before arming. The durable
+   fix (deferred, now a CORRECTNESS prereq for any HEAD≠main run): either base the fold on the
+   worker fork-point instead of hardcoded `main`, or rebase/sync worker worktrees onto `main` at
+   dispatch. NOTE: this latent mismatch also affects the existing Bridge two-wave fold.
+
 ## Dependency
 
 Stacks on **PR #146** (`feat/delegate-ux-p1` — the delegate UX it reuses). Flywheel can't merge

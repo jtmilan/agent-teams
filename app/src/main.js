@@ -3717,24 +3717,39 @@ function renderDelegations() {
     meanEl.textContent = ux.mean;
     rcard.appendChild(meanEl);
 
-    // always-on honest note: delegation returns a REPORT, it does not change your repo (single-wave)
+    // honest note — accurate per mode: a shipped run opened a PR (NEVER merged to main); a
+    // report/local run merged nothing to main. The universally-true claim is "nothing was merged
+    // to main" (Bridge/delegate/flywheel never merge — the human does).
     const noteEl = document.createElement("div");
     noteEl.className = "dg-result-note";
-    noteEl.textContent = "📄 This is a report — nothing in your repo was changed.";
+    noteEl.textContent = run.pr_url
+      ? "🔀 A PR is open from a tested merge — review + merge it. Pressing Flywheel again opens a NEW PR."
+      : "📄 Nothing was merged to your main branch — review the report and act on it.";
     rcard.appendChild(noteEl);
 
-    if (run.path) {
+    if (run.path || run.pr_url) {
       const foot = document.createElement("div");
       foot.className = "dg-result-foot";
-      const pathEl = document.createElement("span");
-      pathEl.className = "dg-result-path";
-      pathEl.textContent = run.path; // REAL path from the event (final.md / final.HELD.md)
-      const openBtn = document.createElement("button");
-      openBtn.className = "dg-open";
-      openBtn.type = "button";
-      openBtn.textContent = "Open report ↗";
-      openBtn.addEventListener("click", () => dgOpenResult(run.path)); // P0.3
-      foot.append(pathEl, openBtn);
+      if (run.path) {
+        const pathEl = document.createElement("span");
+        pathEl.className = "dg-result-path";
+        pathEl.textContent = run.path; // REAL path from the event (final.md / final.HELD.md)
+        const openBtn = document.createElement("button");
+        openBtn.className = "dg-open";
+        openBtn.type = "button";
+        openBtn.textContent = "Open report ↗";
+        openBtn.addEventListener("click", () => dgOpenResult(run.path)); // P0.3
+        foot.append(pathEl, openBtn);
+      }
+      if (run.pr_url) {
+        // Phase 3: the controller pushed the integration branch + opened a PR (human merges).
+        const prBtn = document.createElement("button");
+        prBtn.className = "dg-open";
+        prBtn.type = "button";
+        prBtn.textContent = "Open PR ↗";
+        prBtn.addEventListener("click", () => dgOpenPR(run.pr_url));
+        foot.append(prBtn);
+      }
       rcard.appendChild(foot);
     }
     list.appendChild(rcard);
@@ -3834,6 +3849,15 @@ async function dgOpenResult(path) {
   if (!path) return;
   if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
   try { await invoke("reveal_path", { path }); }
+  catch (e) { showToast(String(e)); }
+}
+
+// Phase 3: open the PR URL the controller created (https://…) in the default browser via
+// open_external. Backend-supplied URL (from `gh pr create`), never worker stdout.
+async function dgOpenPR(url) {
+  if (!url) return;
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  try { await invoke("open_external", { url }); }
   catch (e) { showToast(String(e)); }
 }
 
@@ -3940,6 +3964,8 @@ if (tauriEvent && tauriEvent.listen) {
       verdict: typeof p.verdict === "string" ? p.verdict : "",
       path: typeof p.path === "string" ? p.path : "",
       digest: typeof p.digest === "string" ? p.digest : "",
+      // Phase 3: present only when a shipped run opened a PR (null/absent otherwise).
+      pr_url: typeof p.pr_url === "string" ? p.pr_url : "",
     });
     if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
     dgUpdateBadge();

@@ -265,7 +265,7 @@ fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
 ///   worktree cwd, else the out-of-cwd report write is denied under dontAsk).
 ///
 /// MUST be composed LAST in the spawn argv (the variadic `--allowedTools` runs to the end).
-pub fn worker_args(harness: Harness, is_worker: bool, extra_dirs: &[PathBuf]) -> Vec<String> {
+pub fn worker_args(harness: Harness, is_worker: bool, write_mode: bool, extra_dirs: &[PathBuf]) -> Vec<String> {
     if !is_worker || !matches!(harness, Harness::Claude) {
         return vec![];
     }
@@ -280,7 +280,7 @@ pub fn worker_args(harness: Harness, is_worker: bool, extra_dirs: &[PathBuf]) ->
     // appended after worker_args in Supervisor::spawn, so this is safe (a terminating flag
     // would be needed only if a positional/flag followed).
     a.push("--allowedTools".into());
-    for t in [
+    let mut tools: Vec<&str> = vec![
         "Read",
         "Grep",
         "Glob",
@@ -295,7 +295,18 @@ pub fn worker_args(harness: Harness, is_worker: bool, extra_dirs: &[PathBuf]) ->
         "Bash(cargo test:*)",
         "Bash(cargo build:*)",
         "Bash(cargo check:*)",
-    ] {
+    ];
+    if write_mode {
+        // Flywheel write-mode (Phase 2, gated by flywheel_apply): the worker FIXES code and
+        // COMMITS it on its isolated branch so the controller can fold the branches. `git add`/
+        // `git commit` are LOCAL ONLY — `git push` stays DENIED above, so a worker can never
+        // publish; the integration fold (and, in Phase 3, the PR) is the controller's single,
+        // auditable action, never the worker's. Report-only workers (write_mode=false) keep the
+        // read-only-git allowlist.
+        tools.push("Bash(git add:*)");
+        tools.push("Bash(git commit:*)");
+    }
+    for t in tools {
         a.push(t.into());
     }
     a
@@ -658,7 +669,9 @@ impl Supervisor {
         // Phase-16: an UNATTENDED worker gets restrictive permission flags so it never
         // hits an approval prompt no human will answer. Composed LAST (the variadic
         // --allowedTools runs to the end of argv); a no-op (`[]`) for human panes.
-        for arg in worker_args(spec.harness, spec.is_worker, &spec.extra_dirs) {
+        // PTY workers are never flywheel write-mode (write-mode is the headless flywheel path
+        // in spawn_headless_worker); report-only allowlist here.
+        for arg in worker_args(spec.harness, spec.is_worker, false, &spec.extra_dirs) {
             cmd.arg(arg);
         }
         cmd.cwd(&spec.worktree);
@@ -981,14 +994,14 @@ mod tests {
     #[test]
     fn worker_args_only_for_claude_workers_and_carries_the_no_stall_contract() {
         // Human panes (is_worker=false) stay interactive — NO permission flags, any harness.
-        assert!(worker_args(Harness::Claude, false, &[]).is_empty());
-        assert!(worker_args(Harness::Cursor, false, &[]).is_empty());
+        assert!(worker_args(Harness::Claude, false, false, &[]).is_empty());
+        assert!(worker_args(Harness::Cursor, false, false, &[]).is_empty());
         // A non-claude worker gets nothing (the flags are claude-specific; MVP spawns claude).
-        assert!(worker_args(Harness::Bash, true, &[]).is_empty());
-        assert!(worker_args(Harness::Codex, true, &[]).is_empty());
+        assert!(worker_args(Harness::Bash, true, false, &[]).is_empty());
+        assert!(worker_args(Harness::Codex, true, false, &[]).is_empty());
 
         let dir = PathBuf::from("/repo/bridge/delegate-1");
-        let a = worker_args(Harness::Claude, true, std::slice::from_ref(&dir));
+        let a = worker_args(Harness::Claude, true, false, std::slice::from_ref(&dir));
         let joined = a.join(" ");
         // dontAsk is load-bearing: it AUTO-DENIES (no prompt) non-allowlisted tools, so an
         // unattended worker fails fast instead of hanging — default/acceptEdits would prompt.
@@ -1008,6 +1021,33 @@ mod tests {
         let allow_pos = a.iter().position(|s| s == "--allowedTools").unwrap();
         assert!(a[allow_pos + 1..].iter().all(|s| !s.starts_with("--")),
             "no flag may follow the variadic --allowedTools");
+        // report-only (write_mode=false) must NOT grant add/commit — a worker that can't change
+        // the repo is the report-only default; write is the deliberate Phase-2 escalation.
+        assert!(!a.iter().any(|s| s == "Bash(git add:*)" || s == "Bash(git commit:*)"),
+            "report-only worker must NOT be able to git add/commit");
+    }
+
+    // Flywheel write-mode (Phase 2): the ONLY delta vs report-only is +git add +git commit, so the
+    // worker can commit its fix on its branch for the controller to fold. git push STAYS denied
+    // (local-only escalation); --allowedTools stays variadic-last. Pure → unit-pinned.
+    #[test]
+    fn worker_args_write_mode_adds_local_commit_but_never_push() {
+        let dir = PathBuf::from("/repo/bridge/flywheel-1");
+        let w = worker_args(Harness::Claude, true, true, std::slice::from_ref(&dir));
+        // the write-mode escalation: add + commit are now allowed.
+        assert!(w.iter().any(|s| s == "Bash(git add:*)"), "write-mode must allow git add");
+        assert!(w.iter().any(|s| s == "Bash(git commit:*)"), "write-mode must allow git commit");
+        // push is STILL denied — a worker can never publish; the PR is the controller's action.
+        assert!(w.windows(2).any(|p| p[0] == "--disallowedTools" && p[1] == "Bash(git push:*)"),
+            "write-mode must STILL deny git push");
+        let allow_pos = w.iter().position(|s| s == "--allowedTools").unwrap();
+        assert!(!w[allow_pos..].iter().any(|s| s.contains("git push")),
+            "git push must never be in the allow set");
+        // --allowedTools stays LAST (no flag after the added tools).
+        assert!(w[allow_pos + 1..].iter().all(|s| !s.starts_with("--")),
+            "no flag may follow --allowedTools even in write-mode");
+        // a non-worker is still empty regardless of write_mode.
+        assert!(worker_args(Harness::Claude, false, true, &[]).is_empty());
     }
 
     // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona
