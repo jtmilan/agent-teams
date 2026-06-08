@@ -196,6 +196,21 @@ fn default_registry_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("agent-teams-worktrees.jsonl"))
 }
 
+/// A SIBLING of `state_root`, named `<state-name>-<suffix>` (mirrors `default_registry_path`), so
+/// it SURVIVES the startup state-dir wipe. ANYTHING that must outlive a restart — the delegate run
+/// audit log + the persisted report copies — MUST live here, NOT inside `state_root` (which is
+/// wiped on every launch). Computed from the ACTUAL runtime `state_root` (not the global default).
+fn state_sibling(state_root: &Path, suffix: &str) -> PathBuf {
+    let name = state_root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agent-teams".to_string());
+    state_root
+        .parent()
+        .map(|p| p.join(format!("{name}-{suffix}")))
+        .unwrap_or_else(|| PathBuf::from(format!("agent-teams-{suffix}")))
+}
+
 // ---- dev self-updater ---------------------------------------------------
 // Lets a dogfooded install (running from /Applications) notice when a fresh
 // `tauri build` lands in the dev tree and offer a one-click swap+relaunch —
@@ -3503,10 +3518,11 @@ struct DelegateRunRecord {
 fn append_delegate_run_record(state_root: &Path, rec: &DelegateRunRecord) {
     use std::io::Write;
     if let Ok(line) = serde_json::to_string(rec) {
+        // SIBLING of state_root → survives the startup wipe (inside state_root it would be erased).
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(state_root.join("delegate-runs.jsonl"))
+            .open(state_sibling(state_root, "delegate-runs.jsonl"))
         {
             let _ = writeln!(f, "{line}");
         }
@@ -3528,7 +3544,8 @@ fn parse_run_history(body: &str) -> Vec<DelegateRunRecord> {
 
 #[tauri::command]
 fn delegate_run_history(state: tauri::State<AppState>) -> Vec<DelegateRunRecord> {
-    let body = std::fs::read_to_string(state.state_root.join("delegate-runs.jsonl")).unwrap_or_default();
+    // SIBLING of state_root (survives the startup wipe) — must match append_delegate_run_record.
+    let body = std::fs::read_to_string(state_sibling(&state.state_root, "delegate-runs.jsonl")).unwrap_or_default();
     parse_run_history(&body)
 }
 
@@ -4205,7 +4222,9 @@ fn delegate_controller(
             // History "Open report" survives workspace teardown. The card + audit record point at
             // this DURABLE copy; the PR body below still reads the in-repo file (it exists now).
             let report_path = {
-                let dir = app.state::<AppState>().state_root.join("flywheel-reports").join(run_id);
+                // SIBLING of state_root (NOT inside it — state_root is wiped on every startup, which
+                // would erase the audit copies). Survives restart + workspace teardown.
+                let dir = state_sibling(&app.state::<AppState>().state_root, "flywheel-reports").join(run_id);
                 let _ = std::fs::create_dir_all(&dir);
                 let name = res.path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("final.md"));
                 let dest = dir.join(name);
