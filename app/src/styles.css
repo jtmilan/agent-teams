@@ -500,6 +500,49 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .br-task-id { font-family: var(--font-mono); font-size: 11px; line-height: 1.3; color: var(--accent); margin-bottom: 3px; }
 .br-task-text { font-size: 12px; color: var(--fg); line-height: 1.4; white-space: pre-wrap; }
 
+/* ---- Delegations panel: watch headless delegate workers stream live. Mirrors the
+   Bridge modal (reuses .modal-card / .modal-actions). Only the per-worker card, the
+   status pill, and the scrolling log feed are new. ---- */
+#delegations { position: fixed; inset: 0; background: var(--scrim); display: flex; align-items: center; justify-content: center; }
+#delegations .modal-card { width: 680px; max-width: 92vw; }
+#delegations .modal-card h2 { display: inline-flex; align-items: center; gap: var(--s-2); }
+#delegations .modal-card h2 .icon { width: 15px; height: 15px; }
+#dg-list { display: flex; flex-direction: column; gap: var(--s-3); max-height: 60vh; overflow-y: auto; margin-bottom: var(--s-3); }
+.dg-worker { background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-3); padding: var(--s-3); }
+.dg-worker-head { display: flex; align-items: center; gap: var(--s-2); margin-bottom: var(--s-2); }
+.dg-worker-id { font-family: var(--font-mono); font-size: 11px; line-height: 1.3; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dg-pill {
+  font-family: var(--font-mono); font-size: 10px; line-height: 1.3; font-weight: var(--fw-medium);
+  border-radius: var(--r-pill); padding: 2px var(--s-2); white-space: nowrap;
+  background: var(--accent); color: var(--on-accent);
+}
+.dg-pill.running { background: var(--need); color: var(--on-attention); }
+.dg-pill.done { background: var(--accent); color: var(--on-accent); }
+.dg-pill.retired { background: var(--bg-hover); color: var(--muted); border: 1px solid var(--line); }
+.dg-feed {
+  font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: var(--fg);
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-2);
+  padding: var(--s-2); max-height: 200px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.dg-line { white-space: pre-wrap; word-break: break-word; }
+.dg-line.tool { color: var(--accent); }
+.dg-line.raw { color: var(--muted); }
+.dg-final { font-family: var(--font-mono); font-size: 10px; line-height: 1.4; color: var(--muted); margin-top: var(--s-2); white-space: pre-wrap; word-break: break-all; }
+.dg-badge {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px;
+  padding: 0 4px; margin-left: 4px; border-radius: var(--r-pill);
+  background: var(--need); color: var(--on-attention); font-size: 10px; font-weight: var(--fw-semibold); line-height: 16px;
+}
+#delegations-btn {
+  background: var(--panel); color: var(--fg); border: 1px solid var(--line);
+  border-radius: var(--r-2); padding: var(--s-2) var(--s-3); font-size: 12px; font-weight: var(--fw-medium);
+  cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+#delegations-btn:hover { border-color: var(--accent); }
+#delegations-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+
 /* ---- Speak & Send overlay (Plan 05-03): human-authored reply to the top
    who-needs-you agent. Model-A: nothing auto-generated, nothing auto-sent. ---- */
 #speak .modal-card { width: 460px; }

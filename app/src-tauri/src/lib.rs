@@ -87,6 +87,21 @@ struct AppState {
     // kill command (or the ceiling→0 poll) can signal an in-flight run (FR-14).
     #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
     delegate_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // Phase-16: live HEADLESS delegate workers (`claude -p`), keyed by worker id. NOT in
+    // `sups` (they aren't PTY Supervisors) → invisible to the rail/queue/orchestrate (so no
+    // stale empty tab); the guard kills the child + sweeps the worktree on retire.
+    // Observability is the streamed stdout (per-worker log + `delegate-worker-log` events),
+    // NOT a PTY tile. Inert unless `delegate-live`.
+    #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+    headless_workers: Mutex<HashMap<String, HeadlessWorker>>,
+}
+
+/// One live headless delegate worker: the `claude -p` child + its worktree (for kill + sweep).
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+struct HeadlessWorker {
+    child: std::process::Child,
+    git_root: PathBuf,
+    worktree: PathBuf,
 }
 
 /// Control handle for an in-flight push-to-talk capture. Holds only `Send` things —
@@ -3359,13 +3374,166 @@ const DELEGATE_WORKER_DEADLINE_SECS: u64 = 900;
 #[cfg(feature = "delegate-live")]
 const DELEGATE_POLL_SECS: u64 = 3;
 
-/// RAII cleanup for a live delegation (review Q5: NO PTY/worktree leak on ANY exit path —
-/// an early `return`, a `?`, or a panic). On drop it RETIRES every worker still recorded in
-/// `worker_registry[run_id]` (`close_workspace` → kill PTY + remove worktree + drop from the
-/// live registry), drops the registry entry, RELEASES the global in-flight slot (iff still
-/// ours), and clears the kill flag. The controller constructs this as its FIRST statement so
-/// the guard owns cleanup for the entire run. `close_workspace` is called WITHOUT holding the
-/// `worker_registry` lock (it takes `sups`/`meta`) — lock scopes stay disjoint.
+/// Spawn ONE delegate worker HEADLESS: `claude -p --output-format stream-json <task>` in a
+/// fresh isolated worktree, with the worker permission flags (dontAsk + tight allowlist +
+/// `--add-dir <run_dir>`). The task is the LAUNCH ARG — there is no interactive TUI, so none
+/// of the failure modes that stalled the PTY worker apply (no trust/plan-mode dialog to
+/// dismiss, no `\n`-submit). stdout (the stream-json event log) + stderr are drained on reader
+/// threads → appended to `<run_dir>/<id>.log` AND emitted as `delegate-worker-log` events so
+/// the UI can watch the worker live (it is NOT a visible PTY tile — that was the point of the
+/// PTY model that failed). The live `Child` is stored in `headless_workers` for kill/cleanup.
+#[cfg(feature = "delegate-live")]
+fn spawn_headless_worker(
+    app: &tauri::AppHandle,
+    run_id: &str,
+    wid: &str,
+    repo: &str,
+    run_dir: &str,
+    wrapped_task: &str,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    // isolated worktree off the parent repo — fail loud (a worker must never share the repo root).
+    let wt = add_worktree(Path::new(repo), wid).map_err(|e| format!("worktree create failed: {e}"))?;
+    let log_path = PathBuf::from(run_dir).join(format!("{wid}.log"));
+
+    let mut cmd = Command::new("claude");
+    // headless one-shot, structured streaming output (stream-json requires --verbose).
+    cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]);
+    // worker permission flags (the SSOT set; --add-dir grants the out-of-cwd report dir). These
+    // end with the variadic `--allowedTools …`, so the prompt CANNOT be a trailing arg (the
+    // variadic would swallow it — verified). The prompt goes via STDIN instead (the proven path
+    // from verify-worker-capability.sh).
+    for a in supervisor::worker_args(Harness::Claude, true, &[PathBuf::from(run_dir)]) {
+        cmd.arg(a);
+    }
+    cmd.current_dir(&wt.cwd)
+        .env("PATH", supervisor::harness_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = remove_worktree(&wt.git_root, wid, &wt.root);
+            return Err(format!("claude spawn failed: {e}"));
+        }
+    };
+    // Drain stdout + stderr on reader threads FIRST — BEFORE writing stdin — so claude's output
+    // is always being consumed; otherwise a large prompt plus a filling stdout pipe could
+    // deadlock (main thread blocked writing stdin while the child blocks writing stdout). The
+    // wrapped task is small today, but readers-first is the correct, deadlock-proof order.
+    // drain stdout → log file + UI events (one stream-json object per line).
+    if let Some(out) = child.stdout.take() {
+        let app2 = app.clone();
+        let run = run_id.to_string();
+        let w = wid.to_string();
+        let lp = log_path.clone();
+        std::thread::spawn(move || {
+            let mut logf = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some(f) = logf.as_mut() {
+                    let _ = writeln!(f, "{line}");
+                }
+                let _ = app2.emit(
+                    "delegate-worker-log",
+                    serde_json::json!({ "run_id": run, "worker": w, "line": line }),
+                );
+            }
+        });
+    }
+    // stderr → log file only (best-effort; claude diagnostics).
+    if let Some(err) = child.stderr.take() {
+        let lp = log_path.clone();
+        std::thread::spawn(move || {
+            let mut logf = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Some(f) = logf.as_mut() {
+                    let _ = writeln!(f, "[stderr] {line}");
+                }
+            }
+        });
+    }
+    // Now feed the wrapped task as the prompt via stdin, flush, and close it (EOF) so headless
+    // claude begins processing. Dropping the handle sends EOF; the explicit flush makes the EOF
+    // intent auditable. Readers above are already draining stdout/stderr → no deadlock.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(wrapped_task.as_bytes());
+        let _ = stdin.flush();
+        // stdin dropped here → EOF.
+    }
+
+    app.state::<AppState>().headless_workers.lock().unwrap().insert(
+        wid.to_string(),
+        HeadlessWorker { child, git_root: wt.git_root.clone(), worktree: wt.root.clone() },
+    );
+    // Register for guard cleanup ATOMICALLY with the live-child insert (co-located here, not in
+    // the controller after return) — closes the split window where the child is live but
+    // unregistered and an early return/panic would leak it past the DelegateGuard.
+    app.state::<AppState>()
+        .worker_registry
+        .lock()
+        .unwrap()
+        .entry(run_id.to_string())
+        .or_default()
+        .push(wid.to_string());
+    let _ = app.emit(
+        "delegate-worker-status",
+        serde_json::json!({ "run_id": run_id, "worker": wid, "status": "running", "repo": repo }),
+    );
+    Ok(())
+}
+
+/// Retire ONE headless worker: kill its child (if still running), reap it, remove its worktree
+/// (+ the `agent-teams/<id>` branch), and drop its per-pane state dir. Idempotent (a missing
+/// entry is a no-op). Emits a `delegate-worker-status` "retired" event so the UI can finalize.
+#[cfg(feature = "delegate-live")]
+fn retire_headless_worker(app: &tauri::AppHandle, wid: &str) {
+    let st = app.state::<AppState>();
+    // Snapshot the worker OUT of the map, releasing the lock BEFORE the git subprocess
+    // (remove_worktree shells out) — never hold headless_workers across a subprocess (it would
+    // block headless_run_settled / a concurrent retire on the git call).
+    let hw = st.headless_workers.lock().unwrap().remove(wid);
+    if let Some(mut hw) = hw {
+        let _ = hw.child.kill();
+        let _ = hw.child.wait();
+        let _ = remove_worktree(&hw.git_root, wid, &hw.worktree);
+    }
+    let _ = std::fs::remove_dir_all(st.state_root.join(wid));
+    let _ = app.emit(
+        "delegate-worker-status",
+        serde_json::json!({ "worker": wid, "status": "retired" }),
+    );
+}
+
+/// Settle check: a run is settled when EVERY dispatched worker is "done" — its report file has
+/// the `## BOUNDARIES` completion sentinel, OR its child process has exited (with or without a
+/// report — an early exit means it finished or abandoned; either way stop waiting on it), OR it
+/// is no longer tracked (already retired). The report-file sentinel is the definitive contract;
+/// child-exit is the secondary signal (a headless `-p` child exits when the task completes).
+#[cfg(feature = "delegate-live")]
+fn headless_run_settled(app: &tauri::AppHandle, dirp: &Path, ids: &[String]) -> bool {
+    let st = app.state::<AppState>();
+    let mut hw = st.headless_workers.lock().unwrap();
+    ids.iter().all(|id| {
+        let report = std::fs::read_to_string(dirp.join(format!("{id}.md"))).unwrap_or_default();
+        if report.contains("## BOUNDARIES") {
+            return true;
+        }
+        match hw.get_mut(id) {
+            Some(w) => matches!(w.child.try_wait(), Ok(Some(_))),
+            None => true,
+        }
+    })
+}
+
+/// RAII cleanup for a live delegation (review Q5: NO worker/worktree leak on ANY exit path —
+/// an early `return`, a `?`, or a panic). On drop it RETIRES every headless worker still
+/// recorded in `worker_registry[run_id]` (`retire_headless_worker` → kill the `claude -p`
+/// child + remove its worktree + drop its state dir), drops the registry entry, RELEASES the
+/// global in-flight slot (iff still ours), and clears the kill flag. The controller constructs
+/// this as its FIRST statement so the guard owns cleanup for the entire run. Retirement is done
+/// WITHOUT holding the `worker_registry` lock (it takes `headless_workers`) — scopes disjoint.
 #[cfg(feature = "delegate-live")]
 struct DelegateGuard {
     app: tauri::AppHandle,
@@ -3384,7 +3552,7 @@ impl Drop for DelegateGuard {
             .remove(&self.run_id)
             .unwrap_or_default();
         for wid in workers {
-            let _ = close_workspace(self.app.state::<AppState>(), wid);
+            retire_headless_worker(&self.app, &wid);
         }
         {
             let mut slot = st.delegation_in_flight.lock().unwrap();
@@ -3397,16 +3565,17 @@ impl Drop for DelegateGuard {
     }
 }
 
-/// The LIVE delegate controller (Phase-16 autonomous workers), run on a DETACHED thread so
-/// it NEVER blocks the serial socket accept loop (review Q1). Sequence: resolve the parent's
-/// repo → mint a bridge run dir → spawn ≤cap-fair invisible PTY workers in ISOLATED worktrees
-/// (B1 fail-loud, B2 occupancy gate) → right-size one subtask each via the ONE orchestrator →
-/// dispatch (one normalized line each) → poll until every worker's report completes / dies /
-/// times out → fan-in through the SAME ground-truthed synthesizer the Bridge uses → write ONE
-/// normalized digest line back to the parent pane. The RAII `DelegateGuard` (FIRST line)
-/// retires all workers + releases the in-flight slot on EVERY exit incl. panic (review Q5).
-/// Honors the kill-switch (`delegate_cancel` OR `autonomy_ceiling` dialed back to L0, FR-14)
-/// at each phase boundary.
+/// The LIVE delegate controller (Phase-16 autonomous workers), run on a DETACHED thread so it
+/// NEVER blocks the serial socket accept loop (review Q1). HEADLESS worker model (2026-06-07,
+/// after the PTY model stalled at startup dialogs/plan-mode + the long-task no-submit): resolve
+/// the parent's repo → mint a bridge run dir → B2 occupancy gate → ONE orchestrator right-sizes
+/// the goal into ≤budget subtasks → for each NON-EMPTY subtask, spawn a worker HEADLESS
+/// (`claude -p <wrapped task>` in an isolated worktree, the task as the launch ARG — no TUI to
+/// stall) with its stdout streamed to a log + UI events → poll until each worker's report has
+/// `## BOUNDARIES` / its child exits / the deadline → fan-in via the SAME ground-truthed
+/// synthesizer → write ONE digest line to the parent pane. The RAII `DelegateGuard` (FIRST line)
+/// kills + sweeps all workers + releases the in-flight slot on EVERY exit incl. panic (review
+/// Q5). Honors the kill-switch (`delegate_cancel` OR `autonomy_ceiling`→L0, FR-14) each phase.
 #[cfg(feature = "delegate-live")]
 fn delegate_controller(
     app: tauri::AppHandle,
@@ -3417,7 +3586,7 @@ fn delegate_controller(
     run_id: &str,
 ) {
     use std::sync::atomic::Ordering;
-    // FIRST line — cleanup owns the whole run (Q5): retires workers + releases the slot on
+    // FIRST line — cleanup owns the whole run (Q5): kills+sweeps workers + releases the slot on
     // every return path below and on a panic.
     let _guard = DelegateGuard { app: app.clone(), run_id: run_id.to_string() };
     // depth==1 is enforced at the gate (delegate_depth_ok); the MVP does not recurse.
@@ -3429,7 +3598,7 @@ fn delegate_controller(
         st.delegate_cancel.load(Ordering::SeqCst)
             || read_mcp_config(&st.state_root).autonomy_ceiling < 1
     };
-    // ONE normalized line back to the parent pane (best-effort; the \n submits the TUI line).
+    // ONE normalized line back to the PARENT pane (a real human PTY — write_to_pane works).
     let say_back = |msg: &str| {
         if let Ok(line) = normalize_input(msg) {
             let st = app.state::<AppState>();
@@ -3463,66 +3632,26 @@ fn delegate_controller(
         return;
     }
 
-    // B2 occupancy gate (review Q4): never exceed the LIVE concurrency cap, even if humans
-    // hold slots or the cap moved since admission. to_spawn = min(admitted, cap - live).
-    let to_spawn = {
+    // B2 occupancy gate (review Q4): never exceed the LIVE concurrency cap, even if humans hold
+    // slots or the cap moved since admission. budget = min(admitted, cap - live).
+    let budget = {
         let st = app.state::<AppState>();
         let live = st.sups.lock().unwrap().len();
         let cap = *st.max_concurrent.lock().unwrap();
         (workers as usize).min(cap.saturating_sub(live))
     };
-    if to_spawn == 0 {
+    if budget == 0 {
         say_back("[delegate] no free capacity (the cap reserves a slot for humans) — try again when a slot frees");
         return;
     }
 
-    // Spawn workers FIRST (review Q4 ordering), each in its OWN worktree (B1 require_worktree).
-    // Register each id the INSTANT it's live so the guard retires it even on a later return.
-    let mut worker_ids: Vec<String> = Vec::new();
-    for i in 0..to_spawn {
-        if cancelled() {
-            say_back("[delegate] cancelled during spawn");
-            return;
-        }
-        let wid = format!("{run_id}-w{i}");
-        let ps = PendingSpawn {
-            id: wid.clone(),
-            harness: "claude".to_string(),
-            repo: repo.clone(),
-            session_id: None,
-            resume: false,
-            role: None,
-            enqueued_at: now_millis(),
-            fresh_from_main: false,
-            require_worktree: true,
-            is_worker: true,
-            // the worker writes its report to <run_dir>/<id>.md, a SIBLING of its worktree —
-            // grant that dir as a writable scope (--add-dir) so the out-of-cwd write isn't
-            // auto-denied under dontAsk (else the report never lands and the run times out).
-            extra_dirs: vec![dir.clone()],
-        };
-        match do_spawn(app.state::<AppState>().inner(), &ps) {
-            Ok(()) => {
-                app.state::<AppState>()
-                    .worker_registry
-                    .lock()
-                    .unwrap()
-                    .entry(run_id.to_string())
-                    .or_default()
-                    .push(wid.clone());
-                worker_ids.push(wid);
-            }
-            Err(e) => eprintln!("[delegate] worker {wid} spawn failed: {e}"),
-        }
-    }
-    if worker_ids.is_empty() {
-        say_back("[delegate] no workers could be spawned (worktree creation failed?)");
-        return;
-    }
-
-    // Right-size: the ONE orchestrator decomposes the goal into ≤N subtasks (workers are
-    // claude — deep). MVP ignores two_wave (independent depth-1 subtasks, single wave).
-    let panes: Vec<PaneCtx> = worker_ids
+    // Orchestrate FIRST (headless model): the ONE orchestrator right-sizes the goal into ≤budget
+    // subtasks over PLANNED worker ids (not yet spawned — orchestrate_sync only needs the id/
+    // harness list + goal). We then spawn ONLY the workers that got a non-empty task, each
+    // headless with its task as the launch arg — so there is no "spawn then type the task" step
+    // (the step that stalled), and no idle worker to wait on.
+    let planned: Vec<String> = (0..budget).map(|i| format!("{run_id}-w{i}")).collect();
+    let panes: Vec<PaneCtx> = planned
         .iter()
         .map(|id| PaneCtx { id: id.clone(), harness: "claude".to_string(), focus: None, role: None })
         .collect();
@@ -3533,42 +3662,34 @@ fn delegate_controller(
             return;
         }
     };
-    // Dispatched = workers that GOT a non-empty task; right-sized-out (idle) workers retire
-    // NOW so the settle loop never waits on them to the deadline. Manifest = dispatched set.
-    let mut dispatched: Vec<(String, String)> = Vec::new();
+    // Spawn one HEADLESS worker per non-empty subtask. Register each id the INSTANT it spawns so
+    // the guard sweeps it even on a later return. The wrapped task carries the fan-in write
+    // protocol (<dir>/<id>.md + the H2 sections ending in `## BOUNDARIES`).
     let mut dispatched_ids: Vec<String> = Vec::new();
     for d in &mapping.tasks {
-        if d.task.trim().is_empty() || !worker_ids.contains(&d.id) {
+        if d.task.trim().is_empty() || !planned.contains(&d.id) {
             continue;
         }
-        // CRITICAL: append the fan-in write protocol so the worker writes <dir>/<id>.md
-        // ending in `## BOUNDARIES` — without it bridge_ready never sees `complete` and the
-        // settle loop times out every run (the wrapper lives in main.js for the GUI path).
-        let wrapped = delegate_wrap_task(&d.task, &dir, &d.id);
-        if let Ok(line) = normalize_input(&wrapped) {
-            dispatched.push((d.id.clone(), line));
-            dispatched_ids.push(d.id.clone());
+        if cancelled() {
+            say_back("[delegate] cancelled during spawn");
+            return;
         }
-    }
-    for wid in &worker_ids {
-        if !dispatched_ids.contains(wid) {
-            let _ = close_workspace(app.state::<AppState>(), wid.clone());
-            if let Some(v) = app.state::<AppState>().worker_registry.lock().unwrap().get_mut(run_id) {
-                v.retain(|x| x != wid);
-            }
+        let wrapped = delegate_wrap_task(&d.task, &dir, &d.id);
+        match spawn_headless_worker(&app, run_id, &d.id, &repo, &dir, &wrapped) {
+            // spawn_headless_worker registers the worker in worker_registry itself (atomic with
+            // the live-child insert) — the controller only tracks dispatched_ids for the manifest.
+            Ok(()) => dispatched_ids.push(d.id.clone()),
+            Err(e) => eprintln!("[delegate] worker {} spawn failed: {e}", d.id),
         }
     }
     if dispatched_ids.is_empty() {
-        say_back("[delegate] orchestrator produced no actionable subtasks");
+        say_back("[delegate] no workers spawned (orchestrator produced no actionable subtasks, or worktree creation failed)");
         return;
     }
     let _ = bridge_write_manifest(dir.clone(), dispatched_ids.clone());
-    // Dispatch each subtask (one normalized line + \n; dead panes reported, not silently lost).
-    let _ = send_to_panes(app.state::<AppState>().inner(), dispatched);
 
-    // Settle loop: wait until every dispatched worker's report is complete OR its pane died,
-    // OR the work deadline elapses. Re-check the kill-switch each tick. (This poll loop is the
-    // ONLY net-new piece vs the Bridge fan-in — the JS settle-loop reimplemented in Rust.)
+    // Settle loop: wait until every dispatched worker's report has `## BOUNDARIES` OR its child
+    // exited OR the deadline elapses. Re-check the kill-switch each tick.
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(DELEGATE_WORKER_DEADLINE_SECS);
     loop {
@@ -3576,8 +3697,7 @@ fn delegate_controller(
             say_back("[delegate] cancelled — workers stopped");
             return;
         }
-        let ready = bridge_ready(app.state::<AppState>(), dir.clone());
-        if !ready.is_empty() && ready.iter().all(|r| r.complete || r.dead) {
+        if headless_run_settled(&app, &dirp, &dispatched_ids) {
             break;
         }
         if std::time::Instant::now() >= deadline {
@@ -3590,8 +3710,8 @@ fn delegate_controller(
         return;
     }
 
-    // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the
-    // controller thread is already blocking, so no async/spawn_blocking re-entry).
+    // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the controller
+    // thread is already blocking, so no async/spawn_blocking re-entry).
     match delegate_synthesize(app.state::<AppState>().inner(), &dirp, goal) {
         Ok(path) => say_back(&format!(
             "[delegate] {} worker(s) done — synthesized doc: {}",
@@ -3600,7 +3720,7 @@ fn delegate_controller(
         )),
         Err(e) => say_back(&format!("[delegate] synthesis failed: {e}")),
     }
-    // `_guard` drops here → retires the dispatched workers + releases the in-flight slot.
+    // `_guard` drops here → kills+sweeps the workers + releases the in-flight slot.
 }
 
 /// SYNC fan-in for the delegate controller. Mirrors `bridge_synthesize`'s ground-truthing —
@@ -3625,17 +3745,20 @@ fn delegate_synthesize(state: &AppState, dirp: &Path, goal: &str) -> Result<Path
     if docs.is_empty() {
         return Err("no worker outputs to synthesize (all timed out / empty)".into());
     }
-    // Resolve each worker's worktree + a git_root from AppState.meta (the ~10-line State-lock
-    // prelude — duplicated rather than refactoring the async command's lifetimes).
+    // Resolve each worker's worktree + git_root from `headless_workers` (NOT `state.meta` — a
+    // headless delegate worker is NOT a PTY Supervisor, so it never lands in meta; its worktree
+    // lives in the HeadlessWorker entry, still present here because the DelegateGuard sweeps only
+    // AFTER synthesis returns). Without this the synthesizer can't find the worktrees → every
+    // pane reads "no live worktree → UNVERIFIABLE" → a false HOLD on work that actually passed.
     let (pane_wts, git_root): (Vec<(String, Option<PathBuf>)>, Option<PathBuf>) = {
-        let m = state.meta.lock().unwrap();
+        let hw = state.headless_workers.lock().unwrap();
         let wts = docs
             .iter()
-            .map(|(id, _)| (id.clone(), m.get(id).and_then(|o| o.as_ref()).map(|(_g, w)| w.clone())))
+            .map(|(id, _)| (id.clone(), hw.get(id).map(|w| w.worktree.clone())))
             .collect();
         let gr = docs
             .iter()
-            .find_map(|(id, _)| m.get(id).and_then(|o| o.as_ref()).map(|(g, _)| g.clone()))
+            .find_map(|(id, _)| hw.get(id).map(|w| w.git_root.clone()))
             .or_else(|| dirp.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
         (wts, gr)
     };
@@ -4587,6 +4710,7 @@ pub fn run() {
                 delegation_in_flight: Mutex::new(None),
                 worker_registry: Mutex::new(HashMap::new()),
                 delegate_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                headless_workers: Mutex::new(HashMap::new()),
             });
 
             // 05-04: pre-warm whisper once at launch (off-thread, best-effort) so the
