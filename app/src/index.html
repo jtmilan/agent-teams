@@ -69,6 +69,7 @@
             <button id="bridge-btn" title="Bridge — one goal → a tailored task per pane (⌘⇧O)"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg> Bridge</button>
             <button id="delegate-btn" title="Delegate — spawn throwaway workers for a goal; one merged result returns"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg> Delegate</button>
             <button id="delegations-btn" title="Delegations — watch delegate workers live"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Delegations<span id="dg-badge" class="dg-badge hidden"></span></button>
+            <button id="flywheel-btn" title="Flywheel — one goal → audit → fix → verify → PR, one press per cycle"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Flywheel</button>
             <button id="browser-btn" title="Browser (⌘B)"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg> Browser</button>
           </span>
         </div>
@@ -196,6 +197,28 @@
           <button id="dg-stop" class="dg-stop-btn" disabled>Stop all workers</button>
           <button id="dg-close">Close</button>
         </div>
+      </div>
+    </div>
+
+    <div id="flywheel" class="hidden" role="dialog" aria-modal="true" aria-labelledby="fw-title">
+      <div class="modal-card">
+        <h2 id="fw-title"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Flywheel — goal → audit → fix → verify → PR</h2>
+        <p class="modal-sub">One press runs <em>one full cycle</em>: ephemeral workers investigate your goal, a synthesizer grounds-truths their reports, the merged tree is tested, and — when that's wired and armed — a PR is opened for your review. Each cycle <strong>stops at a PR</strong>; you merge, then press again. The loop is yours to turn, not a daemon.</p>
+        <label>Goal<textarea id="fw-goal" rows="3" placeholder="e.g. find &amp; fix the error-handling gaps in core/task — each fix in a model-free crate; one merged, tested result"></textarea></label>
+        <label>Workers</label>
+        <div id="fw-count" class="chip-row">
+          <button type="button" class="count-tile" data-n="2">2</button>
+          <button type="button" class="count-tile active" data-n="3">3</button>
+          <button type="button" class="count-tile" data-n="4">4</button>
+        </div>
+        <p class="modal-sub dl-trust">⚠ Workers run your repo's build/tests in throwaway worktrees, swept when done. Not a sandbox — only run in a repo you trust.</p>
+        <p class="modal-sub fw-phase">Phase 0: this build runs the audit → synthesize → verdict cycle. Autonomous code-fix + auto-PR are gated (behind the arm + a security review) — for now, open the PR yourself from the result card. See <code>.paul/analysis/flywheel/PLAN.md</code>.</p>
+        <div id="fw-gate" class="dl-gate"></div>
+        <div class="modal-actions">
+          <button id="fw-cancel">Cancel</button>
+          <button id="fw-fire" class="primary">Start cycle →</button>
+        </div>
+        <p id="fw-error"></p>
       </div>
     </div>
 
