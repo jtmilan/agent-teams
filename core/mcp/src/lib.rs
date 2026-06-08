@@ -524,6 +524,15 @@ pub struct McpConfig {
     /// fresh install fails closed on autonomy even if allow_mutations is on.
     #[serde(default)]
     pub autonomy_ceiling: u8,
+    /// Flywheel WRITE-mode gate (Phase 2): when `true`, delegate/flywheel workers may FIX +
+    /// COMMIT code (local only — `git push` stays denied) and the controller folds their
+    /// branches into an integration tree + tests it. Default `false` — a fresh install (and an
+    /// L1-armed delegate that only granted report-only) NEVER auto-writes code. This is the
+    /// explicit, file-only opt-in for the security-review-owed autonomous merge-back: it is
+    /// ADDITIVE to the triple-gate, never a bypass (write-mode still requires allow_mutations +
+    /// autonomy_ceiling>=1 + the delegate-live build). Not LLM-settable; operator edits the file.
+    #[serde(default)]
+    pub flywheel_apply: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -535,7 +544,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0 }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false }
     }
 }
 
