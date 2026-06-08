@@ -578,6 +578,8 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 /* plain-language completion copy — the verdict MEANING + the report-only note */
 .dg-result-mean { font-size: 12px; line-height: 1.5; color: var(--fg); margin-bottom: var(--s-2); }
 .dg-result-note { font-size: 11px; line-height: 1.4; color: var(--muted); margin-bottom: var(--s-2); }
+/* token/cost meter — monospace, muted; the run's orchestrator+workers+synthesizer total. */
+.dg-result-cost { font-family: var(--font-mono); font-size: 11px; line-height: 1.4; color: var(--fg-secondary); margin-bottom: var(--s-2); }
 .dg-result-foot { display: flex; align-items: center; gap: var(--s-2); justify-content: space-between; }
 .dg-result-path { font-family: var(--font-mono); font-size: 10px; line-height: 1.4; color: var(--muted); white-space: pre-wrap; word-break: break-all; }
 .dg-open {

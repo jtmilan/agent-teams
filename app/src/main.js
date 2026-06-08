@@ -3727,6 +3727,23 @@ function renderDelegations() {
       : "📄 Nothing was merged to your main branch — review the report and act on it.";
     rcard.appendChild(noteEl);
 
+    // token/cost meter — run total (orchestrator + workers + synthesizer). Present only when the
+    // backend reported usage (a usage-aware delegate-live build); silently skipped otherwise.
+    if (run.usage && (run.usage.cost_usd || run.usage.input || run.usage.output)) {
+      const u = run.usage;
+      const k = (n) => {
+        n = Number(n) || 0;
+        return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n);
+      };
+      const cost = Number(u.cost_usd) || 0;
+      const costEl = document.createElement("div");
+      costEl.className = "dg-result-cost";
+      costEl.textContent = `💰 $${cost.toFixed(cost < 1 ? 4 : 2)} · ${k(u.input)} in / ${k(u.output)} out`
+        + (u.cache_read ? ` · ${k(u.cache_read)} cached` : "");
+      costEl.title = "Run cost — orchestrator + workers + synthesizer (input/output = billed tokens; cached = cache-read).";
+      rcard.appendChild(costEl);
+    }
+
     if (run.path || run.pr_url) {
       const foot = document.createElement("div");
       foot.className = "dg-result-foot";
@@ -3966,6 +3983,8 @@ if (tauriEvent && tauriEvent.listen) {
       digest: typeof p.digest === "string" ? p.digest : "",
       // Phase 3: present only when a shipped run opened a PR (null/absent otherwise).
       pr_url: typeof p.pr_url === "string" ? p.pr_url : "",
+      // token/cost meter (orchestrator + workers + synthesizer) — absent on old/default builds.
+      usage: (p.usage && typeof p.usage === "object") ? p.usage : null,
     });
     if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
     dgUpdateBadge();
