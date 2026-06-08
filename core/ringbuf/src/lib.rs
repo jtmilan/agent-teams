@@ -102,6 +102,21 @@ impl ByteRing {
     pub fn total_pushed(&self) -> u64 {
         self.total
     }
+
+    /// Count of bytes that were pushed but are no longer retained — i.e. how
+    /// many the bound has dropped (`total_pushed() - len()`). A `> 0` result
+    /// means the buffer overflowed its bound at least once and the oldest
+    /// output was lost; a re-attach reading [`recent`](ByteRing::recent) is
+    /// seeing a truncated tail, not the full history.
+    ///
+    /// Like [`total_pushed`](ByteRing::total_pushed) this is a diagnostic
+    /// COUNT, NOT a read cursor — it deliberately does not expose the evicted
+    /// bytes or any `since(position)` surface (deferred to Sub-build 3). The
+    /// subtraction never underflows: `len()` is the retained byte count, which
+    /// is always `<= total` (every retained byte was pushed).
+    pub fn evicted(&self) -> u64 {
+        self.total - self.buf.len() as u64
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +173,54 @@ mod tests {
         assert!(zero.recent().is_empty());
         // total still counts bytes that were never retained.
         assert_eq!(zero.total_pushed(), 8);
+    }
+
+    #[test]
+    fn evicted_is_zero_while_under_cap() {
+        let mut r = ByteRing::with_capacity(100);
+        assert_eq!(r.evicted(), 0); // fresh: nothing pushed, nothing evicted
+        r.push(&[1u8; 30]);
+        r.push(&[2u8; 40]);
+        // 70 pushed, all retained → nothing dropped.
+        assert_eq!(r.len(), 70);
+        assert_eq!(r.evicted(), 0);
+    }
+
+    #[test]
+    fn evicted_counts_dropped_oldest() {
+        let mut r = ByteRing::with_capacity(10);
+        r.push(b"0123456789"); // fills to the bound, 0 dropped
+        assert_eq!(r.evicted(), 0);
+        r.push(b"ABCDE"); // 15 pushed total, 10 retained → 5 dropped
+        assert_eq!(r.total_pushed(), 15);
+        assert_eq!(r.len(), 10);
+        assert_eq!(r.evicted(), 5);
+    }
+
+    #[test]
+    fn evicted_counts_tail_only_push_larger_than_cap() {
+        let mut r = ByteRing::with_capacity(4);
+        r.push(b"abcdefgh"); // 8 pushed, only last 4 retained → 4 dropped
+        assert_eq!(r.evicted(), 4);
+    }
+
+    #[test]
+    fn evicted_counts_all_when_zero_cap() {
+        let mut r = ByteRing::with_capacity(0);
+        r.push(b"anything"); // retains nothing → every pushed byte is evicted
+        assert_eq!(r.len(), 0);
+        assert_eq!(r.total_pushed(), 8);
+        assert_eq!(r.evicted(), 8);
+    }
+
+    #[test]
+    fn evicted_plus_len_equals_total_pushed_invariant() {
+        let mut r = ByteRing::with_capacity(7);
+        for n in [1usize, 3, 7, 2, 11, 0, 5, 6, 13, 4] {
+            r.push(&vec![b'x'; n]);
+            // the defining identity: nothing pushed is ever unaccounted for.
+            assert_eq!(r.evicted() + r.len() as u64, r.total_pushed());
+        }
     }
 
     #[test]
