@@ -2384,9 +2384,15 @@ async function refreshDelegateGate() {
 
   const strip = document.getElementById("dl-gate");
   if (strip) {
-    strip.textContent =
-      `gates — mutations ${ok(mut)} · autonomy ${armed ? "armed" : "off"} · delegate-live ${ok(live)}`;
-    strip.classList.toggle("ready", mut && live && armed);
+    // Plain status — say what's READY or what's blocking, not "gates — mutations ✓ · …" jargon.
+    let msg;
+    if (mut && live && armed && !inFlight) msg = "✓ Ready to delegate.";
+    else if (inFlight) msg = "A delegation is already running — wait for it to finish (one at a time).";
+    else if (!live) msg = "This build can't delegate yet (it needs the delegate-live build).";
+    else if (!mut) msg = "Agent actions are off — set \"allow_mutations\": true in mcp-config.json, then reopen.";
+    else msg = "Not armed yet — turn on “Autonomous delegation” in Settings to enable this.";
+    strip.textContent = msg;
+    strip.classList.toggle("ready", mut && live && armed && !inFlight);
   }
   const fire = document.getElementById("dl-fire");
   if (fire) {
@@ -3577,35 +3583,51 @@ function renderDelegations() {
   // can't wipe them. All event-derived strings via textContent (worker output is untrusted).
   for (const [runId, run] of dgRuns) {
     const v = (run.verdict || "").toLowerCase();
-    const known = v === "pass" || v === "hold" || v === "reject";
+    const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory";
+    // Lead with PLAIN LANGUAGE — what the verdict means + what to do — not the raw PASS/HOLD/REJECT
+    // jargon. The technical word still rides in the parent-pane digest for power users.
+    const ux = {
+      pass:     { pill: "✓ Verified",     mean: "A test passed and the findings were cross-checked against your code — trustworthy." },
+      advisory: { pill: "✓ Report ready", mean: "An investigation run — nothing in your repo was changed. This is an advisory report; the findings aren't machine-tested, so read them as analysis to act on." },
+      hold:     { pill: "⚠ Unverified",   mean: "No test could confirm this (nothing to test, or none set up). Read the report on its own merits." },
+      reject:   { pill: "✕ Needs review", mean: "The automated check didn't pass — often a setup issue (a test failed or couldn't build), not your task itself. Open the report; the top explains why." },
+    }[v] || { pill: "Done", mean: "The run finished — open the report to read the findings." };
+
     const rcard = document.createElement("div");
     rcard.className = "dg-result";
     const rhead = document.createElement("div");
     rhead.className = "dg-result-head";
     const verd = document.createElement("span");
     verd.className = "dg-verdict " + (known ? v : "unknown");
-    verd.textContent = known ? v.toUpperCase() : "DONE"; // the verdict WORD is the headline fix
+    verd.textContent = ux.pill; // plain word + icon (✓ / ⚠ / ✕), not "REJECT"
     const rrun = document.createElement("span");
     rrun.className = "dg-result-run";
     rrun.textContent = runId; // backend-generated, render safely anyway
     rhead.append(verd, rrun);
     rcard.appendChild(rhead);
-    if (run.digest) {
-      const dg = document.createElement("div");
-      dg.className = "dg-result-digest";
-      dg.textContent = run.digest; // SAFE: textContent only
-      rcard.appendChild(dg);
-    }
+
+    // plain meaning — the headline fix for "what does this verdict mean?"
+    const meanEl = document.createElement("div");
+    meanEl.className = "dg-result-mean";
+    meanEl.textContent = ux.mean;
+    rcard.appendChild(meanEl);
+
+    // always-on honest note: delegation returns a REPORT, it does not change your repo (single-wave)
+    const noteEl = document.createElement("div");
+    noteEl.className = "dg-result-note";
+    noteEl.textContent = "📄 This is a report — nothing in your repo was changed.";
+    rcard.appendChild(noteEl);
+
     if (run.path) {
       const foot = document.createElement("div");
       foot.className = "dg-result-foot";
       const pathEl = document.createElement("span");
       pathEl.className = "dg-result-path";
-      pathEl.textContent = run.path; // REAL path from the event — NOT a hard-coded final.md
+      pathEl.textContent = run.path; // REAL path from the event (final.md / final.HELD.md)
       const openBtn = document.createElement("button");
       openBtn.className = "dg-open";
       openBtn.type = "button";
-      openBtn.textContent = "Open final ↗";
+      openBtn.textContent = "Open report ↗";
       openBtn.addEventListener("click", () => dgOpenResult(run.path)); // P0.3
       foot.append(pathEl, openBtn);
       rcard.appendChild(foot);

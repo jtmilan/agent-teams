@@ -553,11 +553,17 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
   background: var(--accent); color: var(--on-accent);
 }
 .dg-verdict.pass { background: var(--success); color: var(--on-attention); }
+/* advisory (report-only): cyan --info, the Delegate accent — distinct from the GREEN tested-pass
+   so "report ready" never reads as a machine-verified pass. */
+.dg-verdict.advisory { background: var(--info); color: var(--on-accent); }
 .dg-verdict.hold { background: var(--need); color: var(--on-attention); }
 .dg-verdict.reject { background: var(--danger); color: var(--on-attention); }
 .dg-verdict.unknown { background: var(--bg-hover); color: var(--muted); border: 1px solid var(--line); }
 .dg-result-run { font-family: var(--font-mono); font-size: 10px; line-height: 1.3; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dg-result-digest { font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: var(--fg); white-space: pre-wrap; word-break: break-word; margin-bottom: var(--s-2); }
+/* plain-language completion copy — the verdict MEANING + the report-only note */
+.dg-result-mean { font-size: 12px; line-height: 1.5; color: var(--fg); margin-bottom: var(--s-2); }
+.dg-result-note { font-size: 11px; line-height: 1.4; color: var(--muted); margin-bottom: var(--s-2); }
 .dg-result-foot { display: flex; align-items: center; gap: var(--s-2); justify-content: space-between; }
 .dg-result-path { font-family: var(--font-mono); font-size: 10px; line-height: 1.4; color: var(--muted); white-space: pre-wrap; word-break: break-all; }
 .dg-open {
