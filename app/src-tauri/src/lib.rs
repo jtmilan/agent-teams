@@ -904,6 +904,20 @@ fn open_external(url: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Open a synthesized delegate result (`final.md` / `final.HELD.md`) in the user's default
+/// app — the "Open final" button on the Delegations completion card (P0.3). The path is
+/// BACKEND-supplied (the delegate run dir carried in the `delegate-run-result` event), never
+/// worker stdout, so a direct `open` spawn is safe. Always-compiled (no `delegate-live` gate):
+/// in a default build the event never fires, so nothing calls it.
+#[tauri::command]
+fn reveal_path(path: String) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(&path)
+        .status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Write bytes to a workspace's live PTY — THE single gated write path. The D30
 /// `is_alive()` gate lives HERE so every caller (the webview `send_input` command
 /// AND the 06-02 MCP socket handler) inherits the SAME gate — no second is_alive
@@ -1760,6 +1774,27 @@ fn pane_truth_contradicted(t: &PaneTruth) -> bool {
     !t.worktree_found
         || t.base_vs_main.contains("STALE BASE")
         || t.base_vs_main.starts_with("base UNKNOWN")
+}
+
+/// True iff this run is REPORT-ONLY: every worker's worktree was found and left CLEAN
+/// (empty `status --porcelain` AND empty `diff --stat` vs its merge-base) — the workers
+/// investigated and changed/committed NOTHING. A report-only run has no code to test, so
+/// gating it on `run_authoritative_tests` only ever yields a confusing HOLD/REJECT on an
+/// audit that was never meant to ship a diff; it is routed to an ADVISORY `final.md` instead.
+///
+/// HEURISTIC — a TODAY-SAFE shortcut whose safety rests ENTIRELY on the delegate controller
+/// being single-wave with a `DelegateGuard` that sweeps EVERY worktree on return, so no worker
+/// code is ever applied regardless of this verdict. It keys on `diff_stat` being empty, which is
+/// ALSO empty for a pane that COMMITTED on an unresolvable base (`git diff --stat HEAD` of a clean
+/// tree shows nothing) — so this is NOT equivalent to "truly produced no change". That conflation
+/// is acceptable now (the commit is swept anyway), but any merge-back that ever APPLIES worker
+/// code MUST revisit this predicate before relying on it.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn delegate_report_only(truth: &[PaneTruth]) -> bool {
+    !truth.is_empty()
+        && truth
+            .iter()
+            .all(|t| t.worktree_found && t.status.trim().is_empty() && t.diff_stat.trim().is_empty())
 }
 
 /// The pure, exhaustive, never-false-pass gate. `Reject` dominates: a `Fail` test can never
@@ -3341,6 +3376,96 @@ fn socket_delegate(
     }
 }
 
+/// P1.7 read-side: the delegate triple-gate state for the Delegate modal + the Settings arming UI.
+/// `delegate_live` is the BUILD gate — `cfg!` is a runtime bool here because the feature is defined
+/// in THIS crate's Cargo.toml, so the webview shows/disables controls with no conditional frontend
+/// compilation. `in_flight` lets the UI know a run is live even during the pre-worker orchestrate
+/// window. REPORTS only — never flips a gate. `read_mcp_config` fails SAFE (absent ⇒ all-OFF).
+#[tauri::command]
+fn delegate_gate_status(state: tauri::State<AppState>) -> serde_json::Value {
+    let cfg = read_mcp_config(&state.state_root);
+    let in_flight = state.delegation_in_flight.lock().unwrap().is_some();
+    serde_json::json!({
+        "allow_mutations": cfg.allow_mutations,
+        "autonomy_ceiling": cfg.autonomy_ceiling,
+        "delegate_live": cfg!(feature = "delegate-live"),
+        "in_flight": in_flight,
+    })
+}
+
+/// P1.5: the human "Delegate" toolbar button → spawn ephemeral workers. The webview reaches the
+/// backend via `invoke()` (like Bridge → `orchestrate`); it does NOT dial the UDS socket. `parent_id`
+/// is the ACTIVE PANE id the frontend tracks (the button is disabled when there is no live pane).
+///
+/// SECURITY: re-checks `allow_mutations` HERE (mirroring `handle_socket_request`) because this path
+/// BYPASSES the socket handler — without it the GUI button would skip the capability gate the
+/// agent/socket `team_delegate` path enforces, collapsing the triple gate to a double gate on the
+/// button path. `socket_delegate` then applies the autonomy + depth/goal/parent gates, and a
+/// non-`delegate-live` build returns `DELEGATE_UNAVAILABLE`. The full triple gate is preserved.
+#[tauri::command]
+fn delegate(
+    app: tauri::AppHandle,
+    parent_id: String,
+    goal: String,
+    max_workers: Option<u32>,
+    depth: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let allow = {
+        let st = app.state::<AppState>();
+        read_mcp_config(&st.state_root).allow_mutations
+    };
+    if mutation_gate(allow).is_err() {
+        return Err(
+            "MUTATIONS_DISABLED: allow_mutations is false in mcp-config.json — arm delegation first"
+                .into(),
+        );
+    }
+    let resp = socket_delegate(&app, &parent_id, &goal, max_workers.unwrap_or(3), depth.unwrap_or(1));
+    if resp.ok {
+        match resp.data {
+            Some(agent_teams_core::SocketData::Delegate { run_id, workers }) => {
+                Ok(serde_json::json!({ "run_id": run_id, "workers": workers }))
+            }
+            _ => Ok(serde_json::json!({})),
+        }
+    } else {
+        // Friendly "CODE: detail" the JS maps to human copy (delegateRefusalCopy).
+        Err(format!("{}: {}", resp.code, resp.detail))
+    }
+}
+
+/// P1.6: "Stop all workers" — the loud, always-reachable kill-switch (FR-14). Sets the shared
+/// `delegate_cancel` flag the detached controller checks at each phase boundary; on the next check it
+/// returns and its RAII `DelegateGuard` kills every `claude -p` child + sweeps worktrees + releases
+/// the in-flight slot. Sets ONLY the flag — `DelegateGuard` is the single owner of cleanup, so racing
+/// it with a direct child-kill would double-sweep. No-op if nothing is running. Always compiled: a
+/// default build has no controller to observe the flag.
+#[tauri::command]
+fn delegate_stop(state: tauri::State<AppState>) -> Result<(), String> {
+    state
+        .delegate_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// P1.7 write-side: arm/disarm autonomous delegation by writing `autonomy_ceiling` — the
+/// DELEGATION-SPECIFIC gate (only `delegate_precheck` + the controller's `cancelled()` read it), so
+/// this changes exactly what its "Arm autonomous delegation" label claims, nothing else. Read-modify-
+/// write the WHOLE `McpConfig` (mirroring `mcp_http_set_enabled`) so `allow_mutations`/`http_enabled`
+/// survive untouched. 0 = L0 (refused), >=1 = armed. Setting 0 on a LIVE run also halts it (the
+/// controller's `cancelled()` OR-arm re-reads this each phase). NEVER touches `allow_mutations` —
+/// that gate has blast radius beyond delegation, so it stays file-only by design in this slice.
+#[tauri::command]
+fn delegate_set_autonomy(state: tauri::State<AppState>, ceiling: u8) -> Result<(), String> {
+    let mut cfg: McpConfig = read_mcp_config(&state.state_root);
+    cfg.autonomy_ceiling = ceiling;
+    let path = mcp_config_path(&state.state_root)
+        .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
+    let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Wrap a worker's orchestrated subtask with the fan-in WRITE PROTOCOL — the SAME instruction
 /// the GUI Bridge appends in main.js (`buildTask`) at dispatch time. Tells the worker the EXACT
 /// absolute path to write its Markdown report to (`<run_dir>/<id>.md`) and the mandated H2
@@ -3713,11 +3838,28 @@ fn delegate_controller(
     // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the controller
     // thread is already blocking, so no async/spawn_blocking re-entry).
     match delegate_synthesize(app.state::<AppState>().inner(), &dirp, goal) {
-        Ok(path) => say_back(&format!(
-            "[delegate] {} worker(s) done — synthesized doc: {}",
-            dispatched_ids.len(),
-            path.to_string_lossy()
-        )),
+        Ok(res) => {
+            // Human/agent-legible outcome WORD + the REAL path (final.md on Pass/advisory,
+            // final.HELD.md on Hold/Reject) — never the old byte-identical Pass-vs-Hold line.
+            let digest = format!(
+                "[delegate] {} worker(s) — {} · {}",
+                dispatched_ids.len(),
+                res.label,
+                res.path.to_string_lossy()
+            );
+            // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
+            // so the Delegations panel can surface an outcome-aware completion card + open link.
+            let _ = app.emit(
+                "delegate-run-result",
+                serde_json::json!({
+                    "run_id": run_id,
+                    "verdict": res.wire,
+                    "path": res.path.to_string_lossy(),
+                    "digest": digest,
+                }),
+            );
+            say_back(&digest);
+        }
         Err(e) => say_back(&format!("[delegate] synthesis failed: {e}")),
     }
     // `_guard` drops here → kills+sweeps the workers + releases the in-flight slot.
@@ -3730,9 +3872,54 @@ fn delegate_controller(
 /// (the controller thread is already blocking; calling the async `bridge_synthesize` command
 /// here would re-enter the tokio runtime → deadlock risk). Reuses the SAME pure primitives so
 /// the security-critical ground-truth logic cannot drift between the two callers. Returns the
-/// WRITTEN path (`final.md` on Pass, `final.HELD.md` on Hold/Reject — digest whatever returns).
+/// deterministic outcome (computed once, here) as a `DelegateResult` carrying the wire word,
+/// the human digest label, and the WRITTEN path (`final.md` on Pass/advisory, `final.HELD.md`
+/// on Hold/Reject) so the controller can name the outcome in its digest AND in the run-level
+/// completion event.
+///
+/// A REPORT-ONLY run (every worktree clean — see `delegate_report_only`) short-circuits the
+/// authoritative-test gate: there is no diff to test, so testing would only ever yield a
+/// misleading HOLD/REJECT. It is written as an ADVISORY `final.md` (findings, explicitly NOT
+/// machine-verified) with `wire:"advisory" / label:"REPORT READY"`.
 #[cfg(feature = "delegate-live")]
-fn delegate_synthesize(state: &AppState, dirp: &Path, goal: &str) -> Result<PathBuf, String> {
+struct DelegateResult {
+    /// the `verdict` word emitted on the `delegate-run-result` event (frontend card key)
+    wire: &'static str,
+    /// the human label in the controller's digest line
+    label: &'static str,
+    /// the doc that was actually written
+    path: PathBuf,
+}
+
+/// Run the headless synthesizer on `prompt` and extract the `.result` document from its JSON
+/// envelope, erroring on a bad envelope or an empty doc. Shared by the report-only and tested
+/// arms of `delegate_synthesize` so the envelope handling cannot drift between them.
+#[cfg(feature = "delegate-live")]
+fn run_synthesis_capture(prompt: &str) -> Result<String, String> {
+    let raw = run_claude_capture(
+        prompt,
+        std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
+        None,
+        None,
+    )?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("bad envelope: {e}"))?;
+    let result = v
+        .get("result")
+        .and_then(|r| r.as_str())
+        .ok_or("no .result in claude envelope")?;
+    if result.trim().is_empty() {
+        return Err("synthesis returned an empty document".into());
+    }
+    Ok(result.to_string())
+}
+
+#[cfg(feature = "delegate-live")]
+fn delegate_synthesize(
+    state: &AppState,
+    dirp: &Path,
+    goal: &str,
+) -> Result<DelegateResult, String> {
     let manifest_ids = read_manifest_panes(dirp).ok_or("no manifest in run dir")?;
     let mut docs: Vec<(String, String)> = Vec::new();
     for id in &manifest_ids {
@@ -3778,6 +3965,30 @@ fn delegate_synthesize(state: &AppState, dirp: &Path, goal: &str) -> Result<Path
             },
         })
         .collect();
+    // REPORT-ONLY short-circuit: when every worker left a CLEAN worktree there is no diff to
+    // test, so the authoritative gate would only ever yield a misleading HOLD/REJECT on an audit
+    // that was never meant to ship code. Route it to an ADVISORY `final.md` (findings, explicitly
+    // NOT machine-verified) and SKIP the test run entirely. See `delegate_report_only`'s
+    // heuristic-safety note (safe today only because the controller is single-wave + sweep-all).
+    if delegate_report_only(&truth) {
+        let advisory_tests = "REPORT-ONLY RUN: no worker changed any code (every worktree clean), \
+             so NO authoritative test was run. The document below is ADVISORY analysis, not a \
+             tested result — mark every actionable claim [CLAIMED], never [VERIFIED].";
+        let prompt = build_synthesis_prompt(goal, &docs, &truth, advisory_tests, BridgeVerdict::Pass);
+        let result = run_synthesis_capture(&prompt)?;
+        // User-facing wording asserts only what is ALWAYS true: the single-wave sweep applied no
+        // worker change to the repo. It does NOT claim "the workers wrote no code" — the predicate's
+        // documented edge (committed on an unresolvable base) can falsify that; the sweep cannot.
+        let body = format!(
+            "> [DELEGATE — advisory report] An investigation run — no worker change was applied to \
+             your repo. The findings below are analysis to act on, NOT a machine-verified or tested result.\n\n{result}"
+        );
+        let write_path = dirp.join("final.md");
+        let _ = std::fs::remove_file(dirp.join("final.HELD.md")); // stale prior-run HELD doc
+        std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
+        return Ok(DelegateResult { wire: "advisory", label: "REPORT READY", path: write_path });
+    }
+
     let test_target = integ_target.as_deref().unwrap_or(&gr);
     let test_outcome = run_authoritative_tests(test_target);
     let verdict = bridge_verdict(test_outcome.verdict, &truth);
@@ -3798,22 +4009,18 @@ fn delegate_synthesize(state: &AppState, dirp: &Path, goal: &str) -> Result<Path
         BridgeVerdict::Pass => String::new(),
     };
     let prompt = build_synthesis_prompt(goal, &docs, &truth, &test_outcome.body, verdict);
-    let raw = run_claude_capture(&prompt, std::time::Duration::from_secs(SYNTH_DEADLINE_SECS), None, None)?;
-    let v: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("bad envelope: {e}"))?;
-    let result = v
-        .get("result")
-        .and_then(|r| r.as_str())
-        .ok_or("no .result in claude envelope")?;
-    if result.trim().is_empty() {
-        return Err("synthesis returned an empty document".into());
-    }
-    let (write_path, body) = route_synthesis(verdict, result, &held_reason, dirp);
+    let result = run_synthesis_capture(&prompt)?;
+    let (write_path, body) = route_synthesis(verdict, &result, &held_reason, dirp);
     if verdict != BridgeVerdict::Pass {
         let _ = std::fs::remove_file(dirp.join("final.md")); // stale prior-run final.md
     }
     std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
-    Ok(write_path)
+    let (wire, label) = match verdict {
+        BridgeVerdict::Pass => ("pass", "PASS"),
+        BridgeVerdict::Hold => ("hold", "HOLD"),
+        BridgeVerdict::Reject => ("reject", "REJECT"),
+    };
+    Ok(DelegateResult { wire, label, path: write_path })
 }
 
 /// Serve one accepted connection: check the peer euid, read ONE request line, route
@@ -4920,6 +5127,15 @@ pub fn run() {
             path_is_dir,
             capture_region,
             open_external,
+            reveal_path,
+            // Phase-16 delegation UI (P1). Always compiled; the frontend gates visibility on
+            // delegate_gate_status().delegate_live, and socket_delegate self-refuses with
+            // DELEGATE_UNAVAILABLE in a default build. delegate re-checks allow_mutations (the
+            // GUI path bypasses handle_socket_request's gate).
+            delegate_gate_status,
+            delegate,
+            delegate_stop,
+            delegate_set_autonomy,
             send_input,
             resize_pty,
             read_output,
@@ -6253,6 +6469,58 @@ mod synth_timeout_tests {
                 );
             }
         }
+    }
+
+    // The report-only predicate: TRUE only when every worktree was found AND left clean (no
+    // porcelain status, no diff). This is what lets `delegate_synthesize` skip the authoritative
+    // test gate on an audit that shipped no code (else a clean audit reads as a confusing HOLD).
+    #[test]
+    fn delegate_report_only_pins_clean_no_change() {
+        // a found-and-clean pane: worktree_found, empty status, empty diff.
+        let clean = |pane: &str| PaneTruth {
+            pane: pane.into(),
+            worktree_found: true,
+            head: "abc1234".into(),
+            base_vs_main: "base is current — 0 commits behind main def5678 (HEAD abc1234) — fresh".into(),
+            diff_stat: String::new(),
+            status: String::new(),
+        };
+
+        // all panes clean → report-only.
+        assert!(delegate_report_only(&[clean("p0"), clean("p1")]));
+
+        // a DIRTY working tree (porcelain status) → NOT report-only (it changed code).
+        let mut dirty = clean("p2");
+        dirty.status = " M src/lib.rs".into();
+        assert!(!delegate_report_only(&[clean("p0"), dirty]));
+
+        // a non-empty diff vs merge-base → NOT report-only (it committed a change).
+        let mut diffed = clean("p3");
+        diffed.diff_stat = " src/lib.rs | 3 +".into();
+        assert!(!delegate_report_only(&[diffed]));
+
+        // a worktree NOT FOUND → NOT report-only (unverifiable, not "clean").
+        let mut gone = clean("p4");
+        gone.worktree_found = false;
+        gone.diff_stat = "—".into();
+        gone.status = "—".into();
+        assert!(!delegate_report_only(&[gone]));
+
+        // empty truth (no panes) → NOT report-only (nothing ran → not an advisory report).
+        assert!(!delegate_report_only(&[]));
+
+        // DOCUMENTED EDGE (the heuristic's known conflation): a pane that committed on an
+        // UNRESOLVABLE base shows an empty `diff --stat HEAD` for its clean tree, so it reads as
+        // report-only even though it produced a commit. This is SAFE TODAY only because the
+        // single-wave DelegateGuard sweeps that commit; a merge-back that applies worker code must
+        // revisit `delegate_report_only` (see its doc comment).
+        let mut committed_unknown_base = clean("p5");
+        committed_unknown_base.base_vs_main =
+            "base UNKNOWN — could not resolve the 'main' ref; do NOT assume fresh".into();
+        assert!(
+            delegate_report_only(&[committed_unknown_base]),
+            "documented edge: clean-tree commit on an unresolvable base reads as report-only"
+        );
     }
 
     // AC-3 / §170: route_synthesis gates the FILENAME on the verdict — final.md is NEVER

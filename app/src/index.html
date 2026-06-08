@@ -67,6 +67,7 @@
             <button id="broadcast-btn" title="Broadcast typing to all panes (⌘⇧I)"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Broadcast</button>
             <button id="speak-btn" title="Speak &amp; Send — reply to the agent at the top of who-needs-you (⌘⇧R)"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg> Speak</button>
             <button id="bridge-btn" title="Bridge — one goal → a tailored task per pane (⌘⇧O)"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg> Bridge</button>
+            <button id="delegate-btn" title="Delegate — spawn throwaway workers for a goal; one merged result returns"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg> Delegate</button>
             <button id="delegations-btn" title="Delegations — watch delegate workers live"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Delegations<span id="dg-badge" class="dg-badge hidden"></span></button>
             <button id="browser-btn" title="Browser (⌘B)"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg> Browser</button>
           </span>
@@ -164,6 +165,27 @@
       </div>
     </div>
 
+    <div id="delegate" class="hidden" role="dialog" aria-modal="true" aria-labelledby="dl-title">
+      <div class="modal-card">
+        <h2 id="dl-title"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg> Delegate — spawn throwaway workers</h2>
+        <p class="modal-sub">Your agent's move, fired by you: one goal is split across <em>new ephemeral workers</em> in isolated git worktrees. They never appear in the rail; one merged result returns. <strong>Not Bridge</strong> — Bridge tasks the panes you already opened.</p>
+        <label>Goal<textarea id="dl-goal" rows="3" placeholder="e.g. spike LRU vs TTL vs write-through caching, each in its own worktree; report which compiles + passes tests + tradeoffs"></textarea></label>
+        <label>Workers</label>
+        <div id="dl-count" class="chip-row">
+          <button type="button" class="count-tile" data-n="2">2</button>
+          <button type="button" class="count-tile active" data-n="3">3</button>
+          <button type="button" class="count-tile" data-n="4">4</button>
+        </div>
+        <p class="modal-sub dl-trust">⚠ Workers run your repo's build/tests in throwaway worktrees, swept when done. Not a sandbox — only delegate in a repo you trust.</p>
+        <div id="dl-gate" class="dl-gate"></div>
+        <div class="modal-actions">
+          <button id="dl-cancel">Cancel</button>
+          <button id="dl-fire" class="primary">Delegate →</button>
+        </div>
+        <p id="dl-error"></p>
+      </div>
+    </div>
+
     <div id="delegations" class="hidden" role="dialog" aria-modal="true" aria-labelledby="dg-title">
       <div class="modal-card">
         <h2 id="dg-title"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Delegations — live workers</h2>
@@ -171,6 +193,7 @@
         <div id="dg-list"></div>
         <p id="dg-empty" class="modal-sub">No delegate workers yet. When you fire a delegation, each worker shows up here live.</p>
         <div class="modal-actions">
+          <button id="dg-stop" class="dg-stop-btn" disabled>Stop all workers</button>
           <button id="dg-close">Close</button>
         </div>
       </div>

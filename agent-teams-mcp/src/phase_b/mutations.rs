@@ -186,15 +186,14 @@ pub struct HandoffArgs {
     pub instruction: String,
 }
 
-/// Args for `team_delegate` (autonomous workers MVP, depth-1). The calling agent
-/// supplies its OWN pane id as `parent_id` (it knows it from its session env) — the
-/// sidecar does not guess, so the delegation boundary stays honest. `max_workers`
-/// (default 3) is clamped app-side to the fairness budget (`cap-1`); `depth` (default
-/// 1) is rejected app-side if >1 (no recursion in the MVP).
+/// Args for `team_delegate` (autonomous workers MVP, depth-1). The caller's own pane id
+/// is NO LONGER an arg — the tool layer auto-fills it from `$AGENT_TEAMS_PANE_ID`
+/// (supervisor-injected at spawn, the established `memory.rs`/`task.rs` pattern), so the
+/// minimal call is `team_delegate{goal}` and an agent can no longer typo its own id into a
+/// silent `UNKNOWN_WORKSPACE`. `max_workers` (default 3) is clamped app-side to the fairness
+/// budget (`cap-1`); `depth` (default 1) is rejected app-side if >1 (no recursion in the MVP).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DelegateArgs {
-    /// The CALLER's own workspace/pane id — results fan in here as one line.
-    pub parent_id: String,
     /// The goal the invisible workers should autonomously pursue.
     pub goal: String,
     /// Number of invisible PTY workers to spawn (optional, default 3). Clamped
@@ -269,10 +268,15 @@ pub fn team_handoff(socket_path: &Path, args: HandoffArgs) -> Result<RouterAck, 
 /// `parent_id` — the socket reply is a FAST ack carrying `{run_id,workers}` (the real
 /// work runs detached app-side), so this dials via the per-op timeout like the other
 /// router ops. App-side double-gated: `allow_mutations` AND `autonomy_ceiling>=1`;
-/// depth>1 ⇒ DEPTH_EXCEEDED. Defaults: `max_workers`=3, `depth`=1.
-pub fn team_delegate(socket_path: &Path, args: DelegateArgs) -> Result<RouterAck, MutationError> {
+/// depth>1 ⇒ DEPTH_EXCEEDED. Defaults: `max_workers`=3, `depth`=1. `parent_id` is now
+/// resolved by the tool layer (`$AGENT_TEAMS_PANE_ID`) and passed in, not carried on args.
+pub fn team_delegate(
+    socket_path: &Path,
+    parent_id: String,
+    args: DelegateArgs,
+) -> Result<RouterAck, MutationError> {
     let req = SocketRequest::Delegate {
-        parent_id: args.parent_id,
+        parent_id,
         goal: args.goal,
         max_workers: args.max_workers.unwrap_or(agent_teams_core::DELEGATE_MAX_WORKERS),
         depth: args.depth.unwrap_or(1),
