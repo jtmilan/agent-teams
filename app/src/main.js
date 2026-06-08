@@ -3293,6 +3293,7 @@ if (tauriEvent && tauriEvent.listen) {
 //       output (XSS).
 const delegationsEl = document.getElementById("delegations");
 const dgWorkers = new Map(); // worker -> { status, runId, repo, lines:[{kind,text}], finalDoc }
+const dgRuns = new Map(); // run_id -> { verdict, path, digest } — run-level completion card (P0.2)
 const DG_MAX_LINES = 200;    // cap the in-memory + rendered feed for a long run
 let dgSeenAnyEvent = false;
 // run_id we've already auto-surfaced the panel for — so a delegation AUTO-OPENS the panel the
@@ -3361,8 +3362,48 @@ function renderDelegations() {
   const empty = document.getElementById("dg-empty");
   if (!list) return;
   list.replaceChildren();
+  // P0.2: run-level completion cards FIRST (the "summary layer") — verdict pill + digest +
+  // Open-final. Rendered from the persistent dgRuns map so a trailing worker-log re-render
+  // can't wipe them. All event-derived strings via textContent (worker output is untrusted).
+  for (const [runId, run] of dgRuns) {
+    const v = (run.verdict || "").toLowerCase();
+    const known = v === "pass" || v === "hold" || v === "reject";
+    const rcard = document.createElement("div");
+    rcard.className = "dg-result";
+    const rhead = document.createElement("div");
+    rhead.className = "dg-result-head";
+    const verd = document.createElement("span");
+    verd.className = "dg-verdict " + (known ? v : "unknown");
+    verd.textContent = known ? v.toUpperCase() : "DONE"; // the verdict WORD is the headline fix
+    const rrun = document.createElement("span");
+    rrun.className = "dg-result-run";
+    rrun.textContent = runId; // backend-generated, render safely anyway
+    rhead.append(verd, rrun);
+    rcard.appendChild(rhead);
+    if (run.digest) {
+      const dg = document.createElement("div");
+      dg.className = "dg-result-digest";
+      dg.textContent = run.digest; // SAFE: textContent only
+      rcard.appendChild(dg);
+    }
+    if (run.path) {
+      const foot = document.createElement("div");
+      foot.className = "dg-result-foot";
+      const pathEl = document.createElement("span");
+      pathEl.className = "dg-result-path";
+      pathEl.textContent = run.path; // REAL path from the event — NOT a hard-coded final.md
+      const openBtn = document.createElement("button");
+      openBtn.className = "dg-open";
+      openBtn.type = "button";
+      openBtn.textContent = "Open final ↗";
+      openBtn.addEventListener("click", () => dgOpenResult(run.path)); // P0.3
+      foot.append(pathEl, openBtn);
+      rcard.appendChild(foot);
+    }
+    list.appendChild(rcard);
+  }
   const workers = [...dgWorkers.entries()];
-  if (empty) empty.classList.toggle("hidden", workers.length > 0);
+  if (empty) empty.classList.toggle("hidden", workers.length > 0 || dgRuns.size > 0);
   for (const [id, w] of workers) {
     const card = document.createElement("div");
     card.className = "dg-worker";
@@ -3395,14 +3436,9 @@ function renderDelegations() {
     }
     card.appendChild(feed);
 
-    // When a run completes, note the run id + the final.md path the parent pane digest names.
-    // We only surface the path string (no opener — there is no file-open command here).
-    if ((w.status === "done" || w.status === "retired") && w.runId) {
-      const fin = document.createElement("div");
-      fin.className = "dg-final";
-      fin.textContent = `final doc → bridge/${w.runId}/final.md`;
-      card.appendChild(fin);
-    }
+    // The completed-run path/verdict is now surfaced by the run-level completion card above
+    // (rendered from dgRuns via the delegate-run-result event with the REAL path) — not a
+    // per-worker hard-coded `final.md` that was wrong on a HOLD (P0.2).
     list.appendChild(card);
     // pin the feed to the newest line
     feed.scrollTop = feed.scrollHeight;
@@ -3439,6 +3475,7 @@ function closeDelegations() {
   // prune RETIRED workers from prior runs (bound memory — review LOW) and re-arm the badge so
   // the NEXT delegation re-alerts (dgSeenAnyEvent otherwise sticks true → badge never re-shows).
   for (const [k, v] of dgWorkers) if (v.status === "retired") dgWorkers.delete(k);
+  dgRuns.clear(); // P0.2: drop completion cards on close (bound memory; next run re-renders)
   dgSeenAnyEvent = false;
   dgUpdateBadge();
 }
@@ -3449,6 +3486,16 @@ function dgMaybeAutoOpen(w) {
   if (!w || !w.runId || w.runId === dgAutoOpenedRun) return;
   dgAutoOpenedRun = w.runId;
   if (delegationsEl && delegationsEl.classList.contains("hidden")) openDelegations();
+}
+
+// P0.3: open the synthesized result (final.md / final.HELD.md) in Finder/editor via the
+// always-compiled `reveal_path` command. Path is backend-supplied (the run dir), never worker
+// stdout. Mirrors openExternal: hasTauri guard + try/catch + toast.
+async function dgOpenResult(path) {
+  if (!path) return;
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  try { await invoke("reveal_path", { path }); }
+  catch (e) { showToast(String(e)); }
 }
 
 const delegationsBtnEl = document.getElementById("delegations-btn");
@@ -3483,6 +3530,22 @@ if (tauriEvent && tauriEvent.listen) {
     if (p.status === "retired") w.status = "retired";
     else if (p.status === "running" && w.status !== "done") w.status = "running";
     dgMaybeAutoOpen(w);
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
+    dgUpdateBadge();
+  });
+  // P0.2: run-level completion — ONE event per delegation after synthesis. Carries the verdict
+  // (lowercase pass|hold|reject), the REAL written path (final.md | final.HELD.md), and the
+  // parent-pane digest → drives the completion card. Inert in a default build (the backend only
+  // emits this behind cfg(feature="delegate-live")).
+  tauriEvent.listen("delegate-run-result", (e) => {
+    const p = e && e.payload;
+    if (!p || !p.run_id) return;
+    dgSeenAnyEvent = true;
+    dgRuns.set(p.run_id, {
+      verdict: typeof p.verdict === "string" ? p.verdict : "",
+      path: typeof p.path === "string" ? p.path : "",
+      digest: typeof p.digest === "string" ? p.digest : "",
+    });
     if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
     dgUpdateBadge();
   });

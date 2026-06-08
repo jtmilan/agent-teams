@@ -359,7 +359,8 @@ impl TeamServer {
         description = "Autonomous workers (MVP): spawn invisible PTY workers to \
             autonomously pursue `goal`; each gets a tailored subtask, runs in its own \
             git worktree, and the results fan in to YOUR pane terminal as one summary \
-            line. `parent_id` is your own pane id (you supply it). `max_workers` \
+            line. Call it as `team_delegate{goal}` — your own pane id is filled in \
+            automatically from the session env, you do NOT pass it. `max_workers` \
             (default 3) is clamped to the fairness budget (cap-1, a human slot is \
             always reserved). `depth` (default 1) >1 is rejected — no recursion in the \
             MVP. Requires the app running AND allow_mutations=true AND \
@@ -372,8 +373,23 @@ impl TeamServer {
         &self,
         Parameters(args): Parameters<phase_b::mutations::DelegateArgs>,
     ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        // Auto-fill the caller's pane id from `$AGENT_TEAMS_PANE_ID` (supervisor-injected at
+        // spawn — the established memory.rs/task.rs pattern). UNLIKE those tolerant readers,
+        // delegation has nowhere to fan results in without a parent pane, so an absent/empty
+        // var is a HARD, structured rejection rather than a silent fallback.
+        let parent_id = std::env::var("AGENT_TEAMS_PANE_ID")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "team_delegate must run inside an Agent Teams pane \
+                     ($AGENT_TEAMS_PANE_ID is unset) — it has no parent to fan results into"
+                        .to_string(),
+                    None,
+                )
+            })?;
         self.run_router_op(phase_b::socket::SocketRequest::Delegate {
-            parent_id: args.parent_id,
+            parent_id,
             goal: args.goal,
             max_workers: args.max_workers.unwrap_or(agent_teams_core::DELEGATE_MAX_WORKERS),
             depth: args.depth.unwrap_or(1),

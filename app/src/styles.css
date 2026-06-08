@@ -519,6 +519,29 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .dg-pill.running { background: var(--need); color: var(--on-attention); }
 .dg-pill.done { background: var(--accent); color: var(--on-accent); }
 .dg-pill.retired { background: var(--bg-hover); color: var(--muted); border: 1px solid var(--line); }
+/* P0.2 completion card: ONE per run — verdict pill + digest + Open-final. Verdict-aware:
+   PASS → final.md (green), HOLD/REJECT → final.HELD.md (amber/red). */
+.dg-result { background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-3); padding: var(--s-3); }
+.dg-result-head { display: flex; align-items: center; gap: var(--s-2); margin-bottom: var(--s-2); }
+.dg-verdict {
+  font-family: var(--font-mono); font-size: 10px; line-height: 1.3; font-weight: var(--fw-semibold);
+  border-radius: var(--r-pill); padding: 2px var(--s-2); white-space: nowrap;
+  background: var(--accent); color: var(--on-accent);
+}
+.dg-verdict.pass { background: var(--success); color: var(--on-attention); }
+.dg-verdict.hold { background: var(--need); color: var(--on-attention); }
+.dg-verdict.reject { background: var(--danger); color: var(--on-attention); }
+.dg-verdict.unknown { background: var(--bg-hover); color: var(--muted); border: 1px solid var(--line); }
+.dg-result-run { font-family: var(--font-mono); font-size: 10px; line-height: 1.3; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dg-result-digest { font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: var(--fg); white-space: pre-wrap; word-break: break-word; margin-bottom: var(--s-2); }
+.dg-result-foot { display: flex; align-items: center; gap: var(--s-2); justify-content: space-between; }
+.dg-result-path { font-family: var(--font-mono); font-size: 10px; line-height: 1.4; color: var(--muted); white-space: pre-wrap; word-break: break-all; }
+.dg-open {
+  background: var(--panel); color: var(--fg); border: 1px solid var(--line);
+  border-radius: var(--r-2); padding: var(--s-2) var(--s-3); font-size: 11px; font-weight: var(--fw-medium);
+  cursor: pointer; white-space: nowrap;
+}
+.dg-open:hover { border-color: var(--accent); }
 .dg-feed {
   font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: var(--fg);
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-2);

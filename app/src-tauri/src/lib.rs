@@ -904,6 +904,20 @@ fn open_external(url: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Open a synthesized delegate result (`final.md` / `final.HELD.md`) in the user's default
+/// app — the "Open final" button on the Delegations completion card (P0.3). The path is
+/// BACKEND-supplied (the delegate run dir carried in the `delegate-run-result` event), never
+/// worker stdout, so a direct `open` spawn is safe. Always-compiled (no `delegate-live` gate):
+/// in a default build the event never fires, so nothing calls it.
+#[tauri::command]
+fn reveal_path(path: String) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(&path)
+        .status()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Write bytes to a workspace's live PTY — THE single gated write path. The D30
 /// `is_alive()` gate lives HERE so every caller (the webview `send_input` command
 /// AND the 06-02 MCP socket handler) inherits the SAME gate — no second is_alive
@@ -3713,11 +3727,33 @@ fn delegate_controller(
     // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the controller
     // thread is already blocking, so no async/spawn_blocking re-entry).
     match delegate_synthesize(app.state::<AppState>().inner(), &dirp, goal) {
-        Ok(path) => say_back(&format!(
-            "[delegate] {} worker(s) done — synthesized doc: {}",
-            dispatched_ids.len(),
-            path.to_string_lossy()
-        )),
+        Ok((verdict, path)) => {
+            // Human/agent-legible verdict WORD + the REAL path (final.md on Pass,
+            // final.HELD.md on Hold/Reject) — never the old byte-identical Pass-vs-Hold line.
+            let label = match verdict {
+                BridgeVerdict::Pass => "PASS",
+                BridgeVerdict::Hold => "HOLD",
+                BridgeVerdict::Reject => "REJECT",
+            };
+            let digest = format!(
+                "[delegate] {} worker(s) — {} · {}",
+                dispatched_ids.len(),
+                label,
+                path.to_string_lossy()
+            );
+            // P0.2: run-level completion event (verdict computed ONCE in delegate_synthesize)
+            // so the Delegations panel can surface a verdict-aware completion card + open link.
+            let _ = app.emit(
+                "delegate-run-result",
+                serde_json::json!({
+                    "run_id": run_id,
+                    "verdict": verdict.as_str(),
+                    "path": path.to_string_lossy(),
+                    "digest": digest,
+                }),
+            );
+            say_back(&digest);
+        }
         Err(e) => say_back(&format!("[delegate] synthesis failed: {e}")),
     }
     // `_guard` drops here → kills+sweeps the workers + releases the in-flight slot.
@@ -3730,9 +3766,15 @@ fn delegate_controller(
 /// (the controller thread is already blocking; calling the async `bridge_synthesize` command
 /// here would re-enter the tokio runtime → deadlock risk). Reuses the SAME pure primitives so
 /// the security-critical ground-truth logic cannot drift between the two callers. Returns the
-/// WRITTEN path (`final.md` on Pass, `final.HELD.md` on Hold/Reject — digest whatever returns).
+/// deterministic `BridgeVerdict` (computed once, here) PAIRED with the WRITTEN path (`final.md`
+/// on Pass, `final.HELD.md` on Hold/Reject) so the controller can name the verdict in its digest
+/// AND in the run-level completion event.
 #[cfg(feature = "delegate-live")]
-fn delegate_synthesize(state: &AppState, dirp: &Path, goal: &str) -> Result<PathBuf, String> {
+fn delegate_synthesize(
+    state: &AppState,
+    dirp: &Path,
+    goal: &str,
+) -> Result<(BridgeVerdict, PathBuf), String> {
     let manifest_ids = read_manifest_panes(dirp).ok_or("no manifest in run dir")?;
     let mut docs: Vec<(String, String)> = Vec::new();
     for id in &manifest_ids {
@@ -3813,7 +3855,7 @@ fn delegate_synthesize(state: &AppState, dirp: &Path, goal: &str) -> Result<Path
         let _ = std::fs::remove_file(dirp.join("final.md")); // stale prior-run final.md
     }
     std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
-    Ok(write_path)
+    Ok((verdict, write_path))
 }
 
 /// Serve one accepted connection: check the peer euid, read ONE request line, route
@@ -4920,6 +4962,7 @@ pub fn run() {
             path_is_dir,
             capture_region,
             open_external,
+            reveal_path,
             send_input,
             resize_pty,
             read_output,
