@@ -3768,7 +3768,11 @@ function renderDelegations() {
   // P0.2: run-level completion cards FIRST (the "summary layer") — verdict pill + digest +
   // Open-final. Rendered from the persistent dgRuns map so a trailing worker-log re-render
   // can't wipe them. All event-derived strings via textContent (worker output is untrusted).
-  for (const [runId, run] of dgRuns) {
+  // NEWEST-first so the audit trail reads top-down; ts from the record or parsed from the
+  // run_id (delegate-<unix-ms>). Live + history-rehydrated runs sort together.
+  const runTs = (id, r) => (r && r.ts_ms) || parseInt(String(id).replace(/^delegate-/, ""), 10) || 0;
+  const runsSorted = [...dgRuns.entries()].sort((a, b) => runTs(b[0], b[1]) - runTs(a[0], a[1]));
+  for (const [runId, run] of runsSorted) {
     const v = (run.verdict || "").toLowerCase();
     const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory";
     // Lead with PLAIN LANGUAGE — what the verdict means + what to do — not the raw PASS/HOLD/REJECT
@@ -3798,6 +3802,18 @@ function renderDelegations() {
     meanEl.className = "dg-result-mean";
     meanEl.textContent = ux.mean;
     rcard.appendChild(meanEl);
+
+    // audit line — WHEN it ran + the goal, so the history reads as a trail. Goal/ts present on
+    // current-session events AND on history-rehydrated runs (from the persisted record).
+    const ts = runTs(runId, run);
+    if (ts || run.goal) {
+      const whenEl = document.createElement("div");
+      whenEl.className = "dg-result-when";
+      const when = ts ? new Date(ts).toLocaleString() : "";
+      const goal = run.goal ? (run.goal.length > 90 ? run.goal.slice(0, 90) + "…" : run.goal) : "";
+      whenEl.textContent = [when && `🕐 ${when}`, goal && `“${goal}”`].filter(Boolean).join("  ·  ");
+      rcard.appendChild(whenEl);
+    }
 
     // honest note — accurate per mode: a shipped run opened a PR (NEVER merged to main); a
     // report/local run merged nothing to main. The universally-true claim is "nothing was merged
@@ -3919,6 +3935,36 @@ function openDelegations() {
   document.getElementById("delegations-btn")?.classList.add("active");
   const badge = document.getElementById("dg-badge");
   if (badge) badge.classList.add("hidden"); // clear the badge on open
+  loadDelegateHistory(); // rehydrate past runs (survives restart) → re-renders when loaded
+}
+
+// AUDIT TRAIL: rehydrate past flywheel/delegate runs from the persisted log (delegate_run_history)
+// so old runs/reports/PRs/costs survive an app restart — the in-memory dgRuns alone would lose them.
+// History records that aren't already a live card are merged in (marked historic); a live card for
+// the same run_id wins (it has the digest). Re-renders after merge. Best-effort (older backend
+// without the command → no-op).
+async function loadDelegateHistory() {
+  if (!hasTauri()) return;
+  let hist;
+  try { hist = await invoke("delegate_run_history"); }
+  catch (_) { return; } // command absent (older build) → leave the live cards as-is
+  if (!Array.isArray(hist) || !hist.length) return;
+  let added = false;
+  for (const r of hist) {
+    if (!r || !r.run_id || dgRuns.has(r.run_id)) continue;
+    dgRuns.set(r.run_id, {
+      verdict: r.verdict || "",
+      path: r.path || "",
+      digest: "",
+      pr_url: r.pr_url || "",
+      usage: (r.usage && typeof r.usage === "object") ? r.usage : null,
+      goal: r.goal || "",
+      ts_ms: r.ts_ms || 0,
+      historic: true,
+    });
+    added = true;
+  }
+  if (added && delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
 }
 function closeDelegations() {
   if (!delegationsEl) return;
@@ -4067,6 +4113,9 @@ if (tauriEvent && tauriEvent.listen) {
       pr_url: typeof p.pr_url === "string" ? p.pr_url : "",
       // token/cost meter (orchestrator + workers + synthesizer) — absent on old/default builds.
       usage: (p.usage && typeof p.usage === "object") ? p.usage : null,
+      // audit context (also persisted to the run record for the History view).
+      goal: typeof p.goal === "string" ? p.goal : "",
+      ts_ms: typeof p.ts_ms === "number" ? p.ts_ms : 0,
     });
     if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
     dgUpdateBadge();

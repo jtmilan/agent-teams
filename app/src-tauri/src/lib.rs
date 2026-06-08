@@ -3472,6 +3472,66 @@ fn socket_delegate(
     }
 }
 
+/// One persisted flywheel/delegate run — the AUDIT record. Written (one JSON line) to
+/// `<state_root>/delegate-runs.jsonl` when a run completes, read back by `delegate_run_history`
+/// so the History view survives app restarts (the in-memory completion card does not). Every
+/// field `#[serde(default)]` so an older/partial line still deserializes.
+#[derive(Serialize, Deserialize)]
+struct DelegateRunRecord {
+    run_id: String,
+    #[serde(default)]
+    ts_ms: u64,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    goal: String,
+    #[serde(default)]
+    verdict: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    pr_url: Option<String>,
+    #[serde(default)]
+    usage: ClaudeUsage,
+}
+
+/// Append one completed run to the audit log (one JSON object per line). Best-effort — a write
+/// failure must NEVER fail the run. Called by the delegate controller only.
+#[cfg(feature = "delegate-live")]
+fn append_delegate_run_record(state_root: &Path, rec: &DelegateRunRecord) {
+    use std::io::Write;
+    if let Ok(line) = serde_json::to_string(rec) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(state_root.join("delegate-runs.jsonl"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+/// Read the flywheel/delegate run AUDIT log, NEWEST-first, capped. Always-compiled so any build can
+/// review past runs; an absent log → empty, malformed lines → skipped (never errors). The History
+/// view in the Delegations panel renders these so old runs/reports/PRs survive a restart.
+/// Pure: parse a jsonl audit log body → NEWEST-first, capped at 200. Malformed lines skipped
+/// (never errors). Extracted so the ordering/tolerance is unit-testable without a Tauri State.
+fn parse_run_history(body: &str) -> Vec<DelegateRunRecord> {
+    let mut out: Vec<DelegateRunRecord> =
+        body.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    out.reverse(); // appended oldest→newest; show newest first
+    out.truncate(200);
+    out
+}
+
+#[tauri::command]
+fn delegate_run_history(state: tauri::State<AppState>) -> Vec<DelegateRunRecord> {
+    let body = std::fs::read_to_string(state.state_root.join("delegate-runs.jsonl")).unwrap_or_default();
+    parse_run_history(&body)
+}
+
 /// P1.7 read-side: the delegate triple-gate state for the Delegate modal + the Settings arming UI.
 /// `delegate_live` is the BUILD gate — `cfg!` is a runtime bool here because the feature is defined
 /// in THIS crate's Cargo.toml, so the webview shows/disables controls with no conditional frontend
@@ -4139,8 +4199,20 @@ fn delegate_controller(
                 usage.add(&ClaudeUsage::from_stream_log(&dirp.join(format!("{id}.log"))));
             }
             usage.add(&res.usage);
-            // Human/agent-legible outcome WORD + run cost + the REAL path (final.md on Pass/advisory,
-            // final.HELD.md on Hold/Reject) — never the old byte-identical Pass-vs-Hold line.
+            // STABLE report path: the synthesizer wrote the report INSIDE the workspace repo
+            // (<repo>/bridge/<run>/final.md), which gets recreated/deleted between runs — so COPY it
+            // to an app-owned path keyed by run (<state_root>/flywheel-reports/<run>/<name>) so the
+            // History "Open report" survives workspace teardown. The card + audit record point at
+            // this DURABLE copy; the PR body below still reads the in-repo file (it exists now).
+            let report_path = {
+                let dir = app.state::<AppState>().state_root.join("flywheel-reports").join(run_id);
+                let _ = std::fs::create_dir_all(&dir);
+                let name = res.path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("final.md"));
+                let dest = dir.join(name);
+                if std::fs::copy(&res.path, &dest).is_ok() { dest } else { res.path.clone() }
+            };
+            // Human/agent-legible outcome WORD + run cost + the DURABLE report path (final.md on
+            // Pass/advisory, final.HELD.md on Hold/Reject) — never the old byte-identical line.
             let digest = format!(
                 "[delegate] {} worker(s) — {} · ${:.4} ({} in / {} out tok) · {}",
                 dispatched_ids.len(),
@@ -4148,7 +4220,7 @@ fn delegate_controller(
                 usage.cost_usd,
                 usage.input,
                 usage.output,
-                res.path.to_string_lossy()
+                report_path.to_string_lossy()
             );
             // Phase 3 SHIP tail: on a CLEAN Pass of a write-mode run with ship armed, push the
             // integration branch + open a PR (NEVER merge). Gated `write_mode && ship_mode &&
@@ -4182,6 +4254,25 @@ fn delegate_controller(
                     }
                 }
             }
+            // Persist a durable AUDIT record — the completion card lives only in-memory (dgRuns),
+            // so without this a run vanishes on app restart. One JSON line per run in
+            // <state_root>/delegate-runs.jsonl; the History view reads it back. Best-effort.
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let record = DelegateRunRecord {
+                run_id: run_id.to_string(),
+                ts_ms,
+                repo: repo.clone(),
+                goal: goal.chars().take(280).collect(),
+                verdict: res.wire.to_string(),
+                label: res.label.to_string(),
+                path: report_path.to_string_lossy().to_string(), // the DURABLE copy, not the in-repo path
+                pr_url: pr_url.clone(),
+                usage,
+            };
+            append_delegate_run_record(&app.state::<AppState>().state_root, &record);
             // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
             // so the Delegations panel can surface an outcome-aware completion card + open link.
             let _ = app.emit(
@@ -4189,11 +4280,14 @@ fn delegate_controller(
                 serde_json::json!({
                     "run_id": run_id,
                     "verdict": res.wire,
-                    "path": res.path.to_string_lossy(),
+                    "path": report_path.to_string_lossy(), // the DURABLE copy (survives workspace teardown)
                     "digest": digest,
                     "pr_url": pr_url,
                     // token/cost meter: orchestrator + workers + synthesizer for this run.
                     "usage": usage,
+                    // audit context surfaced on the card (also persisted in the run record).
+                    "goal": record.goal,
+                    "ts_ms": ts_ms,
                 }),
             );
             say_back(&digest);
@@ -5479,6 +5573,7 @@ pub fn run() {
             // DELEGATE_UNAVAILABLE in a default build. delegate re-checks allow_mutations (the
             // GUI path bypasses handle_socket_request's gate).
             delegate_gate_status,
+            delegate_run_history,
             delegate,
             delegate_stop,
             delegate_set_autonomy,
@@ -7227,6 +7322,25 @@ mod socket_seam_tests {
         total.add(&b);
         assert_eq!((total.input, total.output), (107, 23));
         assert!((total.cost_usd - 0.43).abs() < 1e-9);
+    }
+
+    // The run-history audit log: NEWEST-first, malformed lines skipped, partial lines tolerated
+    // (serde(default)). This is what lets old runs/reports/PRs survive an app restart.
+    #[test]
+    fn parse_run_history_newest_first_and_tolerant() {
+        let body = "{\"run_id\":\"delegate-1\",\"verdict\":\"pass\"}\n\
+                    not json — skip me\n\
+                    {\"run_id\":\"delegate-2\",\"verdict\":\"hold\",\"pr_url\":\"http://x/1\"}\n";
+        let h = parse_run_history(body);
+        assert_eq!(h.len(), 2, "two valid lines; the garbage line is skipped");
+        assert_eq!(h[0].run_id, "delegate-2", "newest (last-appended) first");
+        assert_eq!(h[1].run_id, "delegate-1");
+        // partial line tolerated via serde(default): missing fields are empty, not an error.
+        assert_eq!(h[1].verdict, "pass");
+        assert_eq!(h[1].pr_url, None);
+        assert_eq!(h[1].usage, ClaudeUsage::default());
+        // empty log → empty history, never panics.
+        assert!(parse_run_history("").is_empty());
     }
 
     #[test]
