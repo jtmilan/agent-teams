@@ -1,0 +1,12 @@
+{
+  "_note": "Authoritative test gate for Bridge / Delegate / Flywheel fan-in (resolve_test_manifests reads only .manifests; this key is ignored). Scoped to MODEL-FREE core/* crates: a fresh integration `git worktree add` lacks the gitignored app/src-tauri/models/ggml-tiny.en.bin, so testing the app crate fails to BUILD -> false REJECT. core/daemon is excluded (acquire_listener is a stub todo!()).",
+  "manifests": [
+    "core/ringbuf/Cargo.toml",
+    "core/mcp/Cargo.toml",
+    "core/task/Cargo.toml",
+    "core/memory/Cargo.toml",
+    "core/roles/Cargo.toml",
+    "core/state-adapter/Cargo.toml",
+    "core/supervisor/Cargo.toml"
+  ]
+}
