@@ -368,6 +368,24 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
    reuse .count-tile; wrap so 5 role chips never overflow the card. */
 .chip-row { display: flex; flex-wrap: wrap; gap: var(--s-2); margin: var(--s-1) 0 var(--s-3); }
 .chip-row .count-tile { flex: 1 1 auto; min-width: 64px; }
+
+/* Flywheel harness→model cascade: an inline note on the <label>, the warn variant for the
+   experimental non-claude harnesses, and the free-text model override input. */
+.fw-note { color: var(--muted); font-size: 11px; font-weight: 400; }
+.fw-note-warn { color: var(--warn, #d08700); }
+.fw-model-text {
+  width: 100%;
+  box-sizing: border-box;
+  margin: var(--s-1) 0 var(--s-3);
+  padding: var(--s-2) var(--s-3);
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--surface-2, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-2, 6px);
+}
+.fw-model-text:focus { outline: none; border-color: var(--accent); }
 .f-chip-hint { font-weight: var(--fw-regular); }
 #f-harness-preview { margin: calc(-1 * var(--s-2)) 0 var(--s-3); font-size: 12px; min-height: 1em; }
 #browser-btn, #broadcast-btn, #bridge-btn, #delegate-btn, #speak-btn {
