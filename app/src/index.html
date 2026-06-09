@@ -154,17 +154,29 @@
         <label>Goal<textarea id="br-goal" rows="3" placeholder="e.g. add a /health endpoint returning {status:ok}, wire it up, and test it"></textarea></label>
         <div class="br-section-label">Panes (give each a focus — optional)</div>
         <div id="br-panes"></div>
+        <div id="br-spawn" class="hidden">
+          <p class="modal-sub">No agents open — spawn a team to ideate with. Pick a repo and the harnesses to fan the idea across.</p>
+          <label>Repo folder<input id="br-repo" type="text" class="fw-model-text" placeholder="/path/to/your/repo" autocomplete="off" autocapitalize="off" spellcheck="false" /></label>
+          <label>Team size</label>
+          <div id="br-count" class="chip-row">
+            <button type="button" class="count-tile" data-n="2">2</button>
+            <button type="button" class="count-tile active" data-n="3">3</button>
+            <button type="button" class="count-tile" data-n="4">4</button>
+          </div>
+          <label>Harnesses <span class="fw-note">— tap to combine; round-robin across the team</span></label>
+          <div id="br-harness" class="chip-row" role="group" aria-label="Team harnesses"></div>
+          <button id="br-spawn-go" class="primary">Spawn team</button>
+        </div>
         <div id="br-preview" class="hidden">
           <div class="br-section-label">Synthesized tasks (read-only)</div>
           <div id="br-preview-list"></div>
         </div>
         <p id="br-note" class="modal-sub hidden"></p>
         <label id="br-auto-wrap" class="modal-sub br-auto hidden"><input type="checkbox" id="br-auto" checked /> Auto-synthesize when the agents finish</label>
+        <label class="modal-sub br-auto"><input type="checkbox" id="br-unify" /> Ship mode — after synthesis, offer to run the Flywheel on the PRD (opens one PR)</label>
         <div class="modal-actions">
           <button id="br-cancel">Cancel</button>
-          <button id="br-synth" class="primary">Synthesize</button>
-          <button id="br-dispatch" class="primary hidden">Dispatch →</button>
-          <button id="br-collect" class="primary hidden">Synthesize Results →</button>
+          <button id="br-primary" class="primary">Plan tasks →</button>
         </div>
         <p id="br-error"></p>
       </div>

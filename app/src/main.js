@@ -8,6 +8,7 @@ import { reconcilePlan, railMeta } from "./rail-core.js";
 import { paneIdx, survivorIdxList } from "./pane-reopen.js";
 import { expandHarnesses } from "./presets.js";
 import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench-core.js";
+import { allLivePanes } from "./bridge-panes.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -2127,6 +2128,65 @@ let bridgeGoal = ""; // goal carried from dispatch into result synthesis
 // 07-02 auto-synthesis: monitor the dispatched panes' <run>/<id>.md reports and fan-in
 // AUTOMATICALLY once they all SETTLE (non-empty + byte-size stable, or dead). Manual stays.
 let bridgeAuto = (localStorage.getItem("at_bridge_auto") !== "0"); // default ON
+// Bridge→Flywheel UNIFY seam (default OFF — shipped Bridge stays byte-identical when off).
+// When ON, a finished synthesis reveals a "Run Flywheel" button that loads the synthesized
+// PRD into the (triple-gated) Flywheel goal so the human can ship it as a coordinated PR.
+let bridgeUnify = (localStorage.getItem("at_bridge_unify") === "1");
+let bridgePrdPath = null; // abs path of the last synthesized PRD (carried into the seam)
+let bridgeSpawnHarnesses = ["claude"]; // multi-select team harnesses for auto-spawn (round-robin)
+let bridgeSpawnCount = 3;              // auto-spawn team size
+
+// ---- Bridge primary-button phase machine (UX redesign) ----
+// ONE primary button walks the whole flow; its label tells the user exactly where they are
+// and what the next click does. Replaces the old Synthesize / Dispatch / Synthesize Results /
+// Run Flywheel button cluster (operator feedback: three blue buttons + silent state changes
+// read as "it does nothing").
+//   idle       → "Plan tasks →"        (click = orchestrate a per-pane task plan)
+//   planning   → disabled, in flight
+//   preview    → "Send to team →"      (click = dispatch the previewed tasks)
+//   running    → disabled, live "Working — n/m reports…" (poll updates the label)
+//   ready      → "Build PRD →"         (click = fan-in synthesize; also the stuck/partial path)
+//   collecting → disabled, in flight
+//   prd        → "Run Flywheel →"      (ship mode only — hand the PRD to the gated Flywheel)
+//   spawn      → hidden (the spawn UI has its own button)
+let bridgePhase = "idle";
+const BR_PHASE_LABEL = {
+  idle: "Plan tasks →",
+  planning: "Planning…",
+  preview: "Send to team →",
+  running: "Working…",
+  ready: "Build PRD →",
+  collecting: "Building PRD…",
+  prd: "Run Flywheel →",
+};
+function setBridgePhase(phase, label) {
+  bridgePhase = phase;
+  const b = document.getElementById("br-primary");
+  if (!b) return;
+  if (phase === "spawn") { b.classList.add("hidden"); return; }
+  b.classList.remove("hidden");
+  b.textContent = label || BR_PHASE_LABEL[phase] || phase;
+  b.disabled = phase === "planning" || phase === "running" || phase === "collecting";
+  if (phase !== "prd") b.title = "";
+}
+
+// Paste-then-Enter dispatch: a long multi-line task pasted into a TUI with a trailing "\n"
+// can land in paste mode and sit UNSUBMITTED in the input line (the operator watched exactly
+// that). Send the task, give the TUI a beat to exit paste mode, then a separate Enter.
+async function sendTaskSubmit(id, text) {
+  await invoke("send_input", { id, data: text });
+  await new Promise((r) => setTimeout(r, 350));
+  await invoke("send_input", { id, data: "\r" });
+}
+
+// Per-pane status chip ("sent" → "working…" → "writing…" → "✓ report" / "✗ dead") so the
+// modal answers "is it doing anything?" at a glance.
+function setPaneState(id, text, cls) {
+  const el = document.querySelector(`.br-pane-state[data-state-for="${CSS.escape(id)}"]`);
+  if (!el) return;
+  el.textContent = text;
+  el.className = "br-pane-state" + (cls ? " " + cls : "");
+}
 let bridgeSynthBusy = false;  // a synthesis is in flight (concurrency guard — auto + manual)
 let bridgeAutoFails = 0;      // consecutive AUTO synth failures (caps the auto-retry storm)
 let bridgePaneIds = [];       // dispatched ids being monitored
@@ -2171,28 +2231,63 @@ function bridgeLivePanes() {
     });
 }
 
+// UNIFY: live panes across ALL workspaces (not just activeWs), RESTRICTED to the active
+// workspace's repo. The Bridge ideate→PRD→Flywheel flow distributes to every connected
+// harness, but `orchestrate` takes ONE repo — a cross-repo pane would recon the wrong tree —
+// so we group by the active repo and drop mismatches. Same per-pane harness/role mapping as
+// bridgeLivePanes. Used by the Bridge only when the unify ("ship mode") flag is on; default
+// Bridge stays activeWs-scoped (byte-identical).
+function bridgeAllLivePanes() {
+  return allLivePanes({ workspaces, sessions, deadPanes, activeWs });
+}
+
 // resets only the SYNTHESIS PREVIEW (not the fan-in run state — see restoreBridgeRun)
 function resetBridgePreview() {
   bridgePreview = [];
   document.getElementById("br-preview").classList.add("hidden");
   document.getElementById("br-preview-list").replaceChildren();
-  document.getElementById("br-dispatch").classList.add("hidden");
 }
 
 // A dispatched fan-in run survives modal close (agents write for minutes while the
 // user watches the grid). Persist it so reopening the Bridge restores the
 // "Synthesize Results" affordance instead of silently losing the run.
 function restoreBridgeRun() {
-  const collect = document.getElementById("br-collect");
   const note = document.getElementById("br-note");
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem("at_bridge_run") || "null"); } catch (_) { saved = null; }
+  // GHOST-RUN GUARD: a saved run whose panes are ALL gone (workspace closed / app restarted /
+  // every pane dead) can never finish — restoring it traps the modal in a permanent
+  // "0/n stuck" state (operator hit exactly this). Drop it. Exception: if reports were
+  // already written before the panes died, partial fan-in is still valuable — the async
+  // rescue below re-arms the run in "ready" instead.
+  const savedPanes = (saved && Array.isArray(saved.panes)) ? saved.panes : [];
+  const anyAlive = savedPanes.some((id) => sessions[id] && !deadPanes.has(id));
+  if (saved && saved.dir && !anyAlive) {
+    const dir = saved.dir;
+    const savedGoal = saved.goal || "";
+    try { localStorage.removeItem("at_bridge_run"); } catch (_) {}
+    saved = null;
+    // async rescue: if reports exist on disk, re-arm the run in "ready" so the human can
+    // still fan in what was written before the panes died.
+    if (hasTauri() && savedPanes.length) {
+      invoke("bridge_ready", { dir }).then((rows) => {
+        if ((rows || []).some((r) => r.bytes > 0)) {
+          bridgeRunDir = dir;
+          bridgeGoal = savedGoal;
+          bridgePaneIds = savedPanes;
+          setBridgePhase("ready", "Build PRD from what's ready →");
+          if (note) { note.textContent = "A previous run's agents are gone, but their reports survived — you can still build the PRD."; note.classList.remove("hidden"); }
+        }
+      }).catch(() => {});
+    }
+    if (note) { note.textContent = "Previous run discarded — its agents are no longer running."; note.classList.remove("hidden"); }
+  }
   if (saved && saved.dir) {
     bridgeRunDir = saved.dir;
     bridgeGoal = saved.goal || "";
     // restore the monitor state so the readiness poll resumes (an in-flight run may
     // still settle); a restored run is not yet synthesized.
-    bridgePaneIds = Array.isArray(saved.panes) ? saved.panes : [];
+    bridgePaneIds = savedPanes;
     bridgeDispatchedAt = saved.at || Date.now();
     bridgeReadyPrev = {};
     // 07-04: restore the two-wave state so a code wave still in flight resumes its
@@ -2208,17 +2303,18 @@ function restoreBridgeRun() {
     // NOTE: do NOT reset a concurrency guard here. synthesizeResults clears the live-run
     // state (at_bridge_run / bridgeRunDir) BEFORE its await, so if a synth is in flight
     // `saved` is already gone and we never reach this branch — no double-fire on reopen.
+    // Show the run's GOAL (a blank field over a live run read as "lost my run").
+    const goalEl = document.getElementById("br-goal");
+    if (goalEl && bridgeGoal) goalEl.value = bridgeGoal;
     note.textContent = bridgeAuto
-      ? "A dispatch is in progress — auto-synthesizing when the agents finish."
-      : "A dispatch is in progress. Click “Synthesize Results” once the agents finish writing.";
+      ? "A dispatch is in progress — the PRD builds automatically when the agents finish."
+      : "A dispatch is in progress. The button unlocks when the agents finish writing.";
     note.classList.remove("hidden");
-    collect.classList.remove("hidden");
+    setBridgePhase("running", `Working — resuming ${bridgePaneIds.length} agent${bridgePaneIds.length === 1 ? "" : "s"}…`);
     showBridgeAutoToggle(true);
-  } else {
-    bridgeRunDir = null;
+  } else if (!bridgeRunDir) {
     bridgePaneIds = [];
     note.classList.add("hidden");
-    collect.classList.add("hidden");
     showBridgeAutoToggle(false);
   }
 }
@@ -2235,8 +2331,18 @@ function showBridgeAutoToggle(show) {
 function openBridge() {
   const err = document.getElementById("br-error");
   if (err) err.textContent = "";
-  const panes = bridgeLivePanes();
-  if (panes.length === 0) { showToast("Open a workspace with at least one agent first"); return; }
+  // UNIFY: distribute across every connected harness (all live workspaces on the active repo);
+  // default Bridge stays scoped to the active workspace.
+  const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
+  if (panes.length === 0) {
+    // UNIFY: ideate-from-nothing — reveal the auto-spawn UI instead of bailing.
+    if (bridgeUnify && document.getElementById("br-spawn")) { showBridgeSpawn(); return; }
+    showToast("Open a workspace with at least one agent first");
+    return;
+  }
+  // normal orchestrate view: spawn UI hidden, primary button starts at "Plan tasks".
+  document.getElementById("br-spawn")?.classList.add("hidden");
+  setBridgePhase("idle");
   const list = document.getElementById("br-panes");
   list.replaceChildren();
   for (const p of panes) {
@@ -2262,17 +2368,117 @@ function openBridge() {
                       // goal. A typed value is an optional PIN the prompt is told to honor
                       // (and never idle). The old harness-name pre-fill fed `focus=claude`, a
                       // non-signal that biased the model to full-fill every pane.
-    row.append(label, rolePill, input);
+    // live per-pane status chip (sent → working → ✓ report / ✗ dead), painted by the
+    // readiness poll so the modal answers "is it doing anything?" at a glance.
+    const st = document.createElement("span");
+    st.className = "br-pane-state";
+    st.dataset.stateFor = p.id;
+    row.append(label, rolePill, input, st);
     list.appendChild(row);
   }
   document.getElementById("br-goal").value = "";
+  bridgePrdPath = null;
   resetBridgePreview();
-  restoreBridgeRun(); // bring back "Synthesize Results" if a prior dispatch is still in flight
+  restoreBridgeRun(); // re-arms an in-flight run (phase "running") or discards a ghost
+  // No live run? Re-offer the LAST PRD (≤24h) — auto-synth usually finishes with the modal
+  // closed, and reopening must not lose the result of a finished run. A HELD/REJECT-named
+  // doc is still the right Flywheel input on a recon goal (verdict = "bug confirmed, tree
+  // unfixed", which is exactly what the fix cycle is for).
+  if (bridgeUnify && !bridgeRunDir && bridgePhase === "idle") {
+    let prd = null;
+    try { prd = JSON.parse(localStorage.getItem("at_bridge_prd") || "null"); } catch (_) { prd = null; }
+    if (prd && prd.path && Date.now() - (prd.at || 0) < 86400000) {
+      bridgePrdPath = prd.path;
+      setBridgePhase("prd");
+      paintBridgeFlywheelGate();
+      const note = document.getElementById("br-note");
+      if (note) {
+        note.textContent = "Your last run's PRD is ready — review it, then Run Flywheel to ship the fix. (A HELD/REJECT verdict on a recon run means the bug is confirmed and not yet fixed — that's the Flywheel's job.)";
+        note.classList.remove("hidden");
+      }
+    }
+  }
   bridgeEl.classList.remove("hidden");
   requestAnimationFrame(() => document.getElementById("br-goal").focus());
 }
 
 function closeBridge() { bridgeEl.classList.add("hidden"); }
+
+// UNIFY auto-spawn: when the Bridge opens with no live panes (ideate-from-nothing), show a
+// repo + harness-team picker instead of bailing. Mirrors the Flywheel P3 bootstrap but spawns
+// a MIXED team (round-robin) so the idea fans across several harnesses.
+async function showBridgeSpawn() {
+  const spawn = document.getElementById("br-spawn");
+  if (!spawn) return;
+  document.getElementById("br-panes")?.replaceChildren();
+  setBridgePhase("spawn"); // no panes yet — the spawn UI has its own button
+  resetBridgePreview();
+  const repoEl = document.getElementById("br-repo");
+  if (repoEl && !repoEl.value && hasTauri()) { try { repoEl.value = await invoke("default_folder"); } catch (_) {} }
+  bridgeSpawnHarnesses = ["claude"];
+  bridgeSpawnCount = 3;
+  for (const t of spawn.querySelectorAll("#br-count .count-tile")) t.classList.toggle("active", t.dataset.n === String(bridgeSpawnCount));
+  renderBridgeHarness();
+  spawn.classList.remove("hidden");
+  bridgeEl.classList.remove("hidden");
+  requestAnimationFrame(() => document.getElementById("br-repo")?.focus());
+}
+
+// Team harness chips (multi-select; ≥1 always kept). Same palette as the Flywheel picker.
+function renderBridgeHarness() {
+  const row = document.getElementById("br-harness");
+  if (!row) return;
+  row.replaceChildren();
+  for (const h of FW_HARNESSES) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "count-tile" + (bridgeSpawnHarnesses.includes(h) ? " active" : "");
+    b.textContent = FW_HARNESS_LABEL[h] || h;
+    b.onclick = () => {
+      const i = bridgeSpawnHarnesses.indexOf(h);
+      if (i >= 0) { if (bridgeSpawnHarnesses.length > 1) bridgeSpawnHarnesses.splice(i, 1); }
+      else bridgeSpawnHarnesses.push(h);
+      renderBridgeHarness();
+    };
+    row.appendChild(b);
+  }
+}
+
+// Spawn the mixed team on the entered repo, poll until ≥1 pane is live (≤8s), then re-render
+// the Bridge into its normal orchestrate view (carrying any goal the human already typed).
+async function spawnBridgeTeam() {
+  const err = document.getElementById("br-error");
+  if (err) err.textContent = "";
+  if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  const repo = (document.getElementById("br-repo")?.value || "").trim();
+  if (!repo) { if (err) err.textContent = "Enter a repo folder."; return; }
+  let ok = false;
+  try { ok = await invoke("path_is_dir", { path: repo }); } catch (_) { ok = false; }
+  if (!ok) { if (err) err.textContent = "Folder not found: " + repo; return; }
+  const goalStash = document.getElementById("br-goal")?.value || "";
+  const btn = document.getElementById("br-spawn-go");
+  if (btn) { btn.disabled = true; btn.textContent = "Spawning…"; }
+  try {
+    const count = bridgeSpawnCount;
+    const name = repo.split("/").filter(Boolean).pop() || "workspace";
+    const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+    const harnesses = expandHarnesses(bridgeSpawnHarnesses, count); // round-robin → length == count
+    const wsId = await createWorkspace({ name, color, repo, harnesses, count }); // sets activeWs
+    const ids = (workspaces[wsId] && workspaces[wsId].paneIds) || [];
+    for (let i = 0; i < 40 && !ids.some((id) => sessions[id]); i++) await new Promise((r) => setTimeout(r, 200));
+    if (!ids.some((id) => sessions[id])) {
+      if (err) err.textContent = "The team didn't come live (panes may be queued — free a slot or use fewer).";
+      return;
+    }
+    document.getElementById("br-spawn")?.classList.add("hidden");
+    openBridge(); // activeWs is the new team → renders the normal orchestrate view
+    const g = document.getElementById("br-goal"); if (g) g.value = goalStash; // restore the typed idea
+  } catch (e) {
+    if (err) err.textContent = "Couldn't spawn the team: " + e;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Spawn team"; }
+  }
+}
 
 // ---- Delegate (P1.5/P1.7): human fires the AGENT's move — spawn throwaway workers for a goal ----
 // FORKED from openBridge but radically simpler: Bridge fans a goal over the panes YOU opened; Delegate
@@ -2747,10 +2953,9 @@ async function synthesizeBridge() {
     showToast(`${dropped.length} of ${listed.length} panes not live (${dropped.join(", ")}) — re-spawn to include them. Orchestrating the ${panes.length} live one${panes.length === 1 ? "" : "s"}.`);
   }
   if (!hasTauri()) { err.textContent = "Tauri API unavailable."; return; }
-  const synthBtn = document.getElementById("br-synth");
-  synthBtn.disabled = true;
-  synthBtn.textContent = "Synthesizing…";
+  setBridgePhase("planning");
   resetBridgePreview();
+  let planned = false;
   try {
     // 17-01: pass the active workspace's repo so a Scout/Coordinator synthesis pass
     // runs ROOTED at the target repo (not $HOME) and can actually read it. Optional —
@@ -2778,13 +2983,13 @@ async function synthesizeBridge() {
       plist.appendChild(row);
     }
     document.getElementById("br-preview").classList.remove("hidden");
-    document.getElementById("br-dispatch").classList.remove("hidden");
+    planned = true;
   } catch (e) {
     bridgePreview = [];
-    err.textContent = "Synthesis failed: " + String(e);
+    err.textContent = "Planning failed: " + String(e);
   } finally {
-    synthBtn.disabled = false;
-    synthBtn.textContent = "Synthesize";
+    // next click: send the previewed tasks; a failed/empty plan returns to "Plan tasks".
+    setBridgePhase(planned ? "preview" : "idle");
   }
 }
 
@@ -2864,10 +3069,13 @@ async function dispatchBridge() {
   bridgeVerifyPending = heldVerify;
   bridgeVerifyDispatched = false;
   bridgeIntegPath = null;
+  setBridgePhase("running", "Sending tasks…");
   // await each send (order preserved) so a pane that dies ON dispatch is caught and
   // skipped from fan-in, not silently swallowed by a fire-and-forget invoke.
+  // sendTaskSubmit = paste then a separate deferred Enter (long pastes can sit
+  // unsubmitted in the TUI input when the trailing \n rides inside the paste).
   const sent = await Promise.all(liveTargets.map((d) =>
-    invoke("send_input", { id: d.id, data: buildTask(d) + "\n" })
+    sendTaskSubmit(d.id, buildTask(d))
       .then(() => ({ id: d.id, ok: true }))
       .catch((e) => ({ id: d.id, ok: !DEAD_RE.test(String(e)) }))));
   const dispatchedIds = [];
@@ -2884,6 +3092,7 @@ async function dispatchBridge() {
     showToast(dead ? `${dead} pane${dead === 1 ? "" : "s"} dead, skipped — nothing dispatched` : (twoWave ? "No live code panes to dispatch (two-wave needs ≥1 code pane)." : "No live panes to dispatch."));
     if (bridgeRunDir) { bridgeRunDir = null; try { localStorage.removeItem("at_bridge_run"); } catch (_) {} }
     bridgeVerifyPending = [];
+    setBridgePhase("preview"); // plan is intact — let the user retry the send
     return;
   }
   // 07-01 P2-B: write the authoritative dispatched-id manifest so fan-in reads exactly
@@ -2900,23 +3109,25 @@ async function dispatchBridge() {
   bridgeAutoFails = 0;
   bridgeReadyPrev = {};
   bridgeDispatchedAt = Date.now();
+  try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // a new run supersedes the old PRD
   if (bridgeRunDir) {
     try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal, panes: dispatchedIds, at: bridgeDispatchedAt, twoWave, verify: bridgeVerifyPending })); } catch (_) {}
   }
   const vN = bridgeVerifyPending.length;
   showToast(`Bridge dispatched to ${n} ${twoWave ? "code " : ""}pane${n === 1 ? "" : "s"}` + (twoWave && vN ? ` · ${vN} verify pane${vN === 1 ? "" : "s"} held for assembly` : "") + (dead ? ` · ${dead} dead, skipped` : ""));
-  // FAN-IN step: keep the modal open, swap Dispatch → Synthesize Results.
-  document.getElementById("br-dispatch").classList.add("hidden");
+  // mark the dispatched panes' chips so the modal shows the send landed.
+  for (const id of dispatchedIds) setPaneState(id, "task sent — working…");
+  for (const id of newlyDead) setPaneState(id, "✗ dead", "bad");
+  // FAN-IN step: keep the modal open; the primary button shows live progress.
   const note = document.getElementById("br-note");
-  const collect = document.getElementById("br-collect");
   if (bridgeRunDir) {
     note.textContent = twoWave
       ? `Wave 1: dispatched ${n} code pane(s)` + (vN ? ` (${vN} verify held)` : "") + `. Assembling + dispatching verify when they commit…`
       : (bridgeAuto
-          ? `Dispatched to ${n} pane(s). Auto-synthesizing when they finish writing…`
-          : `Dispatched to ${n} pane(s). Click “Synthesize Results” once they finish writing.`);
+          ? `Dispatched to ${n} pane(s) — the PRD builds automatically when they finish writing.`
+          : `Dispatched to ${n} pane(s). The button unlocks when they finish writing.`);
     note.classList.remove("hidden");
-    collect.classList.remove("hidden");
+    setBridgePhase("running", `Working — 0/${n} reports…`);
     showBridgeAutoToggle(true);
   } else {
     // no run dir (e.g. headless) — nothing to fan in; behave like the old one-shot
@@ -2987,7 +3198,7 @@ async function assembleAndDispatchVerify() {
     return task;
   };
   const sent = await Promise.all(liveVerify.map((d) =>
-    invoke("send_input", { id: d.id, data: buildVerifyTask(d) + "\n" })
+    sendTaskSubmit(d.id, buildVerifyTask(d)) // paste + deferred Enter (same no-submit fix as wave 1)
       .then(() => ({ id: d.id, ok: true }))
       .catch((e) => ({ id: d.id, ok: !DEAD_RE.test(String(e)) }))));
   const verifyIds = [];
@@ -3030,6 +3241,11 @@ async function pollBridgeReady() {
           ? (r.bytes === 0 || stable)               // corpse: nothing, or a stable (non-truncating) doc
           : (r.bytes > 0 && r.complete && stable);   // live: complete report + size-stable
         if (settled) settledCount++; else allSettled = false;
+        // live per-pane chip (open modal only — setPaneState no-ops when the row is absent)
+        if (r.dead) setPaneState(r.id, r.bytes > 0 ? "✗ died (partial report)" : "✗ dead", "bad");
+        else if (settled) setPaneState(r.id, "✓ report", "ok");
+        else if (r.bytes > 0) setPaneState(r.id, "writing report…");
+        else setPaneState(r.id, "working…");
       }
       bridgeReadyPrev = {};
       for (const r of rows) bridgeReadyPrev[r.id] = r.bytes;
@@ -3046,20 +3262,32 @@ async function pollBridgeReady() {
         setTimeout(pollBridgeReady, 2500);
         return;
       }
+      // phase-aware primary-button updates: only while the run owns the button (never
+      // stomp planning/collecting/prd, which belong to in-flight actions or the seam).
+      const runOwnsButton = bridgePhase === "running" || bridgePhase === "ready";
       if (allSettled && anyOutput) {
         if (bridgeAuto && !autoGaveUp) {
-          if (note) note.textContent = `All agents done (${settledCount}/${total}) — synthesizing…`;
-          showToast("All agents done — synthesizing the final document…");
+          if (note) note.textContent = `All agents done (${settledCount}/${total}) — building the PRD…`;
+          showToast("All agents done — building the PRD…");
           synthesizeResults(true); // auto; one-shot via bridgeSynthBusy
-        } else if (note) {
-          note.textContent = `All agents done (${settledCount}/${total}). Click “Synthesize Results”.`;
+        } else {
+          if (note) note.textContent = `All agents done (${settledCount}/${total}).`;
+          if (runOwnsButton) setBridgePhase("ready"); // "Build PRD →" unlocked
         }
-      } else if (note) {
-        note.textContent = stuck
-          ? `${settledCount}/${total} done; some agents are stuck — click “Synthesize Results” to fan in what's ready.`
-          : (bridgeAuto && !autoGaveUp
-              ? `Agents done: ${settledCount}/${total} — auto-synthesizing when ready…`
-              : `Agents done: ${settledCount}/${total}.`);
+      } else {
+        if (note) {
+          note.textContent = stuck
+            ? (anyOutput
+                ? `${settledCount}/${total} done; some agents look stuck — you can build the PRD from what's ready.`
+                : "No reports yet and it's been a while — check the panes: if a task is sitting unsubmitted in an input line, click the pane and press Enter.")
+            : (bridgeAuto && !autoGaveUp
+                ? `Working — ${settledCount}/${total} reports in. The PRD builds automatically when all finish.`
+                : `Working — ${settledCount}/${total} reports in.`);
+        }
+        if (runOwnsButton) {
+          if (stuck && anyOutput) setBridgePhase("ready", "Build PRD from what's ready →");
+          else setBridgePhase("running", `Working — ${settledCount}/${total} reports…`);
+        }
       }
     }
   } catch (_) {}
@@ -3083,45 +3311,120 @@ async function synthesizeResults(auto = false) {
   bridgePaneIds = [];
   try { localStorage.removeItem("at_bridge_run"); } catch (_) {}
   const err = document.getElementById("br-error");
-  const btn = document.getElementById("br-collect");
   err.textContent = "";
-  btn.disabled = true;
-  btn.textContent = "Synthesizing…";
+  setBridgePhase("collecting");
   try {
     const path = await invoke("bridge_synthesize", { dir, goal });
     try { await invoke("open_external", { url: path }); } catch (_) {}
-    showToast(`Final document: ${path}`);
+    showToast(`PRD ready: ${path}`);
     bridgeAutoFails = 0;
     // 07-04: this run is finished — clear two-wave state so the next run starts clean.
     bridgeVerifyPending = [];
     bridgeVerifyDispatched = false;
     bridgeCodePaneIds = [];
     bridgeIntegPath = null;
-    closeBridge();
+    if (bridgeUnify) {
+      // UNIFY seam: keep the modal open — the primary button becomes "Run Flywheel →"
+      // (the human reviews the doc, then the gated controller writes the PR).
+      bridgePrdPath = path;
+      // persist: auto-synth often completes with the MODAL CLOSED (the run survives close by
+      // design) — without this, reopening drops the finished PRD and the user reopens to a
+      // blank "Plan tasks" with no trace of their run (operator hit exactly that).
+      try { localStorage.setItem("at_bridge_prd", JSON.stringify({ path, at: Date.now() })); } catch (_) {}
+      setBridgePhase("prd");
+      paintBridgeFlywheelGate(); // surface arm-state at the checkpoint (don't click through blind)
+      const note = document.getElementById("br-note");
+      if (note) { note.textContent = "PRD ready (opened) — review it, then Run Flywheel to ship it as a PR."; note.classList.remove("hidden"); }
+    } else {
+      closeBridge();
+      setBridgePhase("idle");
+    }
   } catch (e) {
-    err.textContent = "Result synthesis failed: " + String(e);
+    err.textContent = "PRD build failed: " + String(e);
     if (auto) bridgeAutoFails++; // cap the auto-retry storm; manual is never capped
     // restore the run so a retry (manual always; auto until the cap) can re-fire
     bridgeRunDir = dir;
     bridgePaneIds = panes;
     try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir, goal, panes, at: bridgeDispatchedAt })); } catch (_) {}
+    setBridgePhase("ready", "Retry — build PRD →");
   } finally {
     bridgeSynthBusy = false;
-    btn.disabled = false;
-    btn.textContent = "Synthesize Results →";
   }
+}
+
+// UNIFY seam handler: read the synthesized PRD, hand it to the Flywheel as the goal. The PRD
+// must travel as CONTENT (the flywheel's workers run in fresh worktrees and can't see the
+// untracked bridge/<run>/final.md). The gate fires only when the human presses Start cycle.
+async function runFlywheelFromPrd() {
+  if (!bridgePrdPath) return;
+  if (!hasTauri()) { showToast("Tauri API unavailable."); return; }
+  setBridgePhase("collecting", "Loading PRD…");
+  let prd = "";
+  try {
+    prd = await invoke("read_text_file", { path: bridgePrdPath });
+  } catch (e) {
+    showToast("Couldn't read the PRD: " + String(e));
+    setBridgePhase("prd");
+    paintBridgeFlywheelGate();
+    return;
+  }
+  setBridgePhase("prd");
+  try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // consumed — don't re-offer it
+  // Strip the synthesizer's machine-verdict banner (e.g. "> [BRIDGE REJECT — authoritative
+  // tests FAILED] …") from the top of the doc: it's meta about the RECON tree (a recon run's
+  // reject just means "bug confirmed, unfixed"), not an instruction — left in, it becomes the
+  // visible "prompt" on the History card and reads like the flywheel run itself failed.
+  prd = prd.replace(/^(?:>\s*\[BRIDGE[^\n]*\n+)+/, "").replace(/^\s+/, "");
+  closeBridge();
+  await openFlywheel(); // paints the gate + reveals the repo row if no live pane
+  const g = document.getElementById("fw-goal");
+  if (g) { g.value = prd; g.focus(); }
+  showToast("PRD loaded into the Flywheel — review the goal, then Start cycle → to ship a PR.");
+}
+
+// UNIFY slice 5: at the PRD checkpoint, read the flywheel triple-gate so a disarmed user sees
+// they'll need to arm BEFORE clicking through (openFlywheel paints #fw-gate too, but only after
+// the click). Reuses the same delegate_gate_status as refreshFlywheelGate.
+async function paintBridgeFlywheelGate() {
+  const btn = document.getElementById("br-primary");
+  if (!btn || !hasTauri()) return;
+  let g;
+  try { g = await invoke("delegate_gate_status"); } catch (_) { return; }
+  if (bridgePhase !== "prd") return; // only label the PRD checkpoint (the await may outlive the phase)
+  const ready = !!(g && g.allow_mutations && g.delegate_live && Number(g.autonomy_ceiling) >= 1);
+  btn.title = ready
+    ? "Send this synthesized PRD to the Flywheel — it writes the code and opens one PR"
+    : "You can load the PRD now, but the Flywheel isn't armed — you'll arm (mutations + autonomy + delegate-live) before Start cycle.";
+  btn.textContent = ready ? "Run Flywheel →" : "Run Flywheel (arm needed) →";
 }
 
 const bridgeBtnEl = document.getElementById("bridge-btn");
 if (bridgeBtnEl) bridgeBtnEl.onclick = () => openBridge();
 const brCancelEl = document.getElementById("br-cancel");
 if (brCancelEl) brCancelEl.onclick = () => closeBridge();
-const brSynthEl = document.getElementById("br-synth");
-if (brSynthEl) brSynthEl.onclick = () => synthesizeBridge();
-const brDispatchEl = document.getElementById("br-dispatch");
-if (brDispatchEl) brDispatchEl.onclick = () => dispatchBridge();
-const brCollectEl = document.getElementById("br-collect");
-if (brCollectEl) brCollectEl.onclick = () => synthesizeResults();
+// ONE primary button — the click means whatever the current phase says it means.
+// (prd = the UNIFY seam: load the PRD into the gated Flywheel; the human still fires there.)
+const brPrimaryEl = document.getElementById("br-primary");
+if (brPrimaryEl) brPrimaryEl.onclick = () => {
+  if (bridgePhase === "idle") synthesizeBridge();
+  else if (bridgePhase === "preview") dispatchBridge();
+  else if (bridgePhase === "ready") synthesizeResults();
+  else if (bridgePhase === "prd") runFlywheelFromPrd();
+};
+// editing the goal while a plan is previewed = the plan is stale → back to "Plan tasks".
+const brGoalEl = document.getElementById("br-goal");
+if (brGoalEl) brGoalEl.addEventListener("input", () => {
+  if (bridgePhase === "preview") { resetBridgePreview(); setBridgePhase("idle"); }
+});
+// UNIFY auto-spawn wiring: team-size tiles + "Spawn team".
+const brSpawnGoEl = document.getElementById("br-spawn-go");
+if (brSpawnGoEl) brSpawnGoEl.onclick = () => spawnBridgeTeam();
+for (const t of document.querySelectorAll("#br-count .count-tile")) {
+  t.onclick = () => {
+    bridgeSpawnCount = Number(t.dataset.n) || 3;
+    for (const x of document.querySelectorAll("#br-count .count-tile")) x.classList.toggle("active", x === t);
+  };
+}
 // 07-02: Auto-synthesize toggle (default ON, persisted). Flipping ON mid-run lets the
 // next readiness poll auto-fire; OFF reverts to manual "Synthesize Results".
 const brAutoEl = document.getElementById("br-auto");
@@ -3130,6 +3433,17 @@ if (brAutoEl) {
   brAutoEl.onchange = () => {
     bridgeAuto = brAutoEl.checked;
     try { localStorage.setItem("at_bridge_auto", bridgeAuto ? "1" : "0"); } catch (_) {}
+  };
+}
+// UNIFY seam toggle (default OFF, persisted). ON reveals the "Run Flywheel" button after synthesis.
+const brUnifyEl = document.getElementById("br-unify");
+if (brUnifyEl) {
+  brUnifyEl.checked = bridgeUnify;
+  brUnifyEl.onchange = () => {
+    bridgeUnify = brUnifyEl.checked;
+    try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {}
+    // ship-mode turned OFF at the PRD checkpoint → there's nothing left to do here; reset.
+    if (!bridgeUnify && bridgePhase === "prd") { bridgePrdPath = null; setBridgePhase("idle"); }
   };
 }
 // 07-04 two-wave is auto-decided per run (orchestrator emits `two_wave`) — no toggle to wire.
