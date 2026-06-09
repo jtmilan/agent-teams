@@ -246,6 +246,48 @@ fn state_sibling(state_root: &Path, suffix: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("agent-teams-{suffix}")))
 }
 
+// ───────────────────────── §9.3 trusted-repo allowlist ─────────────────────────
+//
+// A worker execs ARBITRARY CODE in the target repo (cargo build.rs / proc-macros / test bodies
+// bypass the worker's tool allowlist — see worker-capability-model.md), so an autonomous run
+// against an UNCONFIRMED repo is REFUSED. The operator ARMS a repo once (the human folder-trust IS
+// the decision); the allowlist is a sibling of state_root (one canonical path per line) so it
+// survives the startup wipe. Checked at the controller chokepoint (both the human `delegate` command
+// and the MCP `socket_delegate` funnel through `delegate_controller`).
+
+fn trusted_repos_path(state_root: &Path) -> PathBuf {
+    state_sibling(state_root, "trusted-repos.txt")
+}
+
+/// Canonical path string (resolves `.`/`..`/symlinks/trailing slash) so the allowlist match is
+/// robust; falls back to the raw path if canonicalize fails (a non-existent path can't be trusted-
+/// by-accident because the controller only ever checks a real resolved git_root).
+fn canon_repo(repo: &Path) -> String {
+    std::fs::canonicalize(repo)
+        .unwrap_or_else(|_| repo.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Is `repo` armed? Canonical-path line match against the allowlist file.
+fn is_trusted_repo(allowlist: &Path, repo: &Path) -> bool {
+    let want = canon_repo(repo);
+    std::fs::read_to_string(allowlist)
+        .map(|s| s.lines().any(|l| !l.trim().is_empty() && l.trim() == want))
+        .unwrap_or(false)
+}
+
+/// Arm `repo` (idempotent — no-op if already trusted). Append-only, one canonical path per line.
+fn trust_repo(allowlist: &Path, repo: &Path) {
+    if is_trusted_repo(allowlist, repo) {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(allowlist) {
+        let _ = writeln!(f, "{}", canon_repo(repo));
+    }
+}
+
 // ---- dev self-updater ---------------------------------------------------
 // Lets a dogfooded install (running from /Applications) notice when a fresh
 // `tauri build` lands in the dev tree and offer a one-click swap+relaunch —
@@ -3880,6 +3922,24 @@ fn delegate_set_autonomy(state: tauri::State<AppState>, ceiling: u8) -> Result<(
     Ok(())
 }
 
+/// §9.3: ARM a repo for autonomous runs (the one-time human trust decision). Idempotent. The
+/// frontend calls this from the Delegate flow's "Arm this repo" confirm before the first
+/// delegation against a folder.
+#[tauri::command]
+fn delegate_trust_repo(state: tauri::State<AppState>, path: String) -> Result<bool, String> {
+    if path.trim().is_empty() {
+        return Err("empty repo path".into());
+    }
+    trust_repo(&trusted_repos_path(&state.state_root), Path::new(&path));
+    Ok(true)
+}
+
+/// §9.3: is a repo already armed? (frontend shows armed/unarmed + decides whether to confirm).
+#[tauri::command]
+fn delegate_is_repo_trusted(state: tauri::State<AppState>, path: String) -> bool {
+    is_trusted_repo(&trusted_repos_path(&state.state_root), Path::new(&path))
+}
+
 /// Wrap a worker's orchestrated subtask with the fan-in WRITE PROTOCOL — the SAME instruction
 /// the GUI Bridge appends in main.js (`buildTask`) at dispatch time. Tells the worker the EXACT
 /// absolute path to write its Markdown report to (`<run_dir>/<id>.md`) and the mandated H2
@@ -4346,6 +4406,27 @@ fn delegate_controller(
         say_back("[delegate] parent has no git repo — cannot create isolated worker worktrees (refused)");
         return;
     };
+    // §9.3 trusted-repo gate: a worker execs arbitrary code here (cargo build.rs/tests), so refuse
+    // an unconfirmed repo. The human arms it once (Delegate → "Arm this repo"); the agent/MCP path
+    // can't self-arm — only the human can extend trust.
+    {
+        let st = app.state::<AppState>();
+        if !is_trusted_repo(&trusted_repos_path(&st.state_root), Path::new(&repo)) {
+            say_back(&format!(
+                "[delegate] '{repo}' is NOT armed for autonomous runs — a worker runs agents that exec arbitrary code (cargo build.rs / tests) here. Arm it first (Delegate → \"Arm this repo\"), then retry."
+            ));
+            return;
+        }
+    }
+    // §9.3 minimal-PR-diff prereq: the auto-PR bases on main, so warn (not refuse — a branch
+    // workflow is legitimate) when HEAD isn't main, since the diff may then carry unrelated commits.
+    if let Some(branch) = git_capture(Path::new(&repo), &["rev-parse", "--abbrev-ref", "HEAD"]) {
+        if !branch.is_empty() && branch != "main" {
+            say_back(&format!(
+                "[delegate] note: HEAD is '{branch}', not main — the auto-PR bases on main, so its diff may include unrelated commits."
+            ));
+        }
+    }
     let dir = match bridge_new_run(Some(repo.clone()), run_id.to_string()) {
         Ok(d) => d,
         Err(e) => {
@@ -5950,6 +6031,8 @@ pub fn run() {
             delegate,
             delegate_stop,
             delegate_set_autonomy,
+            delegate_trust_repo,
+            delegate_is_repo_trusted,
             send_input,
             resize_pty,
             read_output,
@@ -6535,6 +6618,7 @@ mod integration_tests {
                     .id
             })
             .collect();
+        // (kept here next to the other registry test below)
         assert_eq!(ids, vec!["b", "c"], "remove dropped only 'a'; append stayed its own line");
         assert!(content.ends_with('\n'), "registry rewrite must keep the trailing newline");
         // removing the last entry leaves an EMPTY file (not a stray newline that would
@@ -6546,6 +6630,32 @@ mod integration_tests {
         let content = std::fs::read_to_string(&reg).unwrap();
         assert_eq!(serde_json::from_str::<WtEntry>(content.trim()).unwrap().id, "d");
         let _ = std::fs::remove_file(&reg);
+    }
+
+    // §9.3: the trusted-repo allowlist round-trips, is idempotent (no dup line), and a different
+    // repo stays unarmed. canon_repo needs the path to exist → create the dirs.
+    #[test]
+    fn trusted_repo_allowlist_round_trips_and_is_idempotent() {
+        let base = std::env::temp_dir().join(format!("at-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let allow = base.join("trusted-repos.txt");
+        let repo = base.join("myrepo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(!is_trusted_repo(&allow, &repo), "unarmed by default (no file)");
+        trust_repo(&allow, &repo);
+        assert!(is_trusted_repo(&allow, &repo), "armed after trust_repo");
+        trust_repo(&allow, &repo); // idempotent
+        let n = std::fs::read_to_string(&allow)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        assert_eq!(n, 1, "no duplicate entry on re-arm");
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!is_trusted_repo(&allow, &other), "a different repo stays unarmed");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn git(dir: &Path, args: &[&str]) {

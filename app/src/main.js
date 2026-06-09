@@ -2313,6 +2313,33 @@ function closeDelegate() {
   document.getElementById("delegate-btn")?.classList.remove("active");
 }
 
+// §9.3 trusted-repo arm-confirm. A worker execs arbitrary code (cargo build.rs/tests) in the
+// parent pane's repo, so the backend REFUSES an unarmed repo. This is the one-time in-app confirm:
+// first submit on an unarmed repo WARNS + requires a confirming second click (no window.confirm —
+// WKWebView no-op risk); the second click arms it (delegate_trust_repo) and proceeds. Returns true
+// when it's safe to fire. Shared by both the Delegate and Flywheel submits.
+let armPendingRepo = null;
+let armPendingTimer = null;
+async function ensureRepoArmed(parentId, errEl) {
+  const repo = workspaces[paneOwner(parentId)]?.repo;
+  if (!repo) return true; // no git repo → the backend's own "no git repo" refusal handles it
+  let trusted = false;
+  try { trusted = await invoke("delegate_is_repo_trusted", { path: repo }); }
+  catch (_) { return true; } // older backend without the command → don't block
+  if (trusted) return true;
+  if (armPendingRepo === repo) {
+    clearTimeout(armPendingTimer); armPendingRepo = null;
+    try { await invoke("delegate_trust_repo", { path: repo }); }
+    catch (e) { if (errEl) errEl.textContent = "Couldn't arm repo: " + e; return false; }
+    return true;
+  }
+  armPendingRepo = repo;
+  clearTimeout(armPendingTimer);
+  armPendingTimer = setTimeout(() => { armPendingRepo = null; }, 6000);
+  if (errEl) errEl.textContent = `⚠ ${repo} isn't armed for autonomous runs — workers exec arbitrary code (cargo) here. Click again within 6s to ARM this repo & run.`;
+  return false;
+}
+
 async function submitDelegate() {
   const err = document.getElementById("dl-error");
   if (err) err.textContent = "";
@@ -2321,6 +2348,7 @@ async function submitDelegate() {
   const parentId = delegateParentId();
   if (!parentId) { if (err) err.textContent = "No live parent pane to delegate from."; return; }
   if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  if (!(await ensureRepoArmed(parentId, err))) return; // §9.3: one-time arm-confirm per repo
   const fire = document.getElementById("dl-fire");
   if (fire) { fire.disabled = true; fire.textContent = "Delegating…"; }
   try {
@@ -2528,6 +2556,7 @@ async function submitFlywheel() {
   const parentId = delegateParentId();
   if (!parentId) { if (err) err.textContent = "No live parent pane to start a cycle from."; return; }
   if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  if (!(await ensureRepoArmed(parentId, err))) return; // §9.3: one-time arm-confirm per repo
   const fire = document.getElementById("fw-fire");
   if (fire) { fire.disabled = true; fire.textContent = "Starting cycle…"; }
   try {
