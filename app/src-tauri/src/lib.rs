@@ -3931,7 +3931,7 @@ fn spawn_headless_worker(
     // claude the prompt goes via STDIN — its variadic `--allowedTools` would swallow a trailing
     // positional (verified) — so the prompt CANNOT be an arg; every other harness takes it as the
     // trailing positional arg here. write_mode adds the harness's autonomous-commit posture.
-    let spec = supervisor::worker_spawn(harness, model, write_mode, &[PathBuf::from(run_dir)]);
+    let spec = supervisor::worker_spawn(harness, model, write_mode, &[PathBuf::from(run_dir)], &wt.cwd);
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
     if !spec.prompt_via_stdin {
@@ -4361,6 +4361,19 @@ fn delegate_controller(
         let c = read_mcp_config(&st.state_root);
         (c.flywheel_apply, c.flywheel_ship)
     };
+    // opencode is GATED to report-only: it escaped the worktree sandbox (committed onto the parent
+    // repo's `main`, polluting it + collapsing the PR-gate diff → no PR), and the `--dir` isolation
+    // fix is not yet live-verified to confine its writes (supervisor::effective_write_mode). Downgrade
+    // here so the WHOLE tail (commit/fold/test/PR) runs report-only for an opencode run, and tell the
+    // operator why. ship is moot without write, but gate it too for clarity.
+    let write_mode = {
+        let eff = supervisor::effective_write_mode(harness, write_mode);
+        if write_mode && !eff {
+            say_back("[delegate] opencode write-mode is gated to report-only pending --dir isolation verify — running report-only (no commit / no PR)");
+        }
+        eff
+    };
+    let ship_mode = ship_mode && write_mode;
     let mut dispatched_ids: Vec<String> = Vec::new();
     for d in &mapping.tasks {
         if d.task.trim().is_empty() || !planned.contains(&d.id) {
