@@ -3664,6 +3664,13 @@ fn spawn_headless_worker(
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
     if !spec.prompt_via_stdin {
+        // `--` ends option parsing BEFORE the positional prompt: a task that begins with `-`/`--`
+        // is otherwise misparsed as a flag by the commander.js / clap-based non-claude CLIs → the
+        // worker gets NO task → no commit (a silent hollow-pass the deep-verify reproduced for
+        // cursor + opencode). `--` was verified NOT to empty the message for cursor + opencode and
+        // is clap-standard for codex; commandcode is unverified (zero-credit) but the guard catches
+        // any non-commit. claude (prompt_via_stdin) is unaffected — its prompt never touches argv.
+        cmd.arg("--");
         cmd.arg(wrapped_task);
     }
     cmd.current_dir(&wt.cwd)
@@ -4053,27 +4060,35 @@ fn delegate_controller(
 
     // Fail-loud non-committer guard (esp. the experimental non-claude harnesses, which can't be
     // live-verified without their own auth/credits): a write-mode worker's contract is to COMMIT
-    // its fix on `agent-teams/<id>`. A worker forks from HEAD, so a commit makes its branch ahead
-    // of HEAD. If a worker exited with NO commit, the fold silently gets nothing from it → a
-    // clean-looking PASS over an empty diff. Surface each non-committer per-worker so an empty
-    // fold reads as a failure (or a credentials problem), never a hollow success.
+    // its fix on `agent-teams/<id>`. If a worker exited with NO commit, the fold silently skips it
+    // → a PARTIAL run (1 of N committed) could otherwise fold the 1, test green, and auto-PR as a
+    // FULL pass, with the missing workers surfaced only as a transient line. So this guard is
+    // CONSEQUENTIAL: `all_committed` gates the Phase-3 auto-PR below — a partial run is HELD (the
+    // verdict card + fold still render; only the outward push is blocked) until every worker
+    // contributed. Base each check on the FORK-POINT (merge-base HEAD branch) to match the
+    // integration fold (707074a) — divergence-immune if the parent checkout's HEAD moves off the
+    // fork-point mid-run; identical to HEAD.. under forward-only HEAD movement.
+    let mut all_committed = true;
     if write_mode {
         let non_committers: Vec<String> = dispatched_ids
             .iter()
             .filter(|id| {
-                git_capture(
-                    Path::new(&repo),
-                    &["rev-list", "--count", &format!("HEAD..agent-teams/{id}")],
-                )
-                .and_then(|c| c.trim().parse::<u32>().ok())
-                .map(|n| n == 0)
-                .unwrap_or(true)
+                let branch = format!("agent-teams/{id}");
+                let base = git_capture(Path::new(&repo), &["merge-base", "HEAD", &branch])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "HEAD".to_string());
+                git_capture(Path::new(&repo), &["rev-list", "--count", &format!("{base}..{branch}")])
+                    .and_then(|c| c.trim().parse::<u32>().ok())
+                    .map(|n| n == 0)
+                    .unwrap_or(true)
             })
             .cloned()
             .collect();
-        if !non_committers.is_empty() {
+        all_committed = non_committers.is_empty();
+        if !all_committed {
             say_back(&format!(
-                "[flywheel] {} of {} worker(s) on '{}' produced NO commit (needs auth/credits, or didn't follow the fix→commit contract): {} — the fold has nothing from them",
+                "[flywheel] {} of {} worker(s) on '{}' produced NO commit (needs auth/credits, or didn't follow the fix→commit contract): {} — auto-PR HELD (partial work won't ship as a full pass)",
                 non_committers.len(),
                 dispatched_ids.len(),
                 harness_wire,
@@ -4137,8 +4152,10 @@ fn delegate_controller(
             );
             // Phase 3 SHIP tail: on a CLEAN Pass of a write-mode run with ship armed, push the
             // integration branch + open a PR (NEVER merge). Gated `write_mode && ship_mode &&
-            // wire==pass && integ_clean` — a degraded fold (integ_clean=false) tests main, so its
-            // Pass must not PR. Fail-soft: any push/PR error leaves pr_url None + says the manual
+            // wire==pass && integ_clean && all_committed` — a degraded fold (integ_clean=false) tests
+            // main, so its Pass must not PR; and `all_committed` HOLDS the PR on a PARTIAL run (a
+            // worker that produced no commit) so partial work never auto-ships as a full pass.
+            // Fail-soft: any push/PR error leaves pr_url None + says the manual
             // command; the verdict card still renders. Runs BEFORE the guard sweeps the workers (the
             // integration branch survives — it's not a worker). Re-pressing opens a NEW PR (fresh
             // run_id ⇒ fresh branch); the gh-pr-list precheck only dedups a within-run double-fire.
@@ -4147,7 +4164,7 @@ fn delegate_controller(
             // deadline while the operator cancels (or dials autonomy→L0), and the push/PR is the
             // highest-consequence action, so it must honor the same kill-switch the phase
             // boundaries do. A cancel between synthesis and here skips the outward push.
-            if write_mode && ship_mode && res.wire == "pass" && integ_clean && !cancelled() {
+            if write_mode && ship_mode && res.wire == "pass" && integ_clean && all_committed && !cancelled() {
                 if let Some(integ_wt) = read_integration_target(&dirp) {
                     let branch = format!("agent-teams/bridge-integ-{}", sanitize_run_label(run_id));
                     let title = format!("flywheel: automated fix — review required ({run_id})");
