@@ -2133,6 +2133,8 @@ let bridgeAuto = (localStorage.getItem("at_bridge_auto") !== "0"); // default ON
 // PRD into the (triple-gated) Flywheel goal so the human can ship it as a coordinated PR.
 let bridgeUnify = (localStorage.getItem("at_bridge_unify") === "1");
 let bridgePrdPath = null; // abs path of the last synthesized PRD (carried into the seam)
+let bridgeSpawnHarnesses = ["claude"]; // multi-select team harnesses for auto-spawn (round-robin)
+let bridgeSpawnCount = 3;              // auto-spawn team size
 let bridgeSynthBusy = false;  // a synthesis is in flight (concurrency guard — auto + manual)
 let bridgeAutoFails = 0;      // consecutive AUTO synth failures (caps the auto-retry storm)
 let bridgePaneIds = [];       // dispatched ids being monitored
@@ -2254,7 +2256,15 @@ function openBridge() {
   // UNIFY: distribute across every connected harness (all live workspaces on the active repo);
   // default Bridge stays scoped to the active workspace.
   const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
-  if (panes.length === 0) { showToast("Open a workspace with at least one agent first"); return; }
+  if (panes.length === 0) {
+    // UNIFY: ideate-from-nothing — reveal the auto-spawn UI instead of bailing.
+    if (bridgeUnify && document.getElementById("br-spawn")) { showBridgeSpawn(); return; }
+    showToast("Open a workspace with at least one agent first");
+    return;
+  }
+  // normal orchestrate view: spawn UI hidden, Synthesize button shown.
+  document.getElementById("br-spawn")?.classList.add("hidden");
+  document.getElementById("br-synth")?.classList.remove("hidden");
   const list = document.getElementById("br-panes");
   list.replaceChildren();
   for (const p of panes) {
@@ -2295,6 +2305,83 @@ function openBridge() {
 }
 
 function closeBridge() { bridgeEl.classList.add("hidden"); }
+
+// UNIFY auto-spawn: when the Bridge opens with no live panes (ideate-from-nothing), show a
+// repo + harness-team picker instead of bailing. Mirrors the Flywheel P3 bootstrap but spawns
+// a MIXED team (round-robin) so the idea fans across several harnesses.
+async function showBridgeSpawn() {
+  const spawn = document.getElementById("br-spawn");
+  if (!spawn) return;
+  document.getElementById("br-panes")?.replaceChildren();
+  document.getElementById("br-synth")?.classList.add("hidden"); // no panes yet — spawn first
+  document.getElementById("br-flywheel")?.classList.add("hidden");
+  resetBridgePreview();
+  const repoEl = document.getElementById("br-repo");
+  if (repoEl && !repoEl.value && hasTauri()) { try { repoEl.value = await invoke("default_folder"); } catch (_) {} }
+  bridgeSpawnHarnesses = ["claude"];
+  bridgeSpawnCount = 3;
+  for (const t of spawn.querySelectorAll("#br-count .count-tile")) t.classList.toggle("active", t.dataset.n === String(bridgeSpawnCount));
+  renderBridgeHarness();
+  spawn.classList.remove("hidden");
+  bridgeEl.classList.remove("hidden");
+  requestAnimationFrame(() => document.getElementById("br-repo")?.focus());
+}
+
+// Team harness chips (multi-select; ≥1 always kept). Same palette as the Flywheel picker.
+function renderBridgeHarness() {
+  const row = document.getElementById("br-harness");
+  if (!row) return;
+  row.replaceChildren();
+  for (const h of FW_HARNESSES) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "count-tile" + (bridgeSpawnHarnesses.includes(h) ? " active" : "");
+    b.textContent = FW_HARNESS_LABEL[h] || h;
+    b.onclick = () => {
+      const i = bridgeSpawnHarnesses.indexOf(h);
+      if (i >= 0) { if (bridgeSpawnHarnesses.length > 1) bridgeSpawnHarnesses.splice(i, 1); }
+      else bridgeSpawnHarnesses.push(h);
+      renderBridgeHarness();
+    };
+    row.appendChild(b);
+  }
+}
+
+// Spawn the mixed team on the entered repo, poll until ≥1 pane is live (≤8s), then re-render
+// the Bridge into its normal orchestrate view (carrying any goal the human already typed).
+async function spawnBridgeTeam() {
+  const err = document.getElementById("br-error");
+  if (err) err.textContent = "";
+  if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  const repo = (document.getElementById("br-repo")?.value || "").trim();
+  if (!repo) { if (err) err.textContent = "Enter a repo folder."; return; }
+  let ok = false;
+  try { ok = await invoke("path_is_dir", { path: repo }); } catch (_) { ok = false; }
+  if (!ok) { if (err) err.textContent = "Folder not found: " + repo; return; }
+  const goalStash = document.getElementById("br-goal")?.value || "";
+  const btn = document.getElementById("br-spawn-go");
+  if (btn) { btn.disabled = true; btn.textContent = "Spawning…"; }
+  try {
+    const count = bridgeSpawnCount;
+    const name = repo.split("/").filter(Boolean).pop() || "workspace";
+    const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+    const harnesses = expandHarnesses(bridgeSpawnHarnesses, count); // round-robin → length == count
+    const wsId = await createWorkspace({ name, color, repo, harnesses, count }); // sets activeWs
+    const ids = (workspaces[wsId] && workspaces[wsId].paneIds) || [];
+    for (let i = 0; i < 40 && !ids.some((id) => sessions[id]); i++) await new Promise((r) => setTimeout(r, 200));
+    if (!ids.some((id) => sessions[id])) {
+      if (err) err.textContent = "The team didn't come live (panes may be queued — free a slot or use fewer).";
+      return;
+    }
+    document.getElementById("br-spawn")?.classList.add("hidden");
+    openBridge(); // activeWs is the new team → renders the normal orchestrate view
+    const g = document.getElementById("br-goal"); if (g) g.value = goalStash; // restore the typed idea
+  } catch (e) {
+    if (err) err.textContent = "Couldn't spawn the team: " + e;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Spawn team"; }
+  }
+}
 
 // ---- Delegate (P1.5/P1.7): human fires the AGENT's move — spawn throwaway workers for a goal ----
 // FORKED from openBridge but radically simpler: Bridge fans a goal over the panes YOU opened; Delegate
@@ -3181,6 +3268,15 @@ if (brCollectEl) brCollectEl.onclick = () => synthesizeResults();
 // we pre-fill + surface the gate, never auto-fire.
 const brFlywheelEl = document.getElementById("br-flywheel");
 if (brFlywheelEl) brFlywheelEl.onclick = () => runFlywheelFromPrd();
+// UNIFY auto-spawn wiring: team-size tiles + "Spawn team".
+const brSpawnGoEl = document.getElementById("br-spawn-go");
+if (brSpawnGoEl) brSpawnGoEl.onclick = () => spawnBridgeTeam();
+for (const t of document.querySelectorAll("#br-count .count-tile")) {
+  t.onclick = () => {
+    bridgeSpawnCount = Number(t.dataset.n) || 3;
+    for (const x of document.querySelectorAll("#br-count .count-tile")) x.classList.toggle("active", x === t);
+  };
+}
 // 07-02: Auto-synthesize toggle (default ON, persisted). Flipping ON mid-run lets the
 // next readiness poll auto-fire; OFF reverts to manual "Synthesize Results".
 const brAutoEl = document.getElementById("br-auto");
