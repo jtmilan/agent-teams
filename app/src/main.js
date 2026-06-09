@@ -2378,15 +2378,17 @@ let fwWorkers = 3;
 // "subscription" label) via a coarser autonomous-commit mode, and are UNVERIFIED → experimental.
 const FW_HARNESSES = ["claude", "codex", "cursor", "commandcode", "opencode"];
 const FW_HARNESS_LABEL = { claude: "Claude", codex: "Codex", cursor: "Cursor", commandcode: "CommandCode", opencode: "OpenCode" };
-// Curated quick-pick models per harness (cheap → strong). NOT exhaustive — model ids rot, so the
-// text field is the SOURCE OF TRUTH and accepts anything; "" (the "default" chip) = the harness's
-// account default (no --model passed). opencode uses provider/model form.
+// Curated quick-pick models per harness. NOT exhaustive + ACCOUNT-SCOPED (ids rot + depend on your
+// auth/providers) — the text field is the SOURCE OF TRUTH and accepts anything; "" (the "default"
+// chip) = the harness account default (no --model), the SAFEST pick (a stale/unauthed id 400s).
+// Deep-verified live on this machine: codex/cursor = plain slug, opencode = provider/model. codex
+// `-codex` slugs are API-key-only → omitted (400 on a ChatGPT-auth account).
 const FW_MODELS = {
   claude: ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8"],
-  codex: ["gpt-5", "gpt-5-codex", "o3"],
-  cursor: ["sonnet-4", "gpt-5", "opus-4.1"],
+  codex: ["gpt-5.5", "gpt-5.4-mini"],
+  cursor: ["composer-2.5-fast", "composer-2.5", "gpt-5.5-high", "auto"],
   commandcode: [],
-  opencode: ["anthropic/claude-haiku-4-5", "openai/gpt-5", "google/gemini-2.5-pro"],
+  opencode: ["github-copilot/claude-haiku-4.5", "github-copilot/claude-sonnet-4.5", "github-copilot/gpt-5.4"],
 };
 let fwHarness = "claude";
 function fwModelTextEl() { return document.getElementById("fw-model-text"); }

@@ -401,7 +401,15 @@ pub fn worker_spawn(
             let mut args: Vec<String> =
                 vec!["-p".into(), "--output-format".into(), "stream-json".into()];
             if write_mode {
-                // --force (run everything) + --trust (headless, no workspace-trust prompt).
+                // --force (run everything) + --trust (headless, no workspace-trust prompt). This is
+                // the FLOOR for headless auto-approve of `git commit` — but deep-verify proved it
+                // OVER-GRANTS and there is NO cursor flag/config that gives commit-yes / push-no:
+                // `--force` overrides a `.cursor/cli.json` `deny:[Shell(git:push)]`, and even an
+                // allow-list lets cursor compound-wrap (`cd .. && git push`) past the matcher → a
+                // bare `git push` to the network runs. ⚠️ Unlike the claude path (which DENIES push),
+                // a cursor worker CAN push. Push must be prevented ENVIRONMENTALLY (no push-capable
+                // remote / no creds in the worker env / OS network sandbox) — owed before any
+                // non-throwaway cursor use; the owed delegate-live security review must cover it.
                 args.push("--force".into());
                 args.push("--trust".into());
             }
@@ -412,19 +420,19 @@ pub fn worker_spawn(
             WorkerSpawn { program: "cursor-agent".into(), args, prompt_via_stdin: false }
         }
         Harness::Codex => {
-            // `codex exec` = non-interactive run-to-completion. workspace-write is INTENDED to scope
-            // edits + commit to the cwd worktree (not external push) — ASSUMED, unverified: codex
-            // may have its own project-root/sandbox notion, and a commit landing off the worktree
-            // branch would show up as "no commit on agent-teams/<id>" (the non-committer guard).
-            // -a never = no approval prompts (no human to answer in a headless worker).
+            // `codex exec` = non-interactive run-to-completion. `-s workspace-write` scopes edits +
+            // commit to the cwd worktree (NOT external push) — VERIFIED by deep-verify (a real
+            // `codex exec -s workspace-write` committed on the worktree's `agent-teams/<id>` branch;
+            // workspace-write resolves the linked gitdir even when `.git` is a file). NOTE: `codex
+            // exec` has NO `-a/--ask-for-approval` flag (that lives on the interactive top-level
+            // `codex` only) — passing `-a never` makes EVERY spawn fail `unexpected argument '-a'`
+            // (exit 2) before doing anything. So write-mode is just `exec [-m M] -s workspace-write`.
             let mut args: Vec<String> = vec!["exec".into()];
             if let Some(m) = &m {
                 args.push("-m".into());
                 args.push(m.clone());
             }
             if write_mode {
-                args.push("-a".into());
-                args.push("never".into());
                 args.push("-s".into());
                 args.push("workspace-write".into());
             }
@@ -1273,10 +1281,11 @@ mod tests {
         // Each non-claude harness: right binary, prompt NOT via stdin, --model threaded,
         // and write_mode adds the harness's autonomous-commit mode.
         let cases: &[(Harness, &str, &str, &[&str])] = &[
-            (Harness::Cursor, "cursor-agent", "sonnet-4", &["--force", "--trust"]),
-            (Harness::Codex, "codex", "gpt-5", &["exec", "never", "workspace-write"]),
+            (Harness::Cursor, "cursor-agent", "composer-2.5-fast", &["--force", "--trust"]),
+            // codex exec has NO -a flag (deep-verify: passing it = exit 2). write-mode = exec -s workspace-write.
+            (Harness::Codex, "codex", "gpt-5.5", &["exec", "workspace-write"]),
             (Harness::CommandCode, "commandcode", "gpt-5", &["auto-accept", "--skip-onboarding"]),
-            (Harness::OpenCode, "opencode", "anthropic/claude-haiku-4-5", &["run", "--dangerously-skip-permissions"]),
+            (Harness::OpenCode, "opencode", "github-copilot/claude-haiku-4.5", &["run", "--dangerously-skip-permissions"]),
         ];
         for (h, prog, model, must_have) in cases {
             let s = worker_spawn(*h, Some(model), true, &[]);
@@ -1290,9 +1299,14 @@ mod tests {
                 assert!(s.args.iter().any(|a| a == tok), "{prog}: missing autonomous-commit token {tok}");
             }
         }
-        // report-only (write_mode=false) drops the autonomous-commit escalation (e.g. codex -a never).
-        let ro = worker_spawn(Harness::Codex, Some("gpt-5"), false, &[]);
-        assert!(!ro.args.iter().any(|a| a == "never"), "report-only codex must not pass -a never");
+        // codex must NEVER carry `-a` (codex exec has no such flag → exit 2), in either mode.
+        for wm in [true, false] {
+            let c = worker_spawn(Harness::Codex, Some("gpt-5.5"), wm, &[]);
+            assert!(!c.args.iter().any(|a| a == "-a"), "codex exec has no -a flag (write_mode={wm})");
+        }
+        // report-only (write_mode=false) drops the autonomous-commit escalation (codex -s workspace-write).
+        let ro = worker_spawn(Harness::Codex, Some("gpt-5.5"), false, &[]);
+        assert!(!ro.args.iter().any(|a| a == "workspace-write"), "report-only codex must not pass -s workspace-write");
     }
 
     // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona
