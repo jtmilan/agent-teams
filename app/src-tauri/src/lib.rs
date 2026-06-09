@@ -4145,6 +4145,40 @@ fn flywheel_push_and_pr(
     Ok(String::from_utf8_lossy(&create.stdout).trim().to_string())
 }
 
+/// Default concurrency cap, scaled from the host core count. Leaves one core for the UI/
+/// system, FLOORS at 3 (the historical default — never regress below it), and HARD-CAPS at
+/// 8 so even a 32-core box never auto-arms an unbounded pane fleet. The cap is the autonomy
+/// safety bound; the operator can still raise/lower it at runtime via `set_max_concurrent`.
+/// Pure (core count in → cap out) so the clamp is unit-tested without touching the host.
+fn clamp_default_cap(cores: usize) -> usize {
+    cores.saturating_sub(1).clamp(3, 8)
+}
+
+fn default_max_concurrent() -> usize {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    clamp_default_cap(cores)
+}
+
+/// Count OCCUPIED concurrency slots among the live panes, for the delegate budget gate. A
+/// slot is "free" ONLY when its pane reports a SETTLED idle/done state — and only Claude/
+/// Cursor panes emit the hook events that produce that state. State-blind harnesses
+/// (codex/commandcode/opencode/bash), fresh spawns with no event yet, and working/waiting
+/// panes are all conservatively OCCUPIED, so the budget can never oversubscribe the hard cap
+/// (an idle multi-pane workspace stops eating the WHOLE budget, but a busy one still can't
+/// exceed the ceiling). `live_ids` = the registry keys (PTY panes); `queue` = `compute_queue`.
+/// This is the P2 fix for "a 4-pane workspace + cap 3 = budget 0" without weakening the bound.
+/// Called only from the `delegate-live` controller gate; the unit test exercises it in the
+/// default build, hence the dead-code allow there (mirrors `headless_workers`).
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn occupied_slots(live_ids: &std::collections::HashSet<String>, queue: &[QueueRow]) -> usize {
+    let free: std::collections::HashSet<&str> = queue
+        .iter()
+        .filter(|r| matches!(r.state.as_str(), "idle" | "done"))
+        .map(|r| r.id.as_str())
+        .collect();
+    live_ids.iter().filter(|id| !free.contains(id.as_str())).count()
+}
+
 /// The LIVE delegate controller (Phase-16 autonomous workers), run on a DETACHED thread so it
 /// NEVER blocks the serial socket accept loop (review Q1). HEADLESS worker model (2026-06-07,
 /// after the PTY model stalled at startup dialogs/plan-mode + the long-task no-submit): resolve
@@ -4217,12 +4251,19 @@ fn delegate_controller(
     }
 
     // B2 occupancy gate (review Q4): never exceed the LIVE concurrency cap, even if humans hold
-    // slots or the cap moved since admission. budget = min(admitted, cap - live).
+    // slots or the cap moved since admission. budget = min(admitted, cap - OCCUPIED). P2 fix:
+    // count only OCCUPIED slots (not every alive pane) so a workspace of IDLE panes no longer
+    // zeroes the budget — `occupied_slots` frees a slot only for a pane in a settled idle/done
+    // state (Claude/Cursor only), keeping state-blind/working/waiting panes occupied, so this
+    // can never oversubscribe the hard cap.
     let budget = {
         let st = app.state::<AppState>();
-        let live = st.sups.lock().unwrap().len();
+        let live: std::collections::HashSet<String> =
+            st.sups.lock().unwrap().keys().cloned().collect();
         let cap = *st.max_concurrent.lock().unwrap();
-        (workers as usize).min(cap.saturating_sub(live))
+        let queue = compute_queue(&st.state_root, Some(&live));
+        let occupied = occupied_slots(&live, &queue);
+        (workers as usize).min(cap.saturating_sub(occupied))
     };
     if budget == 0 {
         say_back("[delegate] no free capacity (the cap reserves a slot for humans) — try again when a slot frees");
@@ -5546,9 +5587,12 @@ pub fn run() {
                 sidecar_bin,
                 state_root,
                 worktree_registry,
-                // Plan 05-02 scheduler: default cap of 3 working agents; empty queue;
-                // run-log as a sibling of state_root (survives the startup wipe).
-                max_concurrent: Mutex::new(3),
+                // Plan 05-02 scheduler: cap of working agents; empty queue; run-log as a
+                // sibling of state_root (survives the startup wipe). P2: the default now
+                // auto-scales from the host core count (floor 3, hard ceiling 8) instead of
+                // a hardcoded 3, so a normal multi-pane workspace has delegate headroom; the
+                // operator can still override it via `set_max_concurrent`.
+                max_concurrent: Mutex::new(default_max_concurrent()),
                 pending: Mutex::new(VecDeque::new()),
                 runs_log: default_runs_path(),
                 live_registry_lock: Mutex::new(()),
@@ -7565,6 +7609,44 @@ mod socket_seam_tests {
         assert!(!ids.contains(&"d-a"), "agent self-delegation filtered OUT of human History");
         let hrec = h.iter().find(|r| r.run_id == "d-h").unwrap();
         assert_eq!(hrec.workspace_id, "ws-1", "workspace_id round-trips for scoping");
+    }
+
+    // P2 cap fix: the auto-default scales with cores but FLOORS at the old default (3) and
+    // HARD-CAPS at 8 — the autonomy bound never silently widens past the ceiling.
+    #[test]
+    fn clamp_default_cap_floors_at_three_and_ceils_at_eight() {
+        assert_eq!(clamp_default_cap(0), 3, "0 cores → floor 3 (never below the old default)");
+        assert_eq!(clamp_default_cap(1), 3, "1 core → sub-one underflows → floor 3");
+        assert_eq!(clamp_default_cap(4), 3, "4 cores → 3 (leave one for the UI)");
+        assert_eq!(clamp_default_cap(5), 4, "5 cores → 4");
+        assert_eq!(clamp_default_cap(9), 8, "9 cores → 8 (hits the ceiling)");
+        assert_eq!(clamp_default_cap(33), 8, "32+ cores → still 8 (hard ceiling)");
+    }
+
+    // P2 cap fix: occupancy frees a slot ONLY for a settled idle/done pane; everything else
+    // (state-blind harness absent from the queue, working, waiting, fresh-spawn) stays
+    // occupied → the budget can never oversubscribe the hard cap.
+    #[test]
+    fn occupied_slots_frees_only_settled_idle_panes() {
+        use std::collections::HashSet;
+        let live: HashSet<String> =
+            ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let row = |id: &str, st: &str| QueueRow {
+            id: id.into(),
+            harness: "claude".into(),
+            state: st.into(),
+            reason: None,
+            needs_human: false,
+            since: 0,
+        };
+        // a=idle(free) b=done(free) c=working(occupied) d=absent/state-blind(occupied) → 2 occupied
+        let q = vec![row("a", "idle"), row("b", "done"), row("c", "working")];
+        assert_eq!(occupied_slots(&live, &q), 2);
+        // empty queue = every pane state-blind/fresh → all 4 occupied (the conservative floor)
+        assert_eq!(occupied_slots(&live, &[]), 4);
+        // waiting (needs human) counts as occupied — it will resume; only b(idle) is free → 3 occupied
+        let q2 = vec![row("a", "waiting"), row("b", "idle")];
+        assert_eq!(occupied_slots(&live, &q2), 3);
     }
 
     // Flywheel picker model-list parsers — fixtures are the REAL verified CLI output formats
