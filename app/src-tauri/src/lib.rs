@@ -3971,6 +3971,18 @@ fn spawn_headless_worker(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // §9.2 structural push-denial: layer the credential-strip + synthetic-identity env onto EVERY
+    // worker (every harness) so it can `git commit` locally but cannot authenticate a `git push` —
+    // the control the coarse per-harness auto-approve flags (cursor --force / opencode
+    // --dangerously-skip-permissions / commandcode --yolo) can't provide. The controller's
+    // flywheel_push_and_pr (app env) stays the one legitimate push path.
+    let (git_sets, git_removes) = supervisor::worker_git_deny_env();
+    for (k, v) in git_sets {
+        cmd.env(k, v);
+    }
+    for k in git_removes {
+        cmd.env_remove(k);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
