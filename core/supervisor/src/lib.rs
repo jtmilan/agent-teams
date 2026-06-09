@@ -372,11 +372,24 @@ pub struct WorkerSpawn {
     pub prompt_via_stdin: bool,
 }
 
+/// Whether a worker of `harness` may run in WRITE mode (autonomous commit). **opencode is GATED to
+/// report-only**: it escaped the worktree sandbox (see the `worker_spawn` OpenCode arm — it followed
+/// the worktree's `.git` file to the main repo and committed onto the parent `main`), and the `--dir`
+/// isolation fix is not yet LIVE-VERIFIED to confine its writes. So even when the operator armed
+/// `flywheel_apply`, an opencode worker runs report-only (reads + writes its fan-in report, never
+/// auto-commits) until the GUI live-fire confirms `--dir` holds. Every other harness honors the
+/// requested `write_mode`. Pure → unit-tested. Flip opencode back in once the checklist's step C
+/// confirms `--dir` keeps edits inside the worktree.
+pub fn effective_write_mode(harness: Harness, requested: bool) -> bool {
+    requested && !matches!(harness, Harness::OpenCode)
+}
+
 pub fn worker_spawn(
     harness: Harness,
     model: Option<&str>,
     write_mode: bool,
     extra_dirs: &[PathBuf],
+    cwd: &std::path::Path,
 ) -> WorkerSpawn {
     let m = model.map(str::to_string);
     match harness {
@@ -486,7 +499,23 @@ pub fn worker_spawn(
             // `opencode run` = headless run-to-completion; --format json = machine output;
             // --dangerously-skip-permissions = auto-approve (opencode has no finer CLI flag; its
             // normal permission model is config-based). Model is `provider/model`.
-            let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
+            //
+            // ⚠️ ISOLATION (live-verified 2026-06-09): opencode IGNORES the spawn cwd — it resolves
+            // the git project root by following the worktree's `.git` FILE back to the main repo and
+            // edits/commits THERE, escaping the isolated worktree (it committed straight onto the
+            // parent repo's `main`, polluting it + collapsing the PR-gate diff → no PR). Unlike
+            // claude/codex/commandcode which honor cwd. FIX: pass `--dir <worktree>` (opencode's own
+            // "directory to run in" flag) so its file ops + git stay in the worktree. Until this is
+            // live-verified to actually CONFINE writes, the controller GATES opencode to report-only
+            // (see `effective_write_mode`) — so write_mode is false here in practice, but --dir is
+            // emitted in BOTH modes (report-only also must read the worktree, not the main checkout).
+            let mut args: Vec<String> = vec![
+                "run".into(),
+                "--format".into(),
+                "json".into(),
+                "--dir".into(),
+                cwd.to_string_lossy().into_owned(),
+            ];
             if write_mode {
                 args.push("--dangerously-skip-permissions".into());
             }
@@ -1264,7 +1293,7 @@ mod tests {
                 "--no-session-persistence".into(),
             ];
             expected.extend(worker_args(Harness::Claude, true, write_mode, std::slice::from_ref(&dir)));
-            let s = worker_spawn(Harness::Claude, None, write_mode, std::slice::from_ref(&dir));
+            let s = worker_spawn(Harness::Claude, None, write_mode, std::slice::from_ref(&dir), std::path::Path::new("/wt"));
             assert_eq!(s.program, "claude");
             assert!(s.prompt_via_stdin, "claude still feeds the prompt on stdin");
             assert_eq!(
@@ -1282,6 +1311,7 @@ mod tests {
             Some("claude-haiku-4-5"),
             true,
             std::slice::from_ref(&dir),
+            std::path::Path::new("/wt"),
         );
         assert_eq!(s.program, "claude");
         assert!(s.prompt_via_stdin, "claude feeds the prompt on stdin");
@@ -1309,10 +1339,11 @@ mod tests {
             // codex exec has NO -a flag (deep-verify: passing it = exit 2). write-mode = exec -s workspace-write.
             (Harness::Codex, "codex", "gpt-5.5", &["exec", "workspace-write"]),
             (Harness::CommandCode, "commandcode", "gpt-5", &["--yolo", "--skip-onboarding"]),
-            (Harness::OpenCode, "opencode", "github-copilot/claude-haiku-4.5", &["run", "--dangerously-skip-permissions"]),
+            // opencode also carries --dir (it ignores cwd → escapes the worktree without it).
+            (Harness::OpenCode, "opencode", "github-copilot/claude-haiku-4.5", &["run", "--dangerously-skip-permissions", "--dir"]),
         ];
         for (h, prog, model, must_have) in cases {
-            let s = worker_spawn(*h, Some(model), true, &[]);
+            let s = worker_spawn(*h, Some(model), true, &[], std::path::Path::new("/wt"));
             assert_eq!(&s.program, prog, "{prog}: program");
             assert!(!s.prompt_via_stdin, "{prog}: non-claude takes the prompt as a positional arg");
             assert!(
@@ -1323,14 +1354,21 @@ mod tests {
                 assert!(s.args.iter().any(|a| a == tok), "{prog}: missing autonomous-commit token {tok}");
             }
         }
+        // opencode --dir must carry the worktree cwd (it ignores the spawn cwd and would otherwise
+        // resolve the git root to the parent repo + escape the worktree — live-verified 2026-06-09).
+        let oc = worker_spawn(Harness::OpenCode, Some("x/y"), true, &[], std::path::Path::new("/wt"));
+        assert!(
+            oc.args.windows(2).any(|p| p[0] == "--dir" && p[1] == "/wt"),
+            "opencode must pass --dir <worktree> so it stays inside the sandbox"
+        );
         // codex must NEVER carry `-a` (codex exec has no such flag → exit 2), in either mode.
         for wm in [true, false] {
-            let c = worker_spawn(Harness::Codex, Some("gpt-5.5"), wm, &[]);
+            let c = worker_spawn(Harness::Codex, Some("gpt-5.5"), wm, &[], std::path::Path::new("/wt"));
             assert!(!c.args.iter().any(|a| a == "-a"), "codex exec has no -a flag (write_mode={wm})");
         }
         // report-only (write_mode=false) with NO run dir drops the autonomous-commit escalation
         // (codex -s workspace-write).
-        let ro = worker_spawn(Harness::Codex, Some("gpt-5.5"), false, &[]);
+        let ro = worker_spawn(Harness::Codex, Some("gpt-5.5"), false, &[], std::path::Path::new("/wt"));
         assert!(!ro.args.iter().any(|a| a == "workspace-write"), "report-only codex must not pass -s workspace-write");
         // BUT codex MUST grant each run dir as a writable root (--add-dir) AND enable workspace-write
         // when a run dir is present — its sandbox is path-scoped (unlike the allow-all harnesses), so
@@ -1338,7 +1376,7 @@ mod tests {
         // settles (live-verified 2026-06-08). True in BOTH report-only and write mode.
         let rd = std::path::PathBuf::from("/tmp/run-xyz");
         for wm in [true, false] {
-            let c = worker_spawn(Harness::Codex, Some("gpt-5.5"), wm, std::slice::from_ref(&rd));
+            let c = worker_spawn(Harness::Codex, Some("gpt-5.5"), wm, std::slice::from_ref(&rd), std::path::Path::new("/wt"));
             assert!(
                 c.args.windows(2).any(|p| p[0] == "--add-dir" && p[1] == "/tmp/run-xyz"),
                 "codex must --add-dir the run dir so it can write the fan-in report (write_mode={wm})"
@@ -1351,13 +1389,13 @@ mod tests {
         // commandcode: `-p` MUST be the FINAL arg (the caller's appended task becomes its query;
         // else it drops to the interactive "Ready. What's the task?" banner — live-verified). And
         // write-mode needs --yolo (auto-accept is REFUSED headlessly — live-verified).
-        let cc = worker_spawn(Harness::CommandCode, Some("gpt-5.5"), true, &[]);
+        let cc = worker_spawn(Harness::CommandCode, Some("gpt-5.5"), true, &[], std::path::Path::new("/wt"));
         assert_eq!(cc.args.last().map(String::as_str), Some("-p"), "commandcode -p must be the LAST arg");
         assert!(cc.args.iter().any(|a| a == "--yolo"), "commandcode write-mode needs --yolo");
         assert!(!cc.args.iter().any(|a| a == "auto-accept"), "auto-accept is refused headlessly — must NOT be used");
         // commandcode --add-dir's each run dir so it can write the fan-in report outside cwd; and a
         // run-dir-present run gets --yolo even in report-only (it must write the report).
-        let ccd = worker_spawn(Harness::CommandCode, Some("gpt-5.5"), false, std::slice::from_ref(&rd));
+        let ccd = worker_spawn(Harness::CommandCode, Some("gpt-5.5"), false, std::slice::from_ref(&rd), std::path::Path::new("/wt"));
         assert!(ccd.args.windows(2).any(|p| p[0] == "--add-dir" && p[1] == "/tmp/run-xyz"), "commandcode must --add-dir the run dir");
         assert!(ccd.args.iter().any(|a| a == "--yolo"), "commandcode with a run dir needs --yolo to write the report");
         assert_eq!(ccd.args.last().map(String::as_str), Some("-p"), "commandcode -p stays LAST with extra_dirs");
@@ -1370,25 +1408,40 @@ mod tests {
     // run dir alone doesn't force the escalation — only write_mode does.)
     #[test]
     fn worker_spawn_report_only_drops_autocommit_for_cursor_and_opencode() {
-        let cur = worker_spawn(Harness::Cursor, Some("auto"), false, &[]);
+        let wt = std::path::Path::new("/wt");
+        let cur = worker_spawn(Harness::Cursor, Some("auto"), false, &[], wt);
         assert!(!cur.args.iter().any(|a| a == "--force"), "report-only cursor must not --force");
         assert!(!cur.args.iter().any(|a| a == "--trust"), "report-only cursor must not --trust");
-        let oc = worker_spawn(Harness::OpenCode, Some("github-copilot/x"), false, &[]);
+        let oc = worker_spawn(Harness::OpenCode, Some("github-copilot/x"), false, &[], wt);
         assert!(
             !oc.args.iter().any(|a| a == "--dangerously-skip-permissions"),
             "report-only opencode must not skip permissions"
         );
+        // report-only opencode STILL carries --dir (it must read the worktree, not the main checkout).
+        assert!(oc.args.windows(2).any(|p| p[0] == "--dir" && p[1] == "/wt"), "report-only opencode keeps --dir");
         // write_mode flips both auto-approve postures ON (the push-capable §9.2 floor).
-        let curw = worker_spawn(Harness::Cursor, Some("auto"), true, &[]);
+        let curw = worker_spawn(Harness::Cursor, Some("auto"), true, &[], wt);
         assert!(
             curw.args.iter().any(|a| a == "--force") && curw.args.iter().any(|a| a == "--trust"),
             "write-mode cursor carries --force --trust"
         );
-        let ocw = worker_spawn(Harness::OpenCode, Some("github-copilot/x"), true, &[]);
+        let ocw = worker_spawn(Harness::OpenCode, Some("github-copilot/x"), true, &[], wt);
         assert!(
             ocw.args.iter().any(|a| a == "--dangerously-skip-permissions"),
             "write-mode opencode carries --dangerously-skip-permissions"
         );
+    }
+
+    // opencode is GATED to report-only until the --dir isolation is live-verified (it escaped the
+    // worktree + committed onto the parent repo's main). Every other harness honors the request.
+    #[test]
+    fn effective_write_mode_gates_only_opencode() {
+        assert!(!effective_write_mode(Harness::OpenCode, true), "opencode write is gated to report-only");
+        assert!(!effective_write_mode(Harness::OpenCode, false), "opencode report-only stays report-only");
+        for h in [Harness::Claude, Harness::Cursor, Harness::Codex, Harness::CommandCode] {
+            assert!(effective_write_mode(h, true), "{h:?} honors requested write-mode");
+            assert!(!effective_write_mode(h, false), "{h:?} honors report-only");
+        }
     }
 
     // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona
