@@ -93,14 +93,15 @@ fix was bad" when it wasn't:
    succeeds on the live-verify repo before arming. (Merge the flywheel chain to main first, or seed
    the file on the throwaway repo's main.)
 
-2. **Run the live-verify from a `HEAD == main` checkout** (or land stale-base sync first).
-   `add_worktree` forks workers from **HEAD** (`git worktree add -B <branch>` with no start-point),
-   but the fold pins `--merge-base=main`. If HEAD ≠ main, `merge-tree` pulls the ENTIRE HEAD−main
-   delta into the integration tree, not just the fix → garbage merge. **Verify-check:**
-   `git rev-parse HEAD == git rev-parse main` on the parent pane's repo before arming. The durable
-   fix (deferred, now a CORRECTNESS prereq for any HEAD≠main run): either base the fold on the
-   worker fork-point instead of hardcoded `main`, or rebase/sync worker worktrees onto `main` at
-   dispatch. NOTE: this latent mismatch also affects the existing Bridge two-wave fold.
+2. **Run the live-verify from a `HEAD == main` checkout — STILL REQUIRED, narrowed reason.**
+   `add_worktree` forks workers from **HEAD** (`git worktree add -B <branch>`, no start-point).
+   The fold's MERGE MECHANICS are now FIXED (PR #156, `707074a`): `assemble_integration_blocking`
+   bases on `merge-base(branches + HEAD)` (the fork-point), not hardcoded `main` → no more spurious
+   conflicts/skips when HEAD≠main (this is the win for **Bridge two-wave**, which folds+tests
+   locally + never PRs). **BUT the flywheel Phase-3 PR still opens `--base main`**, so when HEAD≠main
+   the PR diff is STILL `(HEAD−main) + fixes` — the whole branch delta. So `HEAD==main` stays a
+   prereq for a MINIMAL flywheel PR (reason narrowed from "avoid fold conflicts" → "keep the PR-to-main
+   small"). **Verify-check:** `git rev-parse HEAD == git rev-parse main` before arming.
 
 ## Dependency
 
