@@ -3992,6 +3992,13 @@ fn spawn_headless_worker(
         .entry(run_id.to_string())
         .or_default()
         .push(wid.to_string());
+    // ALSO record the worktree in the PERSISTENT on-disk registry (P1 security review Q4/Q5 HIGH):
+    // `worker_registry` above is in-memory only, so the RAII DelegateGuard reclaims worktrees on a
+    // NORMAL exit but an ABNORMAL exit (SIGKILL / power-loss / crash) would leak the worker worktree
+    // — the startup `sweep_orphan_worktrees` could never see it. Mirror the human-pane path
+    // (`do_spawn` → registry_add; close → registry_remove): record now, drop in retire. Worker ids
+    // (`<run>-w<i>`) never collide with human pane ids (`<ws>-p<N>`), so registry_remove-by-id is exact.
+    registry_add(&app.state::<AppState>().worktree_registry, wid, &wt.git_root, &wt.root);
     let _ = app.emit(
         "delegate-worker-status",
         // carry the harness so the UI can say "running — {harness} streams at completion" for the
@@ -4016,6 +4023,9 @@ fn retire_headless_worker(app: &tauri::AppHandle, wid: &str) {
         let _ = hw.child.wait();
         let _ = remove_worktree(&hw.git_root, wid, &hw.worktree);
     }
+    // Drop the persistent worktree-registry entry recorded at spawn (mirrors the human close path)
+    // so a normal retire leaves no stale entry for the next startup sweep. Idempotent.
+    registry_remove(&st.worktree_registry, wid);
     let _ = std::fs::remove_dir_all(st.state_root.join(wid));
     let _ = app.emit(
         "delegate-worker-status",
@@ -4075,10 +4085,14 @@ impl Drop for DelegateGuard {
             let mut slot = st.delegation_in_flight.lock().unwrap();
             if slot.as_deref() == Some(self.run_id.as_str()) {
                 *slot = None;
+                // Clear the one-shot cancel flag ONLY when this guard owns the in-flight slot (P1
+                // review Q1 hardening). Single-flight makes a non-owning drop unreachable today, but
+                // scoping the clear to ownership keeps a future concurrent-delegation refactor from
+                // letting one run's guard wipe another run's pending cancel.
+                st.delegate_cancel
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        st.delegate_cancel
-            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
