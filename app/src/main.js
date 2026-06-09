@@ -2387,11 +2387,34 @@ const FW_MODELS = {
   claude: ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8"],
   codex: ["gpt-5.5", "gpt-5.4-mini"],
   cursor: ["composer-2.5-fast", "composer-2.5", "gpt-5.5-high", "auto"],
-  commandcode: [],
+  commandcode: ["claude-sonnet-4-6", "claude-opus-4-8", "gpt-5.5"],
   opencode: ["github-copilot/claude-haiku-4.5", "github-copilot/claude-sonnet-4.5", "github-copilot/gpt-5.4"],
 };
 let fwHarness = "claude";
 function fwModelTextEl() { return document.getElementById("fw-model-text"); }
+
+// Dynamic per-harness model lists (probe wf_569a1cf2-619): the backend `list_harness_models` runs
+// each harness's REAL enumeration (cursor `cursor-agent models`, commandcode `--list-models`,
+// opencode `models`, codex = ~/.codex cache read; claude = none). Curated FW_MODELS tiles stay the
+// quick-pick + guaranteed floor; the FULL live list backs the free-text <datalist> autocomplete (so
+// cursor's 129 / opencode's 84 ids don't become 129 tiles). Session cache only — NEVER persist to
+// disk (state_root is wiped on launch; lists are account/machine-scoped → re-probe per session).
+const fwModelCache = {};   // { harness: { source: "dynamic"|"fallback", models: [...] } }
+let fwModelGen = 0;        // generation token: a slow cursor fetch must not paint over a later switch
+
+// ASYNC fetch-into-cache (modeled on refreshFlywheelGate). Cache hit → just repaint. Never blocks
+// the picker: renderFlywheelModels is sync + reads the cache; this fills it then repaints if current.
+async function ensureModelsLoaded(harness) {
+  if (fwModelCache[harness]) { if (harness === fwHarness) renderFlywheelModels(); return; }
+  if (!hasTauri()) return; // dev/web → curated tiles only
+  const gen = ++fwModelGen;
+  let res;
+  try { res = await invoke("list_harness_models", { harness }); }
+  catch (_) { res = { source: "fallback", models: [] }; } // older backend → curated fallback
+  if (gen !== fwModelGen) return; // a newer harness switch superseded this fetch
+  fwModelCache[harness] = { source: res && res.source ? res.source : "fallback", models: (res && Array.isArray(res.models)) ? res.models : [] };
+  if (harness === fwHarness) renderFlywheelModels();
+}
 
 function renderFlywheelModels() {
   const row = document.getElementById("fw-model");
@@ -2409,6 +2432,26 @@ function renderFlywheelModels() {
   };
   row.appendChild(mk("", "default")); // clears the override → harness account default
   for (const m of (FW_MODELS[fwHarness] || [])) row.appendChild(mk(m, m));
+  // Back the free-text field with a <datalist> of the FULL live list (autocomplete over all real
+  // ids without exploding the tile row). Falls back to the curated set when there's no live list.
+  const entry = fwModelCache[fwHarness];
+  const dl = document.getElementById("fw-model-list");
+  if (dl) {
+    dl.replaceChildren();
+    const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[fwHarness] || []);
+    for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
+  }
+  // Honest source badge: live (dynamic enumeration) vs curated (this harness can't list).
+  const src = document.getElementById("fw-model-src");
+  if (src) {
+    if (entry && entry.source === "dynamic" && entry.models.length) {
+      src.textContent = `· ${entry.models.length} live models — type to search`;
+    } else if (entry && entry.source === "fallback") {
+      src.textContent = "· curated (this harness can't list models) — type any id";
+    } else {
+      src.textContent = "";
+    }
+  }
 }
 
 function paintFlywheelHarnessNote() {
@@ -2440,6 +2483,7 @@ function renderFlywheelHarness() {
       renderFlywheelHarness();
       renderFlywheelModels();
       paintFlywheelHarnessNote();
+      ensureModelsLoaded(h); // fetch this harness's live models (fills tiles' datalist when it lands)
     };
     row.appendChild(b);
   }
@@ -2462,6 +2506,7 @@ async function openFlywheel() {
   renderFlywheelHarness();
   renderFlywheelModels();
   paintFlywheelHarnessNote();
+  ensureModelsLoaded(fwHarness); // fire-and-forget: dialog opens instantly, live models fill in
   flywheelEl.classList.remove("hidden");
   document.getElementById("flywheel-btn")?.classList.add("active");
   await refreshFlywheelGate(); // paints #fw-gate + enables/disables #fw-fire from real gate state

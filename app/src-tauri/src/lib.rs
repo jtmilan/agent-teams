@@ -292,6 +292,107 @@ fn parse_harness(s: &str) -> Option<Harness> {
     Harness::all().into_iter().find(|h| h.descriptor().wire == s)
 }
 
+// ───────────── Flywheel picker: dynamic per-harness model enumeration (read-only) ─────────────
+// PURE stdout parsers (one per harness's verified output format; unit-tested with real fixtures).
+
+/// cursor `cursor-agent models`: header "Available models", blank, body "<id> - <Display>", a "Tip:"
+/// footer. The id is everything before the first " - "; non-model lines have no " - " → dropped.
+fn parse_cursor_models(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|l| l.split_once(" - ").map(|(id, _)| id.trim().to_string()))
+        .filter(|id| !id.is_empty() && id != "Available models")
+        .collect()
+}
+
+/// commandcode `--list-models`: grouped plain text — provider headers (Anthropic/OpenAI/…), a
+/// "Available models · N" header, model rows "<id><spaces><desc>", a footer. Take the first token of
+/// each non-header row that looks like a model id (has / or - or .).
+fn parse_commandcode_models(stdout: &str) -> Vec<String> {
+    const SKIP: &[&str] =
+        &["Available", "Anthropic", "OpenAI", "Google", "Open", "Pass", "cmd", "Docs", "Models"];
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !SKIP.iter().any(|s| l.starts_with(s)))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|t| t.contains('/') || t.contains('-') || t.contains('.'))
+        .map(String::from)
+        .collect()
+}
+
+/// opencode `models`: already one "provider/model" id per line (2- or 3-segment) — passthrough.
+fn parse_opencode_models(stdout: &str) -> Vec<String> {
+    stdout.lines().map(str::trim).filter(|l| l.contains('/')).map(String::from).collect()
+}
+
+/// codex: read `~/.codex/models_cache.json` (NO process spawn — `codex models` parses the word as a
+/// BILLED prompt). Filter `visibility=="list"`, map `.slug`. Absent/fresh install → None → fallback.
+fn codex_cache_models() -> Option<Vec<String>> {
+    let home = std::env::var("HOME").ok()?;
+    let raw = std::fs::read_to_string(std::path::Path::new(&home).join(".codex/models_cache.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let out: Vec<String> = v
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter(|m| m.get("visibility").and_then(|x| x.as_str()) == Some("list"))
+        .filter_map(|m| m.get("slug").and_then(|x| x.as_str()).map(String::from))
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Run a harness model-list command with a HARD ~8s timeout (cursor hits the network). Any
+/// spawn-error / non-zero exit / timeout / empty-parse → None → the caller returns "fallback" and
+/// the UI uses its curated tiles. Never blocks beyond the timeout; never burns credits.
+fn run_model_list(program: &str, args: &[&str], parse: fn(&str) -> Vec<String>) -> Option<Vec<String>> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    let prog = program.to_string();
+    let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    std::thread::spawn(move || {
+        let out = std::process::Command::new(&prog)
+            .args(&argv)
+            .env("PATH", supervisor::harness_path()) // trusted harness PATH, like flywheel_push_and_pr
+            .output();
+        let _ = tx.send(out);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(8)) {
+        Ok(Ok(o)) if o.status.success() => {
+            let parsed = parse(&String::from_utf8_lossy(&o.stdout));
+            (!parsed.is_empty()).then_some(parsed)
+        }
+        _ => None,
+    }
+}
+
+/// READ-ONLY, UNGATED, CREDIT-FREE model enumeration for the Flywheel picker — `{source, models}`.
+/// Hardcodes the EXACT verified command per harness: a generic `<bin> models` would BILL codex
+/// (prompt-parsed) and HANG commandcode/opencode on a TTY. cursor/commandcode/opencode = a real list
+/// command; codex = a cache-file read (never spawns); claude/bash = none → fallback.
+/// NOT triple-gated: spawns no worker, mutates nothing, needs no autonomy — a different class from
+/// `delegate`. It only execs the trusted-PATH harness CLIs (`harness_path()`), the allowlist the app
+/// already runs them under.
+#[tauri::command]
+async fn list_harness_models(harness: String) -> serde_json::Value {
+    let models = tauri::async_runtime::spawn_blocking(move || -> Option<Vec<String>> {
+        match parse_harness(&harness) {
+            Some(Harness::Cursor) => run_model_list("cursor-agent", &["models"], parse_cursor_models),
+            Some(Harness::CommandCode) => run_model_list("commandcode", &["--list-models"], parse_commandcode_models),
+            Some(Harness::OpenCode) => run_model_list("opencode", &["models"], parse_opencode_models),
+            Some(Harness::Codex) => codex_cache_models(),
+            _ => None, // claude (no list command — it's a billed trap), bash (no model)
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    match models {
+        Some(m) => serde_json::json!({ "source": "dynamic", "models": m }),
+        None => serde_json::json!({ "source": "fallback", "models": [] }),
+    }
+}
+
 /// Plan 04-05 safety net: true if claude has a stored transcript `<id>.jsonl`
 /// anywhere under `projects`. Globs ALL project dirs (encoding-independent) so a
 /// false "missing" can never make us pass `--session-id <existing-id>` (a
@@ -5653,6 +5754,7 @@ pub fn run() {
             // GUI path bypasses handle_socket_request's gate).
             delegate_gate_status,
             delegate_run_history,
+            list_harness_models,
             delegate,
             delegate_stop,
             delegate_set_autonomy,
@@ -7438,6 +7540,32 @@ mod socket_seam_tests {
         assert!(!ids.contains(&"d-a"), "agent self-delegation filtered OUT of human History");
         let hrec = h.iter().find(|r| r.run_id == "d-h").unwrap();
         assert_eq!(hrec.workspace_id, "ws-1", "workspace_id round-trips for scoping");
+    }
+
+    // Flywheel picker model-list parsers — fixtures are the REAL verified CLI output formats
+    // (.paul/analysis/bridge-flywheel-connection/model-probe-*.md).
+    #[test]
+    fn parse_cursor_models_takes_id_before_dash_skips_header_and_tip() {
+        let out = "Available models\n\nauto - Auto\ngpt-5.3-codex-low - Codex 5.3 Low\nkimi-k2.5 - Kimi K2.5\n\nTip: use --model <id> to switch.\n";
+        assert_eq!(parse_cursor_models(out), vec!["auto", "gpt-5.3-codex-low", "kimi-k2.5"]);
+    }
+
+    #[test]
+    fn parse_commandcode_models_takes_first_token_skips_provider_headers() {
+        let out = "Available models  \u{b7}  3 models\nAnthropic\nclaude-sonnet-4-6                  (Anthropic) recommended\nOpenAI\ngpt-5.5                            (OpenAI)\nGoogle\ngoogle/gemini-3.5-flash            (Google)\nPass the --model flag to pick one.\n";
+        assert_eq!(
+            parse_commandcode_models(out),
+            vec!["claude-sonnet-4-6", "gpt-5.5", "google/gemini-3.5-flash"]
+        );
+    }
+
+    #[test]
+    fn parse_opencode_models_passthrough_provider_slash_model() {
+        let out = "opencode/big-pickle\ngithub-copilot/claude-haiku-4.5\ngithub-models/openai/o3\n\n";
+        assert_eq!(
+            parse_opencode_models(out),
+            vec!["opencode/big-pickle", "github-copilot/claude-haiku-4.5", "github-models/openai/o3"]
+        );
     }
 
     #[test]

@@ -234,9 +234,10 @@
         </div>
         <label>Worker harness <span id="fw-harness-note" class="fw-note"></span></label>
         <div id="fw-harness" class="chip-row" role="group" aria-label="Worker harness"></div>
-        <label>Model <span class="fw-note">— quick-pick, or type any model below (blank = harness default)</span></label>
+        <label>Model <span class="fw-note">— quick-pick, or type any model below (blank = harness default)</span> <span id="fw-model-src" class="fw-note"></span></label>
         <div id="fw-model" class="chip-row" role="group" aria-label="Model quick-pick"></div>
-        <input id="fw-model-text" type="text" class="fw-model-text" placeholder="model id (blank = the harness's account default)" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <input id="fw-model-text" type="text" class="fw-model-text" list="fw-model-list" placeholder="model id (blank = the harness's account default)" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <datalist id="fw-model-list"></datalist>
         <p class="modal-sub dl-trust">⚠ Workers run your repo's build/tests in throwaway worktrees, swept when done. Not a sandbox — only run in a repo you trust.</p>
         <p class="modal-sub fw-phase">Phase 0: this build runs the audit → synthesize → verdict cycle. Autonomous code-fix + auto-PR are gated (behind the arm + a security review) — for now, open the PR yourself from the result card. See <code>.paul/analysis/flywheel/PLAN.md</code>.</p>
         <div id="fw-gate" class="dl-gate"></div>
