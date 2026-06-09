@@ -59,6 +59,14 @@ struct AppState {
     // do_spawn runs on command threads AND the HUD admission tick, close on command
     // threads — the lock stops a concurrent spawn/retire from dropping an entry (D37).
     live_registry_lock: Mutex<()>,
+    // Serializes the read-modify-write of the PERSISTENT worktree registry (the on-disk
+    // sweep list). `registry_remove` is a read-filter-rewrite; without a lock a concurrent
+    // `registry_add` append (a human do_spawn OR a delegate-live worker spawn) is clobbered
+    // by the rewrite → that worktree leaks on the next crash. do_spawn runs on command
+    // threads + the HUD tick; the delegate controller runs on a detached thread — they CAN
+    // overlap, so every registry_add/registry_remove pair takes this guard (P1 review HIGH
+    // follow-up; same class as live_registry_lock above, different file).
+    worktree_registry_lock: Mutex<()>,
     // Plan 05-04 (voice INPUT): push-to-talk mic capture. The cpal input `Stream` is
     // `!Send`, so it can NEVER live in this (Send+Sync) struct — it stays thread-local
     // on a dedicated capture thread (see `start_dictation`). AppState holds only the
@@ -727,6 +735,7 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
     // orphaned by a crash/restart. Only when a real worktree exists — never the
     // fallback, so we never sweep the user's actual repo.
     let wt_meta = wt.map(|w| {
+        let _g = state.worktree_registry_lock.lock().unwrap();
         registry_add(&state.worktree_registry, &ps.id, &w.git_root, &w.root);
         (w.git_root, w.root)
     });
@@ -949,7 +958,10 @@ fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), Stri
     if let Some(Some((git_root, wt_root))) = state.meta.lock().unwrap().remove(&id) {
         let _ = remove_worktree(&git_root, &id, &wt_root);
     }
-    registry_remove(&state.worktree_registry, &id);
+    {
+        let _g = state.worktree_registry_lock.lock().unwrap();
+        registry_remove(&state.worktree_registry, &id);
+    }
     // Drop this workspace from the live registry (D37) — it is no longer live, so the
     // sidecar must stop counting it in the app-up set.
     live_registry_update(state.inner(), |ws| ws.retain(|w| w.id != id));
@@ -4021,7 +4033,11 @@ fn spawn_headless_worker(
     // — the startup `sweep_orphan_worktrees` could never see it. Mirror the human-pane path
     // (`do_spawn` → registry_add; close → registry_remove): record now, drop in retire. Worker ids
     // (`<run>-w<i>`) never collide with human pane ids (`<ws>-p<N>`), so registry_remove-by-id is exact.
-    registry_add(&app.state::<AppState>().worktree_registry, wid, &wt.git_root, &wt.root);
+    {
+        let st = app.state::<AppState>();
+        let _g = st.worktree_registry_lock.lock().unwrap();
+        registry_add(&st.worktree_registry, wid, &wt.git_root, &wt.root);
+    }
     let _ = app.emit(
         "delegate-worker-status",
         // carry the harness so the UI can say "running — {harness} streams at completion" for the
@@ -4047,8 +4063,12 @@ fn retire_headless_worker(app: &tauri::AppHandle, wid: &str) {
         let _ = remove_worktree(&hw.git_root, wid, &hw.worktree);
     }
     // Drop the persistent worktree-registry entry recorded at spawn (mirrors the human close path)
-    // so a normal retire leaves no stale entry for the next startup sweep. Idempotent.
-    registry_remove(&st.worktree_registry, wid);
+    // so a normal retire leaves no stale entry for the next startup sweep. Idempotent. Under the
+    // RMW lock so a concurrent human do_spawn append isn't clobbered by this rewrite.
+    {
+        let _g = st.worktree_registry_lock.lock().unwrap();
+        registry_remove(&st.worktree_registry, wid);
+    }
     let _ = std::fs::remove_dir_all(st.state_root.join(wid));
     let _ = app.emit(
         "delegate-worker-status",
@@ -5633,6 +5653,7 @@ pub fn run() {
                 pending: Mutex::new(VecDeque::new()),
                 runs_log: default_runs_path(),
                 live_registry_lock: Mutex::new(()),
+                worktree_registry_lock: Mutex::new(()),
                 // 05-04: no capture in flight at launch (push-to-talk fills this).
                 dictation: Mutex::new(None),
                 // 06-02 Phase-B HTTP: no listener bound yet (filled by
