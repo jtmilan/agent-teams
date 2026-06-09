@@ -4469,21 +4469,25 @@ fn spawn_coordinator_worker(
     }
 }
 
-/// The INNER reconcile loop: for each conflicting branch, materialize the marker tree in the integ
-/// worktree, spawn the coordinator to resolve+commit, GROUND-TRUTH (markers gone via git grep +
-/// committed via status-porcelain), advance the accumulator. Then the CONTROLLER runs the
-/// authoritative test over the fully-reconciled tree — that cargo gate is the only arbiter of
-/// `integ_clean`. Returns true iff every branch reconciled AND the merged tree tests Pass. Honors
-/// the kill-switch every iteration.
-#[cfg(feature = "delegate-live")]
-fn coordinate_merge(
+/// The RECONCILE LOOP + git mechanics + ground-truth — the testable core of the coordinator,
+/// PARAMETERIZED on the `resolve` step (prod = the claude coordinator worker; tests = a scripted
+/// resolver) so the whole loop is deterministically unit-tested WITHOUT the LLM. Unconditional (no
+/// delegate-live deps). `resolve(integ_wt, branch)` must remove the conflict markers + `git commit`
+/// in `integ_wt`; it returns Err to signal a failed attempt (retried up to `iter_cap`).
+///
+/// Per branch: materialize the `merge-tree` marker tree onto the current accumulator (HEAD), reset
+/// the worktree to SHOW the markers, call `resolve`, then GROUND-TRUTH — `git grep '^<<<<<<<'` must
+/// be empty (markers gone) AND `status --porcelain` clean (committed). Only then advance accum.
+/// Returns true iff every branch reconciled. The CARGO ARBITER is the caller's job (see the prod
+/// `coordinate_merge`) — this proves COHERENCE (marker-free + committed), not test-pass.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn coordinate_merge_reconcile(
     integ_wt: &Path,
     pending_branches: &[String],
-    goal: &str,
-    model: Option<&str>,
     iter_cap: u32,
     cancelled: &dyn Fn() -> bool,
     say_back: &dyn Fn(&str),
+    resolve: &dyn Fn(&Path, &str) -> Result<(), String>,
 ) -> bool {
     for branch in pending_branches {
         let mut resolved = false;
@@ -4523,12 +4527,11 @@ fn coordinate_merge(
             if git_capture(integ_wt, &["reset", "--hard", &marker_commit]).is_none() {
                 continue;
             }
-            // the LLM resolves the markers + commits (push-denied).
-            let prompt = build_reconcile_prompt(goal, branch);
-            if spawn_coordinator_worker(integ_wt, &prompt, model, std::time::Duration::from_secs(DELEGATE_COORD_DEADLINE_SECS)).is_err() {
+            // resolve the markers + commit (prod: claude, push-denied; test: a scripted resolver).
+            if resolve(integ_wt, branch).is_err() {
                 continue;
             }
-            // GROUND-TRUTH (never trust the worker's report):
+            // GROUND-TRUTH (never trust the resolver's self-report):
             // 1. no conflict markers remain anywhere in the tracked tree.
             let markers = std::process::Command::new("git")
                 .arg("-C")
@@ -4540,7 +4543,7 @@ fn coordinate_merge(
             if has_markers {
                 continue;
             }
-            // 2. the worker COMMITTED (a clean working tree — markers resolved AND staged+committed).
+            // 2. it COMMITTED (a clean working tree — markers resolved AND staged+committed).
             let dirty = git_capture(integ_wt, &["status", "--porcelain"])
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(true);
@@ -4555,8 +4558,29 @@ fn coordinate_merge(
             return false;
         }
     }
-    // The cargo gate is THE arbiter — the CONTROLLER tests the fully-reconciled tree (the worker
-    // can't fake a Pass and can't push). integ_clean iff coherent AND tested green.
+    true
+}
+
+/// Prod coordinator: the reconcile loop with the CLAUDE resolver, then the CARGO ARBITER. integ_clean
+/// iff every branch reconciled (coherent: marker-free + committed) AND the merged tree tests Pass
+/// (the controller runs the test — the worker can't fake a Pass and can't push).
+#[cfg(feature = "delegate-live")]
+fn coordinate_merge(
+    integ_wt: &Path,
+    pending_branches: &[String],
+    goal: &str,
+    model: Option<&str>,
+    iter_cap: u32,
+    cancelled: &dyn Fn() -> bool,
+    say_back: &dyn Fn(&str),
+) -> bool {
+    let resolve = |wt: &Path, branch: &str| -> Result<(), String> {
+        let prompt = build_reconcile_prompt(goal, branch);
+        spawn_coordinator_worker(wt, &prompt, model, std::time::Duration::from_secs(DELEGATE_COORD_DEADLINE_SECS))
+    };
+    if !coordinate_merge_reconcile(integ_wt, pending_branches, iter_cap, cancelled, say_back, &resolve) {
+        return false;
+    }
     matches!(run_authoritative_tests(integ_wt).verdict, TestVerdict::Pass)
 }
 
@@ -6903,6 +6927,58 @@ mod integration_tests {
         ];
         assert_eq!(conflicting_branches(&skipped), vec!["agent-teams/w1".to_string()]);
         assert!(conflicting_branches(&[]).is_empty());
+    }
+
+    // P2: the coordinator's reconcile LOOP, deterministically (no LLM — a scripted resolver). Builds
+    // a real repo with two branches that conflict on the SAME line, runs coordinate_merge_reconcile,
+    // and asserts: (1) a resolver that combines+commits → the loop returns true, the tree is
+    // marker-free, the resolver's content is committed; (2) a no-op resolver that leaves the markers
+    // → the ground-truth catches it → the loop returns false (the auto-PR would be HELD).
+    #[test]
+    fn coordinate_merge_reconcile_resolves_conflict_and_grounds_truth() {
+        let base = std::env::temp_dir().join(format!("at-coord-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@t.t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("data.txt"), "value = base\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "seed"]);
+        // two branches conflicting on the same line.
+        git(&repo, &["checkout", "-q", "-b", "agent-teams/w0"]);
+        std::fs::write(repo.join("data.txt"), "value = ALPHA\n").unwrap();
+        git(&repo, &["commit", "-qam", "w0"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        git(&repo, &["checkout", "-q", "-b", "agent-teams/w1"]);
+        std::fs::write(repo.join("data.txt"), "value = BETA\n").unwrap();
+        git(&repo, &["commit", "-qam", "w1"]);
+        git(&repo, &["checkout", "-q", "main"]);
+
+        // integ worktree at w0 (accum = ALPHA); agent-teams/w1 conflicts with it.
+        let integ = base.join("integ");
+        git(&repo, &["worktree", "add", "-q", "-b", "integ-test", integ.to_str().unwrap(), "agent-teams/w0"]);
+        let resolve = |wt: &std::path::Path, _branch: &str| -> Result<(), String> {
+            std::fs::write(wt.join("data.txt"), "value = MERGED\n").map_err(|e| e.to_string())?;
+            git(wt, &["add", "-A"]);
+            git(wt, &["commit", "-qm", "resolved"]);
+            Ok(())
+        };
+        let ok = coordinate_merge_reconcile(&integ, &["agent-teams/w1".to_string()], 3, &|| false, &|_| {}, &resolve);
+        assert!(ok, "the reconcile loop should resolve the conflicting branch");
+        assert_eq!(std::fs::read_to_string(integ.join("data.txt")).unwrap(), "value = MERGED\n");
+        let grep = std::process::Command::new("git").arg("-C").arg(&integ).args(["grep", "-l", "^<<<<<<<"]).output().unwrap();
+        assert!(grep.stdout.is_empty(), "no conflict markers remain after reconcile");
+
+        // a no-op resolver that leaves the markers → ground-truth fails → loop returns false.
+        git(&repo, &["worktree", "remove", "--force", integ.to_str().unwrap()]);
+        git(&repo, &["worktree", "add", "-q", "-b", "integ-test2", integ.to_str().unwrap(), "agent-teams/w0"]);
+        let noop = |_wt: &std::path::Path, _b: &str| -> Result<(), String> { Ok(()) };
+        let bad = coordinate_merge_reconcile(&integ, &["agent-teams/w1".to_string()], 2, &|| false, &|_| {}, &noop);
+        assert!(!bad, "a resolver that leaves markers must fail the ground-truth → false (auto-PR HELD)");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn git(dir: &Path, args: &[&str]) {
