@@ -191,8 +191,11 @@
       <div class="modal-card">
         <h2 id="dg-title"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Delegations — run history &amp; live workers</h2>
         <p class="modal-sub">Past flywheel/delegate runs (prompt · verdict · cost · report/PR) are kept here and <strong>persist across restarts</strong>; live workers stream below. Runs before this build aren't logged.</p>
-        <div id="dg-list"></div>
-        <p id="dg-empty" class="modal-sub">No delegate workers yet. When you fire a delegation, each worker shows up here live.</p>
+        <div class="dg-scroll">
+          <div id="dg-history"></div>
+          <div id="dg-workers"></div>
+          <p id="dg-empty" class="modal-sub">No delegate workers yet. When you fire a delegation, each worker shows up here live.</p>
+        </div>
         <div class="modal-actions">
           <button id="dg-stop" class="dg-stop-btn" disabled>Stop all workers</button>
           <button id="dg-close">Close</button>

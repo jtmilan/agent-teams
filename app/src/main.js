@@ -3705,6 +3705,29 @@ let dgSeenAnyEvent = false;
 // run (new run_id) auto-opens again.
 let dgAutoOpenedRun = null;
 
+// ── Run-history view state (lives in JS, NOT the DOM, so it survives a re-render). The history
+// section can grow large, so: it renders in its OWN container (#dg-history) on open + completion
+// only — NOT on every worker-stream tick (those touch #dg-workers via renderWorkers) — and each
+// run is a COMPACT one-line row that expands its full detail lazily on click. ──
+const dgExpanded = new Set();          // run_ids whose detail is expanded (toggle, survives re-render)
+let dgShowAllHistory = false;          // "show older" toggle (render-cap escape hatch)
+let dgDidAutoExpand = false;           // auto-expand the newest ONCE (then respect user toggles)
+const DG_HISTORY_RENDER_CAP = 50;      // newest N rendered; the rest hide behind "show older"
+const DG_HISTORY_COLLAPSED_KEY = "at_dg_history_collapsed";
+function dgHistoryCollapsed() { return localStorage.getItem(DG_HISTORY_COLLAPSED_KEY) === "1"; }
+function setDgHistoryCollapsed(v) { try { localStorage.setItem(DG_HISTORY_COLLAPSED_KEY, v ? "1" : "0"); } catch (_) {} }
+
+// Compact relative time ("just now" / "5m" / "3h" / "2d", else a date). For the one-line row.
+function dgRelTime(ts) {
+  if (!ts) return "";
+  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  if (s < 604800) return `${Math.floor(s / 86400)}d ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
 // Lazily create (or fetch) a worker's accumulator. Called from BOTH listeners so an early
 // log line creates the entry before the status arrives (and vice-versa).
 function dgEntry(worker) {
@@ -3761,135 +3784,196 @@ function dgIngestLine(w, rawLine) {
 // textContent for every model-derived string.
 function renderDelegations() {
   if (!delegationsEl) return;
-  const list = document.getElementById("dg-list");
-  const empty = document.getElementById("dg-empty");
-  if (!list) return;
-  list.replaceChildren();
-  // P0.2: run-level completion cards FIRST (the "summary layer") — verdict pill + digest +
-  // Open-final. Rendered from the persistent dgRuns map so a trailing worker-log re-render
-  // can't wipe them. All event-derived strings via textContent (worker output is untrusted).
-  // NEWEST-first so the audit trail reads top-down; ts from the record or parsed from the
-  // run_id (delegate-<unix-ms>). Live + history-rehydrated runs sort together.
-  const runTs = (id, r) => (r && r.ts_ms) || parseInt(String(id).replace(/^delegate-/, ""), 10) || 0;
-  const runsSorted = [...dgRuns.entries()].sort((a, b) => runTs(b[0], b[1]) - runTs(a[0], a[1]));
-  // Labeled section so the persistent run cards READ as the audit trail (they survive restart),
-  // not as transient "live worker" output.
-  if (runsSorted.length) {
-    const h = document.createElement("div");
-    h.className = "dg-section";
-    h.textContent = `Run history · ${runsSorted.length}`;
-    list.appendChild(h);
+  // FULL render (panel open): both sections. Worker-stream ticks call renderWorkers() ONLY (see the
+  // listeners) so a growing run-history is NEVER rebuilt per worker line — that per-tick rebuild of
+  // every history row was the slowdown as history grew.
+  renderHistory();
+  renderWorkers();
+}
+
+// ts for a run: explicit record ts, else parsed from the run_id (delegate-<unix-ms>).
+function dgRunTs(id, r) {
+  return (r && r.ts_ms) || parseInt(String(id).replace(/^delegate-/, ""), 10) || 0;
+}
+
+// Plain-language verdict copy (icon pill + what it means / what to do) — NOT the raw PASS/HOLD jargon.
+function dgVerdictUx(v) {
+  return {
+    pass:     { pill: "✓ Verified",     mean: "A test passed and the findings were cross-checked against your code — trustworthy." },
+    advisory: { pill: "✓ Report ready", mean: "An investigation run — nothing in your repo was changed. This is an advisory report; the findings aren't machine-tested, so read them as analysis to act on." },
+    hold:     { pill: "⚠ Unverified",   mean: "No test could confirm this (nothing to test, or none set up). Read the report on its own merits." },
+    reject:   { pill: "✕ Needs review", mean: "The automated check didn't pass — often a setup issue (a test failed or couldn't build), not your task itself. Open the report; the top explains why." },
+  }[v] || { pill: "Done", mean: "The run finished — open the report to read the findings." };
+}
+
+// Build the FULL detail block for an EXPANDED run row — created LAZILY (only for expanded rows) so a
+// long history renders as cheap one-line rows by default. All model-derived strings via textContent
+// (goal/path are untrusted).
+function dgBuildDetail(run) {
+  const ux = dgVerdictUx((run.verdict || "").toLowerCase());
+  const wrap = document.createElement("div");
+  wrap.className = "dg-result-detail";
+
+  const meanEl = document.createElement("div");
+  meanEl.className = "dg-result-mean";
+  meanEl.textContent = ux.mean;
+  wrap.appendChild(meanEl);
+
+  if (run.goal) {
+    const goalEl = document.createElement("div");
+    goalEl.className = "dg-result-goal";
+    goalEl.textContent = `💬 ${run.goal}`;
+    goalEl.title = run.goal;
+    wrap.appendChild(goalEl);
   }
-  for (const [runId, run] of runsSorted) {
+
+  // honest note — a shipped run opened a PR (NEVER merged to main); a report/local run merged nothing.
+  const noteEl = document.createElement("div");
+  noteEl.className = "dg-result-note";
+  noteEl.textContent = run.pr_url
+    ? "🔀 A PR is open from a tested merge — review + merge it. Pressing Flywheel again opens a NEW PR."
+    : "📄 Nothing was merged to your main branch — review the report and act on it.";
+  wrap.appendChild(noteEl);
+
+  if (run.usage && (run.usage.cost_usd || run.usage.input || run.usage.output)) {
+    const u = run.usage;
+    const k = (n) => { n = Number(n) || 0; return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n); };
+    const cost = Number(u.cost_usd) || 0;
+    const costEl = document.createElement("div");
+    costEl.className = "dg-result-cost";
+    costEl.textContent = `💰 $${cost.toFixed(cost < 1 ? 4 : 2)} · ${k(u.input)} in / ${k(u.output)} out`
+      + (u.cache_read ? ` · ${k(u.cache_read)} cached` : "");
+    costEl.title = "Run cost — orchestrator + workers + synthesizer (input/output = billed tokens; cached = cache-read).";
+    wrap.appendChild(costEl);
+  }
+
+  if (run.path || run.pr_url) {
+    const foot = document.createElement("div");
+    foot.className = "dg-result-foot";
+    if (run.path) {
+      const pathEl = document.createElement("span");
+      pathEl.className = "dg-result-path";
+      pathEl.textContent = run.path; // REAL path from the event (final.md / final.HELD.md)
+      const openBtn = document.createElement("button");
+      openBtn.className = "dg-open";
+      openBtn.type = "button";
+      openBtn.textContent = "Open report ↗";
+      openBtn.addEventListener("click", () => dgOpenResult(run.path)); // P0.3
+      foot.append(pathEl, openBtn);
+    }
+    if (run.pr_url) {
+      const prBtn = document.createElement("button");
+      prBtn.className = "dg-open";
+      prBtn.type = "button";
+      prBtn.textContent = "Open PR ↗";
+      prBtn.addEventListener("click", () => dgOpenPR(run.pr_url));
+      foot.append(prBtn);
+    }
+    wrap.appendChild(foot);
+  }
+  return wrap;
+}
+
+// Render the RUN-HISTORY section into #dg-history. Called on open + on a run COMPLETION only (never
+// per worker-stream tick). Compact one-line rows; detail built lazily for expanded rows; collapsible
+// section header; render-capped at DG_HISTORY_RENDER_CAP with a "show older" escape hatch.
+function renderHistory() {
+  const host = document.getElementById("dg-history");
+  if (!host) return;
+  host.replaceChildren();
+  const runsSorted = [...dgRuns.entries()].sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]));
+  dgUpdateEmpty();
+  if (!runsSorted.length) return;
+
+  // Auto-expand the newest run ONCE (latest result visible without a click); afterwards respect the
+  // user's toggles (don't fight a manual collapse of the newest).
+  if (!dgDidAutoExpand) { dgExpanded.add(runsSorted[0][0]); dgDidAutoExpand = true; }
+
+  const collapsed = dgHistoryCollapsed();
+  const header = document.createElement("button");
+  header.type = "button";
+  header.className = "dg-section dg-section-toggle";
+  header.setAttribute("aria-expanded", String(!collapsed));
+  header.textContent = `${collapsed ? "▸" : "▾"} Run history · ${runsSorted.length}`;
+  header.addEventListener("click", () => { setDgHistoryCollapsed(!collapsed); renderHistory(); });
+  host.appendChild(header);
+  if (collapsed) return;
+
+  const visible = dgShowAllHistory ? runsSorted : runsSorted.slice(0, DG_HISTORY_RENDER_CAP);
+  const rows = document.createElement("div"); // ONE rounded panel; rows are thin divided list items
+  rows.className = "dg-rows";
+  host.appendChild(rows);
+  for (const [runId, run] of visible) {
     const v = (run.verdict || "").toLowerCase();
     const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory";
-    // Lead with PLAIN LANGUAGE — what the verdict means + what to do — not the raw PASS/HOLD/REJECT
-    // jargon. The technical word still rides in the parent-pane digest for power users.
-    const ux = {
-      pass:     { pill: "✓ Verified",     mean: "A test passed and the findings were cross-checked against your code — trustworthy." },
-      advisory: { pill: "✓ Report ready", mean: "An investigation run — nothing in your repo was changed. This is an advisory report; the findings aren't machine-tested, so read them as analysis to act on." },
-      hold:     { pill: "⚠ Unverified",   mean: "No test could confirm this (nothing to test, or none set up). Read the report on its own merits." },
-      reject:   { pill: "✕ Needs review", mean: "The automated check didn't pass — often a setup issue (a test failed or couldn't build), not your task itself. Open the report; the top explains why." },
-    }[v] || { pill: "Done", mean: "The run finished — open the report to read the findings." };
+    const ux = dgVerdictUx(v);
+    const expanded = dgExpanded.has(runId);
 
     const rcard = document.createElement("div");
-    rcard.className = "dg-result";
-    const rhead = document.createElement("div");
-    rhead.className = "dg-result-head";
+    rcard.className = "dg-result" + (expanded ? " expanded" : "");
+
+    // COMPACT one-line row: chevron + verdict pill + relative time + cost/PR marker. Click toggles.
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "dg-result-row";
+    row.setAttribute("aria-expanded", String(expanded));
+    row.title = runId; // the backend run id, on hover (kept off the dense row)
+
+    const chev = document.createElement("span");
+    chev.className = "dg-row-chev";
+    chev.textContent = expanded ? "▾" : "▸";
+
     const verd = document.createElement("span");
     verd.className = "dg-verdict " + (known ? v : "unknown");
-    verd.textContent = ux.pill; // plain word + icon (✓ / ⚠ / ✕), not "REJECT"
-    const rrun = document.createElement("span");
-    rrun.className = "dg-result-run";
-    rrun.textContent = runId; // backend-generated, render safely anyway
-    rhead.append(verd, rrun);
-    rcard.appendChild(rhead);
+    verd.textContent = ux.pill;
 
-    // plain meaning — the headline fix for "what does this verdict mean?"
-    const meanEl = document.createElement("div");
-    meanEl.className = "dg-result-mean";
-    meanEl.textContent = ux.mean;
-    rcard.appendChild(meanEl);
+    const when = document.createElement("span");
+    when.className = "dg-row-when";
+    const ts = dgRunTs(runId, run);
+    when.textContent = ts ? dgRelTime(ts) : "";
 
-    // audit line — WHEN it ran (timestamp). Present on live events AND history-rehydrated runs.
-    const ts = runTs(runId, run);
-    if (ts) {
-      const whenEl = document.createElement("div");
-      whenEl.className = "dg-result-when";
-      whenEl.textContent = `🕐 ${new Date(ts).toLocaleString()}`;
-      rcard.appendChild(whenEl);
-    }
-    // the FULL prompt that was sent — the audit value ("what did I ask + what did it cost").
-    // Shown verbatim (no truncation), selectable/copyable, scrolls if long; title repeats it.
-    if (run.goal) {
-      const goalEl = document.createElement("div");
-      goalEl.className = "dg-result-goal";
-      goalEl.textContent = `💬 ${run.goal}`;
-      goalEl.title = run.goal;
-      rcard.appendChild(goalEl);
-    }
+    const meta = document.createElement("span");
+    meta.className = "dg-row-meta";
+    let metaStr = "";
+    const cost = run.usage && Number(run.usage.cost_usd);
+    if (cost) metaStr += ` · $${cost.toFixed(cost < 1 ? 4 : 2)}`;
+    if (run.pr_url) metaStr += " · 🔀 PR";
+    meta.textContent = metaStr;
 
-    // honest note — accurate per mode: a shipped run opened a PR (NEVER merged to main); a
-    // report/local run merged nothing to main. The universally-true claim is "nothing was merged
-    // to main" (Bridge/delegate/flywheel never merge — the human does).
-    const noteEl = document.createElement("div");
-    noteEl.className = "dg-result-note";
-    noteEl.textContent = run.pr_url
-      ? "🔀 A PR is open from a tested merge — review + merge it. Pressing Flywheel again opens a NEW PR."
-      : "📄 Nothing was merged to your main branch — review the report and act on it.";
-    rcard.appendChild(noteEl);
+    row.append(chev, verd, when, meta);
+    row.addEventListener("click", () => {
+      if (dgExpanded.has(runId)) dgExpanded.delete(runId); else dgExpanded.add(runId);
+      renderHistory();
+    });
+    rcard.appendChild(row);
 
-    // token/cost meter — run total (orchestrator + workers + synthesizer). Present only when the
-    // backend reported usage (a usage-aware delegate-live build); silently skipped otherwise.
-    if (run.usage && (run.usage.cost_usd || run.usage.input || run.usage.output)) {
-      const u = run.usage;
-      const k = (n) => {
-        n = Number(n) || 0;
-        return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n);
-      };
-      const cost = Number(u.cost_usd) || 0;
-      const costEl = document.createElement("div");
-      costEl.className = "dg-result-cost";
-      costEl.textContent = `💰 $${cost.toFixed(cost < 1 ? 4 : 2)} · ${k(u.input)} in / ${k(u.output)} out`
-        + (u.cache_read ? ` · ${k(u.cache_read)} cached` : "");
-      costEl.title = "Run cost — orchestrator + workers + synthesizer (input/output = billed tokens; cached = cache-read).";
-      rcard.appendChild(costEl);
-    }
-
-    if (run.path || run.pr_url) {
-      const foot = document.createElement("div");
-      foot.className = "dg-result-foot";
-      if (run.path) {
-        const pathEl = document.createElement("span");
-        pathEl.className = "dg-result-path";
-        pathEl.textContent = run.path; // REAL path from the event (final.md / final.HELD.md)
-        const openBtn = document.createElement("button");
-        openBtn.className = "dg-open";
-        openBtn.type = "button";
-        openBtn.textContent = "Open report ↗";
-        openBtn.addEventListener("click", () => dgOpenResult(run.path)); // P0.3
-        foot.append(pathEl, openBtn);
-      }
-      if (run.pr_url) {
-        // Phase 3: the controller pushed the integration branch + opened a PR (human merges).
-        const prBtn = document.createElement("button");
-        prBtn.className = "dg-open";
-        prBtn.type = "button";
-        prBtn.textContent = "Open PR ↗";
-        prBtn.addEventListener("click", () => dgOpenPR(run.pr_url));
-        foot.append(prBtn);
-      }
-      rcard.appendChild(foot);
-    }
-    list.appendChild(rcard);
+    if (expanded) rcard.appendChild(dgBuildDetail(run)); // detail built ONLY when expanded
+    rows.appendChild(rcard);
   }
+
+  if (!dgShowAllHistory && runsSorted.length > DG_HISTORY_RENDER_CAP) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "dg-show-older";
+    more.textContent = `Show older (${runsSorted.length - DG_HISTORY_RENDER_CAP})`;
+    more.addEventListener("click", () => { dgShowAllHistory = true; renderHistory(); });
+    host.appendChild(more);
+  }
+}
+
+// Render the LIVE-WORKERS section into #dg-workers. Called on EVERY worker-stream tick — cheap
+// because it only touches this container, never the (possibly large) history rows.
+function renderWorkers() {
+  const host = document.getElementById("dg-workers");
+  if (!host) return;
+  host.replaceChildren();
   const workers = [...dgWorkers.entries()];
-  if (empty) empty.classList.toggle("hidden", workers.length > 0 || dgRuns.size > 0);
+  dgUpdateEmpty();
   if (workers.length) {
     const h = document.createElement("div");
     h.className = "dg-section";
     h.textContent = `Live workers · ${workers.length}`;
-    list.appendChild(h);
+    host.appendChild(h);
   }
   for (const [id, w] of workers) {
     const card = document.createElement("div");
@@ -3922,15 +4006,16 @@ function renderDelegations() {
       }
     }
     card.appendChild(feed);
-
-    // The completed-run path/verdict is now surfaced by the run-level completion card above
-    // (rendered from dgRuns via the delegate-run-result event with the REAL path) — not a
-    // per-worker hard-coded `final.md` that was wrong on a HOLD (P0.2).
-    list.appendChild(card);
-    // pin the feed to the newest line
-    feed.scrollTop = feed.scrollHeight;
+    host.appendChild(card);
+    feed.scrollTop = feed.scrollHeight; // pin to newest line
   }
-  dgUpdateStop(); // P1.6: keep the Stop button's enabled state in sync on every (re)render
+  dgUpdateStop(); // P1.6: keep the Stop button's enabled state in sync
+}
+
+// #dg-empty shows only when there is NOTHING to show (no history runs AND no live workers).
+function dgUpdateEmpty() {
+  const empty = document.getElementById("dg-empty");
+  if (empty) empty.classList.toggle("hidden", dgWorkers.size > 0 || dgRuns.size > 0);
 }
 
 // Toolbar badge: count of workers currently "running" (so a fired delegation is noticeable
@@ -3984,7 +4069,7 @@ async function loadDelegateHistory() {
     });
     added = true;
   }
-  if (added && delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
+  if (added && delegationsEl && !delegationsEl.classList.contains("hidden")) renderHistory();
 }
 function closeDelegations() {
   if (!delegationsEl) return;
@@ -4100,7 +4185,9 @@ if (tauriEvent && tauriEvent.listen) {
     if (p.run_id && !w.runId) w.runId = p.run_id;
     dgIngestLine(w, typeof p.line === "string" ? p.line : "");
     dgMaybeAutoOpen(w);
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
+    // Stream tick → re-render the WORKERS section ONLY. The history section (which can be large) is
+    // untouched here — that split is what keeps a long history from rebuilding on every output line.
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
     dgUpdateBadge();
   });
   tauriEvent.listen("delegate-worker-status", (e) => {
@@ -4114,7 +4201,8 @@ if (tauriEvent && tauriEvent.listen) {
     if (p.status === "retired") w.status = "retired";
     else if (p.status === "running" && w.status !== "done") w.status = "running";
     dgMaybeAutoOpen(w);
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
+    // Status change → WORKERS section only (a status pill flip never alters the history rows).
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
     dgUpdateBadge();
   });
   // P0.2: run-level completion — ONE event per delegation after synthesis. Carries the verdict
@@ -4137,6 +4225,9 @@ if (tauriEvent && tauriEvent.listen) {
       goal: typeof p.goal === "string" ? p.goal : "",
       ts_ms: typeof p.ts_ms === "number" ? p.ts_ms : 0,
     });
+    // A run completed → auto-expand THIS run (show the fresh result) + re-render BOTH sections (new
+    // history row; the finishing worker's card may flip to done). Completion is rare (one per run).
+    dgExpanded.add(p.run_id);
     if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
     dgUpdateBadge();
   });

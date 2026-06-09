@@ -3513,18 +3513,36 @@ struct DelegateRunRecord {
 }
 
 /// Append one completed run to the audit log (one JSON object per line). Best-effort — a write
-/// failure must NEVER fail the run. Called by the delegate controller only.
+/// failure must NEVER fail the run. Called by the delegate controller only. Amortized-BOUNDED: the
+/// append is O(1); only when the file crosses a byte high-water mark do we rewrite it down to the
+/// newest `DELEGATE_RUNS_CAP` records (atomic temp+rename so a crash mid-rewrite can't truncate the
+/// audit trail). The read path + History view only ever surface the newest few hundred, and an
+/// ever-growing file would slow the whole-file read — so the cap keeps both disk + read bounded.
 #[cfg(feature = "delegate-live")]
 fn append_delegate_run_record(state_root: &Path, rec: &DelegateRunRecord) {
     use std::io::Write;
-    if let Ok(line) = serde_json::to_string(rec) {
-        // SIBLING of state_root → survives the startup wipe (inside state_root it would be erased).
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(state_sibling(state_root, "delegate-runs.jsonl"))
-        {
-            let _ = writeln!(f, "{line}");
+    let Ok(line) = serde_json::to_string(rec) else { return };
+    // SIBLING of state_root → survives the startup wipe (inside state_root it would be erased).
+    let path = state_sibling(state_root, "delegate-runs.jsonl");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
+    }
+    const DELEGATE_RUNS_CAP: usize = 500;
+    const TRIM_AT_BYTES: u64 = 1_500_000; // ~3 KB/line * 500, with slack so we rewrite RARELY
+    // Cheap metadata stat keeps the COMMON path pure-append; only a fat file pays the rewrite.
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= TRIM_AT_BYTES {
+        return;
+    }
+    if let Ok(body) = std::fs::read_to_string(&path) {
+        let lines: Vec<&str> = body.lines().collect();
+        if lines.len() > DELEGATE_RUNS_CAP {
+            let kept = lines[lines.len() - DELEGATE_RUNS_CAP..].join("\n");
+            // Atomic: write a temp sibling then rename OVER the log, so a crash mid-rewrite can't
+            // leave a truncated/empty audit trail (we just restored this feature — don't lose it).
+            let tmp = state_sibling(state_root, "delegate-runs.jsonl.tmp");
+            if std::fs::write(&tmp, format!("{kept}\n")).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
 }
