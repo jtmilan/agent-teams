@@ -46,25 +46,21 @@ argv is unit-tested (`--force --trust`); this confirms the live write→commit�
       The throwaway repo's only remote is the safe verify repo; do NOT run cursor write-mode against a repo
       whose remote you care about until §9.2 (env credential strip + scoped pre-push) is built.
 
-## C. opencode write loop (scoreboard ⬜ → ✅) — GATED, needs isolation verify first
+## C. opencode write loop (scoreboard ⬜ → ✅) — isolation VERIFIED, gate LIFTED
 
-⚠️ **opencode is currently GATED to report-only** (`supervisor::effective_write_mode`). Live-fire on
-2026-06-09 found opencode IGNORES the spawn cwd: it followed the worktree's `.git` file to the parent
-repo and **committed onto `~/flywheel-verify`'s `main`**, escaping the sandbox + collapsing the PR-gate
-diff (→ advisory verdict, no PR). Fix shipped: pass `opencode run --dir <worktree>`. Until you confirm
-`--dir` actually confines opencode's edits+commits to the worktree, write-mode stays downgraded to
-report-only (the controller says-back a note when it gates).
+✅ **2026-06-09: `--dir` confinement live-verified, write-gate lifted.** History: opencode IGNORED the
+spawn cwd (followed the worktree's `.git` file to the parent repo, committed onto `~/flywheel-verify`'s
+`main` — sandbox escape). Fixes: `opencode run --dir <worktree>` (#167) + report-only
+skip-permissions (#168). A gated report-only run then PROVED confinement: the worker's edit landed as
+`M src/lib.rs` **inside its isolated worktree** (run ground-truth diff) while the parent `main` stayed
+untouched at the seed → `effective_write_mode` gate removed (the seam stays for future unproven
+harnesses).
 
-**Isolation verify (do this FIRST, before flipping opencode write back on):**
-- [ ] Fire an opencode run with `flywheel_apply` on `flywheel-verify`. It will run **report-only**
-      (gated) — confirm the say-back "opencode write-mode is gated to report-only…".
-- [ ] Temporarily flip opencode back to write (remove the `OpenCode` arm from `effective_write_mode`),
-      rebuild the dev app, fire again, and **assert in the worker log** that the `apply_patch`/edit
-      targets `…/.agent-teams-worktrees/<wid>/src/lib.rs` (NOT `…/flywheel-verify/src/lib.rs`) and the
-      commit lands on `agent-teams/<wid>` — `~/flywheel-verify` `main` must stay at the seed.
-- [ ] If `--dir` confines it: remove the gate permanently → opencode joins B's write→commit→fold→
-      test→PR loop. If it does NOT: keep the gate; opencode needs a full clone (not a git-worktree) to
-      isolate. Either way same §9.2 caveat (`--dangerously-skip-permissions` can push) → throwaway-only.
+**Remaining live check (the full write loop):**
+- [ ] Fire `flywheel_apply` + `flywheel_ship` with harness=opencode on `flywheel-verify` (bug seeded).
+- [ ] Expect: worker edits + commits on `agent-teams/<wid>` IN the worktree → fold → `cargo test`
+      PASS → ✓ Verified → real PR. Spot-check `~/flywheel-verify` `main` stays at the seed.
+- [ ] Same §9.2 caveat (`--dangerously-skip-permissions` can push) → throwaway-only.
 
 > Reminder: a `core/supervisor` change needs a FULL dev restart (`tauri dev` watches only
 > `app/src-tauri`). Rebuild the delegate-live dev app before re-testing.
