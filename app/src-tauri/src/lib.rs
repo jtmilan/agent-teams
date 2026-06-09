@@ -1279,13 +1279,36 @@ enum Wave {
 }
 
 /// A synthesized per-pane task to dispatch.
-#[derive(Serialize, Deserialize)]
+///
+/// P5 P0 envelope widening (bridge↔flywheel coordinator foundation, SYNTHESIS §5.1): the
+/// orchestrator already EMITS `role` (build_orchestration_prompt) but parse_orchestration used
+/// to DROP it. These four fields are all `#[serde(default)]` so a bare `[{id,task}]` (older
+/// backend / degraded haiku parse) still deserializes, and `skip_serializing_if` keeps the wire
+/// output byte-identical when they're absent — so this is purely additive, no behavior change.
+/// Nothing READS role/harness/model/owns yet; they are CAPTURED here so the future split&merge
+/// coordinator (P2) has the contract it needs (role → AgentRole in P1; harness as an OUTPUT in
+/// the no-workspace path; per-slice model pin; `owns` file-globs as a disjointness INPUT that
+/// de-risks the merge).
+#[derive(Serialize, Deserialize, Default)]
 struct Dispatch {
     id: String,
     task: String,
     /// 07-04 two-wave classification; missing in older envelopes → `Code` (back-compat).
     #[serde(default)]
     wave: Wave,
+    /// coder/tester/coordinator/reviewer (raw string; mapped to AgentRole in P1, fail-soft).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    /// OUTPUT in the no-workspace path (orchestrator picks the harness to spawn); IGNORED in the
+    /// existing-workspace path (panes have fixed harnesses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness: Option<String>,
+    /// optional per-slice model pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// file-ownership globs — disjointness as an INPUT that de-risks the coordinator's merge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owns: Vec<String>,
 }
 
 /// The orchestrator's full output: a run-level `two_wave` judgment + the per-pane mapping.
@@ -6253,14 +6276,35 @@ mod orchestrate_tests {
         assert_eq!(d[2].wave, Wave::Code, "missing wave field defaults to Code (back-compat)");
     }
 
+    // P5 P0 envelope widening: role (previously DROPPED) + harness/model/owns are CAPTURED when
+    // present; a bare {id,task} slice still parses (every new field is #[serde(default)]).
+    #[test]
+    fn parse_captures_role_harness_model_owns_and_stays_back_compat() {
+        let env = envelope(
+            "[{\"id\":\"a\",\"task\":\"build x\",\"role\":\"coder\",\"harness\":\"cursor\",\"model\":\"auto\",\"owns\":[\"src/a.rs\"]},\
+              {\"id\":\"b\",\"task\":\"plain\"}]",
+        );
+        let d = parse_dispatch(&env, &known(&["a", "b"])).unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].role.as_deref(), Some("coder"), "role is no longer dropped");
+        assert_eq!(d[0].harness.as_deref(), Some("cursor"));
+        assert_eq!(d[0].model.as_deref(), Some("auto"));
+        assert_eq!(d[0].owns, vec!["src/a.rs".to_string()]);
+        // back-compat: the bare {id,task} slice still parses, new fields empty/None.
+        assert_eq!(d[1].role, None);
+        assert!(d[1].owns.is_empty());
+    }
+
     #[test]
     fn wave_serializes_lowercase_for_the_frontend() {
         // the frontend splits waves off Dispatch.wave, so it must round-trip as the
         // lowercase strings the orchestrate command returns.
-        let d = Dispatch { id: "a".into(), task: "x".into(), wave: Wave::Verify };
+        let d = Dispatch { id: "a".into(), task: "x".into(), wave: Wave::Verify, ..Default::default() };
         let s = serde_json::to_string(&d).unwrap();
         assert!(s.contains("\"wave\":\"verify\""), "wave serializes lowercase: {s}");
-        let d2 = Dispatch { id: "b".into(), task: "y".into(), wave: Wave::Code };
+        // P5 envelope widening: absent role/harness/model/owns must NOT appear on the wire.
+        assert!(!s.contains("\"role\"") && !s.contains("\"owns\""), "absent fields skip-serialize: {s}");
+        let d2 = Dispatch { id: "b".into(), task: "y".into(), wave: Wave::Code, ..Default::default() };
         assert!(serde_json::to_string(&d2).unwrap().contains("\"wave\":\"code\""));
     }
 
@@ -7725,8 +7769,8 @@ mod socket_seam_tests {
         // D23 fail-safe: dispatch:false (preview) ⇒ ZERO writes, regardless of how
         // many tasks the synthesizer produced — the host inspects, then confirms.
         let mapping = vec![
-            Dispatch { id: "a".into(), task: "do A".into(), wave: Wave::Code },
-            Dispatch { id: "b".into(), task: "do B".into(), wave: Wave::Code },
+            Dispatch { id: "a".into(), task: "do A".into(), wave: Wave::Code, ..Default::default() },
+            Dispatch { id: "b".into(), task: "do B".into(), wave: Wave::Code, ..Default::default() },
         ];
         assert!(
             dispatch_plan(false, &mapping).is_empty(),
@@ -7744,8 +7788,8 @@ mod socket_seam_tests {
         // be ACCOUNTED FOR (the caller folds `dropped` into `skipped`), never silently
         // lost. Every input id ends up in targets ∪ dropped.
         let mapping = [
-            Dispatch { id: "ok".into(), task: "do A".into(), wave: Wave::Code },
-            Dispatch { id: "bad".into(), task: "do X\nthen Y".into(), wave: Wave::Code },
+            Dispatch { id: "ok".into(), task: "do A".into(), wave: Wave::Code, ..Default::default() },
+            Dispatch { id: "bad".into(), task: "do X\nthen Y".into(), wave: Wave::Code, ..Default::default() },
         ];
         let (targets, dropped) = partition_normalizable(&mapping);
         assert_eq!(targets.len(), 1, "the clean task is a write target");
@@ -7824,8 +7868,8 @@ mod socket_seam_tests {
         // rows. Assert the payload shape the host inspects (built the same way
         // socket_orchestrate does, without needing an AppHandle / live PTY).
         let mapping = [
-            Dispatch { id: "a".into(), task: "do A".into(), wave: Wave::Code },
-            Dispatch { id: "b".into(), task: "do B".into(), wave: Wave::Code },
+            Dispatch { id: "a".into(), task: "do A".into(), wave: Wave::Code, ..Default::default() },
+            Dispatch { id: "b".into(), task: "do B".into(), wave: Wave::Code, ..Default::default() },
         ];
         let tasks: Vec<DispatchEntry> = mapping
             .iter()
