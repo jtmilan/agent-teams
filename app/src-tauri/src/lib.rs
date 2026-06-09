@@ -1522,9 +1522,11 @@ fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx]) -> String {
          that carries a pinned role or focus — always give it a task within its mandate; \
          \"use fewer\" applies only to surplus panes with no pinned role or focus. For every \
          pane you do NOT need, emit it with task \"\" (empty) so it stays idle. Classify \
-         each USED pane into a WAVE: \"verify\" for reviewer / coordinator / QE / testing / \
-         review / security panes (they check or integrate others' work), \"code\" for panes \
-         that write production code; when in doubt use \"code\". Also set two_wave: true ONLY \
+         each USED pane into a WAVE: \"verify\" for reviewer / coordinator / review / security \
+         panes (they check or integrate others' work AFTER assembly), \"code\" for panes that \
+         WRITE files — production-code panes AND tester / QE panes (a tester writes TEST FILES \
+         that must be committed, merged, and RUN by the test gate, so it is a code-wave writer, \
+         NOT a verify pane); when in doubt use \"code\". Also set two_wave: true ONLY \
          IF achieving this goal requires two or more panes to WRITE and COMMIT source-code \
          changes to a shared codebase that must then be merged and verified together; set \
          false for goals producing research, analysis, design docs, plans, or reviews — \
