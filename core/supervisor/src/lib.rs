@@ -432,9 +432,22 @@ pub fn worker_spawn(
                 args.push("-m".into());
                 args.push(m.clone());
             }
-            if write_mode {
+            // The fan-in report (and, in write-mode, the committed code) lives in the run dir —
+            // OUTSIDE codex's workspace-write root (the cwd worktree). UNLIKE claude (which gets the
+            // run dir via `--add-dir`) and the coarse allow-all harnesses (cursor/commandcode/
+            // opencode have no path sandbox), codex's sandbox is genuinely PATH-scoped: it recons
+            // fine but the `<id>.md` write is REJECTED ("operation not permitted") and the run never
+            // settles (verified live 2026-06-08). Grant each run dir with codex's own `--add-dir`
+            // (writable alongside the primary workspace). `--add-dir` implies workspace-write, so set
+            // `-s workspace-write` whenever we add a dir — even in report-only — else a read-only
+            // default config still blocks the report write.
+            if write_mode || !extra_dirs.is_empty() {
                 args.push("-s".into());
                 args.push("workspace-write".into());
+            }
+            for d in extra_dirs {
+                args.push("--add-dir".into());
+                args.push(d.to_string_lossy().into_owned());
             }
             WorkerSpawn { program: "codex".into(), args, prompt_via_stdin: false }
         }
@@ -1304,9 +1317,26 @@ mod tests {
             let c = worker_spawn(Harness::Codex, Some("gpt-5.5"), wm, &[]);
             assert!(!c.args.iter().any(|a| a == "-a"), "codex exec has no -a flag (write_mode={wm})");
         }
-        // report-only (write_mode=false) drops the autonomous-commit escalation (codex -s workspace-write).
+        // report-only (write_mode=false) with NO run dir drops the autonomous-commit escalation
+        // (codex -s workspace-write).
         let ro = worker_spawn(Harness::Codex, Some("gpt-5.5"), false, &[]);
         assert!(!ro.args.iter().any(|a| a == "workspace-write"), "report-only codex must not pass -s workspace-write");
+        // BUT codex MUST grant each run dir as a writable root (--add-dir) AND enable workspace-write
+        // when a run dir is present — its sandbox is path-scoped (unlike the allow-all harnesses), so
+        // without this it cannot write the fan-in <id>.md outside the worktree and the run never
+        // settles (live-verified 2026-06-08). True in BOTH report-only and write mode.
+        let rd = std::path::PathBuf::from("/tmp/run-xyz");
+        for wm in [true, false] {
+            let c = worker_spawn(Harness::Codex, Some("gpt-5.5"), wm, std::slice::from_ref(&rd));
+            assert!(
+                c.args.windows(2).any(|p| p[0] == "--add-dir" && p[1] == "/tmp/run-xyz"),
+                "codex must --add-dir the run dir so it can write the fan-in report (write_mode={wm})"
+            );
+            assert!(
+                c.args.iter().any(|a| a == "workspace-write"),
+                "codex with a run dir must enable workspace-write so --add-dir is writable (write_mode={wm})"
+            );
+        }
     }
 
     // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona
