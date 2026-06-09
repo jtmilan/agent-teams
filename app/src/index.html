@@ -229,6 +229,7 @@
         <h2 id="fw-title"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Flywheel — goal → audit → fix → verify → PR</h2>
         <p class="modal-sub">One press runs <em>one full cycle</em>: ephemeral workers investigate your goal, a synthesizer grounds-truths their reports, the merged tree is tested, and — when that's wired and armed — a PR is opened for your review. Each cycle <strong>stops at a PR</strong>; you merge, then press again. The loop is yours to turn, not a daemon.</p>
         <label>Goal<textarea id="fw-goal" rows="3" placeholder="e.g. find &amp; fix the error-handling gaps in core/task — each fix in a model-free crate; one merged, tested result"></textarea></label>
+        <label id="fw-repo-row" class="hidden">Repo folder <span class="fw-note">— no agent open; the cycle will auto-create a 1-pane workspace here</span><input id="fw-repo" type="text" class="fw-model-text" placeholder="/path/to/your/repo" autocomplete="off" autocapitalize="off" spellcheck="false" /></label>
         <label>Workers</label>
         <div id="fw-count" class="chip-row">
           <button type="button" class="count-tile" data-n="2">2</button>
