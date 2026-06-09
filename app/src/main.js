@@ -3755,12 +3755,21 @@ let dgAutoOpenedRun = null;
 // in the dedicated #history panel (#hist-list) on open + on a run completion — NOT on every
 // worker-stream tick (those touch #dg-workers via renderWorkers). Each run is a COMPACT one-line row
 // that expands its detail lazily on click. The view is WORKSPACE-SCOPED via histWsFilter. ──
-const dgExpanded = new Set();          // run_ids whose detail is expanded (toggle, survives re-render)
+// ACCORDION: exactly ONE run expanded at a time = dgExpandedId (the newest, by default). Set on
+// open / scope-change / completion to the newest in scope; a row click toggles it. null = none open.
+let dgExpandedId = null;
 let dgShowAllHistory = false;          // "show older" toggle (render-cap escape hatch)
-let dgDidAutoExpand = false;           // auto-expand the newest ONCE (then respect user toggles)
 const DG_HISTORY_RENDER_CAP = 50;      // newest N rendered; the rest hide behind "show older"
 let histWsFilter = "__all__";          // History workspace scope: "__all__" or a workspace id (set on open)
 // (pane→workspace uses the existing `paneOwner(paneId)`; active workspace = the `activeWs` global.)
+
+// The newest run_id in the CURRENT workspace scope (for default-expand). Newest = max ts.
+function dgNewestInScope() {
+  const f = [...dgRuns.entries()]
+    .filter(([, r]) => histWsFilter === "__all__" || (r.workspace_id || "") === histWsFilter)
+    .sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]));
+  return f.length ? f[0][0] : null;
+}
 
 // Compact relative time ("just now" / "5m" / "3h" / "2d", else a date). For the one-line row.
 function dgRelTime(ts) {
@@ -3771,6 +3780,21 @@ function dgRelTime(ts) {
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   if (s < 604800) return `${Math.floor(s / 86400)}d ago`;
   return new Date(ts).toLocaleDateString();
+}
+
+// Run DURATION = completion (ts_ms) − start (parsed from run_id "delegate-<ms>"). The full flywheel
+// time (orchestrate→spawn→fix→fold→test→synth→PR) — the per-run TIMING for model-speed benchmarking.
+function dgDurationMs(runId, run) {
+  const start = parseInt(String(runId).replace(/^delegate-/, ""), 10);
+  const end = run && run.ts_ms;
+  return (start && end && end > start) ? (end - start) : 0;
+}
+function dgFmtDur(ms) {
+  if (!ms || ms < 0) return "";
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60), r = s % 60;
+  return r ? `${m}m ${r}s` : `${m}m`;
 }
 
 // Lazily create (or fetch) a worker's accumulator. Called from BOTH listeners so an early
@@ -3855,7 +3879,7 @@ function dgVerdictUx(v) {
 // Build the FULL detail block for an EXPANDED run row — created LAZILY (only for expanded rows) so a
 // long history renders as cheap one-line rows by default. All model-derived strings via textContent
 // (goal/path are untrusted).
-function dgBuildDetail(run) {
+function dgBuildDetail(runId, run) {
   const ux = dgVerdictUx((run.verdict || "").toLowerCase());
   const wrap = document.createElement("div");
   wrap.className = "dg-result-detail";
@@ -3873,11 +3897,15 @@ function dgBuildDetail(run) {
     wrap.appendChild(goalEl);
   }
 
-  // harness + model used — context for comparing runs (which harness/model produced this result/cost).
-  if (run.harness) {
+  // harness + model + TIMING — the benchmark line (which harness/model, how fast, what cost).
+  if (run.harness || dgDurationMs(runId, run)) {
     const hm = document.createElement("div");
     hm.className = "dg-result-harness";
-    hm.textContent = `🔧 ${run.harness} · ${run.model ? run.model : "default model"}`;
+    const parts = [];
+    if (run.harness) parts.push(`${run.harness} · ${run.model ? run.model : "default model"}`);
+    const dur = dgFmtDur(dgDurationMs(runId, run));
+    if (dur) parts.push(`⏱ ${dur}`);
+    hm.textContent = `🔧 ${parts.join(" · ")}`;
     wrap.appendChild(hm);
   }
 
@@ -3945,9 +3973,8 @@ function renderHistory() {
   const empty = document.getElementById("hist-empty");
   if (empty) empty.classList.toggle("hidden", filtered.length > 0);
   if (!filtered.length) return;
-
-  // Auto-expand the newest run ONCE (latest result visible without a click).
-  if (!dgDidAutoExpand) { dgExpanded.add(filtered[0][0]); dgDidAutoExpand = true; }
+  // NOTE: dgExpandedId is set by the EVENTS (open / picker change / completion) to the newest in
+  // scope; render only READS it, so a user collapse-all (dgExpandedId=null) sticks.
 
   const visible = dgShowAllHistory ? filtered : filtered.slice(0, DG_HISTORY_RENDER_CAP);
   const rows = document.createElement("div"); // ONE rounded panel; rows are thin divided list items
@@ -3957,7 +3984,7 @@ function renderHistory() {
     const v = (run.verdict || "").toLowerCase();
     const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory";
     const ux = dgVerdictUx(v);
-    const expanded = dgExpanded.has(runId);
+    const expanded = runId === dgExpandedId;
 
     const rcard = document.createElement("div");
     rcard.className = "dg-result" + (expanded ? " expanded" : "");
@@ -3990,19 +4017,22 @@ function renderHistory() {
     const meta = document.createElement("span");
     meta.className = "dg-row-meta";
     let metaStr = "";
+    const dur = dgFmtDur(dgDurationMs(runId, run)); // per-run TIMING (benchmark)
+    if (dur) metaStr += ` · ⏱ ${dur}`;
     const cost = run.usage && Number(run.usage.cost_usd);
     if (cost) metaStr += ` · $${cost.toFixed(cost < 1 ? 4 : 2)}`;
     if (run.pr_url) metaStr += " · 🔀 PR";
     meta.textContent = metaStr;
 
     row.append(chev, verd, when, harn, meta);
+    // ACCORDION: clicking a row opens it + collapses the rest; clicking the open one collapses it.
     row.addEventListener("click", () => {
-      if (dgExpanded.has(runId)) dgExpanded.delete(runId); else dgExpanded.add(runId);
+      dgExpandedId = (dgExpandedId === runId) ? null : runId;
       renderHistory();
     });
     rcard.appendChild(row);
 
-    if (expanded) rcard.appendChild(dgBuildDetail(run)); // detail built ONLY when expanded
+    if (expanded) rcard.appendChild(dgBuildDetail(runId, run)); // detail built ONLY when expanded
     rows.appendChild(rcard);
   }
 
@@ -4190,6 +4220,7 @@ async function openHistory() {
   const scope = activeWs || paneOwner(delegateParentId()) || "";
   const hasRuns = scope && [...dgRuns.values()].some((r) => (r.workspace_id || "") === scope);
   histWsFilter = hasRuns ? scope : "__all__";
+  dgExpandedId = dgNewestInScope(); // default-expand the newest run in this scope (accordion)
   historyEl.classList.remove("hidden");
   document.getElementById("history-btn")?.classList.add("active");
   renderHistory();
@@ -4297,7 +4328,7 @@ const histCloseEl = document.getElementById("hist-close");
 if (histCloseEl) histCloseEl.onclick = () => closeHistory();
 if (historyEl) historyEl.addEventListener("click", (e) => { if (e.target === historyEl) closeHistory(); });
 const histWsEl = document.getElementById("hist-ws");
-if (histWsEl) histWsEl.addEventListener("change", () => { histWsFilter = histWsEl.value; dgShowAllHistory = false; renderHistory(); });
+if (histWsEl) histWsEl.addEventListener("change", () => { histWsFilter = histWsEl.value; dgShowAllHistory = false; dgExpandedId = dgNewestInScope(); renderHistory(); });
 
 // Register the two listeners at module load (NOT inside openDelegations) so the map fills
 // even when the panel is closed. Re-render only when the panel is open (cheap when closed).
@@ -4357,9 +4388,9 @@ if (tauriEvent && tauriEvent.listen) {
       harness: typeof p.harness === "string" ? p.harness : "",
       model: typeof p.model === "string" ? p.model : "",
     });
-    // A run completed → auto-expand THIS run (show the fresh result). Re-render the History panel
-    // (new row) if it's open, and the Delegations panel (the finishing worker flips to done) if open.
-    dgExpanded.add(p.run_id);
+    // A run completed → accordion-expand THIS run (newest), collapsing the rest. Re-render the
+    // History panel (new row) if open, and the Delegations panel (finishing worker → done) if open.
+    dgExpandedId = p.run_id;
     if (historyEl && !historyEl.classList.contains("hidden")) renderHistory();
     if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
     dgUpdateBadge();
