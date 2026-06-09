@@ -680,6 +680,7 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .dg-line { white-space: pre-wrap; word-break: break-word; }
 .dg-line.tool { color: var(--accent); }
 .dg-line.raw { color: var(--muted); }
+.dg-line.error { color: var(--danger); }
 .dg-final { font-family: var(--font-mono); font-size: 10px; line-height: 1.4; color: var(--muted); margin-top: var(--s-2); white-space: pre-wrap; word-break: break-all; }
 .dg-badge {
   display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px;

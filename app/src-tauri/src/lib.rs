@@ -3944,8 +3944,14 @@ fn spawn_headless_worker(
             }
         });
     }
-    // stderr → log file only (best-effort; claude diagnostics).
+    // stderr → log file AND a `delegate-worker-log` event (prefixed "[stderr]"). It used to be
+    // log-only, which made a FAILED worker (e.g. a transient "Service temporarily unavailable" from
+    // the harness backend) look like a silent "waiting for first output" freeze — the error never
+    // reached the UI. Surface it so the panel shows WHY a worker retired.
     if let Some(err) = child.stderr.take() {
+        let app3 = app.clone();
+        let run3 = run_id.to_string();
+        let w3 = wid.to_string();
         let lp = log_path.clone();
         std::thread::spawn(move || {
             let mut logf = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
@@ -3953,6 +3959,10 @@ fn spawn_headless_worker(
                 if let Some(f) = logf.as_mut() {
                     let _ = writeln!(f, "[stderr] {line}");
                 }
+                let _ = app3.emit(
+                    "delegate-worker-log",
+                    serde_json::json!({ "run_id": run3, "worker": w3, "line": format!("[stderr] {line}") }),
+                );
             }
         });
     }
@@ -3984,7 +3994,9 @@ fn spawn_headless_worker(
         .push(wid.to_string());
     let _ = app.emit(
         "delegate-worker-status",
-        serde_json::json!({ "run_id": run_id, "worker": wid, "status": "running", "repo": repo }),
+        // carry the harness so the UI can say "running — {harness} streams at completion" for the
+        // non-claude harnesses that BUFFER stdout (no live feed) instead of a stuck "waiting…".
+        serde_json::json!({ "run_id": run_id, "worker": wid, "status": "running", "repo": repo, "harness": harness.descriptor().wire }),
     );
     Ok(())
 }

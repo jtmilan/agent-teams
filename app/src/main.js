@@ -3794,6 +3794,9 @@ function dgPush(w, kind, text) {
 function dgIngestLine(w, rawLine) {
   const trimmed = (rawLine || "").trim();
   if (!trimmed) return;
+  // stderr lines (backend prefixes "[stderr]") → an ERROR entry so a failed worker shows WHY
+  // (e.g. a transient "Service temporarily unavailable") instead of a silent "waiting…".
+  if (trimmed.startsWith("[stderr]")) { dgPush(w, "error", trimmed.slice(0, 200)); return; }
   let obj;
   try { obj = JSON.parse(trimmed); } catch (_) { dgPush(w, "raw", trimmed.slice(0, 200)); return; }
   if (!obj || typeof obj !== "object") { dgPush(w, "raw", trimmed.slice(0, 200)); return; }
@@ -4080,12 +4083,17 @@ function renderWorkers() {
     if (w.lines.length === 0) {
       const ln = document.createElement("div");
       ln.className = "dg-line raw";
-      ln.textContent = "…waiting for first output";
+      // claude streams (stream-json) live; the other harnesses BUFFER stdout → no live feed until
+      // they finish. Say so, so a working run doesn't read as a frozen "waiting…".
+      ln.textContent = (w.harness && w.harness !== "claude")
+        ? `running — ${w.harness} doesn't stream live; output appears when it finishes (~1 min)`
+        : "…waiting for first output";
       feed.appendChild(ln);
     } else {
       for (const entry of w.lines) {
         const ln = document.createElement("div");
-        ln.className = "dg-line" + (entry.kind === "tool" ? " tool" : entry.kind === "raw" ? " raw" : "");
+        ln.className = "dg-line"
+          + (entry.kind === "tool" ? " tool" : entry.kind === "raw" ? " raw" : entry.kind === "error" ? " error" : "");
         ln.textContent = entry.text; // SAFE: never innerHTML of worker output
         feed.appendChild(ln);
       }
@@ -4315,6 +4323,7 @@ if (tauriEvent && tauriEvent.listen) {
     // "retired" payload is {worker,status} only — DON'T clobber an existing runId/repo with undefined.
     if (p.run_id) w.runId = p.run_id;
     if (p.repo) w.repo = p.repo;
+    if (p.harness) w.harness = p.harness; // for the "streams at completion" note (non-claude buffer)
     if (p.status === "retired") w.status = "retired";
     else if (p.status === "running" && w.status !== "done") w.status = "running";
     dgMaybeAutoOpen(w);
