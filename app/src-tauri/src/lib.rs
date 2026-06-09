@@ -110,6 +110,11 @@ struct HeadlessWorker {
     child: std::process::Child,
     git_root: PathBuf,
     worktree: PathBuf,
+    /// §9.4: the worker's process-GROUP id (== its pid; the worker is spawned as a group leader via
+    /// `process_group(0)`). Retire/kill targets the whole group (`kill -9 -<pgid>`) so a harness
+    /// that forks (codex/cursor/commandcode/opencode) can't leave grandchildren orphaned past the
+    /// kill-switch — the direct-child-only kill was a lie for those harnesses.
+    pgid: u32,
 }
 
 /// Control handle for an in-flight push-to-talk capture. Holds only `Send` things —
@@ -3983,6 +3988,12 @@ fn spawn_headless_worker(
     for k in git_removes {
         cmd.env_remove(k);
     }
+    // §9.4: make the worker a process-GROUP leader (pgid == its pid) so the kill-switch can reap
+    // its whole tree, not just the direct child — codex/cursor/commandcode/opencode may fork.
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -3990,6 +4001,7 @@ fn spawn_headless_worker(
             return Err(format!("{} spawn failed: {e}", spec.program));
         }
     };
+    let pgid = child.id(); // process_group(0) → the child IS the group leader, so pgid == pid
     // Drain stdout + stderr on reader threads FIRST — BEFORE writing stdin — so claude's output
     // is always being consumed; otherwise a large prompt plus a filling stdout pipe could
     // deadlock (main thread blocked writing stdin while the child blocks writing stdout). The
@@ -4049,7 +4061,7 @@ fn spawn_headless_worker(
 
     app.state::<AppState>().headless_workers.lock().unwrap().insert(
         wid.to_string(),
-        HeadlessWorker { child, git_root: wt.git_root.clone(), worktree: wt.root.clone() },
+        HeadlessWorker { child, git_root: wt.git_root.clone(), worktree: wt.root.clone(), pgid },
     );
     // Register for guard cleanup ATOMICALLY with the live-child insert (co-located here, not in
     // the controller after return) — closes the split window where the child is live but
@@ -4092,6 +4104,12 @@ fn retire_headless_worker(app: &tauri::AppHandle, wid: &str) {
     // block headless_run_settled / a concurrent retire on the git call).
     let hw = st.headless_workers.lock().unwrap().remove(wid);
     if let Some(mut hw) = hw {
+        // §9.4: kill the whole process GROUP first (kill -9 -<pgid>) so forked grandchildren are
+        // reaped, not just the direct child — `/bin/kill` accepts a negative pid for the group
+        // (avoids a libc dep). Then kill+reap the direct child as belt-and-suspenders.
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-9", &format!("-{}", hw.pgid)])
+            .output();
         let _ = hw.child.kill();
         let _ = hw.child.wait();
         let _ = remove_worktree(&hw.git_root, wid, &hw.worktree);
