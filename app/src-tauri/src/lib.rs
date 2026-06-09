@@ -3629,6 +3629,14 @@ struct DelegateRunRecord {
     /// the common case).
     #[serde(default = "initiator_human")]
     initiator: String,
+    /// The worker harness this run used (wire name: claude/codex/cursor/commandcode/opencode) — shown
+    /// in History so you can compare harness behavior/cost. Empty for pre-this-build records.
+    #[serde(default)]
+    harness: String,
+    /// The model pinned for the workers ("" = the harness's account default). Shown in History
+    /// alongside the harness for cost/quality comparison.
+    #[serde(default)]
+    model: String,
 }
 
 /// serde default for `DelegateRunRecord::initiator` — a missing field (old record) reads as human.
@@ -4447,6 +4455,8 @@ fn delegate_controller(
                 usage,
                 workspace_id: workspace_id.to_string(), // History scope (v2)
                 initiator: initiator.to_string(),       // "human" | "agent" — History shows human only
+                harness: harness_wire.clone(),          // which worker harness ran (History comparison)
+                model: model.clone().unwrap_or_default(), // pinned model ("" = harness default)
             };
             append_delegate_run_record(&app.state::<AppState>().state_root, &record);
             // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
@@ -4468,6 +4478,9 @@ fn delegate_controller(
                     // is workspace-scoped + human-filtered exactly like a rehydrated one.
                     "workspace_id": workspace_id,
                     "initiator": initiator,
+                    // Harness/model used — History shows it for cross-run comparison.
+                    "harness": harness_wire,
+                    "model": model.clone().unwrap_or_default(),
                 }),
             );
             say_back(&digest);

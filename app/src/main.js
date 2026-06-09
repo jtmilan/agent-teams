@@ -3870,6 +3870,14 @@ function dgBuildDetail(run) {
     wrap.appendChild(goalEl);
   }
 
+  // harness + model used — context for comparing runs (which harness/model produced this result/cost).
+  if (run.harness) {
+    const hm = document.createElement("div");
+    hm.className = "dg-result-harness";
+    hm.textContent = `🔧 ${run.harness} · ${run.model ? run.model : "default model"}`;
+    wrap.appendChild(hm);
+  }
+
   // honest note — a shipped run opened a PR (NEVER merged to main); a report/local run merged nothing.
   const noteEl = document.createElement("div");
   noteEl.className = "dg-result-note";
@@ -3971,6 +3979,11 @@ function renderHistory() {
     const ts = dgRunTs(runId, run);
     when.textContent = ts ? dgRelTime(ts) : "";
 
+    // harness tag — scannable across runs for comparison ("which harness did this?").
+    const harn = document.createElement("span");
+    harn.className = "dg-row-harness";
+    if (run.harness) { harn.textContent = run.harness; harn.title = run.model ? `${run.harness} · ${run.model}` : `${run.harness} · default model`; }
+
     const meta = document.createElement("span");
     meta.className = "dg-row-meta";
     let metaStr = "";
@@ -3979,7 +3992,7 @@ function renderHistory() {
     if (run.pr_url) metaStr += " · 🔀 PR";
     meta.textContent = metaStr;
 
-    row.append(chev, verd, when, meta);
+    row.append(chev, verd, when, harn, meta);
     row.addEventListener("click", () => {
       if (dgExpanded.has(runId)) dgExpanded.delete(runId); else dgExpanded.add(runId);
       renderHistory();
@@ -4137,6 +4150,8 @@ async function loadDelegateHistory() {
       ts_ms: r.ts_ms || 0,
       workspace_id: r.workspace_id || "", // History scope
       initiator: r.initiator || "human",
+      harness: r.harness || "",
+      model: r.model || "",
       historic: true,
     });
     added = true;
@@ -4330,6 +4345,8 @@ if (tauriEvent && tauriEvent.listen) {
       // a still-open run exactly like a rehydrated one.
       workspace_id: typeof p.workspace_id === "string" ? p.workspace_id : "",
       initiator: typeof p.initiator === "string" ? p.initiator : "human",
+      harness: typeof p.harness === "string" ? p.harness : "",
+      model: typeof p.model === "string" ? p.model : "",
     });
     // A run completed → auto-expand THIS run (show the fresh result). Re-render the History panel
     // (new row) if it's open, and the Delegations panel (the finishing worker flips to done) if open.
