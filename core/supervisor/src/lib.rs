@@ -516,7 +516,14 @@ pub fn worker_spawn(
                 "--dir".into(),
                 cwd.to_string_lossy().into_owned(),
             ];
-            if write_mode {
+            // --dangerously-skip-permissions is needed for write_mode AND for any run that must write
+            // the fan-in report (extra_dirs present) — WITHOUT it headless opencode auto-REJECTS its
+            // own tool calls ("The user rejected permission to use this specific tool call.") and the
+            // report is never written → the run times out (live-verified 2026-06-09). Same shape as
+            // commandcode's --yolo / codex's workspace-write: report-only STILL must write the report.
+            // The COMMIT step stays gated off in report-only (the task carries no commit instruction)
+            // and --dir keeps git ops in the worktree.
+            if write_mode || !extra_dirs.is_empty() {
                 args.push("--dangerously-skip-permissions".into());
             }
             if let Some(m) = &m {
@@ -1415,10 +1422,19 @@ mod tests {
         let oc = worker_spawn(Harness::OpenCode, Some("github-copilot/x"), false, &[], wt);
         assert!(
             !oc.args.iter().any(|a| a == "--dangerously-skip-permissions"),
-            "report-only opencode must not skip permissions"
+            "report-only opencode with NO run dir doesn't skip permissions"
         );
         // report-only opencode STILL carries --dir (it must read the worktree, not the main checkout).
         assert!(oc.args.windows(2).any(|p| p[0] == "--dir" && p[1] == "/wt"), "report-only opencode keeps --dir");
+        // BUT report-only WITH a run dir (the real controller path) MUST skip permissions, else headless
+        // opencode auto-rejects its own tool calls and never writes the fan-in report → timeout
+        // (live-verified). Mirrors commandcode's --yolo-even-in-report-only.
+        let rd = std::path::PathBuf::from("/tmp/run-oc");
+        let ocr = worker_spawn(Harness::OpenCode, Some("x/y"), false, std::slice::from_ref(&rd), wt);
+        assert!(
+            ocr.args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "report-only opencode WITH a run dir must skip permissions to write the report"
+        );
         // write_mode flips both auto-approve postures ON (the push-capable §9.2 floor).
         let curw = worker_spawn(Harness::Cursor, Some("auto"), true, &[], wt);
         assert!(
