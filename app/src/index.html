@@ -119,6 +119,7 @@
           <button type="button" class="count-tile" data-h="bash">bash</button>
         </div>
         <p id="f-harness-preview" class="modal-sub"></p>
+        <label>Model <span class="modal-sub f-chip-hint">optional — blank = account default; autocompletes for the chosen harness</span><input id="f-model" type="text" class="fw-model-text" list="dl-models-claude" placeholder="model id" autocomplete="off" autocapitalize="off" spellcheck="false" /></label>
         <label>Role</label>
         <div id="f-role" class="chip-row">
           <button type="button" class="count-tile active" data-r="">none</button>
@@ -165,6 +166,7 @@
           </div>
           <label>Harnesses <span class="fw-note">— tap to combine; round-robin across the team</span></label>
           <div id="br-harness" class="chip-row" role="group" aria-label="Team harnesses"></div>
+          <div id="br-models"></div>
           <button id="br-spawn-go" class="primary">Spawn team</button>
         </div>
         <div id="br-preview" class="hidden">

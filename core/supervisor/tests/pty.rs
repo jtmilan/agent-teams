@@ -148,6 +148,7 @@ fn spawn_injects_dev_path() {
         role: None,
         is_worker: false,
         extra_dirs: vec![],
+        model: None,
     };
     let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
     let state = std::env::temp_dir().join("at-sup-state");
@@ -187,6 +188,7 @@ fn pty_io_roundtrip_and_lifecycle() {
         role: None,
         is_worker: false,
         extra_dirs: vec![],
+        model: None,
     };
     let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
     let state = std::env::temp_dir().join("at-sup-state");

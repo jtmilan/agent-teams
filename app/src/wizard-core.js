@@ -10,6 +10,7 @@
 //   { step:1|2|3, name:string, folder:string, count:number,
 //     harnesses:string[]  (length === count, INVARIANT),
 //     roles:string[]      (length === count, INVARIANT; "none" = roleless),
+//     models:string[]     (length === count, INVARIANT; "" = account default),
 //     seedPrompt:string, activePresetId:string|null }
 //
 // INVARIANT: harnesses.length === count === roles.length. count is the SSOT for the
@@ -52,6 +53,14 @@ function fitRoles(roles, count) {
   return out;
 }
 
+// Fit a MODEL list to exactly `count` slots (model-at-spawn): pad with "" — a new
+// pane runs on its harness's account default until the user types a model.
+function fitModels(models, count) {
+  const out = (models || []).slice(0, count);
+  while (out.length < count) out.push("");
+  return out;
+}
+
 export function createInitialState(opts = {}) {
   const count = Math.max(1, opts.count | 0); // |0 coerces; Array(NaN|-1) would throw
   // Validate the seed harness against the SSOT so a stale id can't seed the grid;
@@ -71,6 +80,7 @@ export function createInitialState(opts = {}) {
     count,
     harnesses: Array(count).fill(seed),
     roles: Array(count).fill(DEFAULT_ROLE), // 17-01: per-pane role (INVARIANT: length === count)
+    models: Array(count).fill(""), // model-at-spawn: per-pane model ("" = account default)
     seedPrompt: "",
     activePresetId: null,
     cap,
@@ -110,6 +120,7 @@ export function setCount(state, n) {
     count,
     harnesses: fit(state.harnesses, count),
     roles: fitRoles(state.roles || [], count),
+    models: fitModels(state.models, count),
     activePresetId: null,
   };
 }
@@ -133,6 +144,16 @@ export function setPaneRole(state, i, role) {
   return { ...state, roles };
 }
 
+// model-at-spawn: set one pane's MODEL (mirror setPaneRole). Out of range = no-op.
+// Stored verbatim ("" = account default) — the harness CLI validates the id itself.
+// Orthogonal to the applied preset, like roles.
+export function setPaneModel(state, i, model) {
+  if (!(i >= 0 && i < state.count)) return state;
+  const models = fitModels(state.models, state.count);
+  models[i] = String(model || "");
+  return { ...state, models };
+}
+
 // ---- preset / no-AI projections ---------------------------------------------
 
 // Apply a normalized Preset (from presets.js). count comes from the preset; the
@@ -149,6 +170,7 @@ export function applyPreset(state, preset) {
     // presets are harness-only today (roles not persisted) → a preset gives a fresh
     // layout, so reset roles to "none" for its count. The user assigns roles after.
     roles: Array(count).fill(DEFAULT_ROLE),
+    models: Array(count).fill(""),
     folder: state.folder.trim() ? state.folder : (preset.folder || ""),
     name: state.name.trim() ? state.name : (preset.name || ""),
     seedPrompt: state.seedPrompt ? state.seedPrompt : (preset.seedPrompt || ""),
@@ -163,6 +185,7 @@ export function openWithoutAI(state) {
     ...state,
     harnesses: Array(state.count).fill("bash"),
     roles: Array(state.count).fill(DEFAULT_ROLE),
+    models: Array(state.count).fill(""),
     activePresetId: null,
   };
 }
@@ -194,6 +217,8 @@ export function toCreateArgs(state) {
     // 17-01: per-pane roles (parallel to harnesses; "none" = roleless). createWorkspace
     // maps "none" → undefined at spawn.
     roles: (state.roles || fitRoles([], state.count)).slice(),
+    // model-at-spawn: per-pane models ("" = account default; createWorkspace maps to undefined).
+    models: fitModels(state.models, state.count),
     prompt: state.seedPrompt,
   };
 }

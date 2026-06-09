@@ -1173,6 +1173,13 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 
 /* per-pane controls: the harness segment stacked above the role segment (17-01). */
 .wiz-pane-controls { display: flex; flex-direction: column; gap: var(--s-1); min-width: 0; }
+/* model-at-spawn: per-pane model free-text (datalist-backed; blank = account default) */
+.wiz-model-input {
+  width: 100%; padding: var(--s-1) var(--s-2); background: var(--bg); color: var(--fg);
+  border: 1px solid var(--line); border-radius: var(--r-2); font-size: 11px;
+  font-family: var(--font-mono); line-height: 1.4;
+}
+#br-models { display: flex; flex-direction: column; gap: var(--s-1); }
 /* per-pane ROLE as a clickable SEGMENTED CONTROL (none | coord | build | scout | review)
    — the same button-group pattern as harness, NOT a dropdown. Slightly smaller text so
    five options stay legible beside the three-option harness segment. */

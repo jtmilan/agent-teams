@@ -231,8 +231,24 @@ function renderAgents() {
       rseg.appendChild(opt);
     }
 
+    // model-at-spawn: per-pane MODEL — a free-text input (NOT a segment: real lists run
+    // 100+ ids), backed by the global per-harness <datalist> (dl-models-<h>, filled by
+    // main.js's ensureModelsLoaded). Blank = account default. Re-rendered on harness
+    // change so the autocomplete follows the pane's harness.
+    const mInp = document.createElement("input");
+    mInp.type = "text";
+    mInp.className = "wiz-model-input";
+    mInp.dataset.i = String(i);
+    mInp.setAttribute("list", "dl-models-" + h);
+    mInp.placeholder = "model (optional — account default)";
+    mInp.autocomplete = "off";
+    mInp.spellcheck = false;
+    mInp.value = (wstate.models && wstate.models[i]) || "";
+    mInp.setAttribute("aria-label", "Model for terminal " + (i + 1));
+
     controls.appendChild(seg);
     controls.appendChild(rseg);
+    controls.appendChild(mInp);
     rowEl.appendChild(span);
     rowEl.appendChild(controls);
     grid.appendChild(rowEl);
@@ -289,12 +305,21 @@ function wireOnce() {
     const hOpt = e.target.closest(".wiz-harness-opt");
     if (hOpt) {
       const seg = hOpt.closest(".wiz-harness-seg");
-      wstate = core.setPaneHarness(wstate, parseInt(seg.dataset.i, 10), hOpt.dataset.h);
+      const pi = parseInt(seg.dataset.i, 10);
+      wstate = core.setPaneHarness(wstate, pi, hOpt.dataset.h);
       seg.querySelectorAll(".wiz-harness-opt").forEach((b) => {
         const on = b.dataset.h === hOpt.dataset.h;
         b.classList.toggle("active", on);
         b.setAttribute("aria-pressed", on ? "true" : "false");
       });
+      // model-at-spawn: retarget the pane's model autocomplete at the new harness;
+      // a typed id is harness-specific so a switch clears it.
+      const mInp = seg.closest(".wiz-pane-controls")?.querySelector(".wiz-model-input");
+      if (mInp) {
+        mInp.setAttribute("list", "dl-models-" + hOpt.dataset.h);
+        mInp.value = "";
+        wstate = core.setPaneModel(wstate, pi, "");
+      }
       renderPresets(); // a manual harness change desyncs the active preset → clear highlight
       return;
     }
@@ -310,6 +335,12 @@ function wireOnce() {
       // a role pick does NOT desync the active preset (presets are harness-only today).
     }
   };
+
+  // model-at-spawn: per-pane model typing → state (delegated input event; no re-render)
+  $("wiz-harness-grid").addEventListener("input", (e) => {
+    const mInp = e.target.closest(".wiz-model-input");
+    if (mInp) wstate = core.setPaneModel(wstate, parseInt(mInp.dataset.i, 10), mInp.value.trim());
+  });
 
   // Save current layout as a user preset
   $("wiz-save-preset").onclick = onSavePreset;
