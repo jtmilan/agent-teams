@@ -8,6 +8,7 @@ import { reconcilePlan, railMeta } from "./rail-core.js";
 import { paneIdx, survivorIdxList } from "./pane-reopen.js";
 import { expandHarnesses } from "./presets.js";
 import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench-core.js";
+import { allLivePanes } from "./bridge-panes.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -2176,6 +2177,16 @@ function bridgeLivePanes() {
     });
 }
 
+// UNIFY: live panes across ALL workspaces (not just activeWs), RESTRICTED to the active
+// workspace's repo. The Bridge ideate→PRD→Flywheel flow distributes to every connected
+// harness, but `orchestrate` takes ONE repo — a cross-repo pane would recon the wrong tree —
+// so we group by the active repo and drop mismatches. Same per-pane harness/role mapping as
+// bridgeLivePanes. Used by the Bridge only when the unify ("ship mode") flag is on; default
+// Bridge stays activeWs-scoped (byte-identical).
+function bridgeAllLivePanes() {
+  return allLivePanes({ workspaces, sessions, deadPanes, activeWs });
+}
+
 // resets only the SYNTHESIS PREVIEW (not the fan-in run state — see restoreBridgeRun)
 function resetBridgePreview() {
   bridgePreview = [];
@@ -2240,7 +2251,9 @@ function showBridgeAutoToggle(show) {
 function openBridge() {
   const err = document.getElementById("br-error");
   if (err) err.textContent = "";
-  const panes = bridgeLivePanes();
+  // UNIFY: distribute across every connected harness (all live workspaces on the active repo);
+  // default Bridge stays scoped to the active workspace.
+  const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
   if (panes.length === 0) { showToast("Open a workspace with at least one agent first"); return; }
   const list = document.getElementById("br-panes");
   list.replaceChildren();
