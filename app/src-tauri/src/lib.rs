@@ -142,14 +142,29 @@ fn registry_add(registry: &std::path::Path, id: &str, repo: &std::path::Path, wo
     }
 }
 
+/// Rewrite the registry as proper JSONL — one record per line, EVERY line newline-terminated.
+/// The trailing newline is LOAD-BEARING: `registry_add` blind-appends `{json}\n`, so a rewrite
+/// that ends without a newline (the old `kept.join("\n")`) makes the next append CONCATENATE
+/// onto the last record → `{...}{...}` on one line → unparseable → invisible to remove (kept
+/// forever) and silently DROPPED by the sweep (worktree forgotten). Seen live 2026-06-09.
+fn registry_rewrite(registry: &std::path::Path, kept: &[String]) {
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let _ = std::fs::write(registry, out);
+}
+
 /// Drop a worktree from the registry by id (rewrite without that line).
 fn registry_remove(registry: &std::path::Path, id: &str) {
     let Ok(content) = std::fs::read_to_string(registry) else { return };
-    let kept: Vec<&str> = content
+    let kept: Vec<String> = content
         .lines()
+        .filter(|l| !l.trim().is_empty())
         .filter(|l| serde_json::from_str::<WtEntry>(l).map(|e| e.id != id).unwrap_or(true))
+        .map(str::to_string)
         .collect();
-    let _ = std::fs::write(registry, kept.join("\n"));
+    registry_rewrite(registry, &kept);
 }
 
 /// On startup, sweep orphan worktrees recorded in the registry (sessions don't
@@ -164,7 +179,14 @@ fn sweep_orphan_worktrees(registry: &std::path::Path) {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(e) = serde_json::from_str::<WtEntry>(line) else { continue };
+        // An unparseable line is KEPT, never silently dropped — it may encode a real worktree
+        // (the pre-fix concatenation corruption produced exactly such lines); forgetting it
+        // would leak that worktree forever. Conservative: keep + let a human look.
+        let Ok(e) = serde_json::from_str::<WtEntry>(line) else {
+            eprintln!("[agent-teams] keeping unparseable worktree-registry line (manual review): {line}");
+            kept.push(line.to_string());
+            continue;
+        };
         let dirty = std::process::Command::new("git")
             .arg("-C")
             .arg(&e.worktree)
@@ -188,7 +210,7 @@ fn sweep_orphan_worktrees(registry: &std::path::Path) {
                 .output();
         }
     }
-    let _ = std::fs::write(registry, kept.join("\n"));
+    registry_rewrite(registry, &kept);
 }
 
 /// Registry file path — a sibling of state_root so the startup state-dir wipe
@@ -6458,6 +6480,43 @@ mod integration_tests {
     // a co-written file CONFLICTS (file + both panes), never silently last-writer-wins.
     use super::*;
     use std::path::Path;
+
+    // The registry JSONL must stay one-record-per-line through add→remove→add churn. The old
+    // registry_remove rewrote with kept.join("\n") (NO trailing newline) → the next blind
+    // `{json}\n` append CONCATENATED onto the last record → `{...}{...}` unparseable →
+    // invisible to remove + silently dropped by the sweep (worktree forgotten). Seen live
+    // 2026-06-09 after the #163 per-worker add/remove churn started exercising it.
+    #[test]
+    fn registry_add_remove_add_stays_line_parseable() {
+        let reg = std::env::temp_dir().join(format!("at-regtest-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&reg);
+        let p = Path::new("/r");
+        registry_add(&reg, "a", p, Path::new("/r/.w/a"));
+        registry_add(&reg, "b", p, Path::new("/r/.w/b"));
+        registry_remove(&reg, "a"); // rewrite — must leave a trailing newline
+        registry_add(&reg, "c", p, Path::new("/r/.w/c")); // blind append — must NOT concatenate
+        let content = std::fs::read_to_string(&reg).unwrap();
+        let ids: Vec<String> = content
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                serde_json::from_str::<WtEntry>(l)
+                    .unwrap_or_else(|e| panic!("unparseable registry line ({e}): {l}"))
+                    .id
+            })
+            .collect();
+        assert_eq!(ids, vec!["b", "c"], "remove dropped only 'a'; append stayed its own line");
+        assert!(content.ends_with('\n'), "registry rewrite must keep the trailing newline");
+        // removing the last entry leaves an EMPTY file (not a stray newline that would
+        // accumulate), and a fresh add after that still parses.
+        registry_remove(&reg, "b");
+        registry_remove(&reg, "c");
+        assert_eq!(std::fs::read_to_string(&reg).unwrap(), "");
+        registry_add(&reg, "d", p, Path::new("/r/.w/d"));
+        let content = std::fs::read_to_string(&reg).unwrap();
+        assert_eq!(serde_json::from_str::<WtEntry>(content.trim()).unwrap().id, "d");
+        let _ = std::fs::remove_file(&reg);
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let o = std::process::Command::new("git")
