@@ -51,6 +51,55 @@ pub fn harness_path() -> &'static str {
     })
 }
 
+/// §9.2 — STRUCTURAL, harness-agnostic worker push-denial. The env to layer onto EVERY headless
+/// worker `Command` so the worker (and any `git` it shells out) can `git commit` locally but CANNOT
+/// `git push` — regardless of how coarse the harness's own auto-approve flag is (cursor `--force`,
+/// opencode `--dangerously-skip-permissions`, commandcode `--yolo` can all RUN `git push`; with this
+/// env it just can't AUTHENTICATE). The CLI-flag allowlists could never give "commit-yes / push-no";
+/// this does, at the process boundary. Returned as `(sets, removes)` to apply to the Command.
+///
+/// PUSH denied — both transports:
+///   - `GIT_TERMINAL_PROMPT=0`               no interactive credential prompt (would hang headless)
+///   - `GIT_ASKPASS=/usr/bin/false`          askpass returns failure, never a credential
+///   - `GIT_CONFIG_NOSYSTEM=1`               ignore /etc/gitconfig
+///   - `GIT_CONFIG_GLOBAL=/dev/null`         ignore ~/.gitconfig → NO `credential.helper` (kills the
+///                                           macOS osxkeychain token path for HTTPS remotes)
+///   - remove `SSH_AUTH_SOCK`                no ssh-agent identities
+///   - `GIT_SSH_COMMAND=/usr/bin/false`      git's ssh transport ALWAYS fails — airtight regardless of
+///                                           the user's `~/.ssh/config` (a host-alias `IdentityFile`
+///                                           survives `-i /dev/null -o IdentitiesOnly=yes`, so the
+///                                           naive ssh-flag approach LET A PUSH THROUGH in live-verify;
+///                                           replacing the transport with `false` cannot be bypassed)
+/// COMMIT preserved — `GIT_CONFIG_GLOBAL=/dev/null` also drops the user's `user.name/email`, which
+/// makes `git commit` fail "author unknown"; re-inject a synthetic identity so write-mode still works:
+///   - `GIT_AUTHOR_NAME/EMAIL` + `GIT_COMMITTER_NAME/EMAIL` = `flywheel-worker <flywheel@localhost>`
+///
+/// HOME is deliberately NOT relocated: the harness binaries read their OWN auth from `$HOME`
+/// (`~/.claude`, `~/.cursor`, …) — moving HOME would break the harness login. Only git's
+/// config/identity/transport are neutralized. The controller's `flywheel_push_and_pr` runs in the
+/// APP's env (full creds) and stays the ONE legitimate push path (explicit refspec, never main/force).
+/// The throwaway-repo live-verify is the proof obligation: push FAILS, commit SUCCEEDS, every harness.
+pub fn worker_git_deny_env() -> (Vec<(&'static str, String)>, Vec<&'static str>) {
+    (
+        vec![
+            ("GIT_TERMINAL_PROMPT", "0".to_string()),
+            ("GIT_ASKPASS", "/usr/bin/false".to_string()),
+            ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()),
+            // Replace git's ssh transport with a command that always fails — airtight (a host-alias
+            // IdentityFile in ~/.ssh/config survives the ssh-flag denials; live-verify proved a push
+            // got through with `-i /dev/null`). The worker is local-only (commits its own branch);
+            // it never needs ssh. The controller's push runs in the APP env (no GIT_SSH_COMMAND).
+            ("GIT_SSH_COMMAND", "/usr/bin/false".to_string()),
+            ("GIT_AUTHOR_NAME", "flywheel-worker".to_string()),
+            ("GIT_AUTHOR_EMAIL", "flywheel@localhost".to_string()),
+            ("GIT_COMMITTER_NAME", "flywheel-worker".to_string()),
+            ("GIT_COMMITTER_EMAIL", "flywheel@localhost".to_string()),
+        ],
+        vec!["SSH_AUTH_SOCK"],
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {
     Claude,
@@ -1449,6 +1498,29 @@ mod tests {
             ocw.args.iter().any(|a| a == "--dangerously-skip-permissions"),
             "write-mode opencode carries --dangerously-skip-permissions"
         );
+    }
+
+    // §9.2: the worker push-denial env denies BOTH transports (no credential.helper for HTTPS, no
+    // ssh identity/agent for SSH, no prompts) while preserving commit (synthetic identity injected).
+    #[test]
+    fn worker_git_deny_env_blocks_push_keeps_commit() {
+        let (sets, removes) = worker_git_deny_env();
+        let get = |k: &str| sets.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        // push-denial: no prompt, no askpass, no global/system config (→ no credential.helper).
+        assert_eq!(get("GIT_TERMINAL_PROMPT"), Some("0"));
+        assert_eq!(get("GIT_ASKPASS"), Some("/usr/bin/false"));
+        assert_eq!(get("GIT_CONFIG_NOSYSTEM"), Some("1"));
+        assert_eq!(get("GIT_CONFIG_GLOBAL"), Some("/dev/null"));
+        // ssh transport replaced with an always-failing command — airtight (the ssh-flag approach
+        // let a push through in live-verify because a ~/.ssh/config host-alias IdentityFile survived).
+        assert_eq!(get("GIT_SSH_COMMAND"), Some("/usr/bin/false"), "git ssh transport must always fail");
+        // ssh-agent socket removed entirely.
+        assert!(removes.contains(&"SSH_AUTH_SOCK"), "ssh-agent identities removed");
+        // commit preserved: synthetic identity present (GIT_CONFIG_GLOBAL=/dev/null dropped user.name).
+        assert_eq!(get("GIT_AUTHOR_NAME"), Some("flywheel-worker"));
+        assert_eq!(get("GIT_AUTHOR_EMAIL"), Some("flywheel@localhost"));
+        assert_eq!(get("GIT_COMMITTER_NAME"), Some("flywheel-worker"));
+        assert_eq!(get("GIT_COMMITTER_EMAIL"), Some("flywheel@localhost"));
     }
 
     // The write-mode downgrade seam: with no harness currently unproven, EVERY harness honors the
