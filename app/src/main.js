@@ -3370,6 +3370,11 @@ async function runFlywheelFromPrd() {
   }
   setBridgePhase("prd");
   try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // consumed — don't re-offer it
+  // Strip the synthesizer's machine-verdict banner (e.g. "> [BRIDGE REJECT — authoritative
+  // tests FAILED] …") from the top of the doc: it's meta about the RECON tree (a recon run's
+  // reject just means "bug confirmed, unfixed"), not an instruction — left in, it becomes the
+  // visible "prompt" on the History card and reads like the flywheel run itself failed.
+  prd = prd.replace(/^(?:>\s*\[BRIDGE[^\n]*\n+)+/, "").replace(/^\s+/, "");
   closeBridge();
   await openFlywheel(); // paints the gate + reveals the repo row if no live pane
   const g = document.getElementById("fw-goal");
