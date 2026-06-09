@@ -196,6 +196,21 @@ fn default_registry_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("agent-teams-worktrees.jsonl"))
 }
 
+/// A SIBLING of `state_root`, named `<state-name>-<suffix>` (mirrors `default_registry_path`), so
+/// it SURVIVES the startup state-dir wipe. ANYTHING that must outlive a restart — the delegate run
+/// audit log + the persisted report copies — MUST live here, NOT inside `state_root` (which is
+/// wiped on every launch). Computed from the ACTUAL runtime `state_root` (not the global default).
+fn state_sibling(state_root: &Path, suffix: &str) -> PathBuf {
+    let name = state_root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agent-teams".to_string());
+    state_root
+        .parent()
+        .map(|p| p.join(format!("{name}-{suffix}")))
+        .unwrap_or_else(|| PathBuf::from(format!("agent-teams-{suffix}")))
+}
+
 // ---- dev self-updater ---------------------------------------------------
 // Lets a dogfooded install (running from /Applications) notice when a fresh
 // `tauri build` lands in the dev tree and offer a one-click swap+relaunch —
@@ -275,6 +290,107 @@ fn parse_harness(s: &str) -> Option<Harness> {
     // as soon as it has a descriptor row, with no per-variant arm here to forget (the
     // old `_ => None` silently dropped any new variant).
     Harness::all().into_iter().find(|h| h.descriptor().wire == s)
+}
+
+// ───────────── Flywheel picker: dynamic per-harness model enumeration (read-only) ─────────────
+// PURE stdout parsers (one per harness's verified output format; unit-tested with real fixtures).
+
+/// cursor `cursor-agent models`: header "Available models", blank, body "<id> - <Display>", a "Tip:"
+/// footer. The id is everything before the first " - "; non-model lines have no " - " → dropped.
+fn parse_cursor_models(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|l| l.split_once(" - ").map(|(id, _)| id.trim().to_string()))
+        .filter(|id| !id.is_empty() && id != "Available models")
+        .collect()
+}
+
+/// commandcode `--list-models`: grouped plain text — provider headers (Anthropic/OpenAI/…), a
+/// "Available models · N" header, model rows "<id><spaces><desc>", a footer. Take the first token of
+/// each non-header row that looks like a model id (has / or - or .).
+fn parse_commandcode_models(stdout: &str) -> Vec<String> {
+    const SKIP: &[&str] =
+        &["Available", "Anthropic", "OpenAI", "Google", "Open", "Pass", "cmd", "Docs", "Models"];
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !SKIP.iter().any(|s| l.starts_with(s)))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|t| t.contains('/') || t.contains('-') || t.contains('.'))
+        .map(String::from)
+        .collect()
+}
+
+/// opencode `models`: already one "provider/model" id per line (2- or 3-segment) — passthrough.
+fn parse_opencode_models(stdout: &str) -> Vec<String> {
+    stdout.lines().map(str::trim).filter(|l| l.contains('/')).map(String::from).collect()
+}
+
+/// codex: read `~/.codex/models_cache.json` (NO process spawn — `codex models` parses the word as a
+/// BILLED prompt). Filter `visibility=="list"`, map `.slug`. Absent/fresh install → None → fallback.
+fn codex_cache_models() -> Option<Vec<String>> {
+    let home = std::env::var("HOME").ok()?;
+    let raw = std::fs::read_to_string(std::path::Path::new(&home).join(".codex/models_cache.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let out: Vec<String> = v
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter(|m| m.get("visibility").and_then(|x| x.as_str()) == Some("list"))
+        .filter_map(|m| m.get("slug").and_then(|x| x.as_str()).map(String::from))
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Run a harness model-list command with a HARD ~8s timeout (cursor hits the network). Any
+/// spawn-error / non-zero exit / timeout / empty-parse → None → the caller returns "fallback" and
+/// the UI uses its curated tiles. Never blocks beyond the timeout; never burns credits.
+fn run_model_list(program: &str, args: &[&str], parse: fn(&str) -> Vec<String>) -> Option<Vec<String>> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    let prog = program.to_string();
+    let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    std::thread::spawn(move || {
+        let out = std::process::Command::new(&prog)
+            .args(&argv)
+            .env("PATH", supervisor::harness_path()) // trusted harness PATH, like flywheel_push_and_pr
+            .output();
+        let _ = tx.send(out);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(8)) {
+        Ok(Ok(o)) if o.status.success() => {
+            let parsed = parse(&String::from_utf8_lossy(&o.stdout));
+            (!parsed.is_empty()).then_some(parsed)
+        }
+        _ => None,
+    }
+}
+
+/// READ-ONLY, UNGATED, CREDIT-FREE model enumeration for the Flywheel picker — `{source, models}`.
+/// Hardcodes the EXACT verified command per harness: a generic `<bin> models` would BILL codex
+/// (prompt-parsed) and HANG commandcode/opencode on a TTY. cursor/commandcode/opencode = a real list
+/// command; codex = a cache-file read (never spawns); claude/bash = none → fallback.
+/// NOT triple-gated: spawns no worker, mutates nothing, needs no autonomy — a different class from
+/// `delegate`. It only execs the trusted-PATH harness CLIs (`harness_path()`), the allowlist the app
+/// already runs them under.
+#[tauri::command]
+async fn list_harness_models(harness: String) -> serde_json::Value {
+    let models = tauri::async_runtime::spawn_blocking(move || -> Option<Vec<String>> {
+        match parse_harness(&harness) {
+            Some(Harness::Cursor) => run_model_list("cursor-agent", &["models"], parse_cursor_models),
+            Some(Harness::CommandCode) => run_model_list("commandcode", &["--list-models"], parse_commandcode_models),
+            Some(Harness::OpenCode) => run_model_list("opencode", &["models"], parse_opencode_models),
+            Some(Harness::Codex) => codex_cache_models(),
+            _ => None, // claude (no list command — it's a billed trap), bash (no model)
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    match models {
+        Some(m) => serde_json::json!({ "source": "dynamic", "models": m }),
+        None => serde_json::json!({ "source": "fallback", "models": [] }),
+    }
 }
 
 /// Plan 04-05 safety net: true if claude has a stored transcript `<id>.jsonl`
@@ -3348,7 +3464,9 @@ fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketRe
             // The MCP `team_delegate` path stays claude + account-default model (the wire struct
             // carries no harness/model). Worker harness/model selection is the in-app Flywheel
             // button's `delegate` command, which threads the operator's choice through.
-            socket_delegate(app, &parent_id, &goal, max_workers, depth, Harness::Claude, None)
+            // MCP/agent path: no workspace scope, initiator = "agent" (self-delegation → hidden from
+            // the human History view).
+            socket_delegate(app, &parent_id, &goal, max_workers, depth, Harness::Claude, None, String::new(), "agent")
         }
     }
 }
@@ -3413,6 +3531,10 @@ fn socket_delegate(
     depth: u32,
     harness: Harness,
     model: Option<String>,
+    // History scoping/provenance (v2): the workspace this run belongs to, and who started it —
+    // "human" (UI-fired) vs "agent" (MCP self-delegation). Stored on the audit record.
+    workspace_id: String,
+    initiator: &str,
 ) -> SocketResponse {
     // One short critical section to read every runtime fact the gates need.
     let (autonomy_ceiling, cap, parent_known) = {
@@ -3455,21 +3577,131 @@ fn socket_delegate(
         let goal2 = goal.to_string();
         let run2 = run_id.clone();
         let model2 = model;
+        let ws2 = workspace_id;
+        let init2 = initiator.to_string();
         std::thread::spawn(move || {
-            delegate_controller(app2, &parent2, &goal2, workers, depth, &run2, harness, model2);
+            delegate_controller(app2, &parent2, &goal2, workers, depth, &run2, harness, model2, &ws2, &init2);
         });
         SocketResponse::ok("delegation accepted")
             .with_data(agent_teams_core::SocketData::Delegate { run_id, workers })
     }
     #[cfg(not(feature = "delegate-live"))]
     {
-        let _ = (workers, depth, harness, &model); // computed + gate-validated, but the body isn't built.
+        let _ = (workers, depth, harness, &model, workspace_id, initiator); // computed + gate-validated, but the body isn't built.
         SocketResponse::err(
             agent_teams_core::response_code::DELEGATE_UNAVAILABLE,
             "delegate controller is not built in this binary — rebuild with \
              `--features delegate-live` after the P1 security review (REVIEW-REQUEST.md)",
         )
     }
+}
+
+/// One persisted flywheel/delegate run — the AUDIT record. Written (one JSON line) to
+/// `<state_root>/delegate-runs.jsonl` when a run completes, read back by `delegate_run_history`
+/// so the History view survives app restarts (the in-memory completion card does not). Every
+/// field `#[serde(default)]` so an older/partial line still deserializes.
+#[derive(Serialize, Deserialize)]
+struct DelegateRunRecord {
+    run_id: String,
+    #[serde(default)]
+    ts_ms: u64,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    goal: String,
+    #[serde(default)]
+    verdict: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    pr_url: Option<String>,
+    #[serde(default)]
+    usage: ClaudeUsage,
+    /// The workspace this run was fired from — the History view scopes by it (a run belongs to ONE
+    /// workspace's history). Empty for pre-v2 records (they fall into the "All workspaces" bucket).
+    #[serde(default)]
+    workspace_id: String,
+    /// Who STARTED this run: "human" (you pressed Flywheel/Delegate in the UI) vs "agent" (an
+    /// autonomous agent self-delegated via MCP). The History view shows human-initiated only, so the
+    /// autonomous system's own runs never pollute YOUR history. Defaults to "human" (old records +
+    /// the common case).
+    #[serde(default = "initiator_human")]
+    initiator: String,
+    /// The worker harness this run used (wire name: claude/codex/cursor/commandcode/opencode) — shown
+    /// in History so you can compare harness behavior/cost. Empty for pre-this-build records.
+    #[serde(default)]
+    harness: String,
+    /// The model pinned for the workers ("" = the harness's account default). Shown in History
+    /// alongside the harness for cost/quality comparison.
+    #[serde(default)]
+    model: String,
+}
+
+/// serde default for `DelegateRunRecord::initiator` — a missing field (old record) reads as human.
+fn initiator_human() -> String {
+    "human".to_string()
+}
+
+/// Append one completed run to the audit log (one JSON object per line). Best-effort — a write
+/// failure must NEVER fail the run. Called by the delegate controller only. Amortized-BOUNDED: the
+/// append is O(1); only when the file crosses a byte high-water mark do we rewrite it down to the
+/// newest `DELEGATE_RUNS_CAP` records (atomic temp+rename so a crash mid-rewrite can't truncate the
+/// audit trail). The read path + History view only ever surface the newest few hundred, and an
+/// ever-growing file would slow the whole-file read — so the cap keeps both disk + read bounded.
+#[cfg(feature = "delegate-live")]
+fn append_delegate_run_record(state_root: &Path, rec: &DelegateRunRecord) {
+    use std::io::Write;
+    let Ok(line) = serde_json::to_string(rec) else { return };
+    // SIBLING of state_root → survives the startup wipe (inside state_root it would be erased).
+    let path = state_sibling(state_root, "delegate-runs.jsonl");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
+    }
+    const DELEGATE_RUNS_CAP: usize = 500;
+    const TRIM_AT_BYTES: u64 = 1_500_000; // ~3 KB/line * 500, with slack so we rewrite RARELY
+    // Cheap metadata stat keeps the COMMON path pure-append; only a fat file pays the rewrite.
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= TRIM_AT_BYTES {
+        return;
+    }
+    if let Ok(body) = std::fs::read_to_string(&path) {
+        let lines: Vec<&str> = body.lines().collect();
+        if lines.len() > DELEGATE_RUNS_CAP {
+            let kept = lines[lines.len() - DELEGATE_RUNS_CAP..].join("\n");
+            // Atomic: write a temp sibling then rename OVER the log, so a crash mid-rewrite can't
+            // leave a truncated/empty audit trail (we just restored this feature — don't lose it).
+            let tmp = state_sibling(state_root, "delegate-runs.jsonl.tmp");
+            if std::fs::write(&tmp, format!("{kept}\n")).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
+/// Read the flywheel/delegate run AUDIT log, NEWEST-first, capped. Always-compiled so any build can
+/// review past runs; an absent log → empty, malformed lines → skipped (never errors). The History
+/// view in the Delegations panel renders these so old runs/reports/PRs survive a restart.
+/// Pure: parse a jsonl audit log body → NEWEST-first, capped at 200, HUMAN-initiated only. Malformed
+/// lines skipped (never errors). The human filter is the History contract: the view shows the runs
+/// YOU fired, never an autonomous agent's self-delegations. Extracted so ordering/tolerance/filter
+/// are unit-testable without a Tauri State.
+fn parse_run_history(body: &str) -> Vec<DelegateRunRecord> {
+    let mut out: Vec<DelegateRunRecord> = body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<DelegateRunRecord>(l).ok())
+        .filter(|r| r.initiator == "human") // YOUR prompts only — agent self-delegations are hidden
+        .collect();
+    out.reverse(); // appended oldest→newest; show newest first
+    out.truncate(200);
+    out
+}
+
+#[tauri::command]
+fn delegate_run_history(state: tauri::State<AppState>) -> Vec<DelegateRunRecord> {
+    // SIBLING of state_root (survives the startup wipe) — must match append_delegate_run_record.
+    let body = std::fs::read_to_string(state_sibling(&state.state_root, "delegate-runs.jsonl")).unwrap_or_default();
+    parse_run_history(&body)
 }
 
 /// P1.7 read-side: the delegate triple-gate state for the Delegate modal + the Settings arming UI.
@@ -3513,6 +3745,9 @@ fn delegate(
     depth: Option<u32>,
     harness: Option<String>,
     model: Option<String>,
+    // History scope (v2): the workspace the human fired this from (frontend maps the active pane →
+    // its workspace id). Absent → "" → falls into the History "All workspaces" bucket.
+    workspace_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let allow = {
         let st = app.state::<AppState>();
@@ -3536,7 +3771,8 @@ fn delegate(
         },
     };
     let model = model.filter(|m| !m.trim().is_empty());
-    let resp = socket_delegate(&app, &parent_id, &goal, max_workers.unwrap_or(3), depth.unwrap_or(1), harness, model);
+    // UI/human path: carry the workspace scope + initiator = "human" (shows in YOUR History).
+    let resp = socket_delegate(&app, &parent_id, &goal, max_workers.unwrap_or(3), depth.unwrap_or(1), harness, model, workspace_id.unwrap_or_default(), "human");
     if resp.ok {
         match resp.data {
             Some(agent_teams_core::SocketData::Delegate { run_id, workers }) => {
@@ -3708,8 +3944,14 @@ fn spawn_headless_worker(
             }
         });
     }
-    // stderr → log file only (best-effort; claude diagnostics).
+    // stderr → log file AND a `delegate-worker-log` event (prefixed "[stderr]"). It used to be
+    // log-only, which made a FAILED worker (e.g. a transient "Service temporarily unavailable" from
+    // the harness backend) look like a silent "waiting for first output" freeze — the error never
+    // reached the UI. Surface it so the panel shows WHY a worker retired.
     if let Some(err) = child.stderr.take() {
+        let app3 = app.clone();
+        let run3 = run_id.to_string();
+        let w3 = wid.to_string();
         let lp = log_path.clone();
         std::thread::spawn(move || {
             let mut logf = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
@@ -3717,6 +3959,10 @@ fn spawn_headless_worker(
                 if let Some(f) = logf.as_mut() {
                     let _ = writeln!(f, "[stderr] {line}");
                 }
+                let _ = app3.emit(
+                    "delegate-worker-log",
+                    serde_json::json!({ "run_id": run3, "worker": w3, "line": format!("[stderr] {line}") }),
+                );
             }
         });
     }
@@ -3748,7 +3994,9 @@ fn spawn_headless_worker(
         .push(wid.to_string());
     let _ = app.emit(
         "delegate-worker-status",
-        serde_json::json!({ "run_id": run_id, "worker": wid, "status": "running", "repo": repo }),
+        // carry the harness so the UI can say "running — {harness} streams at completion" for the
+        // non-claude harnesses that BUFFER stdout (no live feed) instead of a stuck "waiting…".
+        serde_json::json!({ "run_id": run_id, "worker": wid, "status": "running", "repo": repo, "harness": harness.descriptor().wire }),
     );
     Ok(())
 }
@@ -3918,6 +4166,8 @@ fn delegate_controller(
     run_id: &str,
     harness: Harness,
     model: Option<String>,
+    workspace_id: &str, // History scope (v2): which workspace this run belongs to
+    initiator: &str,    // "human" (UI) | "agent" (MCP self-delegation) — History shows human only
 ) {
     use std::sync::atomic::Ordering;
     // FIRST line — cleanup owns the whole run (Q5): kills+sweeps workers + releases the slot on
@@ -4139,8 +4389,22 @@ fn delegate_controller(
                 usage.add(&ClaudeUsage::from_stream_log(&dirp.join(format!("{id}.log"))));
             }
             usage.add(&res.usage);
-            // Human/agent-legible outcome WORD + run cost + the REAL path (final.md on Pass/advisory,
-            // final.HELD.md on Hold/Reject) — never the old byte-identical Pass-vs-Hold line.
+            // STABLE report path: the synthesizer wrote the report INSIDE the workspace repo
+            // (<repo>/bridge/<run>/final.md), which gets recreated/deleted between runs — so COPY it
+            // to an app-owned path keyed by run (<state_root>/flywheel-reports/<run>/<name>) so the
+            // History "Open report" survives workspace teardown. The card + audit record point at
+            // this DURABLE copy; the PR body below still reads the in-repo file (it exists now).
+            let report_path = {
+                // SIBLING of state_root (NOT inside it — state_root is wiped on every startup, which
+                // would erase the audit copies). Survives restart + workspace teardown.
+                let dir = state_sibling(&app.state::<AppState>().state_root, "flywheel-reports").join(run_id);
+                let _ = std::fs::create_dir_all(&dir);
+                let name = res.path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("final.md"));
+                let dest = dir.join(name);
+                if std::fs::copy(&res.path, &dest).is_ok() { dest } else { res.path.clone() }
+            };
+            // Human/agent-legible outcome WORD + run cost + the DURABLE report path (final.md on
+            // Pass/advisory, final.HELD.md on Hold/Reject) — never the old byte-identical line.
             let digest = format!(
                 "[delegate] {} worker(s) — {} · ${:.4} ({} in / {} out tok) · {}",
                 dispatched_ids.len(),
@@ -4148,7 +4412,7 @@ fn delegate_controller(
                 usage.cost_usd,
                 usage.input,
                 usage.output,
-                res.path.to_string_lossy()
+                report_path.to_string_lossy()
             );
             // Phase 3 SHIP tail: on a CLEAN Pass of a write-mode run with ship armed, push the
             // integration branch + open a PR (NEVER merge). Gated `write_mode && ship_mode &&
@@ -4182,6 +4446,31 @@ fn delegate_controller(
                     }
                 }
             }
+            // Persist a durable AUDIT record — the completion card lives only in-memory (dgRuns),
+            // so without this a run vanishes on app restart. One JSON line per run in
+            // <state_root>/delegate-runs.jsonl; the History view reads it back. Best-effort.
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let record = DelegateRunRecord {
+                run_id: run_id.to_string(),
+                ts_ms,
+                repo: repo.clone(),
+                // FULL prompt preserved (no truncation) — the audit trail's whole point is "what
+                // exactly did I send + what did it cost". Goals are human-typed; size is a non-issue.
+                goal: goal.to_string(),
+                verdict: res.wire.to_string(),
+                label: res.label.to_string(),
+                path: report_path.to_string_lossy().to_string(), // the DURABLE copy, not the in-repo path
+                pr_url: pr_url.clone(),
+                usage,
+                workspace_id: workspace_id.to_string(), // History scope (v2)
+                initiator: initiator.to_string(),       // "human" | "agent" — History shows human only
+                harness: harness_wire.clone(),          // which worker harness ran (History comparison)
+                model: model.clone().unwrap_or_default(), // pinned model ("" = harness default)
+            };
+            append_delegate_run_record(&app.state::<AppState>().state_root, &record);
             // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
             // so the Delegations panel can surface an outcome-aware completion card + open link.
             let _ = app.emit(
@@ -4189,11 +4478,21 @@ fn delegate_controller(
                 serde_json::json!({
                     "run_id": run_id,
                     "verdict": res.wire,
-                    "path": res.path.to_string_lossy(),
+                    "path": report_path.to_string_lossy(), // the DURABLE copy (survives workspace teardown)
                     "digest": digest,
                     "pr_url": pr_url,
                     // token/cost meter: orchestrator + workers + synthesizer for this run.
                     "usage": usage,
+                    // audit context surfaced on the card (also persisted in the run record).
+                    "goal": record.goal,
+                    "ts_ms": ts_ms,
+                    // History scope/provenance (v2): the live card carries them so a still-open run
+                    // is workspace-scoped + human-filtered exactly like a rehydrated one.
+                    "workspace_id": workspace_id,
+                    "initiator": initiator,
+                    // Harness/model used — History shows it for cross-run comparison.
+                    "harness": harness_wire,
+                    "model": model.clone().unwrap_or_default(),
                 }),
             );
             say_back(&digest);
@@ -5479,6 +5778,8 @@ pub fn run() {
             // DELEGATE_UNAVAILABLE in a default build. delegate re-checks allow_mutations (the
             // GUI path bypasses handle_socket_request's gate).
             delegate_gate_status,
+            delegate_run_history,
+            list_harness_models,
             delegate,
             delegate_stop,
             delegate_set_autonomy,
@@ -7227,6 +7528,69 @@ mod socket_seam_tests {
         total.add(&b);
         assert_eq!((total.input, total.output), (107, 23));
         assert!((total.cost_usd - 0.43).abs() < 1e-9);
+    }
+
+    // The run-history audit log: NEWEST-first, malformed lines skipped, partial lines tolerated
+    // (serde(default)). This is what lets old runs/reports/PRs survive an app restart.
+    #[test]
+    fn parse_run_history_newest_first_and_tolerant() {
+        let body = "{\"run_id\":\"delegate-1\",\"verdict\":\"pass\"}\n\
+                    not json — skip me\n\
+                    {\"run_id\":\"delegate-2\",\"verdict\":\"hold\",\"pr_url\":\"http://x/1\"}\n";
+        let h = parse_run_history(body);
+        assert_eq!(h.len(), 2, "two valid lines; the garbage line is skipped");
+        assert_eq!(h[0].run_id, "delegate-2", "newest (last-appended) first");
+        assert_eq!(h[1].run_id, "delegate-1");
+        // partial line tolerated via serde(default): missing fields are empty, not an error.
+        assert_eq!(h[1].verdict, "pass");
+        assert_eq!(h[1].pr_url, None);
+        assert_eq!(h[1].usage, ClaudeUsage::default());
+        // empty log → empty history, never panics.
+        assert!(parse_run_history("").is_empty());
+        // missing `initiator` defaults to human → kept (back-compat for pre-v2 records).
+        assert_eq!(h[0].initiator, "human");
+    }
+
+    // v2 History contract: the view shows HUMAN-initiated runs only — an autonomous agent's
+    // self-delegation (initiator:"agent") is filtered out, and workspace_id round-trips for scoping.
+    #[test]
+    fn parse_run_history_drops_agent_initiated_and_keeps_workspace_id() {
+        let body = "{\"run_id\":\"d-h\",\"initiator\":\"human\",\"workspace_id\":\"ws-1\"}\n\
+                    {\"run_id\":\"d-a\",\"initiator\":\"agent\",\"workspace_id\":\"ws-1\"}\n\
+                    {\"run_id\":\"d-old\"}\n";
+        let h = parse_run_history(body);
+        let ids: Vec<&str> = h.iter().map(|r| r.run_id.as_str()).collect();
+        assert!(ids.contains(&"d-h"), "human-initiated kept");
+        assert!(ids.contains(&"d-old"), "pre-v2 (no initiator → human) kept");
+        assert!(!ids.contains(&"d-a"), "agent self-delegation filtered OUT of human History");
+        let hrec = h.iter().find(|r| r.run_id == "d-h").unwrap();
+        assert_eq!(hrec.workspace_id, "ws-1", "workspace_id round-trips for scoping");
+    }
+
+    // Flywheel picker model-list parsers — fixtures are the REAL verified CLI output formats
+    // (.paul/analysis/bridge-flywheel-connection/model-probe-*.md).
+    #[test]
+    fn parse_cursor_models_takes_id_before_dash_skips_header_and_tip() {
+        let out = "Available models\n\nauto - Auto\ngpt-5.3-codex-low - Codex 5.3 Low\nkimi-k2.5 - Kimi K2.5\n\nTip: use --model <id> to switch.\n";
+        assert_eq!(parse_cursor_models(out), vec!["auto", "gpt-5.3-codex-low", "kimi-k2.5"]);
+    }
+
+    #[test]
+    fn parse_commandcode_models_takes_first_token_skips_provider_headers() {
+        let out = "Available models  \u{b7}  3 models\nAnthropic\nclaude-sonnet-4-6                  (Anthropic) recommended\nOpenAI\ngpt-5.5                            (OpenAI)\nGoogle\ngoogle/gemini-3.5-flash            (Google)\nPass the --model flag to pick one.\n";
+        assert_eq!(
+            parse_commandcode_models(out),
+            vec!["claude-sonnet-4-6", "gpt-5.5", "google/gemini-3.5-flash"]
+        );
+    }
+
+    #[test]
+    fn parse_opencode_models_passthrough_provider_slash_model() {
+        let out = "opencode/big-pickle\ngithub-copilot/claude-haiku-4.5\ngithub-models/openai/o3\n\n";
+        assert_eq!(
+            parse_opencode_models(out),
+            vec!["opencode/big-pickle", "github-copilot/claude-haiku-4.5", "github-models/openai/o3"]
+        );
     }
 
     #[test]

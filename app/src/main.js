@@ -2324,7 +2324,7 @@ async function submitDelegate() {
   if (fire) { fire.disabled = true; fire.textContent = "Delegating…"; }
   try {
     // camelCase args → Tauri maps them to the snake_case Rust params (parent_id/max_workers).
-    const res = await invoke("delegate", { parentId, goal, maxWorkers: dlWorkers, depth: 1 });
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: dlWorkers, depth: 1, workspaceId: paneOwner(parentId) || "" });
     const runId = res && res.run_id ? res.run_id : null;
     const n = res && res.workers != null ? res.workers : dlWorkers;
     showToast(`Delegated to ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch them in Delegations.`);
@@ -2387,11 +2387,34 @@ const FW_MODELS = {
   claude: ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8"],
   codex: ["gpt-5.5", "gpt-5.4-mini"],
   cursor: ["composer-2.5-fast", "composer-2.5", "gpt-5.5-high", "auto"],
-  commandcode: [],
+  commandcode: ["claude-sonnet-4-6", "claude-opus-4-8", "gpt-5.5"],
   opencode: ["github-copilot/claude-haiku-4.5", "github-copilot/claude-sonnet-4.5", "github-copilot/gpt-5.4"],
 };
 let fwHarness = "claude";
 function fwModelTextEl() { return document.getElementById("fw-model-text"); }
+
+// Dynamic per-harness model lists (probe wf_569a1cf2-619): the backend `list_harness_models` runs
+// each harness's REAL enumeration (cursor `cursor-agent models`, commandcode `--list-models`,
+// opencode `models`, codex = ~/.codex cache read; claude = none). Curated FW_MODELS tiles stay the
+// quick-pick + guaranteed floor; the FULL live list backs the free-text <datalist> autocomplete (so
+// cursor's 129 / opencode's 84 ids don't become 129 tiles). Session cache only — NEVER persist to
+// disk (state_root is wiped on launch; lists are account/machine-scoped → re-probe per session).
+const fwModelCache = {};   // { harness: { source: "dynamic"|"fallback", models: [...] } }
+let fwModelGen = 0;        // generation token: a slow cursor fetch must not paint over a later switch
+
+// ASYNC fetch-into-cache (modeled on refreshFlywheelGate). Cache hit → just repaint. Never blocks
+// the picker: renderFlywheelModels is sync + reads the cache; this fills it then repaints if current.
+async function ensureModelsLoaded(harness) {
+  if (fwModelCache[harness]) { if (harness === fwHarness) renderFlywheelModels(); return; }
+  if (!hasTauri()) return; // dev/web → curated tiles only
+  const gen = ++fwModelGen;
+  let res;
+  try { res = await invoke("list_harness_models", { harness }); }
+  catch (_) { res = { source: "fallback", models: [] }; } // older backend → curated fallback
+  if (gen !== fwModelGen) return; // a newer harness switch superseded this fetch
+  fwModelCache[harness] = { source: res && res.source ? res.source : "fallback", models: (res && Array.isArray(res.models)) ? res.models : [] };
+  if (harness === fwHarness) renderFlywheelModels();
+}
 
 function renderFlywheelModels() {
   const row = document.getElementById("fw-model");
@@ -2409,6 +2432,26 @@ function renderFlywheelModels() {
   };
   row.appendChild(mk("", "default")); // clears the override → harness account default
   for (const m of (FW_MODELS[fwHarness] || [])) row.appendChild(mk(m, m));
+  // Back the free-text field with a <datalist> of the FULL live list (autocomplete over all real
+  // ids without exploding the tile row). Falls back to the curated set when there's no live list.
+  const entry = fwModelCache[fwHarness];
+  const dl = document.getElementById("fw-model-list");
+  if (dl) {
+    dl.replaceChildren();
+    const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[fwHarness] || []);
+    for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
+  }
+  // Honest source badge: live (dynamic enumeration) vs curated (this harness can't list).
+  const src = document.getElementById("fw-model-src");
+  if (src) {
+    if (entry && entry.source === "dynamic" && entry.models.length) {
+      src.textContent = `· ${entry.models.length} live models — type to search`;
+    } else if (entry && entry.source === "fallback") {
+      src.textContent = "· curated (this harness can't list models) — type any id";
+    } else {
+      src.textContent = "";
+    }
+  }
 }
 
 function paintFlywheelHarnessNote() {
@@ -2440,6 +2483,7 @@ function renderFlywheelHarness() {
       renderFlywheelHarness();
       renderFlywheelModels();
       paintFlywheelHarnessNote();
+      ensureModelsLoaded(h); // fetch this harness's live models (fills tiles' datalist when it lands)
     };
     row.appendChild(b);
   }
@@ -2462,6 +2506,7 @@ async function openFlywheel() {
   renderFlywheelHarness();
   renderFlywheelModels();
   paintFlywheelHarnessNote();
+  ensureModelsLoaded(fwHarness); // fire-and-forget: dialog opens instantly, live models fill in
   flywheelEl.classList.remove("hidden");
   document.getElementById("flywheel-btn")?.classList.add("active");
   await refreshFlywheelGate(); // paints #fw-gate + enables/disables #fw-fire from real gate state
@@ -2488,7 +2533,7 @@ async function submitFlywheel() {
     // Phase 0 rides the SAME delegate command. camelCase → snake_case Rust params.
     // harness/model = the operator's per-run worker choice (blank model → harness account default).
     const model = (fwModelTextEl()?.value || "").trim();
-    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1, harness: fwHarness, model: model || null });
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1, harness: fwHarness, model: model || null, workspaceId: paneOwner(parentId) || "" });
     const runId = res && res.run_id ? res.run_id : null;
     const n = res && res.workers != null ? res.workers : fwWorkers;
     showToast(`Flywheel cycle started — ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch it in Delegations; the result card lands when it settles.`);
@@ -3695,6 +3740,7 @@ if (tauriEvent && tauriEvent.listen) {
 //       textContent — NEVER innerHTML — because a worker's stdout is most-untrusted model
 //       output (XSS).
 const delegationsEl = document.getElementById("delegations");
+const historyEl = document.getElementById("history"); // dedicated run-history panel (workspace-scoped)
 const dgWorkers = new Map(); // worker -> { status, runId, repo, lines:[{kind,text}], finalDoc }
 const dgRuns = new Map(); // run_id -> { verdict, path, digest } — run-level completion card (P0.2)
 const DG_MAX_LINES = 200;    // cap the in-memory + rendered feed for a long run
@@ -3704,6 +3750,52 @@ let dgSeenAnyEvent = false;
 // their delegation running), but a manual close STICKS for that run (we don't re-pop). A NEW
 // run (new run_id) auto-opens again.
 let dgAutoOpenedRun = null;
+
+// ── Run-history view state (lives in JS, NOT the DOM, so it survives a re-render). History renders
+// in the dedicated #history panel (#hist-list) on open + on a run completion — NOT on every
+// worker-stream tick (those touch #dg-workers via renderWorkers). Each run is a COMPACT one-line row
+// that expands its detail lazily on click. The view is WORKSPACE-SCOPED via histWsFilter. ──
+// ACCORDION: exactly ONE run expanded at a time = dgExpandedId (the newest, by default). Set on
+// open / scope-change / completion to the newest in scope; a row click toggles it. null = none open.
+let dgExpandedId = null;
+let dgShowAllHistory = false;          // "show older" toggle (render-cap escape hatch)
+const DG_HISTORY_RENDER_CAP = 50;      // newest N rendered; the rest hide behind "show older"
+let histWsFilter = "__all__";          // History workspace scope: "__all__" or a workspace id (set on open)
+// (pane→workspace uses the existing `paneOwner(paneId)`; active workspace = the `activeWs` global.)
+
+// The newest run_id in the CURRENT workspace scope (for default-expand). Newest = max ts.
+function dgNewestInScope() {
+  const f = [...dgRuns.entries()]
+    .filter(([, r]) => histWsFilter === "__all__" || (r.workspace_id || "") === histWsFilter)
+    .sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]));
+  return f.length ? f[0][0] : null;
+}
+
+// Compact relative time ("just now" / "5m" / "3h" / "2d", else a date). For the one-line row.
+function dgRelTime(ts) {
+  if (!ts) return "";
+  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  if (s < 604800) return `${Math.floor(s / 86400)}d ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
+// Run DURATION = completion (ts_ms) − start (parsed from run_id "delegate-<ms>"). The full flywheel
+// time (orchestrate→spawn→fix→fold→test→synth→PR) — the per-run TIMING for model-speed benchmarking.
+function dgDurationMs(runId, run) {
+  const start = parseInt(String(runId).replace(/^delegate-/, ""), 10);
+  const end = run && run.ts_ms;
+  return (start && end && end > start) ? (end - start) : 0;
+}
+function dgFmtDur(ms) {
+  if (!ms || ms < 0) return "";
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60), r = s % 60;
+  return r ? `${m}m ${r}s` : `${m}m`;
+}
 
 // Lazily create (or fetch) a worker's accumulator. Called from BOTH listeners so an early
 // log line creates the entry before the status arrives (and vice-versa).
@@ -3726,6 +3818,9 @@ function dgPush(w, kind, text) {
 function dgIngestLine(w, rawLine) {
   const trimmed = (rawLine || "").trim();
   if (!trimmed) return;
+  // stderr lines (backend prefixes "[stderr]") → an ERROR entry so a failed worker shows WHY
+  // (e.g. a transient "Service temporarily unavailable") instead of a silent "waiting…".
+  if (trimmed.startsWith("[stderr]")) { dgPush(w, "error", trimmed.slice(0, 200)); return; }
   let obj;
   try { obj = JSON.parse(trimmed); } catch (_) { dgPush(w, "raw", trimmed.slice(0, 200)); return; }
   if (!obj || typeof obj !== "object") { dgPush(w, "raw", trimmed.slice(0, 200)); return; }
@@ -3761,100 +3856,243 @@ function dgIngestLine(w, rawLine) {
 // textContent for every model-derived string.
 function renderDelegations() {
   if (!delegationsEl) return;
-  const list = document.getElementById("dg-list");
-  const empty = document.getElementById("dg-empty");
-  if (!list) return;
-  list.replaceChildren();
-  // P0.2: run-level completion cards FIRST (the "summary layer") — verdict pill + digest +
-  // Open-final. Rendered from the persistent dgRuns map so a trailing worker-log re-render
-  // can't wipe them. All event-derived strings via textContent (worker output is untrusted).
-  for (const [runId, run] of dgRuns) {
+  // Delegations is LIVE-WORKERS-ONLY now — run history lives in its own #history panel. (This is
+  // also the render efficiency win: worker-stream ticks only ever rebuild the small workers list.)
+  renderWorkers();
+}
+
+// ts for a run: explicit record ts, else parsed from the run_id (delegate-<unix-ms>).
+function dgRunTs(id, r) {
+  return (r && r.ts_ms) || parseInt(String(id).replace(/^delegate-/, ""), 10) || 0;
+}
+
+// Plain-language verdict copy (icon pill + what it means / what to do) — NOT the raw PASS/HOLD jargon.
+function dgVerdictUx(v) {
+  return {
+    pass:     { pill: "✓ Verified",     mean: "A test passed and the findings were cross-checked against your code — trustworthy." },
+    advisory: { pill: "✓ Report ready", mean: "An investigation run — nothing in your repo was changed. This is an advisory report; the findings aren't machine-tested, so read them as analysis to act on." },
+    hold:     { pill: "⚠ Unverified",   mean: "No test could confirm this (nothing to test, or none set up). Read the report on its own merits." },
+    reject:   { pill: "✕ Needs review", mean: "The automated check didn't pass — often a setup issue (a test failed or couldn't build), not your task itself. Open the report; the top explains why." },
+  }[v] || { pill: "Done", mean: "The run finished — open the report to read the findings." };
+}
+
+// Build the FULL detail block for an EXPANDED run row — created LAZILY (only for expanded rows) so a
+// long history renders as cheap one-line rows by default. All model-derived strings via textContent
+// (goal/path are untrusted).
+function dgBuildDetail(runId, run) {
+  const ux = dgVerdictUx((run.verdict || "").toLowerCase());
+  const wrap = document.createElement("div");
+  wrap.className = "dg-result-detail";
+
+  const meanEl = document.createElement("div");
+  meanEl.className = "dg-result-mean";
+  meanEl.textContent = ux.mean;
+  wrap.appendChild(meanEl);
+
+  if (run.goal) {
+    const goalEl = document.createElement("div");
+    goalEl.className = "dg-result-goal";
+    goalEl.textContent = `💬 ${run.goal}`;
+    goalEl.title = run.goal;
+    wrap.appendChild(goalEl);
+  }
+
+  // harness + model + TIMING — the benchmark line (which harness/model, how fast, what cost).
+  if (run.harness || dgDurationMs(runId, run)) {
+    const hm = document.createElement("div");
+    hm.className = "dg-result-harness";
+    const parts = [];
+    if (run.harness) parts.push(`${run.harness} · ${run.model ? run.model : "default model"}`);
+    const dur = dgFmtDur(dgDurationMs(runId, run));
+    if (dur) parts.push(`⏱ ${dur}`);
+    hm.textContent = `🔧 ${parts.join(" · ")}`;
+    wrap.appendChild(hm);
+  }
+
+  // honest note — a shipped run opened a PR (NEVER merged to main); a report/local run merged nothing.
+  const noteEl = document.createElement("div");
+  noteEl.className = "dg-result-note";
+  noteEl.textContent = run.pr_url
+    ? "🔀 A PR is open from a tested merge — review + merge it. Pressing Flywheel again opens a NEW PR."
+    : "📄 Nothing was merged to your main branch — review the report and act on it.";
+  wrap.appendChild(noteEl);
+
+  if (run.usage && (run.usage.cost_usd || run.usage.input || run.usage.output)) {
+    const u = run.usage;
+    const k = (n) => { n = Number(n) || 0; return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n); };
+    const cost = Number(u.cost_usd) || 0;
+    const costEl = document.createElement("div");
+    costEl.className = "dg-result-cost";
+    costEl.textContent = `💰 $${cost.toFixed(cost < 1 ? 4 : 2)} · ${k(u.input)} in / ${k(u.output)} out`
+      + (u.cache_read ? ` · ${k(u.cache_read)} cached` : "");
+    costEl.title = "Run cost — orchestrator + workers + synthesizer (input/output = billed tokens; cached = cache-read).";
+    wrap.appendChild(costEl);
+  }
+
+  if (run.path || run.pr_url) {
+    const foot = document.createElement("div");
+    foot.className = "dg-result-foot";
+    if (run.path) {
+      const pathEl = document.createElement("span");
+      pathEl.className = "dg-result-path";
+      pathEl.textContent = run.path; // REAL path from the event (final.md / final.HELD.md)
+      const openBtn = document.createElement("button");
+      openBtn.className = "dg-open";
+      openBtn.type = "button";
+      openBtn.textContent = "Open report ↗";
+      openBtn.addEventListener("click", () => dgOpenResult(run.path)); // P0.3
+      foot.append(pathEl, openBtn);
+    }
+    if (run.pr_url) {
+      const prBtn = document.createElement("button");
+      prBtn.className = "dg-open";
+      prBtn.type = "button";
+      prBtn.textContent = "Open PR ↗";
+      prBtn.addEventListener("click", () => dgOpenPR(run.pr_url));
+      foot.append(prBtn);
+    }
+    wrap.appendChild(foot);
+  }
+  return wrap;
+}
+
+// Render the RUN-HISTORY into #hist-list (dedicated panel). Called on History open + on a run
+// COMPLETION only (never per worker-stream tick). Compact one-line rows; detail built lazily; collapsible
+// section header; render-capped at DG_HISTORY_RENDER_CAP with a "show older" escape hatch.
+function renderHistory() {
+  const host = document.getElementById("hist-list");
+  if (!host) return;
+  host.replaceChildren();
+  const all = [...dgRuns.entries()].sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]));
+  populateHistWsPicker(all);
+  // Workspace scope: show only the selected workspace's runs (or all). Human-only is enforced
+  // backend-side (parse_run_history) + by the live event carrying initiator:"human".
+  const filtered = histWsFilter === "__all__"
+    ? all
+    : all.filter(([, r]) => (r.workspace_id || "") === histWsFilter);
+  const empty = document.getElementById("hist-empty");
+  if (empty) empty.classList.toggle("hidden", filtered.length > 0);
+  if (!filtered.length) return;
+  // NOTE: dgExpandedId is set by the EVENTS (open / picker change / completion) to the newest in
+  // scope; render only READS it, so a user collapse-all (dgExpandedId=null) sticks.
+
+  const visible = dgShowAllHistory ? filtered : filtered.slice(0, DG_HISTORY_RENDER_CAP);
+  const rows = document.createElement("div"); // ONE rounded panel; rows are thin divided list items
+  rows.className = "dg-rows";
+  host.appendChild(rows);
+  for (const [runId, run] of visible) {
     const v = (run.verdict || "").toLowerCase();
     const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory";
-    // Lead with PLAIN LANGUAGE — what the verdict means + what to do — not the raw PASS/HOLD/REJECT
-    // jargon. The technical word still rides in the parent-pane digest for power users.
-    const ux = {
-      pass:     { pill: "✓ Verified",     mean: "A test passed and the findings were cross-checked against your code — trustworthy." },
-      advisory: { pill: "✓ Report ready", mean: "An investigation run — nothing in your repo was changed. This is an advisory report; the findings aren't machine-tested, so read them as analysis to act on." },
-      hold:     { pill: "⚠ Unverified",   mean: "No test could confirm this (nothing to test, or none set up). Read the report on its own merits." },
-      reject:   { pill: "✕ Needs review", mean: "The automated check didn't pass — often a setup issue (a test failed or couldn't build), not your task itself. Open the report; the top explains why." },
-    }[v] || { pill: "Done", mean: "The run finished — open the report to read the findings." };
+    const ux = dgVerdictUx(v);
+    const expanded = runId === dgExpandedId;
 
     const rcard = document.createElement("div");
-    rcard.className = "dg-result";
-    const rhead = document.createElement("div");
-    rhead.className = "dg-result-head";
+    rcard.className = "dg-result" + (expanded ? " expanded" : "");
+
+    // COMPACT one-line row: chevron + verdict pill + relative time + cost/PR marker. Click toggles.
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "dg-result-row";
+    row.setAttribute("aria-expanded", String(expanded));
+    row.title = runId; // the backend run id, on hover (kept off the dense row)
+
+    const chev = document.createElement("span");
+    chev.className = "dg-row-chev";
+    chev.textContent = expanded ? "▾" : "▸";
+
     const verd = document.createElement("span");
     verd.className = "dg-verdict " + (known ? v : "unknown");
-    verd.textContent = ux.pill; // plain word + icon (✓ / ⚠ / ✕), not "REJECT"
-    const rrun = document.createElement("span");
-    rrun.className = "dg-result-run";
-    rrun.textContent = runId; // backend-generated, render safely anyway
-    rhead.append(verd, rrun);
-    rcard.appendChild(rhead);
+    verd.textContent = ux.pill;
 
-    // plain meaning — the headline fix for "what does this verdict mean?"
-    const meanEl = document.createElement("div");
-    meanEl.className = "dg-result-mean";
-    meanEl.textContent = ux.mean;
-    rcard.appendChild(meanEl);
+    const when = document.createElement("span");
+    when.className = "dg-row-when";
+    const ts = dgRunTs(runId, run);
+    when.textContent = ts ? dgRelTime(ts) : "";
 
-    // honest note — accurate per mode: a shipped run opened a PR (NEVER merged to main); a
-    // report/local run merged nothing to main. The universally-true claim is "nothing was merged
-    // to main" (Bridge/delegate/flywheel never merge — the human does).
-    const noteEl = document.createElement("div");
-    noteEl.className = "dg-result-note";
-    noteEl.textContent = run.pr_url
-      ? "🔀 A PR is open from a tested merge — review + merge it. Pressing Flywheel again opens a NEW PR."
-      : "📄 Nothing was merged to your main branch — review the report and act on it.";
-    rcard.appendChild(noteEl);
+    // harness tag — scannable across runs for comparison ("which harness did this?").
+    const harn = document.createElement("span");
+    harn.className = "dg-row-harness";
+    if (run.harness) { harn.textContent = run.harness; harn.title = run.model ? `${run.harness} · ${run.model}` : `${run.harness} · default model`; }
 
-    // token/cost meter — run total (orchestrator + workers + synthesizer). Present only when the
-    // backend reported usage (a usage-aware delegate-live build); silently skipped otherwise.
-    if (run.usage && (run.usage.cost_usd || run.usage.input || run.usage.output)) {
-      const u = run.usage;
-      const k = (n) => {
-        n = Number(n) || 0;
-        return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n);
-      };
-      const cost = Number(u.cost_usd) || 0;
-      const costEl = document.createElement("div");
-      costEl.className = "dg-result-cost";
-      costEl.textContent = `💰 $${cost.toFixed(cost < 1 ? 4 : 2)} · ${k(u.input)} in / ${k(u.output)} out`
-        + (u.cache_read ? ` · ${k(u.cache_read)} cached` : "");
-      costEl.title = "Run cost — orchestrator + workers + synthesizer (input/output = billed tokens; cached = cache-read).";
-      rcard.appendChild(costEl);
-    }
+    const meta = document.createElement("span");
+    meta.className = "dg-row-meta";
+    let metaStr = "";
+    const dur = dgFmtDur(dgDurationMs(runId, run)); // per-run TIMING (benchmark)
+    if (dur) metaStr += ` · ⏱ ${dur}`;
+    const cost = run.usage && Number(run.usage.cost_usd);
+    if (cost) metaStr += ` · $${cost.toFixed(cost < 1 ? 4 : 2)}`;
+    if (run.pr_url) metaStr += " · 🔀 PR";
+    meta.textContent = metaStr;
 
-    if (run.path || run.pr_url) {
-      const foot = document.createElement("div");
-      foot.className = "dg-result-foot";
-      if (run.path) {
-        const pathEl = document.createElement("span");
-        pathEl.className = "dg-result-path";
-        pathEl.textContent = run.path; // REAL path from the event (final.md / final.HELD.md)
-        const openBtn = document.createElement("button");
-        openBtn.className = "dg-open";
-        openBtn.type = "button";
-        openBtn.textContent = "Open report ↗";
-        openBtn.addEventListener("click", () => dgOpenResult(run.path)); // P0.3
-        foot.append(pathEl, openBtn);
-      }
-      if (run.pr_url) {
-        // Phase 3: the controller pushed the integration branch + opened a PR (human merges).
-        const prBtn = document.createElement("button");
-        prBtn.className = "dg-open";
-        prBtn.type = "button";
-        prBtn.textContent = "Open PR ↗";
-        prBtn.addEventListener("click", () => dgOpenPR(run.pr_url));
-        foot.append(prBtn);
-      }
-      rcard.appendChild(foot);
-    }
-    list.appendChild(rcard);
+    row.append(chev, verd, when, harn, meta);
+    // ACCORDION: clicking a row opens it + collapses the rest; clicking the open one collapses it.
+    row.addEventListener("click", () => {
+      dgExpandedId = (dgExpandedId === runId) ? null : runId;
+      renderHistory();
+    });
+    rcard.appendChild(row);
+
+    if (expanded) rcard.appendChild(dgBuildDetail(runId, run)); // detail built ONLY when expanded
+    rows.appendChild(rcard);
   }
+
+  if (!dgShowAllHistory && filtered.length > DG_HISTORY_RENDER_CAP) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "dg-show-older";
+    more.textContent = `Show older (${filtered.length - DG_HISTORY_RENDER_CAP})`;
+    more.addEventListener("click", () => { dgShowAllHistory = true; renderHistory(); });
+    host.appendChild(more);
+  }
+}
+
+// Populate the #hist-ws workspace picker from the workspaces present in the run set (+ "All
+// workspaces"). Only rebuilds when the option set changes, so it never clobbers the user's
+// selection mid-interaction. Workspace NAMES come from the live `workspaces` map (fallback: id).
+function populateHistWsPicker(all) {
+  const sel = document.getElementById("hist-ws");
+  if (!sel) return;
+  const ids = [];
+  const seen = new Set();
+  for (const [, r] of all) {
+    const id = r.workspace_id || "";
+    if (!seen.has(id)) { seen.add(id); ids.push(id); }
+  }
+  const opts = [["__all__", "All workspaces"]];
+  for (const id of ids) {
+    if (id === "") { opts.push(["", "(no workspace)"]); continue; }
+    const ws = workspaces[id];
+    opts.push([id, ws && ws.name ? ws.name : id]);
+  }
+  const sig = opts.map((o) => o[0]).join("|");
+  if (sel.dataset.sig !== sig) {
+    sel.replaceChildren();
+    for (const [val, label] of opts) {
+      const o = document.createElement("option");
+      o.value = val; o.textContent = label;
+      sel.appendChild(o);
+    }
+    sel.dataset.sig = sig;
+  }
+  // keep the picker synced to histWsFilter; if the scoped workspace vanished, fall back to All.
+  if (![...sel.options].some((o) => o.value === histWsFilter)) histWsFilter = "__all__";
+  sel.value = histWsFilter;
+}
+
+// Render the LIVE-WORKERS section into #dg-workers. Called on EVERY worker-stream tick — cheap
+// because it only touches this container, never the (possibly large) history rows.
+function renderWorkers() {
+  const host = document.getElementById("dg-workers");
+  if (!host) return;
+  host.replaceChildren();
   const workers = [...dgWorkers.entries()];
-  if (empty) empty.classList.toggle("hidden", workers.length > 0 || dgRuns.size > 0);
+  dgUpdateEmpty();
+  if (workers.length) {
+    const h = document.createElement("div");
+    h.className = "dg-section";
+    h.textContent = `Live workers · ${workers.length}`;
+    host.appendChild(h);
+  }
   for (const [id, w] of workers) {
     const card = document.createElement("div");
     card.className = "dg-worker";
@@ -3875,26 +4113,33 @@ function renderDelegations() {
     if (w.lines.length === 0) {
       const ln = document.createElement("div");
       ln.className = "dg-line raw";
-      ln.textContent = "…waiting for first output";
+      // claude streams (stream-json) live; the other harnesses BUFFER stdout → no live feed until
+      // they finish. Say so, so a working run doesn't read as a frozen "waiting…".
+      ln.textContent = (w.harness && w.harness !== "claude")
+        ? `running — ${w.harness} doesn't stream live; output appears when it finishes (~1 min)`
+        : "…waiting for first output";
       feed.appendChild(ln);
     } else {
       for (const entry of w.lines) {
         const ln = document.createElement("div");
-        ln.className = "dg-line" + (entry.kind === "tool" ? " tool" : entry.kind === "raw" ? " raw" : "");
+        ln.className = "dg-line"
+          + (entry.kind === "tool" ? " tool" : entry.kind === "raw" ? " raw" : entry.kind === "error" ? " error" : "");
         ln.textContent = entry.text; // SAFE: never innerHTML of worker output
         feed.appendChild(ln);
       }
     }
     card.appendChild(feed);
-
-    // The completed-run path/verdict is now surfaced by the run-level completion card above
-    // (rendered from dgRuns via the delegate-run-result event with the REAL path) — not a
-    // per-worker hard-coded `final.md` that was wrong on a HOLD (P0.2).
-    list.appendChild(card);
-    // pin the feed to the newest line
-    feed.scrollTop = feed.scrollHeight;
+    host.appendChild(card);
+    feed.scrollTop = feed.scrollHeight; // pin to newest line
   }
-  dgUpdateStop(); // P1.6: keep the Stop button's enabled state in sync on every (re)render
+  dgUpdateStop(); // P1.6: keep the Stop button's enabled state in sync
+}
+
+// #dg-empty shows only when there are NO live workers (Delegations is workers-only now; past runs
+// live in the History panel with its own #hist-empty).
+function dgUpdateEmpty() {
+  const empty = document.getElementById("dg-empty");
+  if (empty) empty.classList.toggle("hidden", dgWorkers.size > 0);
 }
 
 // Toolbar badge: count of workers currently "running" (so a fired delegation is noticeable
@@ -3914,11 +4159,42 @@ function dgUpdateBadge() {
 
 function openDelegations() {
   if (!delegationsEl) return;
-  renderDelegations();
+  renderDelegations(); // live workers only
   delegationsEl.classList.remove("hidden");
   document.getElementById("delegations-btn")?.classList.add("active");
   const badge = document.getElementById("dg-badge");
   if (badge) badge.classList.add("hidden"); // clear the badge on open
+}
+
+// AUDIT TRAIL: rehydrate past runs from the persisted log (delegate_run_history → HUMAN-initiated,
+// newest 200) into dgRuns so the History panel survives an app restart. Records already present (a
+// live card) are skipped. Re-renders the History panel if it's open. Best-effort (older backend → no-op).
+async function loadDelegateHistory() {
+  if (!hasTauri()) return;
+  let hist;
+  try { hist = await invoke("delegate_run_history"); }
+  catch (_) { return; } // command absent (older build) → leave the live cards as-is
+  if (!Array.isArray(hist) || !hist.length) return;
+  let added = false;
+  for (const r of hist) {
+    if (!r || !r.run_id || dgRuns.has(r.run_id)) continue;
+    dgRuns.set(r.run_id, {
+      verdict: r.verdict || "",
+      path: r.path || "",
+      digest: "",
+      pr_url: r.pr_url || "",
+      usage: (r.usage && typeof r.usage === "object") ? r.usage : null,
+      goal: r.goal || "",
+      ts_ms: r.ts_ms || 0,
+      workspace_id: r.workspace_id || "", // History scope
+      initiator: r.initiator || "human",
+      harness: r.harness || "",
+      model: r.model || "",
+      historic: true,
+    });
+    added = true;
+  }
+  if (added && historyEl && !historyEl.classList.contains("hidden")) renderHistory();
 }
 function closeDelegations() {
   if (!delegationsEl) return;
@@ -3927,10 +4203,32 @@ function closeDelegations() {
   // prune RETIRED workers from prior runs (bound memory — review LOW) and re-arm the badge so
   // the NEXT delegation re-alerts (dgSeenAnyEvent otherwise sticks true → badge never re-shows).
   for (const [k, v] of dgWorkers) if (v.status === "retired") dgWorkers.delete(k);
-  dgRuns.clear(); // P0.2: drop completion cards on close (bound memory; next run re-renders)
   dgResetStopButton(); // P1.6: never persist a half-armed Stop across close/reopen
   dgSeenAnyEvent = false;
   dgUpdateBadge();
+  // NOTE: dgRuns is NOT cleared here — it's the History store now (its own panel; persists the
+  // session and reloads from disk on History open).
+}
+
+// ── Dedicated History panel ──
+async function openHistory() {
+  if (!historyEl) return;
+  dgShowAllHistory = false;        // reset the render cap on each open
+  await loadDelegateHistory();     // pull the persisted (human-only) runs into dgRuns
+  // Default scope = the ACTIVE workspace if it has runs, else "All" (never opens empty-broken).
+  // `activeWs` is the app's active-workspace global; fall back to the active pane's owner.
+  const scope = activeWs || paneOwner(delegateParentId()) || "";
+  const hasRuns = scope && [...dgRuns.values()].some((r) => (r.workspace_id || "") === scope);
+  histWsFilter = hasRuns ? scope : "__all__";
+  dgExpandedId = dgNewestInScope(); // default-expand the newest run in this scope (accordion)
+  historyEl.classList.remove("hidden");
+  document.getElementById("history-btn")?.classList.add("active");
+  renderHistory();
+}
+function closeHistory() {
+  if (!historyEl) return;
+  historyEl.classList.add("hidden");
+  document.getElementById("history-btn")?.classList.remove("active");
 }
 
 // Auto-surface the panel ONCE per run when its run_id first becomes known (a worker went
@@ -4023,6 +4321,15 @@ if (dgCloseEl) dgCloseEl.onclick = () => closeDelegations();
 // click the scrim (outside the card) to close, mirroring nothing-special — additive nicety
 if (delegationsEl) delegationsEl.addEventListener("click", (e) => { if (e.target === delegationsEl) closeDelegations(); });
 
+// Dedicated History panel wiring (topbar button → open; close; scrim; workspace-scope picker).
+const historyBtnEl = document.getElementById("history-btn");
+if (historyBtnEl) historyBtnEl.onclick = () => openHistory();
+const histCloseEl = document.getElementById("hist-close");
+if (histCloseEl) histCloseEl.onclick = () => closeHistory();
+if (historyEl) historyEl.addEventListener("click", (e) => { if (e.target === historyEl) closeHistory(); });
+const histWsEl = document.getElementById("hist-ws");
+if (histWsEl) histWsEl.addEventListener("change", () => { histWsFilter = histWsEl.value; dgShowAllHistory = false; dgExpandedId = dgNewestInScope(); renderHistory(); });
+
 // Register the two listeners at module load (NOT inside openDelegations) so the map fills
 // even when the panel is closed. Re-render only when the panel is open (cheap when closed).
 if (tauriEvent && tauriEvent.listen) {
@@ -4034,7 +4341,9 @@ if (tauriEvent && tauriEvent.listen) {
     if (p.run_id && !w.runId) w.runId = p.run_id;
     dgIngestLine(w, typeof p.line === "string" ? p.line : "");
     dgMaybeAutoOpen(w);
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
+    // Stream tick → re-render the WORKERS section ONLY. The history section (which can be large) is
+    // untouched here — that split is what keeps a long history from rebuilding on every output line.
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
     dgUpdateBadge();
   });
   tauriEvent.listen("delegate-worker-status", (e) => {
@@ -4045,10 +4354,12 @@ if (tauriEvent && tauriEvent.listen) {
     // "retired" payload is {worker,status} only — DON'T clobber an existing runId/repo with undefined.
     if (p.run_id) w.runId = p.run_id;
     if (p.repo) w.repo = p.repo;
+    if (p.harness) w.harness = p.harness; // for the "streams at completion" note (non-claude buffer)
     if (p.status === "retired") w.status = "retired";
     else if (p.status === "running" && w.status !== "done") w.status = "running";
     dgMaybeAutoOpen(w);
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
+    // Status change → WORKERS section only (a status pill flip never alters the history rows).
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
     dgUpdateBadge();
   });
   // P0.2: run-level completion — ONE event per delegation after synthesis. Carries the verdict
@@ -4067,8 +4378,21 @@ if (tauriEvent && tauriEvent.listen) {
       pr_url: typeof p.pr_url === "string" ? p.pr_url : "",
       // token/cost meter (orchestrator + workers + synthesizer) — absent on old/default builds.
       usage: (p.usage && typeof p.usage === "object") ? p.usage : null,
+      // audit context (also persisted to the run record for the History view).
+      goal: typeof p.goal === "string" ? p.goal : "",
+      ts_ms: typeof p.ts_ms === "number" ? p.ts_ms : 0,
+      // History scope/provenance (v2): live runs carry them so the History panel scopes + filters
+      // a still-open run exactly like a rehydrated one.
+      workspace_id: typeof p.workspace_id === "string" ? p.workspace_id : "",
+      initiator: typeof p.initiator === "string" ? p.initiator : "human",
+      harness: typeof p.harness === "string" ? p.harness : "",
+      model: typeof p.model === "string" ? p.model : "",
     });
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
+    // A run completed → accordion-expand THIS run (newest), collapsing the rest. Re-render the
+    // History panel (new row) if open, and the Delegations panel (finishing worker → done) if open.
+    dgExpandedId = p.run_id;
+    if (historyEl && !historyEl.classList.contains("hidden")) renderHistory();
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
     dgUpdateBadge();
   });
 }
