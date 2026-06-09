@@ -372,16 +372,19 @@ pub struct WorkerSpawn {
     pub prompt_via_stdin: bool,
 }
 
-/// Whether a worker of `harness` may run in WRITE mode (autonomous commit). **opencode is GATED to
-/// report-only**: it escaped the worktree sandbox (see the `worker_spawn` OpenCode arm — it followed
-/// the worktree's `.git` file to the main repo and committed onto the parent `main`), and the `--dir`
-/// isolation fix is not yet LIVE-VERIFIED to confine its writes. So even when the operator armed
-/// `flywheel_apply`, an opencode worker runs report-only (reads + writes its fan-in report, never
-/// auto-commits) until the GUI live-fire confirms `--dir` holds. Every other harness honors the
-/// requested `write_mode`. Pure → unit-tested. Flip opencode back in once the checklist's step C
-/// confirms `--dir` keeps edits inside the worktree.
-pub fn effective_write_mode(harness: Harness, requested: bool) -> bool {
-    requested && !matches!(harness, Harness::OpenCode)
+/// Whether a worker of `harness` may run in WRITE mode (autonomous commit). The seam where a
+/// harness whose isolation/commit posture is unproven gets DOWNGRADED to report-only regardless of
+/// the operator's `flywheel_apply` (the controller says-back when it downgrades).
+///
+/// History: opencode was gated here 2026-06-09 after it ESCAPED the worktree sandbox (it ignored
+/// the spawn cwd, followed the worktree's `.git` file to the parent repo, and committed onto the
+/// parent `main`). The `--dir <worktree>` fix was then LIVE-VERIFIED the same day: a gated
+/// report-only run showed the worker's edit confined to its isolated worktree (`M src/lib.rs` in
+/// the worktree per the run's ground-truth diff) with the parent `main` untouched at the seed —
+/// so the gate was lifted. All harnesses currently honor the requested mode; keep this seam for
+/// the next unproven harness.
+pub fn effective_write_mode(_harness: Harness, requested: bool) -> bool {
+    requested
 }
 
 pub fn worker_spawn(
@@ -1448,13 +1451,12 @@ mod tests {
         );
     }
 
-    // opencode is GATED to report-only until the --dir isolation is live-verified (it escaped the
-    // worktree + committed onto the parent repo's main). Every other harness honors the request.
+    // The write-mode downgrade seam: with no harness currently unproven, EVERY harness honors the
+    // requested mode (opencode's 2026-06-09 gate was lifted after `--dir` confinement was
+    // live-verified — worker edit landed in its isolated worktree, parent main untouched).
     #[test]
-    fn effective_write_mode_gates_only_opencode() {
-        assert!(!effective_write_mode(Harness::OpenCode, true), "opencode write is gated to report-only");
-        assert!(!effective_write_mode(Harness::OpenCode, false), "opencode report-only stays report-only");
-        for h in [Harness::Claude, Harness::Cursor, Harness::Codex, Harness::CommandCode] {
+    fn effective_write_mode_honors_request_for_all_harnesses() {
+        for h in Harness::all() {
             assert!(effective_write_mode(h, true), "{h:?} honors requested write-mode");
             assert!(!effective_write_mode(h, false), "{h:?} honors report-only");
         }
