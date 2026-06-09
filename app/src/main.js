@@ -2377,9 +2377,27 @@ function openBridge() {
     list.appendChild(row);
   }
   document.getElementById("br-goal").value = "";
-  bridgePrdPath = null; // a fresh open drops the last PRD (re-revealed only after a synthesis)
+  bridgePrdPath = null;
   resetBridgePreview();
   restoreBridgeRun(); // re-arms an in-flight run (phase "running") or discards a ghost
+  // No live run? Re-offer the LAST PRD (≤24h) — auto-synth usually finishes with the modal
+  // closed, and reopening must not lose the result of a finished run. A HELD/REJECT-named
+  // doc is still the right Flywheel input on a recon goal (verdict = "bug confirmed, tree
+  // unfixed", which is exactly what the fix cycle is for).
+  if (bridgeUnify && !bridgeRunDir && bridgePhase === "idle") {
+    let prd = null;
+    try { prd = JSON.parse(localStorage.getItem("at_bridge_prd") || "null"); } catch (_) { prd = null; }
+    if (prd && prd.path && Date.now() - (prd.at || 0) < 86400000) {
+      bridgePrdPath = prd.path;
+      setBridgePhase("prd");
+      paintBridgeFlywheelGate();
+      const note = document.getElementById("br-note");
+      if (note) {
+        note.textContent = "Your last run's PRD is ready — review it, then Run Flywheel to ship the fix. (A HELD/REJECT verdict on a recon run means the bug is confirmed and not yet fixed — that's the Flywheel's job.)";
+        note.classList.remove("hidden");
+      }
+    }
+  }
   bridgeEl.classList.remove("hidden");
   requestAnimationFrame(() => document.getElementById("br-goal").focus());
 }
@@ -3091,6 +3109,7 @@ async function dispatchBridge() {
   bridgeAutoFails = 0;
   bridgeReadyPrev = {};
   bridgeDispatchedAt = Date.now();
+  try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // a new run supersedes the old PRD
   if (bridgeRunDir) {
     try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal, panes: dispatchedIds, at: bridgeDispatchedAt, twoWave, verify: bridgeVerifyPending })); } catch (_) {}
   }
@@ -3308,6 +3327,10 @@ async function synthesizeResults(auto = false) {
       // UNIFY seam: keep the modal open — the primary button becomes "Run Flywheel →"
       // (the human reviews the doc, then the gated controller writes the PR).
       bridgePrdPath = path;
+      // persist: auto-synth often completes with the MODAL CLOSED (the run survives close by
+      // design) — without this, reopening drops the finished PRD and the user reopens to a
+      // blank "Plan tasks" with no trace of their run (operator hit exactly that).
+      try { localStorage.setItem("at_bridge_prd", JSON.stringify({ path, at: Date.now() })); } catch (_) {}
       setBridgePhase("prd");
       paintBridgeFlywheelGate(); // surface arm-state at the checkpoint (don't click through blind)
       const note = document.getElementById("br-note");
@@ -3346,6 +3369,7 @@ async function runFlywheelFromPrd() {
     return;
   }
   setBridgePhase("prd");
+  try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // consumed — don't re-offer it
   closeBridge();
   await openFlywheel(); // paints the gate + reveals the repo row if no live pane
   const g = document.getElementById("fw-goal");
