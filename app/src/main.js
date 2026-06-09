@@ -7,6 +7,7 @@ import { openWizard } from "./wizard.js";
 import { reconcilePlan, railMeta } from "./rail-core.js";
 import { paneIdx, survivorIdxList } from "./pane-reopen.js";
 import { expandHarnesses } from "./presets.js";
+import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -3759,6 +3760,7 @@ let dgAutoOpenedRun = null;
 // open / scope-change / completion to the newest in scope; a row click toggles it. null = none open.
 let dgExpandedId = null;
 let dgShowAllHistory = false;          // "show older" toggle (render-cap escape hatch)
+let dgBenchOpen = false;               // P4: "Model benchmarks" rollup expanded? (default collapsed — keep the panel clean)
 const DG_HISTORY_RENDER_CAP = 50;      // newest N rendered; the rest hide behind "show older"
 let histWsFilter = "__all__";          // History workspace scope: "__all__" or a workspace id (set on open)
 // (pane→workspace uses the existing `paneOwner(paneId)`; active workspace = the `activeWs` global.)
@@ -3959,10 +3961,72 @@ function dgBuildDetail(runId, run) {
 // Render the RUN-HISTORY into #hist-list (dedicated panel). Called on History open + on a run
 // COMPLETION only (never per worker-stream tick). Compact one-line rows; detail built lazily; collapsible
 // section header; render-capped at DG_HISTORY_RENDER_CAP with a "show older" escape hatch.
+// P4 BENCHMARK rollup: one row per (harness · model) — avg ⏱ / avg $ / gated pass-rate,
+// FASTEST-first — so "which model is faster/cheaper" is answerable at a glance. Pure math is
+// `benchmarkRows` (bench-core.js, unit-tested); this only paints it. Workspace-scoped to match
+// the history list (same `histWsFilter`). Collapsed by default; the table builds ONLY when open
+// (cheap when closed even with a huge history). Hidden entirely when the scope has no runs.
+function renderBench() {
+  const host = document.getElementById("hist-bench");
+  if (!host) return;
+  host.replaceChildren();
+  const rows = benchmarkRows([...dgRuns.entries()], histWsFilter);
+  if (!rows.length) { host.classList.add("hidden"); return; }
+  host.classList.remove("hidden");
+
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "hist-bench-head";
+  head.setAttribute("aria-expanded", String(dgBenchOpen));
+  const chev = document.createElement("span");
+  chev.className = "dg-row-chev";
+  chev.textContent = dgBenchOpen ? "▾" : "▸";
+  const title = document.createElement("span");
+  title.className = "hist-bench-title";
+  title.textContent = `⚡ Model benchmarks · ${rows.length}`;
+  head.append(chev, title);
+  head.addEventListener("click", () => { dgBenchOpen = !dgBenchOpen; renderBench(); });
+  host.appendChild(head);
+  if (!dgBenchOpen) return;
+
+  const cap = document.createElement("div");
+  cap.className = "hist-bench-cap";
+  cap.textContent = "Fastest first · averages across this workspace's runs (pass-rate over tested runs only).";
+  host.appendChild(cap);
+
+  const table = document.createElement("div");
+  table.className = "hist-bench-table";
+  const hdr = document.createElement("div");
+  hdr.className = "hist-bench-row hist-bench-hdr";
+  for (const [t, cls] of [["Harness · model", "bm-name"], ["Runs", "bm-n"], ["Avg ⏱", "bm-dur"], ["Avg $", "bm-cost"], ["Pass", "bm-pass"]]) {
+    const c = document.createElement("span"); c.className = cls; c.textContent = t; hdr.appendChild(c);
+  }
+  table.appendChild(hdr);
+  rows.forEach((r, i) => {
+    const tr = document.createElement("div");
+    tr.className = "hist-bench-row" + (i === 0 && r.avgDurMs ? " fastest" : "");
+    const name = document.createElement("span");
+    name.className = "bm-name";
+    name.textContent = `${r.harness} · ${r.model}`;
+    name.title = name.textContent + (i === 0 && r.avgDurMs ? " — fastest by avg time" : "");
+    const n = document.createElement("span"); n.className = "bm-n"; n.textContent = String(r.runs);
+    n.title = `${r.timedRuns} timed · ${r.costRuns} with cost`;
+    const dur = document.createElement("span"); dur.className = "bm-dur"; dur.textContent = benchDur(r.avgDurMs);
+    const cost = document.createElement("span"); cost.className = "bm-cost"; cost.textContent = benchCost(r.avgCostUsd, r.costRuns);
+    const pass = document.createElement("span"); pass.className = "bm-pass";
+    pass.textContent = r.passRate === null ? "—" : `${Math.round(r.passRate * 100)}%`;
+    pass.title = r.passRate === null ? "no tested (pass/reject) runs" : `${r.passes}/${r.gatedRuns} tested runs passed`;
+    tr.append(name, n, dur, cost, pass);
+    table.appendChild(tr);
+  });
+  host.appendChild(table);
+}
+
 function renderHistory() {
   const host = document.getElementById("hist-list");
   if (!host) return;
   host.replaceChildren();
+  renderBench(); // P4: refresh the per-model rollup alongside the run list (shares histWsFilter)
   const all = [...dgRuns.entries()].sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]));
   populateHistWsPicker(all);
   // Workspace scope: show only the selected workspace's runs (or all). Human-only is enforced
