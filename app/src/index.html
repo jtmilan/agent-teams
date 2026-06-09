@@ -17,6 +17,7 @@
       <symbol id="i-camera" viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></symbol>
       <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
       <symbol id="i-reload" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.74L21 8"/><path d="M21 3v5h-5"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
       <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
       <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></symbol>
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
@@ -69,6 +70,7 @@
             <button id="bridge-btn" title="Bridge — one goal → a tailored task per pane (⌘⇧O)"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg> Bridge</button>
             <button id="delegate-btn" title="Delegate — spawn throwaway workers for a goal; one merged result returns"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg> Delegate</button>
             <button id="delegations-btn" title="Delegations — watch delegate workers live"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Delegations<span id="dg-badge" class="dg-badge hidden"></span></button>
+            <button id="history-btn" title="History — your past flywheel/delegate runs, scoped to the workspace"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> History</button>
             <button id="flywheel-btn" title="Flywheel — one goal → audit → fix → verify → PR, one press per cycle"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Flywheel</button>
             <button id="browser-btn" title="Browser (⌘B)"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg> Browser</button>
           </span>
@@ -189,16 +191,32 @@
 
     <div id="delegations" class="hidden" role="dialog" aria-modal="true" aria-labelledby="dg-title">
       <div class="modal-card">
-        <h2 id="dg-title"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Delegations — run history &amp; live workers</h2>
-        <p class="modal-sub">Past flywheel/delegate runs (prompt · verdict · cost · report/PR) are kept here and <strong>persist across restarts</strong>; live workers stream below. Runs before this build aren't logged.</p>
+        <h2 id="dg-title"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Delegations — live workers</h2>
+        <p class="modal-sub">Workers from the active run stream here live. Your past runs live in <strong>History</strong>.</p>
         <div class="dg-scroll">
-          <div id="dg-history"></div>
           <div id="dg-workers"></div>
           <p id="dg-empty" class="modal-sub">No delegate workers yet. When you fire a delegation, each worker shows up here live.</p>
         </div>
         <div class="modal-actions">
           <button id="dg-stop" class="dg-stop-btn" disabled>Stop all workers</button>
           <button id="dg-close">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="history" class="hidden" role="dialog" aria-modal="true" aria-labelledby="hist-title">
+      <div class="modal-card">
+        <h2 id="hist-title"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> Run history</h2>
+        <p class="modal-sub">Your past flywheel/delegate runs (prompt · verdict · cost · report/PR), <strong>scoped to a workspace</strong> and persisted across restarts. The autonomous agent's own runs aren't shown.</p>
+        <label class="hist-ws-row">Workspace
+          <select id="hist-ws" class="topbar-sel"></select>
+        </label>
+        <div class="dg-scroll">
+          <div id="hist-list"></div>
+          <p id="hist-empty" class="modal-sub">No runs in this workspace yet. Fire a Flywheel or Delegate run and it'll show up here.</p>
+        </div>
+        <div class="modal-actions">
+          <button id="hist-close">Close</button>
         </div>
       </div>
     </div>

@@ -3363,7 +3363,9 @@ fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketRe
             // The MCP `team_delegate` path stays claude + account-default model (the wire struct
             // carries no harness/model). Worker harness/model selection is the in-app Flywheel
             // button's `delegate` command, which threads the operator's choice through.
-            socket_delegate(app, &parent_id, &goal, max_workers, depth, Harness::Claude, None)
+            // MCP/agent path: no workspace scope, initiator = "agent" (self-delegation → hidden from
+            // the human History view).
+            socket_delegate(app, &parent_id, &goal, max_workers, depth, Harness::Claude, None, String::new(), "agent")
         }
     }
 }
@@ -3428,6 +3430,10 @@ fn socket_delegate(
     depth: u32,
     harness: Harness,
     model: Option<String>,
+    // History scoping/provenance (v2): the workspace this run belongs to, and who started it —
+    // "human" (UI-fired) vs "agent" (MCP self-delegation). Stored on the audit record.
+    workspace_id: String,
+    initiator: &str,
 ) -> SocketResponse {
     // One short critical section to read every runtime fact the gates need.
     let (autonomy_ceiling, cap, parent_known) = {
@@ -3470,15 +3476,17 @@ fn socket_delegate(
         let goal2 = goal.to_string();
         let run2 = run_id.clone();
         let model2 = model;
+        let ws2 = workspace_id;
+        let init2 = initiator.to_string();
         std::thread::spawn(move || {
-            delegate_controller(app2, &parent2, &goal2, workers, depth, &run2, harness, model2);
+            delegate_controller(app2, &parent2, &goal2, workers, depth, &run2, harness, model2, &ws2, &init2);
         });
         SocketResponse::ok("delegation accepted")
             .with_data(agent_teams_core::SocketData::Delegate { run_id, workers })
     }
     #[cfg(not(feature = "delegate-live"))]
     {
-        let _ = (workers, depth, harness, &model); // computed + gate-validated, but the body isn't built.
+        let _ = (workers, depth, harness, &model, workspace_id, initiator); // computed + gate-validated, but the body isn't built.
         SocketResponse::err(
             agent_teams_core::response_code::DELEGATE_UNAVAILABLE,
             "delegate controller is not built in this binary — rebuild with \
@@ -3510,6 +3518,21 @@ struct DelegateRunRecord {
     pr_url: Option<String>,
     #[serde(default)]
     usage: ClaudeUsage,
+    /// The workspace this run was fired from — the History view scopes by it (a run belongs to ONE
+    /// workspace's history). Empty for pre-v2 records (they fall into the "All workspaces" bucket).
+    #[serde(default)]
+    workspace_id: String,
+    /// Who STARTED this run: "human" (you pressed Flywheel/Delegate in the UI) vs "agent" (an
+    /// autonomous agent self-delegated via MCP). The History view shows human-initiated only, so the
+    /// autonomous system's own runs never pollute YOUR history. Defaults to "human" (old records +
+    /// the common case).
+    #[serde(default = "initiator_human")]
+    initiator: String,
+}
+
+/// serde default for `DelegateRunRecord::initiator` — a missing field (old record) reads as human.
+fn initiator_human() -> String {
+    "human".to_string()
 }
 
 /// Append one completed run to the audit log (one JSON object per line). Best-effort — a write
@@ -3550,11 +3573,16 @@ fn append_delegate_run_record(state_root: &Path, rec: &DelegateRunRecord) {
 /// Read the flywheel/delegate run AUDIT log, NEWEST-first, capped. Always-compiled so any build can
 /// review past runs; an absent log → empty, malformed lines → skipped (never errors). The History
 /// view in the Delegations panel renders these so old runs/reports/PRs survive a restart.
-/// Pure: parse a jsonl audit log body → NEWEST-first, capped at 200. Malformed lines skipped
-/// (never errors). Extracted so the ordering/tolerance is unit-testable without a Tauri State.
+/// Pure: parse a jsonl audit log body → NEWEST-first, capped at 200, HUMAN-initiated only. Malformed
+/// lines skipped (never errors). The human filter is the History contract: the view shows the runs
+/// YOU fired, never an autonomous agent's self-delegations. Extracted so ordering/tolerance/filter
+/// are unit-testable without a Tauri State.
 fn parse_run_history(body: &str) -> Vec<DelegateRunRecord> {
-    let mut out: Vec<DelegateRunRecord> =
-        body.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let mut out: Vec<DelegateRunRecord> = body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<DelegateRunRecord>(l).ok())
+        .filter(|r| r.initiator == "human") // YOUR prompts only — agent self-delegations are hidden
+        .collect();
     out.reverse(); // appended oldest→newest; show newest first
     out.truncate(200);
     out
@@ -3608,6 +3636,9 @@ fn delegate(
     depth: Option<u32>,
     harness: Option<String>,
     model: Option<String>,
+    // History scope (v2): the workspace the human fired this from (frontend maps the active pane →
+    // its workspace id). Absent → "" → falls into the History "All workspaces" bucket.
+    workspace_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let allow = {
         let st = app.state::<AppState>();
@@ -3631,7 +3662,8 @@ fn delegate(
         },
     };
     let model = model.filter(|m| !m.trim().is_empty());
-    let resp = socket_delegate(&app, &parent_id, &goal, max_workers.unwrap_or(3), depth.unwrap_or(1), harness, model);
+    // UI/human path: carry the workspace scope + initiator = "human" (shows in YOUR History).
+    let resp = socket_delegate(&app, &parent_id, &goal, max_workers.unwrap_or(3), depth.unwrap_or(1), harness, model, workspace_id.unwrap_or_default(), "human");
     if resp.ok {
         match resp.data {
             Some(agent_teams_core::SocketData::Delegate { run_id, workers }) => {
@@ -4013,6 +4045,8 @@ fn delegate_controller(
     run_id: &str,
     harness: Harness,
     model: Option<String>,
+    workspace_id: &str, // History scope (v2): which workspace this run belongs to
+    initiator: &str,    // "human" (UI) | "agent" (MCP self-delegation) — History shows human only
 ) {
     use std::sync::atomic::Ordering;
     // FIRST line — cleanup owns the whole run (Q5): kills+sweeps workers + releases the slot on
@@ -4310,6 +4344,8 @@ fn delegate_controller(
                 path: report_path.to_string_lossy().to_string(), // the DURABLE copy, not the in-repo path
                 pr_url: pr_url.clone(),
                 usage,
+                workspace_id: workspace_id.to_string(), // History scope (v2)
+                initiator: initiator.to_string(),       // "human" | "agent" — History shows human only
             };
             append_delegate_run_record(&app.state::<AppState>().state_root, &record);
             // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
@@ -4327,6 +4363,10 @@ fn delegate_controller(
                     // audit context surfaced on the card (also persisted in the run record).
                     "goal": record.goal,
                     "ts_ms": ts_ms,
+                    // History scope/provenance (v2): the live card carries them so a still-open run
+                    // is workspace-scoped + human-filtered exactly like a rehydrated one.
+                    "workspace_id": workspace_id,
+                    "initiator": initiator,
                 }),
             );
             say_back(&digest);
@@ -7380,6 +7420,24 @@ mod socket_seam_tests {
         assert_eq!(h[1].usage, ClaudeUsage::default());
         // empty log → empty history, never panics.
         assert!(parse_run_history("").is_empty());
+        // missing `initiator` defaults to human → kept (back-compat for pre-v2 records).
+        assert_eq!(h[0].initiator, "human");
+    }
+
+    // v2 History contract: the view shows HUMAN-initiated runs only — an autonomous agent's
+    // self-delegation (initiator:"agent") is filtered out, and workspace_id round-trips for scoping.
+    #[test]
+    fn parse_run_history_drops_agent_initiated_and_keeps_workspace_id() {
+        let body = "{\"run_id\":\"d-h\",\"initiator\":\"human\",\"workspace_id\":\"ws-1\"}\n\
+                    {\"run_id\":\"d-a\",\"initiator\":\"agent\",\"workspace_id\":\"ws-1\"}\n\
+                    {\"run_id\":\"d-old\"}\n";
+        let h = parse_run_history(body);
+        let ids: Vec<&str> = h.iter().map(|r| r.run_id.as_str()).collect();
+        assert!(ids.contains(&"d-h"), "human-initiated kept");
+        assert!(ids.contains(&"d-old"), "pre-v2 (no initiator → human) kept");
+        assert!(!ids.contains(&"d-a"), "agent self-delegation filtered OUT of human History");
+        let hrec = h.iter().find(|r| r.run_id == "d-h").unwrap();
+        assert_eq!(hrec.workspace_id, "ws-1", "workspace_id round-trips for scoping");
     }
 
     #[test]

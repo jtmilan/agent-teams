@@ -2324,7 +2324,7 @@ async function submitDelegate() {
   if (fire) { fire.disabled = true; fire.textContent = "Delegating…"; }
   try {
     // camelCase args → Tauri maps them to the snake_case Rust params (parent_id/max_workers).
-    const res = await invoke("delegate", { parentId, goal, maxWorkers: dlWorkers, depth: 1 });
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: dlWorkers, depth: 1, workspaceId: paneOwner(parentId) || "" });
     const runId = res && res.run_id ? res.run_id : null;
     const n = res && res.workers != null ? res.workers : dlWorkers;
     showToast(`Delegated to ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch them in Delegations.`);
@@ -2488,7 +2488,7 @@ async function submitFlywheel() {
     // Phase 0 rides the SAME delegate command. camelCase → snake_case Rust params.
     // harness/model = the operator's per-run worker choice (blank model → harness account default).
     const model = (fwModelTextEl()?.value || "").trim();
-    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1, harness: fwHarness, model: model || null });
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1, harness: fwHarness, model: model || null, workspaceId: paneOwner(parentId) || "" });
     const runId = res && res.run_id ? res.run_id : null;
     const n = res && res.workers != null ? res.workers : fwWorkers;
     showToast(`Flywheel cycle started — ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch it in Delegations; the result card lands when it settles.`);
@@ -3695,6 +3695,7 @@ if (tauriEvent && tauriEvent.listen) {
 //       textContent — NEVER innerHTML — because a worker's stdout is most-untrusted model
 //       output (XSS).
 const delegationsEl = document.getElementById("delegations");
+const historyEl = document.getElementById("history"); // dedicated run-history panel (workspace-scoped)
 const dgWorkers = new Map(); // worker -> { status, runId, repo, lines:[{kind,text}], finalDoc }
 const dgRuns = new Map(); // run_id -> { verdict, path, digest } — run-level completion card (P0.2)
 const DG_MAX_LINES = 200;    // cap the in-memory + rendered feed for a long run
@@ -3705,17 +3706,16 @@ let dgSeenAnyEvent = false;
 // run (new run_id) auto-opens again.
 let dgAutoOpenedRun = null;
 
-// ── Run-history view state (lives in JS, NOT the DOM, so it survives a re-render). The history
-// section can grow large, so: it renders in its OWN container (#dg-history) on open + completion
-// only — NOT on every worker-stream tick (those touch #dg-workers via renderWorkers) — and each
-// run is a COMPACT one-line row that expands its full detail lazily on click. ──
+// ── Run-history view state (lives in JS, NOT the DOM, so it survives a re-render). History renders
+// in the dedicated #history panel (#hist-list) on open + on a run completion — NOT on every
+// worker-stream tick (those touch #dg-workers via renderWorkers). Each run is a COMPACT one-line row
+// that expands its detail lazily on click. The view is WORKSPACE-SCOPED via histWsFilter. ──
 const dgExpanded = new Set();          // run_ids whose detail is expanded (toggle, survives re-render)
 let dgShowAllHistory = false;          // "show older" toggle (render-cap escape hatch)
 let dgDidAutoExpand = false;           // auto-expand the newest ONCE (then respect user toggles)
 const DG_HISTORY_RENDER_CAP = 50;      // newest N rendered; the rest hide behind "show older"
-const DG_HISTORY_COLLAPSED_KEY = "at_dg_history_collapsed";
-function dgHistoryCollapsed() { return localStorage.getItem(DG_HISTORY_COLLAPSED_KEY) === "1"; }
-function setDgHistoryCollapsed(v) { try { localStorage.setItem(DG_HISTORY_COLLAPSED_KEY, v ? "1" : "0"); } catch (_) {} }
+let histWsFilter = "__all__";          // History workspace scope: "__all__" or a workspace id (set on open)
+// (pane→workspace uses the existing `paneOwner(paneId)`; active workspace = the `activeWs` global.)
 
 // Compact relative time ("just now" / "5m" / "3h" / "2d", else a date). For the one-line row.
 function dgRelTime(ts) {
@@ -3784,10 +3784,8 @@ function dgIngestLine(w, rawLine) {
 // textContent for every model-derived string.
 function renderDelegations() {
   if (!delegationsEl) return;
-  // FULL render (panel open): both sections. Worker-stream ticks call renderWorkers() ONLY (see the
-  // listeners) so a growing run-history is NEVER rebuilt per worker line — that per-tick rebuild of
-  // every history row was the slowdown as history grew.
-  renderHistory();
+  // Delegations is LIVE-WORKERS-ONLY now — run history lives in its own #history panel. (This is
+  // also the render efficiency win: worker-stream ticks only ever rebuild the small workers list.)
   renderWorkers();
 }
 
@@ -3874,32 +3872,28 @@ function dgBuildDetail(run) {
   return wrap;
 }
 
-// Render the RUN-HISTORY section into #dg-history. Called on open + on a run COMPLETION only (never
-// per worker-stream tick). Compact one-line rows; detail built lazily for expanded rows; collapsible
+// Render the RUN-HISTORY into #hist-list (dedicated panel). Called on History open + on a run
+// COMPLETION only (never per worker-stream tick). Compact one-line rows; detail built lazily; collapsible
 // section header; render-capped at DG_HISTORY_RENDER_CAP with a "show older" escape hatch.
 function renderHistory() {
-  const host = document.getElementById("dg-history");
+  const host = document.getElementById("hist-list");
   if (!host) return;
   host.replaceChildren();
-  const runsSorted = [...dgRuns.entries()].sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]));
-  dgUpdateEmpty();
-  if (!runsSorted.length) return;
+  const all = [...dgRuns.entries()].sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]));
+  populateHistWsPicker(all);
+  // Workspace scope: show only the selected workspace's runs (or all). Human-only is enforced
+  // backend-side (parse_run_history) + by the live event carrying initiator:"human".
+  const filtered = histWsFilter === "__all__"
+    ? all
+    : all.filter(([, r]) => (r.workspace_id || "") === histWsFilter);
+  const empty = document.getElementById("hist-empty");
+  if (empty) empty.classList.toggle("hidden", filtered.length > 0);
+  if (!filtered.length) return;
 
-  // Auto-expand the newest run ONCE (latest result visible without a click); afterwards respect the
-  // user's toggles (don't fight a manual collapse of the newest).
-  if (!dgDidAutoExpand) { dgExpanded.add(runsSorted[0][0]); dgDidAutoExpand = true; }
+  // Auto-expand the newest run ONCE (latest result visible without a click).
+  if (!dgDidAutoExpand) { dgExpanded.add(filtered[0][0]); dgDidAutoExpand = true; }
 
-  const collapsed = dgHistoryCollapsed();
-  const header = document.createElement("button");
-  header.type = "button";
-  header.className = "dg-section dg-section-toggle";
-  header.setAttribute("aria-expanded", String(!collapsed));
-  header.textContent = `${collapsed ? "▸" : "▾"} Run history · ${runsSorted.length}`;
-  header.addEventListener("click", () => { setDgHistoryCollapsed(!collapsed); renderHistory(); });
-  host.appendChild(header);
-  if (collapsed) return;
-
-  const visible = dgShowAllHistory ? runsSorted : runsSorted.slice(0, DG_HISTORY_RENDER_CAP);
+  const visible = dgShowAllHistory ? filtered : filtered.slice(0, DG_HISTORY_RENDER_CAP);
   const rows = document.createElement("div"); // ONE rounded panel; rows are thin divided list items
   rows.className = "dg-rows";
   host.appendChild(rows);
@@ -3951,14 +3945,47 @@ function renderHistory() {
     rows.appendChild(rcard);
   }
 
-  if (!dgShowAllHistory && runsSorted.length > DG_HISTORY_RENDER_CAP) {
+  if (!dgShowAllHistory && filtered.length > DG_HISTORY_RENDER_CAP) {
     const more = document.createElement("button");
     more.type = "button";
     more.className = "dg-show-older";
-    more.textContent = `Show older (${runsSorted.length - DG_HISTORY_RENDER_CAP})`;
+    more.textContent = `Show older (${filtered.length - DG_HISTORY_RENDER_CAP})`;
     more.addEventListener("click", () => { dgShowAllHistory = true; renderHistory(); });
     host.appendChild(more);
   }
+}
+
+// Populate the #hist-ws workspace picker from the workspaces present in the run set (+ "All
+// workspaces"). Only rebuilds when the option set changes, so it never clobbers the user's
+// selection mid-interaction. Workspace NAMES come from the live `workspaces` map (fallback: id).
+function populateHistWsPicker(all) {
+  const sel = document.getElementById("hist-ws");
+  if (!sel) return;
+  const ids = [];
+  const seen = new Set();
+  for (const [, r] of all) {
+    const id = r.workspace_id || "";
+    if (!seen.has(id)) { seen.add(id); ids.push(id); }
+  }
+  const opts = [["__all__", "All workspaces"]];
+  for (const id of ids) {
+    if (id === "") { opts.push(["", "(no workspace)"]); continue; }
+    const ws = workspaces[id];
+    opts.push([id, ws && ws.name ? ws.name : id]);
+  }
+  const sig = opts.map((o) => o[0]).join("|");
+  if (sel.dataset.sig !== sig) {
+    sel.replaceChildren();
+    for (const [val, label] of opts) {
+      const o = document.createElement("option");
+      o.value = val; o.textContent = label;
+      sel.appendChild(o);
+    }
+    sel.dataset.sig = sig;
+  }
+  // keep the picker synced to histWsFilter; if the scoped workspace vanished, fall back to All.
+  if (![...sel.options].some((o) => o.value === histWsFilter)) histWsFilter = "__all__";
+  sel.value = histWsFilter;
 }
 
 // Render the LIVE-WORKERS section into #dg-workers. Called on EVERY worker-stream tick — cheap
@@ -4012,10 +4039,11 @@ function renderWorkers() {
   dgUpdateStop(); // P1.6: keep the Stop button's enabled state in sync
 }
 
-// #dg-empty shows only when there is NOTHING to show (no history runs AND no live workers).
+// #dg-empty shows only when there are NO live workers (Delegations is workers-only now; past runs
+// live in the History panel with its own #hist-empty).
 function dgUpdateEmpty() {
   const empty = document.getElementById("dg-empty");
-  if (empty) empty.classList.toggle("hidden", dgWorkers.size > 0 || dgRuns.size > 0);
+  if (empty) empty.classList.toggle("hidden", dgWorkers.size > 0);
 }
 
 // Toolbar badge: count of workers currently "running" (so a fired delegation is noticeable
@@ -4035,19 +4063,16 @@ function dgUpdateBadge() {
 
 function openDelegations() {
   if (!delegationsEl) return;
-  renderDelegations();
+  renderDelegations(); // live workers only
   delegationsEl.classList.remove("hidden");
   document.getElementById("delegations-btn")?.classList.add("active");
   const badge = document.getElementById("dg-badge");
   if (badge) badge.classList.add("hidden"); // clear the badge on open
-  loadDelegateHistory(); // rehydrate past runs (survives restart) → re-renders when loaded
 }
 
-// AUDIT TRAIL: rehydrate past flywheel/delegate runs from the persisted log (delegate_run_history)
-// so old runs/reports/PRs/costs survive an app restart — the in-memory dgRuns alone would lose them.
-// History records that aren't already a live card are merged in (marked historic); a live card for
-// the same run_id wins (it has the digest). Re-renders after merge. Best-effort (older backend
-// without the command → no-op).
+// AUDIT TRAIL: rehydrate past runs from the persisted log (delegate_run_history → HUMAN-initiated,
+// newest 200) into dgRuns so the History panel survives an app restart. Records already present (a
+// live card) are skipped. Re-renders the History panel if it's open. Best-effort (older backend → no-op).
 async function loadDelegateHistory() {
   if (!hasTauri()) return;
   let hist;
@@ -4065,11 +4090,13 @@ async function loadDelegateHistory() {
       usage: (r.usage && typeof r.usage === "object") ? r.usage : null,
       goal: r.goal || "",
       ts_ms: r.ts_ms || 0,
+      workspace_id: r.workspace_id || "", // History scope
+      initiator: r.initiator || "human",
       historic: true,
     });
     added = true;
   }
-  if (added && delegationsEl && !delegationsEl.classList.contains("hidden")) renderHistory();
+  if (added && historyEl && !historyEl.classList.contains("hidden")) renderHistory();
 }
 function closeDelegations() {
   if (!delegationsEl) return;
@@ -4078,10 +4105,31 @@ function closeDelegations() {
   // prune RETIRED workers from prior runs (bound memory — review LOW) and re-arm the badge so
   // the NEXT delegation re-alerts (dgSeenAnyEvent otherwise sticks true → badge never re-shows).
   for (const [k, v] of dgWorkers) if (v.status === "retired") dgWorkers.delete(k);
-  dgRuns.clear(); // P0.2: drop completion cards on close (bound memory; next run re-renders)
   dgResetStopButton(); // P1.6: never persist a half-armed Stop across close/reopen
   dgSeenAnyEvent = false;
   dgUpdateBadge();
+  // NOTE: dgRuns is NOT cleared here — it's the History store now (its own panel; persists the
+  // session and reloads from disk on History open).
+}
+
+// ── Dedicated History panel ──
+async function openHistory() {
+  if (!historyEl) return;
+  dgShowAllHistory = false;        // reset the render cap on each open
+  await loadDelegateHistory();     // pull the persisted (human-only) runs into dgRuns
+  // Default scope = the ACTIVE workspace if it has runs, else "All" (never opens empty-broken).
+  // `activeWs` is the app's active-workspace global; fall back to the active pane's owner.
+  const scope = activeWs || paneOwner(delegateParentId()) || "";
+  const hasRuns = scope && [...dgRuns.values()].some((r) => (r.workspace_id || "") === scope);
+  histWsFilter = hasRuns ? scope : "__all__";
+  historyEl.classList.remove("hidden");
+  document.getElementById("history-btn")?.classList.add("active");
+  renderHistory();
+}
+function closeHistory() {
+  if (!historyEl) return;
+  historyEl.classList.add("hidden");
+  document.getElementById("history-btn")?.classList.remove("active");
 }
 
 // Auto-surface the panel ONCE per run when its run_id first becomes known (a worker went
@@ -4174,6 +4222,15 @@ if (dgCloseEl) dgCloseEl.onclick = () => closeDelegations();
 // click the scrim (outside the card) to close, mirroring nothing-special — additive nicety
 if (delegationsEl) delegationsEl.addEventListener("click", (e) => { if (e.target === delegationsEl) closeDelegations(); });
 
+// Dedicated History panel wiring (topbar button → open; close; scrim; workspace-scope picker).
+const historyBtnEl = document.getElementById("history-btn");
+if (historyBtnEl) historyBtnEl.onclick = () => openHistory();
+const histCloseEl = document.getElementById("hist-close");
+if (histCloseEl) histCloseEl.onclick = () => closeHistory();
+if (historyEl) historyEl.addEventListener("click", (e) => { if (e.target === historyEl) closeHistory(); });
+const histWsEl = document.getElementById("hist-ws");
+if (histWsEl) histWsEl.addEventListener("change", () => { histWsFilter = histWsEl.value; dgShowAllHistory = false; renderHistory(); });
+
 // Register the two listeners at module load (NOT inside openDelegations) so the map fills
 // even when the panel is closed. Re-render only when the panel is open (cheap when closed).
 if (tauriEvent && tauriEvent.listen) {
@@ -4224,11 +4281,16 @@ if (tauriEvent && tauriEvent.listen) {
       // audit context (also persisted to the run record for the History view).
       goal: typeof p.goal === "string" ? p.goal : "",
       ts_ms: typeof p.ts_ms === "number" ? p.ts_ms : 0,
+      // History scope/provenance (v2): live runs carry them so the History panel scopes + filters
+      // a still-open run exactly like a rehydrated one.
+      workspace_id: typeof p.workspace_id === "string" ? p.workspace_id : "",
+      initiator: typeof p.initiator === "string" ? p.initiator : "human",
     });
-    // A run completed → auto-expand THIS run (show the fresh result) + re-render BOTH sections (new
-    // history row; the finishing worker's card may flip to done). Completion is rare (one per run).
+    // A run completed → auto-expand THIS run (show the fresh result). Re-render the History panel
+    // (new row) if it's open, and the Delegations panel (the finishing worker flips to done) if open.
     dgExpanded.add(p.run_id);
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderDelegations();
+    if (historyEl && !historyEl.classList.contains("hidden")) renderHistory();
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
     dgUpdateBadge();
   });
 }

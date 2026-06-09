@@ -293,7 +293,7 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 }
 
 .hidden { display: none !important; }
-#modal, #bridge, #delegate, #speak, #flywheel {
+#modal, #bridge, #delegate, #speak, #flywheel, #history {
   position: fixed; inset: 0; background: var(--scrim);
   display: flex; align-items: center; justify-content: center;
 }
@@ -563,14 +563,23 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 /* Bound the panel to the viewport + lay it out as a column: the title + description stay pinned at
    the top and the Stop/Close actions at the bottom, while ONLY the run list scrolls between them.
    Without this the card grows with history and spills past the top/bottom of the window. */
-#delegations .modal-card { width: 680px; max-width: 92vw; max-height: 88vh; display: flex; flex-direction: column; }
+#delegations .modal-card,
+#history .modal-card { width: 680px; max-width: 92vw; max-height: 88vh; display: flex; flex-direction: column; }
 #delegations .modal-card > h2,
 #delegations .modal-card > .modal-sub,
-#delegations .modal-card > .modal-actions { flex: 0 0 auto; }
-/* the single internal scroll region (history + live workers). min-height:0 lets a flex child scroll. */
+#delegations .modal-card > .modal-actions,
+#history .modal-card > h2,
+#history .modal-card > .modal-sub,
+#history .modal-card > .hist-ws-row,
+#history .modal-card > .modal-actions { flex: 0 0 auto; }
+/* the single internal scroll region. min-height:0 lets a flex child scroll. */
 .dg-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 0 calc(-1 * var(--s-2)); padding: 0 var(--s-2); }
-#delegations .modal-card h2 { display: inline-flex; align-items: center; gap: var(--s-2); }
-#delegations .modal-card h2 .icon { width: 15px; height: 15px; }
+#delegations .modal-card h2, #history .modal-card h2 { display: inline-flex; align-items: center; gap: var(--s-2); }
+#delegations .modal-card h2 .icon, #history .modal-card h2 .icon { width: 15px; height: 15px; }
+/* the workspace scope picker pinned above the history list. */
+.hist-ws-row { display: flex; align-items: center; gap: var(--s-2); margin: 0 0 var(--s-3); font-size: 12px; color: var(--muted); }
+.hist-ws-row select { flex: 1 1 auto; }
+#hist-empty { margin-top: var(--s-2); }
 #dg-list { display: flex; flex-direction: column; gap: var(--s-3); max-height: 60vh; overflow-y: auto; margin-bottom: var(--s-3); }
 .dg-worker { background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-3); padding: var(--s-3); }
 .dg-worker-head { display: flex; align-items: center; gap: var(--s-2); margin-bottom: var(--s-2); }
