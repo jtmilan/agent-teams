@@ -2522,7 +2522,17 @@ async function openFlywheel() {
   if (!flywheelEl) return;
   const err = document.getElementById("fw-error");
   if (err) err.textContent = "";
-  if (!delegateParentId()) { showToast("Open a workspace with at least one live agent first"); return; }
+  // P3 hybrid bootstrap: a live agent is NO LONGER required — if none is open, reveal a repo-folder
+  // row and the cycle auto-creates a 1-pane workspace there ("plug in an idea + a repo, no setup").
+  const noPane = !delegateParentId();
+  const repoRow = document.getElementById("fw-repo-row");
+  if (repoRow) repoRow.classList.toggle("hidden", !noPane);
+  if (noPane) {
+    const repoEl = document.getElementById("fw-repo");
+    if (repoEl && !repoEl.value && hasTauri()) {
+      try { repoEl.value = await invoke("default_folder"); } catch (_) {}
+    }
+  }
   // keep any prior goal so re-pressing (the per-press loop) can iterate on it.
   fwWorkers = 3;
   for (const t of flywheelEl.querySelectorAll("#fw-count .count-tile")) {
@@ -2553,11 +2563,39 @@ async function submitFlywheel() {
   if (err) err.textContent = "";
   const goal = (document.getElementById("fw-goal")?.value || "").trim();
   if (!goal) { if (err) err.textContent = "Enter a goal first."; return; }
-  const parentId = delegateParentId();
-  if (!parentId) { if (err) err.textContent = "No live parent pane to start a cycle from."; return; }
   if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
-  if (!(await ensureRepoArmed(parentId, err))) return; // §9.3: one-time arm-confirm per repo
   const fire = document.getElementById("fw-fire");
+  // P3 hybrid bootstrap: use the live agent if there is one, else AUTO-CREATE a 1-pane workspace on
+  // the entered repo folder and delegate from THAT pane (captured explicitly — never guess a pane
+  // from another repo). The new pane may be queued over the cap → poll until it's live (≤8s).
+  let parentId = delegateParentId();
+  if (!parentId) {
+    const repo = (document.getElementById("fw-repo")?.value || "").trim();
+    if (!repo) { if (err) err.textContent = "No live agent — enter a repo folder to auto-create a workspace, or open one first."; return; }
+    let ok = false;
+    try { ok = await invoke("path_is_dir", { path: repo }); } catch (_) { ok = false; }
+    if (!ok) { if (err) err.textContent = "Folder not found: " + repo; return; }
+    if (fire) { fire.disabled = true; fire.textContent = "Creating workspace…"; }
+    try {
+      const name = repo.split("/").filter(Boolean).pop() || "workspace";
+      const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+      const wsId = await createWorkspace({ name, color, repo, harness: fwHarness, count: 1 });
+      parentId = workspaces[wsId] && workspaces[wsId].paneIds && workspaces[wsId].paneIds[0];
+      for (let i = 0; i < 40 && parentId && !sessions[parentId]; i++) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    } catch (e) {
+      if (err) err.textContent = "Couldn't create a workspace: " + e;
+      if (fire) { fire.disabled = false; fire.textContent = "Start cycle →"; }
+      return;
+    }
+    if (!parentId || !sessions[parentId]) {
+      if (err) err.textContent = "The auto-created agent didn't come live (it may be queued — free a slot or open a 1-pane workspace manually).";
+      if (fire) { fire.disabled = false; fire.textContent = "Start cycle →"; }
+      return;
+    }
+  }
+  if (!(await ensureRepoArmed(parentId, err))) { if (fire) { fire.disabled = false; fire.textContent = "Start cycle →"; } return; } // §9.3 arm-confirm
   if (fire) { fire.disabled = true; fire.textContent = "Starting cycle…"; }
   try {
     // Phase 0 rides the SAME delegate command. camelCase → snake_case Rust params.
