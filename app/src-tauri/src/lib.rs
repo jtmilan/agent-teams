@@ -4350,6 +4350,216 @@ fn occupied_slots(live_ids: &std::collections::HashSet<String>, queue: &[QueueRo
     live_ids.iter().filter(|id| !free.contains(id.as_str())).count()
 }
 
+// ───────────────────────── P2: the split & merge COORDINATOR (SYNTHESIS §6) ─────────────────────
+//
+// Stage 1 (git fast-path) is `fold_pane_branches` — disjoint hunks merge with zero LLM, conflicting
+// branches are SKIPPED (accum stays marker-free). Stage 2 (NET-NEW, here) reconciles those skipped
+// branches with an LLM: a headless claude coordinator (push-DENIED worker allowlist) runs IN the
+// existing integ worktree, resolves the `<<<<<<<` markers one branch at a time PAIRWISE against the
+// clean accumulator, and the CONTROLLER (not the worker) runs the authoritative test as the arbiter.
+// Ground-truthed (git grep markers + status-porcelain + the cargo gate) — the worker's report is
+// never trusted, and worker_git_deny_env keeps it from pushing. v1 = the INNER per-branch loop only
+// (a semantic Reject routes to final.HELD.md, no outer re-coordinate — §6 v2).
+
+/// Branches the git fast-path SKIPPED for a real CONFLICT (not "no commit") — the inputs to
+/// `coordinate_merge`. Pure → unit-tested. (Skip reasons set in `fold_pane_branches`.)
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn conflicting_branches(skipped: &[Skipped]) -> Vec<String> {
+    skipped
+        .iter()
+        .filter(|s| s.why.contains("conflict"))
+        .map(|s| format!("agent-teams/{}", s.pane))
+        .collect()
+}
+
+/// Per-branch reconcile attempts before giving up (the INNER v1 loop bound).
+#[cfg(feature = "delegate-live")]
+const DELEGATE_COORD_ITER_CAP: u32 = 3;
+/// Wall-clock budget for ONE coordinator-worker reconcile pass.
+#[cfg(feature = "delegate-live")]
+const DELEGATE_COORD_DEADLINE_SECS: u64 = 600;
+
+/// The reconcile prompt for the coordinator worker (STATIC framing + the goal + the branch; no
+/// untrusted templating beyond the human goal, same as the synthesizer).
+#[cfg(feature = "delegate-live")]
+fn build_reconcile_prompt(goal: &str, branch: &str) -> String {
+    format!(
+        "You are the COORDINATOR resolving a Git merge conflict in this integration worktree (your \
+         current directory). The working tree contains files with conflict markers \
+         (<<<<<<<, =======, >>>>>>>) from merging `{branch}` into the combined integration of all the \
+         workers' fixes.\n\nThe shared goal was:\n{goal}\n\n\
+         For EVERY file that has conflict markers: COMBINE both sides into ONE coherent, correct \
+         version that satisfies the goal — do NOT just pick one side or discard the other's work; \
+         reconcile the intent of both. Remove ALL conflict markers. Touch ONLY files that have \
+         markers. Then run the project's tests (e.g. `cargo test`) and fix anything you broke. When \
+         the tree is marker-free and builds, run `git add -A` and \
+         `git commit -m \"coordinate: reconcile {branch}\"`. Do NOT push."
+    )
+}
+
+/// Spawn the coordinator worker: headless `claude -p` with the WORKER allowlist (commit yes / push
+/// DENIED) running IN the integ worktree (cwd = integ_wt), prompt on STDIN (the variadic
+/// `--allowedTools` must stay last), worker_git_deny_env + process-group as for any worker. BLOCKS
+/// until the child exits or the deadline (then kills the whole group). NOTE: it runs in the
+/// PRE-EXISTING full-checkout integ worktree — it does NOT call `add_worktree`, dodging the
+/// reuse-branch sparse-checkout landmine (§6.2) that could silently drop files.
+#[cfg(feature = "delegate-live")]
+fn spawn_coordinator_worker(
+    integ_wt: &Path,
+    prompt: &str,
+    model: Option<&str>,
+    deadline: std::time::Duration,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut args: Vec<String> = vec![
+        "-p".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--no-session-persistence".into(),
+    ];
+    if let Some(m) = model {
+        args.push("--model".into());
+        args.push(m.to_string());
+    }
+    // worker_args ends with the variadic --allowedTools → MUST be last; prompt therefore goes on stdin.
+    args.extend(supervisor::worker_args(supervisor::Harness::Claude, true, true, &[integ_wt.to_path_buf()]));
+    let mut cmd = Command::new("claude");
+    cmd.args(&args)
+        .current_dir(integ_wt)
+        .env("PATH", supervisor::harness_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let (sets, removes) = supervisor::worker_git_deny_env();
+    for (k, v) in sets {
+        cmd.env(k, v);
+    }
+    for k in removes {
+        cmd.env_remove(k);
+    }
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("coordinator spawn failed: {e}"))?;
+    let pgid = child.id();
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes());
+        let _ = stdin.flush();
+    }
+    let at = std::time::Instant::now() + deadline;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                return if st.success() { Ok(()) } else { Err("coordinator worker exited nonzero".into()) }
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= at {
+                    let _ = std::process::Command::new("/bin/kill").args(["-9", &format!("-{pgid}")]).output();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("coordinator worker TIMED OUT".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            Err(e) => return Err(format!("coordinator worker wait error: {e}")),
+        }
+    }
+}
+
+/// The INNER reconcile loop: for each conflicting branch, materialize the marker tree in the integ
+/// worktree, spawn the coordinator to resolve+commit, GROUND-TRUTH (markers gone via git grep +
+/// committed via status-porcelain), advance the accumulator. Then the CONTROLLER runs the
+/// authoritative test over the fully-reconciled tree — that cargo gate is the only arbiter of
+/// `integ_clean`. Returns true iff every branch reconciled AND the merged tree tests Pass. Honors
+/// the kill-switch every iteration.
+#[cfg(feature = "delegate-live")]
+fn coordinate_merge(
+    integ_wt: &Path,
+    pending_branches: &[String],
+    goal: &str,
+    model: Option<&str>,
+    iter_cap: u32,
+    cancelled: &dyn Fn() -> bool,
+    say_back: &dyn Fn(&str),
+) -> bool {
+    for branch in pending_branches {
+        let mut resolved = false;
+        for _iter in 0..iter_cap {
+            if cancelled() {
+                return false;
+            }
+            // accum = the integ tree's current HEAD (marker-free between branches).
+            let Some(accum) = git_capture(integ_wt, &["rev-parse", "HEAD"]).filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            let base = git_capture(integ_wt, &["merge-base", &accum, branch])
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| accum.clone());
+            // merge-tree accum + branch → a tree carrying <<<<<<< markers in the conflicting files.
+            let mt = std::process::Command::new("git")
+                .arg("-C")
+                .arg(integ_wt)
+                .args(["merge-tree", "--write-tree", &format!("--merge-base={base}"), &accum, branch])
+                .env("PATH", supervisor::harness_path())
+                .output();
+            let tree = match &mt {
+                Ok(o) => String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().to_string(),
+                Err(_) => String::new(),
+            };
+            if tree.is_empty() {
+                continue;
+            }
+            // commit the marker tree onto accum, reset the worktree to show the markers on disk.
+            let Some(marker_commit) =
+                git_capture(integ_wt, &["commit-tree", &tree, "-p", &accum, "-m", &format!("reconcile-base {branch}")])
+                    .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if git_capture(integ_wt, &["reset", "--hard", &marker_commit]).is_none() {
+                continue;
+            }
+            // the LLM resolves the markers + commits (push-denied).
+            let prompt = build_reconcile_prompt(goal, branch);
+            if spawn_coordinator_worker(integ_wt, &prompt, model, std::time::Duration::from_secs(DELEGATE_COORD_DEADLINE_SECS)).is_err() {
+                continue;
+            }
+            // GROUND-TRUTH (never trust the worker's report):
+            // 1. no conflict markers remain anywhere in the tracked tree.
+            let markers = std::process::Command::new("git")
+                .arg("-C")
+                .arg(integ_wt)
+                .args(["grep", "-l", "^<<<<<<<"])
+                .env("PATH", supervisor::harness_path())
+                .output();
+            let has_markers = markers.map(|o| !o.stdout.is_empty()).unwrap_or(true);
+            if has_markers {
+                continue;
+            }
+            // 2. the worker COMMITTED (a clean working tree — markers resolved AND staged+committed).
+            let dirty = git_capture(integ_wt, &["status", "--porcelain"])
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(true);
+            if dirty {
+                continue;
+            }
+            resolved = true;
+            break;
+        }
+        if !resolved {
+            say_back(&format!("[flywheel] could not reconcile {branch} within {iter_cap} attempt(s)"));
+            return false;
+        }
+    }
+    // The cargo gate is THE arbiter — the CONTROLLER tests the fully-reconciled tree (the worker
+    // can't fake a Pass and can't push). integ_clean iff coherent AND tested green.
+    matches!(run_authoritative_tests(integ_wt).verdict, TestVerdict::Pass)
+}
+
 /// The LIVE delegate controller (Phase-16 autonomous workers), run on a DETACHED thread so it
 /// NEVER blocks the serial socket accept loop (review Q1). HEADLESS worker model (2026-06-07,
 /// after the PTY model stalled at startup dialogs/plan-mode + the long-task no-submit): resolve
@@ -4610,15 +4820,37 @@ fn delegate_controller(
         let res = assemble_integration_blocking(Path::new(&repo), &integ_id, &dispatched_ids);
         match &res.worktree {
             Some(wt) => {
-                integ_clean = res.pass; // res.pass == ok && conflicts.is_empty()
+                integ_clean = res.pass; // res.pass == ok && conflicts.is_empty() (git fast-path)
                 let body = serde_json::json!({ "worktree": wt }).to_string();
                 let _ = std::fs::write(integration_marker_path(&dirp), body);
-                let note = if res.conflicts.is_empty() {
-                    String::new()
+                if res.conflicts.is_empty() {
+                    say_back(&format!("[flywheel] folded {} fix(es) into an integration tree", dispatched_ids.len()));
                 } else {
-                    format!(" — {} file(s) conflicted and were skipped (see report)", res.conflicts.len())
-                };
-                say_back(&format!("[flywheel] folded {} fix(es) into an integration tree{note}", dispatched_ids.len()));
+                    // P2 COORDINATE (SYNTHESIS §6): the git fast-path SKIPPED conflicting branches.
+                    // Run the LLM reconciler over them IN the integ tree (claude, push-denied,
+                    // ground-truthed); integ_clean is RECOMPUTED from the coordinator's cargo gate,
+                    // never asserted. A failure HOLDS the auto-PR (integ_clean stays false).
+                    let pending = conflicting_branches(&res.skipped);
+                    say_back(&format!(
+                        "[flywheel] {} file(s) conflicted across {} branch(es) — coordinating an intelligent merge…",
+                        res.conflicts.len(),
+                        pending.len()
+                    ));
+                    integ_clean = coordinate_merge(
+                        Path::new(wt),
+                        &pending,
+                        goal,
+                        model.as_deref(),
+                        DELEGATE_COORD_ITER_CAP,
+                        &cancelled,
+                        &say_back,
+                    );
+                    say_back(if integ_clean {
+                        "[flywheel] coordinator reconciled every conflict — integration tree is coherent + tests green"
+                    } else {
+                        "[flywheel] coordinator could not fully reconcile (or the merged tree failed tests) — auto-PR HELD; see the report"
+                    });
+                }
             }
             None => say_back(&format!("[flywheel] integration fold degraded ({}) — testing against main", res.note)),
         }
@@ -6658,6 +6890,19 @@ mod integration_tests {
         std::fs::create_dir_all(&other).unwrap();
         assert!(!is_trusted_repo(&allow, &other), "a different repo stays unarmed");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // P2: the coordinator reconciles ONLY branches the fast-path skipped for a real CONFLICT —
+    // a "no commit" or git-error skip is NOT a conflict to merge.
+    #[test]
+    fn conflicting_branches_picks_only_conflict_skips() {
+        let skipped = vec![
+            Skipped { pane: "w0".into(), why: "no bridge commit on its branch".into() },
+            Skipped { pane: "w1".into(), why: "3-way merge conflict — left for human resolution, not auto-merged".into() },
+            Skipped { pane: "w2".into(), why: "merge-tree error (exit 128): bad object".into() },
+        ];
+        assert_eq!(conflicting_branches(&skipped), vec!["agent-teams/w1".to_string()]);
+        assert!(conflicting_branches(&[]).is_empty());
     }
 
     fn git(dir: &Path, args: &[&str]) {
