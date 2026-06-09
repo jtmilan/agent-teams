@@ -1363,6 +1363,34 @@ mod tests {
         assert_eq!(ccd.args.last().map(String::as_str), Some("-p"), "commandcode -p stays LAST with extra_dirs");
     }
 
+    // P3: report-only symmetry for the coarse auto-approve harnesses. WITHOUT write_mode (and no
+    // run dir), cursor/opencode must NOT carry the §9.2 push-capable auto-approve flags — a
+    // report-only worker reads + writes its fan-in report and never auto-commits. Mirrors the
+    // codex report-only assertion above. (cursor/opencode have no path sandbox, so unlike codex a
+    // run dir alone doesn't force the escalation — only write_mode does.)
+    #[test]
+    fn worker_spawn_report_only_drops_autocommit_for_cursor_and_opencode() {
+        let cur = worker_spawn(Harness::Cursor, Some("auto"), false, &[]);
+        assert!(!cur.args.iter().any(|a| a == "--force"), "report-only cursor must not --force");
+        assert!(!cur.args.iter().any(|a| a == "--trust"), "report-only cursor must not --trust");
+        let oc = worker_spawn(Harness::OpenCode, Some("github-copilot/x"), false, &[]);
+        assert!(
+            !oc.args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "report-only opencode must not skip permissions"
+        );
+        // write_mode flips both auto-approve postures ON (the push-capable §9.2 floor).
+        let curw = worker_spawn(Harness::Cursor, Some("auto"), true, &[]);
+        assert!(
+            curw.args.iter().any(|a| a == "--force") && curw.args.iter().any(|a| a == "--trust"),
+            "write-mode cursor carries --force --trust"
+        );
+        let ocw = worker_spawn(Harness::OpenCode, Some("github-copilot/x"), true, &[]);
+        assert!(
+            ocw.args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "write-mode opencode carries --dangerously-skip-permissions"
+        );
+    }
+
     // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona
     // arg; a cursor/bash spec yields none on the CLI (cursor → rule file; bash no-op).
     // The arg builder is `roles::role_args` keyed on Harness::Claude — assert the

@@ -1,0 +1,77 @@
+# GUI live-fire checklist — the one armed dev session
+
+Everything below needs the **armed dev app** (a real PTY + the socket listener + the gates flipped),
+so it can't be done headless. Run it ONCE, in order; ~20 min. Tick each box.
+
+## Setup (once)
+
+1. Build + run the isolated dev app **with the live body compiled in**:
+   `--features delegate-live` via the `scripts/dev-isolated.sh` pattern (isolated
+   `com.jeffrymilan.agentteams.dev`, state at `~/Library/Application Support/agent-teams-dev/state`).
+   A `core/supervisor` change needs a FULL dev restart (`tauri dev` watches only `app/src-tauri`).
+2. Arm `~/Library/Application Support/agent-teams-dev/mcp-config.json` (SIBLING of state_root, survives
+   the startup wipe): `allow_mutations:true`, `autonomy_ceiling:1`, `flywheel_apply:true`. Add
+   `flywheel_ship:true` only for the PR steps. The controller reads these FRESH per run — no restart.
+3. Target repo `~/flywheel-verify` (GitHub `jtmilan/flywheel-verify`, ssh-alias origin, `combine()` a-b
+   bug, `bridge-tests.json`, HEAD==main). Re-seed the bug if a prior run fixed main.
+4. **Cap:** use a **1-pane workspace** on the target (or raise the Scheduler cap), else the budget gate
+   says "no free capacity". (The P2 fix auto-defaults the cap from cores + frees idle panes, so on a
+   ≥4-core box a small workspace should now have headroom — confirm in passing.)
+
+---
+
+## A. Security crash-reclaim (PR #163 — the HIGH fix)
+
+Confirms a worker worktree recorded at spawn IS reclaimed by the startup sweep after a crash.
+
+- [ ] Fire a `flywheel_apply` delegation (claude worker) on `flywheel-verify`.
+- [ ] **Mid-run, force-quit the app** (simulate a crash — `kill -9` the app process, do NOT use the in-app Stop).
+- [ ] On disk: a worker worktree under `<repo>/.agent-teams-worktrees/<run>-w0` AND a line for it in the
+      persistent `worktree_registry` still exist (the in-memory guard never ran).
+- [ ] Relaunch the dev app. `sweep_orphan_worktrees` runs at startup → the CLEAN worker worktree is
+      git-removed (its `agent-teams/<run>-w0` branch too); a DIRTY one (uncommitted) is KEPT + logged.
+      The registry is rewritten without the swept entry.
+- [ ] Fire a NORMAL `flywheel_apply` run to completion → worktrees swept by `DelegateGuard`, the
+      registry has no leftover worker entry (`registry_remove` ran).
+
+## B. cursor write loop (scoreboard ⬜ → ✅)
+
+argv is unit-tested (`--force --trust`); this confirms the live write→commit→fold→test→PR.
+
+- [ ] 1-pane workspace, harness = **cursor**, on `flywheel-verify` (bug present). Fire `flywheel_apply`.
+- [ ] Cursor worker edits `combine()` (a-b → a+b) + commits on `agent-teams/<wid>`.
+- [ ] Controller folds → `cargo test` PASSES → verdict ✓Verified.
+- [ ] With `flywheel_ship:true`: a real PR opens on `jtmilan/flywheel-verify` (push integ branch + `gh pr
+      create`, NEVER merges). ⚠️ **§9.2:** cursor `--force` CAN push — this is why it's throwaway-only.
+      The throwaway repo's only remote is the safe verify repo; do NOT run cursor write-mode against a repo
+      whose remote you care about until §9.2 (env credential strip + scoped pre-push) is built.
+
+## C. opencode write loop (scoreboard ⬜ → ✅)
+
+Same as B with harness = **opencode** (`run --dangerously-skip-permissions`, `-m provider/model`).
+
+- [ ] Needs an opencode account with credits + a configured provider/model. Pick the model in the
+      flywheel picker (the dynamic list reads `opencode models`).
+- [ ] Fire `flywheel_apply` → edit+commit → fold → `cargo test` PASS → (with ship) real PR.
+- [ ] Same §9.2 caveat (`--dangerously-skip-permissions` can push) → throwaway-only.
+
+---
+
+## Not in this checklist (build work, not live-fire)
+
+- **`flywheel_tail` extraction (SYNTHESIS P0 other half)** — a `delegate-live`-gated refactor of the
+  controller tail. Deferred precisely because it should be verified IN this armed session right after it's
+  written (so its behavior is checked live, not shipped blind). Build it, then re-run step A/B to confirm
+  the extracted tail behaves identically.
+- **The split&merge coordinator (P2+)** — the headline; gated behind `flywheel_apply`, security-review-owed
+  (this is a SUPERSET of the delegate-live review already delivered).
+- **§9.2 structural push-denial** — required before ANY non-throwaway non-claude write-mode.
+
+---
+
+## After a green run
+
+Flip `delegate-live` ON is a deliberate human action (a security gate is not self-authorizable). The
+automated P1 review (`P1-SECURITY-REVIEW-VERDICT.md`) returned APPROVE conditional on the HIGH fix (landed,
+PR #163). With A–C green, the gate is cleared for **throwaway-repo** use; keep `flywheel_ship` to throwaway
+repos until §9.2 lands.
