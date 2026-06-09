@@ -3211,6 +3211,7 @@ async function synthesizeResults(auto = false) {
       // (the human reviews the doc, then presses Run Flywheel → the gated controller writes the PR).
       bridgePrdPath = path;
       document.getElementById("br-flywheel")?.classList.remove("hidden");
+      paintBridgeFlywheelGate(); // surface arm-state at the checkpoint (don't click through blind)
       showToast("PRD synthesized — review it, then Run Flywheel → to ship it as a PR.");
     } else {
       closeBridge();
@@ -3251,6 +3252,21 @@ async function runFlywheelFromPrd() {
   const g = document.getElementById("fw-goal");
   if (g) { g.value = prd; g.focus(); }
   showToast("PRD loaded into the Flywheel — review the goal, then Start cycle → to ship a PR.");
+}
+
+// UNIFY slice 5: at the PRD checkpoint, read the flywheel triple-gate so a disarmed user sees
+// they'll need to arm BEFORE clicking through (openFlywheel paints #fw-gate too, but only after
+// the click). Reuses the same delegate_gate_status as refreshFlywheelGate.
+async function paintBridgeFlywheelGate() {
+  const btn = document.getElementById("br-flywheel");
+  if (!btn || !hasTauri()) return;
+  let g;
+  try { g = await invoke("delegate_gate_status"); } catch (_) { return; }
+  const ready = !!(g && g.allow_mutations && g.delegate_live && Number(g.autonomy_ceiling) >= 1);
+  btn.title = ready
+    ? "Send this synthesized PRD to the Flywheel — it writes the code and opens one PR"
+    : "You can load the PRD now, but the Flywheel isn't armed — you'll arm (mutations + autonomy + delegate-live) before Start cycle.";
+  btn.textContent = ready ? "Run Flywheel →" : "Run Flywheel (arm needed) →";
 }
 
 const bridgeBtnEl = document.getElementById("bridge-btn");
