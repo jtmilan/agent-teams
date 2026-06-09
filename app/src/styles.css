@@ -612,6 +612,36 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .dg-row-harness { font-family: var(--font-mono); font-size: 10px; color: var(--muted); background: var(--bg-hover); border-radius: var(--r-pill, 999px); padding: 1px var(--s-2); white-space: nowrap; flex: 0 0 auto; }
 .dg-row-meta { font-family: var(--font-mono); font-size: 10px; color: var(--fg-secondary); margin-left: auto; white-space: nowrap; }
 .dg-result-harness { font-family: var(--font-mono); font-size: 11px; line-height: 1.4; color: var(--fg-secondary); margin-bottom: var(--s-2); }
+
+/* P4 model-benchmark rollup — a thin, collapsible per-(harness·model) table above the run list.
+   Same hairline-divided look as .dg-rows; fastest row (top) gets a subtle lift. */
+.hist-bench { margin: 0 0 var(--s-3); }
+.hist-bench.hidden { display: none; }
+.hist-bench-head {
+  display: flex; align-items: center; gap: var(--s-2); width: 100%;
+  padding: 4px var(--s-2); background: none; border: 0; cursor: pointer;
+  font: inherit; color: var(--muted); text-align: left;
+}
+.hist-bench-head:hover { color: var(--fg); }
+.hist-bench-title { font-size: 11px; font-weight: 600; letter-spacing: .02em; }
+.hist-bench-cap { font-size: 10px; color: var(--muted); margin: 0 var(--s-2) var(--s-2); }
+.hist-bench-table { border: 1px solid var(--line); border-radius: var(--r-3); overflow: hidden; }
+.hist-bench-row {
+  display: grid; grid-template-columns: 1fr 2.4em 3.8em 4.6em 3em; gap: var(--s-2);
+  align-items: center; padding: 4px var(--s-3); font-size: 11px; line-height: 1.4;
+}
+.hist-bench-row + .hist-bench-row { border-top: 1px solid var(--line); }
+.hist-bench-hdr { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .04em; }
+.hist-bench-row .bm-name { font-family: var(--font-mono); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hist-bench-row .bm-n,
+.hist-bench-row .bm-dur,
+.hist-bench-row .bm-cost,
+.hist-bench-row .bm-pass {
+  font-family: var(--font-mono); color: var(--fg-secondary); text-align: right; white-space: nowrap;
+}
+.hist-bench-row.fastest { background: var(--bg-hover); }
+.hist-bench-row.fastest .bm-name { font-weight: 600; }
+.hist-bench-row.fastest .bm-dur { color: var(--fg); }
 /* the lazily-built expanded detail (meaning · goal · note · cost · open buttons), inset under the row. */
 .dg-result-detail { padding: var(--s-1) var(--s-3) var(--s-3); }
 /* "Show older (N)" render-cap escape hatch. */
