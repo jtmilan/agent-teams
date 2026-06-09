@@ -452,23 +452,34 @@ pub fn worker_spawn(
             WorkerSpawn { program: "codex".into(), args, prompt_via_stdin: false }
         }
         Harness::CommandCode => {
-            // -p = non-interactive; --skip-onboarding -t = no startup prompts; --max-turns caps a
-            // runaway loop; --permission-mode auto-accept (tighter than --yolo) lets it commit.
-            let mut args: Vec<String> = vec![
-                "-p".into(),
-                "--skip-onboarding".into(),
-                "-t".into(),
-                "--max-turns".into(),
-                "30".into(),
-            ];
-            if write_mode {
-                args.push("--permission-mode".into());
-                args.push("auto-accept".into());
+            // `-p`/--print runs non-interactive AND TAKES THE TASK AS ITS QUERY — so it MUST be the
+            // LAST arg, since the caller appends the task as the trailing positional. With `-p` first
+            // + a stray trailing task, commandcode drops to its interactive "Ready. What's the task?"
+            // banner and never runs (verified live 2026-06-08). --skip-onboarding -t = no startup
+            // prompts; --max-turns caps a runaway loop.
+            //
+            // WRITE posture: commandcode REFUSES file/shell edits headlessly under --permission-mode
+            // auto-accept — it explicitly demands `--yolo`/--dangerously-skip-permissions (verified:
+            // "I am unable to modify files... requires the --yolo flag"). So write-mode (and any run
+            // that must write the fan-in report — extra_dirs present) needs --yolo. ⚠️ SECURITY:
+            // --yolo is a COARSE bypass (can push) — the §9.2 structural push-denial is owed before
+            // any non-throwaway commandcode write-mode use.
+            //
+            // The fan-in <id>.md lives OUTSIDE the cwd worktree → grant each run dir via --add-dir.
+            let mut args: Vec<String> =
+                vec!["--skip-onboarding".into(), "-t".into(), "--max-turns".into(), "30".into()];
+            if write_mode || !extra_dirs.is_empty() {
+                args.push("--yolo".into());
+            }
+            for d in extra_dirs {
+                args.push("--add-dir".into());
+                args.push(d.to_string_lossy().into_owned());
             }
             if let Some(m) = &m {
                 args.push("-m".into());
                 args.push(m.clone());
             }
+            args.push("-p".into()); // LAST: the caller's appended task becomes -p's query
             WorkerSpawn { program: "commandcode".into(), args, prompt_via_stdin: false }
         }
         Harness::OpenCode => {
@@ -1297,7 +1308,7 @@ mod tests {
             (Harness::Cursor, "cursor-agent", "composer-2.5-fast", &["--force", "--trust"]),
             // codex exec has NO -a flag (deep-verify: passing it = exit 2). write-mode = exec -s workspace-write.
             (Harness::Codex, "codex", "gpt-5.5", &["exec", "workspace-write"]),
-            (Harness::CommandCode, "commandcode", "gpt-5", &["auto-accept", "--skip-onboarding"]),
+            (Harness::CommandCode, "commandcode", "gpt-5", &["--yolo", "--skip-onboarding"]),
             (Harness::OpenCode, "opencode", "github-copilot/claude-haiku-4.5", &["run", "--dangerously-skip-permissions"]),
         ];
         for (h, prog, model, must_have) in cases {
@@ -1337,6 +1348,19 @@ mod tests {
                 "codex with a run dir must enable workspace-write so --add-dir is writable (write_mode={wm})"
             );
         }
+        // commandcode: `-p` MUST be the FINAL arg (the caller's appended task becomes its query;
+        // else it drops to the interactive "Ready. What's the task?" banner — live-verified). And
+        // write-mode needs --yolo (auto-accept is REFUSED headlessly — live-verified).
+        let cc = worker_spawn(Harness::CommandCode, Some("gpt-5.5"), true, &[]);
+        assert_eq!(cc.args.last().map(String::as_str), Some("-p"), "commandcode -p must be the LAST arg");
+        assert!(cc.args.iter().any(|a| a == "--yolo"), "commandcode write-mode needs --yolo");
+        assert!(!cc.args.iter().any(|a| a == "auto-accept"), "auto-accept is refused headlessly — must NOT be used");
+        // commandcode --add-dir's each run dir so it can write the fan-in report outside cwd; and a
+        // run-dir-present run gets --yolo even in report-only (it must write the report).
+        let ccd = worker_spawn(Harness::CommandCode, Some("gpt-5.5"), false, std::slice::from_ref(&rd));
+        assert!(ccd.args.windows(2).any(|p| p[0] == "--add-dir" && p[1] == "/tmp/run-xyz"), "commandcode must --add-dir the run dir");
+        assert!(ccd.args.iter().any(|a| a == "--yolo"), "commandcode with a run dir needs --yolo to write the report");
+        assert_eq!(ccd.args.last().map(String::as_str), Some("-p"), "commandcode -p stays LAST with extra_dirs");
     }
 
     // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona
