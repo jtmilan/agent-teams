@@ -2127,6 +2127,11 @@ let bridgeGoal = ""; // goal carried from dispatch into result synthesis
 // 07-02 auto-synthesis: monitor the dispatched panes' <run>/<id>.md reports and fan-in
 // AUTOMATICALLY once they all SETTLE (non-empty + byte-size stable, or dead). Manual stays.
 let bridgeAuto = (localStorage.getItem("at_bridge_auto") !== "0"); // default ON
+// Bridge→Flywheel UNIFY seam (default OFF — shipped Bridge stays byte-identical when off).
+// When ON, a finished synthesis reveals a "Run Flywheel" button that loads the synthesized
+// PRD into the (triple-gated) Flywheel goal so the human can ship it as a coordinated PR.
+let bridgeUnify = (localStorage.getItem("at_bridge_unify") === "1");
+let bridgePrdPath = null; // abs path of the last synthesized PRD (carried into the seam)
 let bridgeSynthBusy = false;  // a synthesis is in flight (concurrency guard — auto + manual)
 let bridgeAutoFails = 0;      // consecutive AUTO synth failures (caps the auto-retry storm)
 let bridgePaneIds = [];       // dispatched ids being monitored
@@ -2266,6 +2271,10 @@ function openBridge() {
     list.appendChild(row);
   }
   document.getElementById("br-goal").value = "";
+  // UNIFY seam: a fresh open hides the "Run Flywheel" button + drops the last PRD (revealed only
+  // after a synthesis completes with the seam flag on).
+  document.getElementById("br-flywheel")?.classList.add("hidden");
+  bridgePrdPath = null;
   resetBridgePreview();
   restoreBridgeRun(); // bring back "Synthesize Results" if a prior dispatch is still in flight
   bridgeEl.classList.remove("hidden");
@@ -3097,7 +3106,15 @@ async function synthesizeResults(auto = false) {
     bridgeVerifyDispatched = false;
     bridgeCodePaneIds = [];
     bridgeIntegPath = null;
-    closeBridge();
+    if (bridgeUnify) {
+      // UNIFY seam: keep the modal open and offer to ship the synthesized PRD via the Flywheel
+      // (the human reviews the doc, then presses Run Flywheel → the gated controller writes the PR).
+      bridgePrdPath = path;
+      document.getElementById("br-flywheel")?.classList.remove("hidden");
+      showToast("PRD synthesized — review it, then Run Flywheel → to ship it as a PR.");
+    } else {
+      closeBridge();
+    }
   } catch (e) {
     err.textContent = "Result synthesis failed: " + String(e);
     if (auto) bridgeAutoFails++; // cap the auto-retry storm; manual is never capped
@@ -3112,6 +3129,30 @@ async function synthesizeResults(auto = false) {
   }
 }
 
+// UNIFY seam handler: read the synthesized PRD, hand it to the Flywheel as the goal. The PRD
+// must travel as CONTENT (the flywheel's workers run in fresh worktrees and can't see the
+// untracked bridge/<run>/final.md). The gate fires only when the human presses Start cycle.
+async function runFlywheelFromPrd() {
+  if (!bridgePrdPath) return;
+  if (!hasTauri()) { showToast("Tauri API unavailable."); return; }
+  const btn = document.getElementById("br-flywheel");
+  if (btn) { btn.disabled = true; btn.textContent = "Loading PRD…"; }
+  let prd = "";
+  try {
+    prd = await invoke("read_text_file", { path: bridgePrdPath });
+  } catch (e) {
+    showToast("Couldn't read the PRD: " + String(e));
+    if (btn) { btn.disabled = false; btn.textContent = "Run Flywheel →"; }
+    return;
+  }
+  if (btn) { btn.disabled = false; btn.textContent = "Run Flywheel →"; }
+  closeBridge();
+  await openFlywheel(); // paints the gate + reveals the repo row if no live pane
+  const g = document.getElementById("fw-goal");
+  if (g) { g.value = prd; g.focus(); }
+  showToast("PRD loaded into the Flywheel — review the goal, then Start cycle → to ship a PR.");
+}
+
 const bridgeBtnEl = document.getElementById("bridge-btn");
 if (bridgeBtnEl) bridgeBtnEl.onclick = () => openBridge();
 const brCancelEl = document.getElementById("br-cancel");
@@ -3122,6 +3163,11 @@ const brDispatchEl = document.getElementById("br-dispatch");
 if (brDispatchEl) brDispatchEl.onclick = () => dispatchBridge();
 const brCollectEl = document.getElementById("br-collect");
 if (brCollectEl) brCollectEl.onclick = () => synthesizeResults();
+// UNIFY seam: load the just-synthesized PRD into the Flywheel goal (the human reviews it, then
+// presses Start cycle → which routes through the unchanged triple gate). 1-click checkpoint —
+// we pre-fill + surface the gate, never auto-fire.
+const brFlywheelEl = document.getElementById("br-flywheel");
+if (brFlywheelEl) brFlywheelEl.onclick = () => runFlywheelFromPrd();
 // 07-02: Auto-synthesize toggle (default ON, persisted). Flipping ON mid-run lets the
 // next readiness poll auto-fire; OFF reverts to manual "Synthesize Results".
 const brAutoEl = document.getElementById("br-auto");
@@ -3130,6 +3176,16 @@ if (brAutoEl) {
   brAutoEl.onchange = () => {
     bridgeAuto = brAutoEl.checked;
     try { localStorage.setItem("at_bridge_auto", bridgeAuto ? "1" : "0"); } catch (_) {}
+  };
+}
+// UNIFY seam toggle (default OFF, persisted). ON reveals the "Run Flywheel" button after synthesis.
+const brUnifyEl = document.getElementById("br-unify");
+if (brUnifyEl) {
+  brUnifyEl.checked = bridgeUnify;
+  brUnifyEl.onchange = () => {
+    bridgeUnify = brUnifyEl.checked;
+    try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {}
+    if (!bridgeUnify) document.getElementById("br-flywheel")?.classList.add("hidden");
   };
 }
 // 07-04 two-wave is auto-decided per run (orchestrator emits `two_wave`) — no toggle to wire.

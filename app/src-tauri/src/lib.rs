@@ -1933,6 +1933,19 @@ fn diff_read_file(
     std::fs::read_to_string(&safe).map_err(|e| e.to_string())
 }
 
+/// READ-ONLY: an absolute file's text contents, for the Bridge→Flywheel seam — load a
+/// synthesized PRD (`<repo>/bridge/<run>/final.md`) into the Flywheel goal field. Same-user
+/// desktop trust model as `open_external` (which already opens an arbitrary path); capped so a
+/// pathological file can't blow the webview. No write path.
+#[tauri::command]
+fn read_text_file(path: String) -> Result<String, String> {
+    let md = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if md.len() > 4_000_000 {
+        return Err("file too large to load".into());
+    }
+    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+}
+
 /// Run the integration suite ONCE, time-boxed (Plan 07-01 / P0-A; retargeted in 07-04).
 /// `target` is the tree to test: in 07-01 that was the run-dir's git root (= main HEAD,
 /// which can only REFUTE stale false-negatives, not confirm new pane work); in 07-04, when
@@ -6279,6 +6292,7 @@ pub fn run() {
             capture_region,
             open_external,
             reveal_path,
+            read_text_file,
             // Phase-16 delegation UI (P1). Always compiled; the frontend gates visibility on
             // delegate_gate_status().delegate_live, and socket_delegate self-refuses with
             // DELEGATE_UNAVAILABLE in a default build. delegate re-checks allow_mutations (the

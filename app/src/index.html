@@ -160,11 +160,13 @@
         </div>
         <p id="br-note" class="modal-sub hidden"></p>
         <label id="br-auto-wrap" class="modal-sub br-auto hidden"><input type="checkbox" id="br-auto" checked /> Auto-synthesize when the agents finish</label>
+        <label class="modal-sub br-auto"><input type="checkbox" id="br-unify" /> Ship mode — after synthesis, offer to run the Flywheel on the PRD (opens one PR)</label>
         <div class="modal-actions">
           <button id="br-cancel">Cancel</button>
           <button id="br-synth" class="primary">Synthesize</button>
           <button id="br-dispatch" class="primary hidden">Dispatch →</button>
           <button id="br-collect" class="primary hidden">Synthesize Results →</button>
+          <button id="br-flywheel" class="primary hidden" title="Send this synthesized PRD to the Flywheel — it writes the code and opens one PR">Run Flywheel →</button>
         </div>
         <p id="br-error"></p>
       </div>
