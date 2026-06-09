@@ -48,7 +48,7 @@ export function expandHarnesses(selected, count) {
 // (coordinator/builder/scout/reviewer) — keep in sync with that enum + the app's
 // `parse::<AgentRole>` (app/src-tauri). Bash panes ignore roles. The wizard stores
 // "none" for the no-role slot; createWorkspace maps "none" → undefined at spawn.
-export const KNOWN_ROLES = ["none", "coordinator", "builder", "scout", "reviewer"];
+export const KNOWN_ROLES = ["none", "coordinator", "builder", "scout", "reviewer", "tester"];
 export function isKnownRole(id) { return KNOWN_ROLES.includes(id); }
 
 // Shipped presets. builtin:true => read-only (duplicate to edit), never persisted to
