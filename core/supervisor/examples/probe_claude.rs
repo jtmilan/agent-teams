@@ -28,6 +28,7 @@ fn main() {
         role: None,
         is_worker: false,
         extra_dirs: vec![],
+        model: None,
     };
     // 16-01: point the MCP sidecar at the committed prebuilt (or AGENT_TEAMS_MCP_BIN
     // override) so a live claude/cursor probe injects the real read-only surface.

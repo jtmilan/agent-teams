@@ -102,6 +102,19 @@ function ensureSession(id) {
   const phId = document.createElement("span");
   phId.className = "ph-id";
   phId.textContent = id;
+  // model-at-spawn: show WHAT this pane runs (harness · model) beside the id — the
+  // operator had no way to see a pane's model anywhere. idx-keyed like spawnPane.
+  const phMeta = document.createElement("span");
+  phMeta.className = "ph-meta";
+  {
+    const ws = workspaces[paneOwner(id)];
+    const m = /-p(\d+)$/.exec(id);
+    const idx = m ? Number(m[1]) : -1;
+    const harness = (ws && idx >= 0 && (ws.harnesses || [])[idx]) || (ws && ws.harness) || "";
+    const model = (ws && idx >= 0 && (ws.models || [])[idx]) || "";
+    phMeta.textContent = harness ? (model ? `${harness} · ${model}` : harness) : "";
+    phMeta.title = model ? `${harness} running ${model}` : (harness ? `${harness} on its account-default model` : "");
+  }
   const phMax = document.createElement("button");
   phMax.className = "ph-btn ph-max";
   phMax.textContent = "⤢";
@@ -112,7 +125,7 @@ function ensureSession(id) {
   phClose.textContent = "✕";
   phClose.title = "Close";
   phClose.onclick = (e) => { e.stopPropagation(); closeWorkspace(id); };
-  head.append(phId, phMax, phClose);
+  head.append(phId, phMeta, phMax, phClose);
   const mount = document.createElement("div");
   mount.className = "pane-term";
   // click anywhere in the tile body → select it as the active pane (the active
@@ -1382,7 +1395,7 @@ function renderScheduler(queue) {
 // Plan 04-02: each pane carries a stable conversation id. A fresh spawn mints one
 // (claude `--session-id`); a reopen reuses the persisted id (claude `--resume`) so
 // the prior conversation continues instead of starting blank.
-async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOverride, idxOverride) {
+async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOverride, idxOverride, modelOverride) {
   const ws = workspaces[wsId];
   if (!ws) return null;
   // D63: reopen passes the pane's ORIGINAL counter-idx so it keeps its id/worktree and
@@ -1407,6 +1420,12 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
   ws.roles = ws.roles || [];
   const role = (roleOverride !== undefined ? roleOverride : ws.roles[idx]) || undefined;
   ws.roles[idx] = role || null;
+  // model-at-spawn: persist the MODEL PER PANE beside harness/role (same idx-keyed
+  // lifecycle) so a reopen re-applies it. Unset → undefined (omitted from the invoke →
+  // account default = today's behavior).
+  ws.models = ws.models || [];
+  const model = (modelOverride !== undefined ? modelOverride : ws.models[idx]) || undefined;
+  ws.models[idx] = model || null;
   let sessionId = ws.sessionIds[idx];
   if (!resume || !sessionId) {
     // create (or reopen with no tracked id) → mint a fresh one and persist by index
@@ -1417,7 +1436,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
   }
   if (hasTauri()) {
     let res;
-    try { res = await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume, role }); }
+    try { res = await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume, role, model }); }
     catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); showToast("Spawn failed: " + String(e)); return null; }
     // Scheduler (D33): over the concurrency cap the backend creates NO PTY and
     // returns { queued:true, position }. Park the pane in the Scheduler section
@@ -1444,18 +1463,23 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
 // `ws.harness` (the workspace default used by reopen/add-agent) tracks pane 0.
 // `roles` (17-01, optional) is the per-pane role list from the wizard ("none" =
 // roleless); when absent the scalar `role` (the add-agent modal) applies to every pane.
-async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles }) {
+async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models }) {
   const perPane = (Array.isArray(harnesses) && harnesses.length === count) ? harnesses : Array(count).fill(harness);
   // 17-01: per-pane roles (wizard) take precedence; map "none"/"" → undefined
   // (homogeneous). Fall back to the single `role` (add-agent) for every pane.
   const perRole = (Array.isArray(roles) && roles.length === count)
     ? roles.map((r) => (r && r !== "none" ? r : undefined))
     : Array(count).fill(role || undefined);
+  // model-at-spawn: optional per-pane model list (same shape as harnesses/roles);
+  // absent/short → account default for every pane.
+  const perModel = (Array.isArray(models) && models.length === count)
+    ? models.map((m) => m || undefined)
+    : Array(count).fill(undefined);
   const wsId = newWsId();
-  workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], counter: 0, count, dormant: false };
+  workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], models: [], counter: 0, count, dormant: false };
   // Per-pane harness (wizard presets) + per-pane role compose: harness from perPane[i],
   // role from perRole[i]. spawnPane persists each into ws.harnesses[]/ws.roles[].
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, perRole[i]);
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, perRole[i], undefined, perModel[i]);
   gridMode = count > 1; // a multi-pane workspace opens in grid view (else relayout shows one pane)
   setActiveWs(wsId);
   persistWorkspaces();
@@ -1475,7 +1499,7 @@ function addAgent(wsId) {
 // Spawn N agents into an existing workspace. `harnesses` (multi-select chips) is
 // round-robin'd per pane so a mixed pick alternates (claude/cursor/claude/cursor);
 // the single `harness` is the back-compat fallback when no set is passed.
-async function addAgentsToWorkspace(wsId, { harness, harnesses, count, prompt, role }) {
+async function addAgentsToWorkspace(wsId, { harness, harnesses, count, prompt, role, modelByHarness }) {
   const ws = workspaces[wsId];
   if (!ws) return;
   if (activeWs !== wsId) setActiveWs(wsId);
@@ -1484,7 +1508,10 @@ async function addAgentsToWorkspace(wsId, { harness, harnesses, count, prompt, r
     count,
   );
   // 17-01: the added agents take the role chosen in the add modal (per-pane picker).
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, role || undefined);
+  // model-at-spawn: model is keyed BY HARNESS (model ids are harness-specific — one
+  // flat model can't fit a mixed claude+codex team), looked up per pane's harness.
+  const mFor = (h) => (modelByHarness && modelByHarness[h]) || undefined;
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, role || undefined, undefined, mFor(perPane[i]));
   ws.count = ws.paneIds.length;
   if (activeWs === wsId && ws.paneIds.length > 1) { gridMode = true; updateGridBtn(); }
   persistWorkspaces();
@@ -1592,7 +1619,9 @@ function persistWorkspaces() {
       // of positional 0..count-1 (which mismapped a survivor onto a closed neighbor after
       // a non-last-pane close). Live = derive from paneIds; dormant = carry the loaded one
       // (NEVER read an undefined ws.idxList for a live ws).
-      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length, sessionIds: ws.sessionIds || [], harnesses: ws.harnesses || [], roles: ws.roles || [], idxList: ws.dormant ? (ws.idxList || null) : ws.paneIds.map(paneIdx) };
+      // models[] (model-at-spawn) persists the PER-PANE model override on the same
+      // idx-keyed lifecycle as harnesses/roles, so reopen re-applies it.
+      return { wsId, name: ws.name, color: ws.color, repo: ws.repo, harness: ws.harness, count: ws.dormant ? ws.count : ws.paneIds.length, sessionIds: ws.sessionIds || [], harnesses: ws.harnesses || [], roles: ws.roles || [], models: ws.models || [], idxList: ws.dormant ? (ws.idxList || null) : ws.paneIds.map(paneIdx) };
     })
     .filter((d) => d.count > 0);
   localStorage.setItem("at_workspaces", JSON.stringify(defs));
@@ -1604,7 +1633,7 @@ function loadWorkspaces() {
   try { defs = JSON.parse(localStorage.getItem("at_workspaces") || "[]"); } catch (_) { defs = []; }
   for (const d of defs) {
     if (!d.wsId) continue;
-    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], sessionIds: Array.isArray(d.sessionIds) ? d.sessionIds : [], harnesses: Array.isArray(d.harnesses) ? d.harnesses : [], roles: Array.isArray(d.roles) ? d.roles : [], idxList: Array.isArray(d.idxList) ? d.idxList : null, counter: 0, count: d.count || 1, dormant: true };
+    workspaces[d.wsId] = { name: d.name, color: d.color, repo: d.repo, harness: d.harness, paneIds: [], sessionIds: Array.isArray(d.sessionIds) ? d.sessionIds : [], harnesses: Array.isArray(d.harnesses) ? d.harnesses : [], roles: Array.isArray(d.roles) ? d.roles : [], models: Array.isArray(d.models) ? d.models : [], idxList: Array.isArray(d.idxList) ? d.idxList : null, counter: 0, count: d.count || 1, dormant: true };
   }
   renderWorkspaces();
 }
@@ -1710,6 +1739,14 @@ function setHarnessChips(ids) {
     const first = document.querySelector('#f-harness .count-tile[data-h="claude"]') || document.querySelector("#f-harness .count-tile");
     if (first) first.classList.add("active");
   }
+  // model-at-spawn: retarget the model input's autocomplete at the chosen harness
+  // (model ids are harness-specific → a switch clears any typed id) + load its list.
+  const fm = document.getElementById("f-model");
+  if (fm) {
+    if (fm.getAttribute("list") !== "dl-models-" + want) fm.value = "";
+    fm.setAttribute("list", "dl-models-" + want);
+    ensureModelsLoaded(want);
+  }
   updateHarnessPreview();
 }
 // Single-select the role chip matching id ("" = none).
@@ -1774,6 +1811,8 @@ async function openModal() {
   // ALWAYS default to claude (no sticky last-used harness — a previously-used codex/cursor
   // must not silently pre-select and spawn the wrong harness). The operator taps to choose.
   setHarnessChips(["claude"]);
+  const fmEl = document.getElementById("f-model");
+  if (fmEl) fmEl.value = ""; // a model pick is per-create, never sticky
   // 17-01: default the role picker to last-used (none if never set) — homogeneous by default.
   setRoleChip(localStorage.getItem("at_last_role") || "");
   setCount(parseInt(localStorage.getItem("at_last_count"), 10) || 1);
@@ -1803,6 +1842,8 @@ function openAddAgent(wsId) {
   document.getElementById("row-folder").style.display = "none";
   document.getElementById("f-recents").style.display = "none";
   setHarnessChips([ws.harness]); // default to the workspace's harness (tap to add cursor/bash)
+  const fmAdd = document.getElementById("f-model");
+  if (fmAdd) fmAdd.value = ""; // per-add choice, never sticky
   // 17-01: the add modal starts at role=none (operator picks per added agent).
   setRoleChip("");
   document.getElementById("f-prompt").value = "";
@@ -1820,6 +1861,9 @@ function closeModal() { modal.classList.add("hidden"); }
 async function launchWizard() {
   let defaultFolder = localStorage.getItem("at_last_folder") || "";
   if (!defaultFolder && hasTauri()) { try { defaultFolder = await invoke("default_folder"); } catch (_) {} }
+  // model-at-spawn: seed every harness's datalist (curated floor, sync) so the wizard's
+  // per-pane model inputs autocomplete immediately; live lists upgrade them lazily.
+  for (const h of FW_HARNESSES) fillHarnessDatalist(h);
   openWizard({
     onCreate: async (args) => {
       // Ruling D: the chosen folder MUST exist before we spawn — a stale pinned
@@ -1863,6 +1907,8 @@ async function submitModal() {
   const prompt = document.getElementById("f-prompt").value;
   // 17-01: the role from the single-select chip ("" = none → homogeneous pane).
   const role = selectedRole() || undefined;
+  // model-at-spawn: the optional model id (the modal is single-harness, so one input).
+  const model = (document.getElementById("f-model")?.value || "").trim() || undefined;
   const err = document.getElementById("f-error");
   if (!hasTauri()) { err.textContent = "Tauri API unavailable"; return; }
 
@@ -1870,7 +1916,7 @@ async function submitModal() {
     const wsId = modalWsId;
     closeModal();
     document.getElementById("f-prompt").value = "";
-    await addAgentsToWorkspace(wsId, { harnesses, count: selectedCount, prompt, role });
+    await addAgentsToWorkspace(wsId, { harnesses, count: selectedCount, prompt, role, modelByHarness: model ? { [harness]: model } : undefined });
     return;
   }
 
@@ -1892,7 +1938,7 @@ async function submitModal() {
   document.getElementById("f-name").value = "";
   // round-robin the selected harness chips across the panes (createWorkspace uses the
   // per-pane `harnesses[]` when its length === count, else falls back to `harness`).
-  await createWorkspace({ name, color, repo: folder, harness, harnesses: expandHarnesses(harnesses, selectedCount), count: selectedCount, prompt, role });
+  await createWorkspace({ name, color, repo: folder, harness, harnesses: expandHarnesses(harnesses, selectedCount), count: selectedCount, prompt, role, models: model ? Array(selectedCount).fill(model) : undefined });
 }
 document.getElementById("f-create").onclick = submitModal;
 // Enter in the Name or Working-folder field submits (textarea prompt keeps its newline)
@@ -2227,7 +2273,12 @@ function bridgeLivePanes() {
     .filter((id) => sessions[id] && !deadPanes.has(id))
     .map((id) => {
       const i = idxOf(id);
-      return { id, harness: (i >= 0 && harnesses[i]) || ws.harness, role: (i >= 0 ? roles[i] : null) || null };
+      return {
+        id,
+        harness: (i >= 0 && harnesses[i]) || ws.harness,
+        role: (i >= 0 ? roles[i] : null) || null,
+        model: (i >= 0 ? (ws.models || [])[i] : null) || null, // model-at-spawn (display)
+      };
     });
 }
 
@@ -2351,6 +2402,7 @@ function openBridge() {
     const label = document.createElement("span");
     label.className = "br-pane-id";
     label.textContent = `${p.id} · ${p.harness}`; // role moved to its own pill (label truncates)
+    label.title = `${p.id} · ${p.harness}` + (p.model ? ` · ${p.model}` : " · account-default model"); // model-at-spawn
     // 17-01: the per-pane ROLE as its own always-legible pill (accent when set, a muted
     // "no role" otherwise so every pane's role slot is visible — the same role the
     // backend honors in orchestrate). The cramped .br-pane-id label was hiding it.
@@ -2442,6 +2494,44 @@ function renderBridgeHarness() {
     };
     row.appendChild(b);
   }
+  renderBridgeModels();
+}
+
+// model-at-spawn: one optional model input PER SELECTED HARNESS (model ids are
+// harness-specific — a single flat input can't fit a mixed claude+codex team). Values
+// survive re-renders (chip toggles) so typing then adding a harness doesn't wipe them.
+function renderBridgeModels() {
+  const box = document.getElementById("br-models");
+  if (!box) return;
+  const keep = {};
+  for (const inp of box.querySelectorAll(".br-model-input")) keep[inp.dataset.h] = inp.value;
+  box.replaceChildren();
+  for (const h of bridgeSpawnHarnesses) {
+    const label = document.createElement("label");
+    label.className = "modal-sub";
+    label.textContent = `${FW_HARNESS_LABEL[h] || h} model (optional — blank = account default)`;
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.className = "fw-model-text br-model-input";
+    inp.dataset.h = h;
+    inp.setAttribute("list", "dl-models-" + h);
+    inp.placeholder = "model id";
+    inp.autocomplete = "off";
+    inp.spellcheck = false;
+    inp.value = keep[h] || "";
+    label.appendChild(inp);
+    box.appendChild(label);
+    ensureModelsLoaded(h); // fills dl-models-<h> (curated floor now, live when it lands)
+  }
+}
+// Read the per-harness model picks: { harness: modelId } (blank inputs omitted).
+function bridgeSpawnModels() {
+  const map = {};
+  for (const inp of document.querySelectorAll("#br-models .br-model-input")) {
+    const v = inp.value.trim();
+    if (v) map[inp.dataset.h] = v;
+  }
+  return map;
 }
 
 // Spawn the mixed team on the entered repo, poll until ≥1 pane is live (≤8s), then re-render
@@ -2463,7 +2553,9 @@ async function spawnBridgeTeam() {
     const name = repo.split("/").filter(Boolean).pop() || "workspace";
     const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
     const harnesses = expandHarnesses(bridgeSpawnHarnesses, count); // round-robin → length == count
-    const wsId = await createWorkspace({ name, color, repo, harnesses, count }); // sets activeWs
+    const mByH = bridgeSpawnModels(); // harness → model picks (model-at-spawn)
+    const models = harnesses.map((h) => mByH[h] || undefined);
+    const wsId = await createWorkspace({ name, color, repo, harnesses, count, models }); // sets activeWs
     const ids = (workspaces[wsId] && workspaces[wsId].paneIds) || [];
     for (let i = 0; i < 40 && !ids.some((id) => sessions[id]); i++) await new Promise((r) => setTimeout(r, 200));
     if (!ids.some((id) => sessions[id])) {
@@ -2640,8 +2732,9 @@ let fwModelGen = 0;        // generation token: a slow cursor fetch must not pai
 // ASYNC fetch-into-cache (modeled on refreshFlywheelGate). Cache hit → just repaint. Never blocks
 // the picker: renderFlywheelModels is sync + reads the cache; this fills it then repaints if current.
 async function ensureModelsLoaded(harness) {
-  if (fwModelCache[harness]) { if (harness === fwHarness) renderFlywheelModels(); return; }
-  if (!hasTauri()) return; // dev/web → curated tiles only
+  if (fwModelCache[harness]) { if (harness === fwHarness) renderFlywheelModels(); fillHarnessDatalist(harness); return; }
+  if (!hasTauri()) { fillHarnessDatalist(harness); return; } // dev/web → curated only
+  fillHarnessDatalist(harness); // curated floor NOW; live list repaints when it lands
   const gen = ++fwModelGen;
   let res;
   try { res = await invoke("list_harness_models", { harness }); }
@@ -2649,6 +2742,30 @@ async function ensureModelsLoaded(harness) {
   if (gen !== fwModelGen) return; // a newer harness switch superseded this fetch
   fwModelCache[harness] = { source: res && res.source ? res.source : "fallback", models: (res && Array.isArray(res.models)) ? res.models : [] };
   if (harness === fwHarness) renderFlywheelModels();
+  fillHarnessDatalist(harness);
+}
+
+// ---- model-at-spawn: shared per-harness <datalist>s (dl-models-<h>) ----
+// One global datalist per harness backs EVERY model input outside the Flywheel modal
+// (add-agent #f-model, Bridge-spawn #br-models inputs, wizard per-pane inputs) — inputs
+// reference them via the `list` attribute. Curated FW_MODELS is the synchronous floor;
+// ensureModelsLoaded upgrades to the live enumeration when it lands. Created lazily in
+// <body> (datalists are invisible).
+function ensureHarnessDatalist(h) {
+  let dl = document.getElementById("dl-models-" + h);
+  if (!dl) {
+    dl = document.createElement("datalist");
+    dl.id = "dl-models-" + h;
+    document.body.appendChild(dl);
+  }
+  return dl;
+}
+function fillHarnessDatalist(h) {
+  const dl = ensureHarnessDatalist(h);
+  const entry = fwModelCache[h];
+  const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[h] || []);
+  dl.replaceChildren();
+  for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
 }
 
 function renderFlywheelModels() {
@@ -3374,7 +3491,12 @@ async function runFlywheelFromPrd() {
   // tests FAILED] …") from the top of the doc: it's meta about the RECON tree (a recon run's
   // reject just means "bug confirmed, unfixed"), not an instruction — left in, it becomes the
   // visible "prompt" on the History card and reads like the flywheel run itself failed.
-  prd = prd.replace(/^(?:>\s*\[BRIDGE[^\n]*\n+)+/, "").replace(/^\s+/, "");
+  // Same for the IN-BODY "## MACHINE VERDICT: …" heading — relabel it as the pre-fix recon
+  // verdict so the doc stays honest but can't be misread as THIS run's outcome.
+  prd = prd
+    .replace(/^(?:>\s*\[BRIDGE[^\n]*\n+)+/, "")
+    .replace(/^(#{1,3})\s*MACHINE VERDICT:\s*(.*)$/m, "$1 RECON VERDICT (before the fix — superseded by this run): $2")
+    .replace(/^\s+/, "");
   closeBridge();
   await openFlywheel(); // paints the gate + reveals the repo row if no live pane
   const g = document.getElementById("fw-goal");
@@ -4275,8 +4397,10 @@ function dgBuildDetail(runId, run) {
   if (run.goal) {
     const goalEl = document.createElement("div");
     goalEl.className = "dg-result-goal";
-    goalEl.textContent = `💬 ${run.goal}`;
-    goalEl.title = run.goal;
+    // label it: this block is the run's GOAL/prompt, NOT its verdict — a PRD goal can
+    // contain the recon's own verdict text, which read as "this run failed" without it.
+    goalEl.textContent = `💬 goal: ${run.goal}`;
+    goalEl.title = "The prompt this run was given (the verdict badge above is the run's own result):\n\n" + run.goal;
     wrap.appendChild(goalEl);
   }
 

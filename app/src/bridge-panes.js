@@ -31,6 +31,7 @@ export function allLivePanes({ workspaces, sessions, deadPanes, activeWs }) {
     if ((w.repo || null) !== repo) continue; // single-repo orchestrate guard
     const harnesses = w.harnesses || [];
     const roles = w.roles || [];
+    const models = w.models || [];
     for (const id of (w.paneIds || [])) {
       if (!(sessions && sessions[id]) || isDead(deadPanes, id)) continue;
       const i = idxOf(id);
@@ -38,6 +39,7 @@ export function allLivePanes({ workspaces, sessions, deadPanes, activeWs }) {
         id,
         harness: (i >= 0 && harnesses[i]) || w.harness,
         role: (i >= 0 ? roles[i] : null) || null,
+        model: (i >= 0 ? models[i] : null) || null, // model-at-spawn (display)
       });
     }
   }

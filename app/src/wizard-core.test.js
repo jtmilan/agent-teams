@@ -20,6 +20,7 @@ import {
   setCount,
   setPaneHarness,
   setPaneRole,
+  setPaneModel,
   applyPreset,
   openWithoutAI,
   canAdvance,
@@ -49,13 +50,15 @@ describe("createInitialState", () => {
     expect(s.harnesses).toEqual([DEFAULT_HARNESS]);
     expect(s.roles).toHaveLength(s.count);
     expect(s.roles).toEqual([DEFAULT_ROLE]);
+    expect(s.models).toHaveLength(s.count);
+    expect(s.models).toEqual([""]); // model-at-spawn: "" = account default
     expect(s.activePresetId).toBeNull();
     expect(s.seedPrompt).toBe("");
     expect(s.cap).toBeNull();   // Scheduler cap snapshot — null when unknown (no opts)
     expect(s.working).toBe(0);  // live working-count snapshot — 0 default
     // exact state shape — no stray keys (defaultHarness is an opt, NOT a state field)
     expect(Object.keys(s).sort()).toEqual(
-      ["activePresetId", "cap", "count", "folder", "harnesses", "name", "roles", "seedPrompt", "step", "working"],
+      ["activePresetId", "cap", "count", "folder", "harnesses", "models", "name", "roles", "seedPrompt", "step", "working"],
     );
     expect("defaultHarness" in s).toBe(false);
   });
@@ -321,6 +324,20 @@ describe("per-pane roles (17-01)", () => {
     expect(s0).toEqual(before); // input untouched (fresh array)
     expect(setPaneRole(s1, 9, "scout")).toBe(s1); // out of range = no-op (same ref)
     expect(setPaneRole(s1, -1, "scout")).toBe(s1);
+  });
+
+  it("setPaneModel sets one pane's model, fits + never mutates; toCreateArgs carries it", () => {
+    const s0 = createInitialState({ count: 3 });
+    const before = snap(s0);
+    let s1 = setPaneModel(s0, 1, "claude-opus-4-8");
+    expect(s1.models).toEqual(["", "claude-opus-4-8", ""]);
+    expect(s0).toEqual(before); // input untouched
+    expect(setPaneModel(s1, 9, "x")).toBe(s1); // out of range = no-op (same ref)
+    s1 = setCount(s1, 4); // grow pads "" — the pick survives
+    expect(s1.models).toEqual(["", "claude-opus-4-8", "", ""]);
+    expect(toCreateArgs(s1).models).toEqual(["", "claude-opus-4-8", "", ""]);
+    s1 = setCount(s1, 1); // shrink truncates
+    expect(s1.models).toEqual([""]);
   });
 
   it("setCount fits roles: pads new panes with 'none', truncates extras", () => {

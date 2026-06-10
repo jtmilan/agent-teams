@@ -266,6 +266,11 @@ pub struct WorkspaceSpec {
     /// auto-denied under `dontAsk` and the run times out. Empty for humans (and ignored
     /// unless `is_worker`).
     pub extra_dirs: Vec<PathBuf>,
+    /// Optional model override for the pane's TUI session (model-at-spawn). `None` →
+    /// the harness's account default (today's behavior — back-compat). Passed verbatim
+    /// to the harness CLI's model flag ([`model_args`]); the harness validates the id
+    /// itself (the app never second-guesses it).
+    pub model: Option<String>,
 }
 
 /// Build the harness CLI args that select/resume a conversation (Plan 04-02).
@@ -319,6 +324,26 @@ fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
         // codex + commandcode + opencode: no read-only sidecar wired today (each consumes MCP
         // via its own config / `mcp` subcommand, not a CLI flag) → none, like bash.
         Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode => vec![],
+    }
+}
+
+/// Build the per-harness MODEL CLI flags for a TUI pane spawn (model-at-spawn). Pure +
+/// total so it is unit-tested without spawning, exactly like [`session_args`]/[`mcp_args`].
+///
+/// Flags MIRROR the headless [`worker_spawn`] arms (live-verified there): claude/cursor
+/// `--model <id>`, codex/commandcode `-m <id>`, opencode `-m <provider/model>`. Bash has
+/// no model. `None` → `[]` (account default — today's behavior, back-compat). The model
+/// string passes through verbatim: an unknown id fails loudly in the pane's own TUI,
+/// which is the right surface for it.
+fn model_args(harness: Harness, model: Option<&str>) -> Vec<String> {
+    let Some(m) = model else { return vec![] };
+    if m.is_empty() {
+        return vec![];
+    }
+    match harness {
+        Harness::Claude | Harness::Cursor => vec!["--model".into(), m.into()],
+        Harness::Codex | Harness::CommandCode | Harness::OpenCode => vec!["-m".into(), m.into()],
+        Harness::Bash => vec![],
     }
 }
 
@@ -935,6 +960,11 @@ impl Supervisor {
         for arg in mcp_args(spec.harness, claude_mcp_cfg.as_deref()) {
             cmd.arg(arg);
         }
+        // model-at-spawn: optional per-pane model override (flags mirror the headless
+        // worker_spawn arms). [] when unset → account default, argv byte-identical.
+        for arg in model_args(spec.harness, spec.model.as_deref()) {
+            cmd.arg(arg);
+        }
         // inject the per-role persona (17-01) + the P1.8 when-to-delegate nudge for CLAUDE as ONE
         // --append-system-prompt (claude's flag is LAST-WINS — a 2nd flag would silently clobber the
         // 1st, so persona+nudge MUST share a single flag). Appended AFTER session + mcp args (sibling
@@ -1132,6 +1162,22 @@ mod tests {
         // `-p` with a non-numeric tail is not a pane suffix
         assert_eq!(workspace_key("ws-prod"), "ws-prod");
         assert_eq!(workspace_key("ws-p"), "ws-p"); // empty numeric tail
+    }
+
+    /// model_args mirrors the live-verified worker_spawn flags per harness; None/empty
+    /// → [] so an unset model leaves the spawn argv byte-identical (back-compat).
+    #[test]
+    fn model_args_per_harness_flags() {
+        assert_eq!(model_args(Harness::Claude, Some("claude-opus-4-8")), vec!["--model", "claude-opus-4-8"]);
+        assert_eq!(model_args(Harness::Cursor, Some("gpt-5.4")), vec!["--model", "gpt-5.4"]);
+        assert_eq!(model_args(Harness::Codex, Some("gpt-5.4-mini")), vec!["-m", "gpt-5.4-mini"]);
+        assert_eq!(model_args(Harness::CommandCode, Some("k3.5")), vec!["-m", "k3.5"]);
+        assert_eq!(model_args(Harness::OpenCode, Some("openai/gpt-5.4-mini")), vec!["-m", "openai/gpt-5.4-mini"]);
+        assert_eq!(model_args(Harness::Bash, Some("anything")), Vec::<String>::new());
+        for h in Harness::all() {
+            assert_eq!(model_args(h, None), Vec::<String>::new(), "{h:?} None → []");
+            assert_eq!(model_args(h, Some("")), Vec::<String>::new(), "{h:?} empty → []");
+        }
     }
 
     #[test]
