@@ -2261,8 +2261,16 @@ fn resolve_test_suites(target: &std::path::Path) -> (Vec<TestSuite>, Vec<String>
         // Earnest's `addopts = --cov=…` with pytest-cov absent from the synced env was a
         // pytest USAGE error (exit 4) → every run UNVERIFIED/HOLD, never a PR. An operator
         // who wants the full policy gate wires it explicitly via bridge-tests.json "commands".
+        //
+        // `python -m pytest` (not bare `pytest`): when pytest is absent from the project
+        // env, `uv run pytest` silently falls back to a PATH pytest running a FOREIGN
+        // interpreter — live-fired 2026-06-10 round 2: the project venv had fastapi but no
+        // pytest (dev deps lived in an un-synced extra), system pytest collected with
+        // system python → ModuleNotFoundError exit 2 → UNVERIFIED/HOLD with a misleading
+        // body. `python -m pytest` pins the project interpreter; the missing-pytest case
+        // then reads "No module named pytest" — the true cause.
         let argv: &[&str] = if target.join("uv.lock").is_file() {
-            &["uv", "run", "pytest", "-q", "--color=no", "-o", "addopts="]
+            &["uv", "run", "python", "-m", "pytest", "-q", "--color=no", "-o", "addopts="]
         } else {
             &["python3", "-m", "pytest", "-q", "--color=no", "-o", "addopts="]
         };
@@ -2274,10 +2282,23 @@ fn resolve_test_suites(target: &std::path::Path) -> (Vec<TestSuite>, Vec<String>
 /// Per-suite outcome contribution (pure → unit-tested). `success`/`code` from the exit
 /// status. Returns (fail, unverified, verdict-line). Never-false-pass: anything that is
 /// not a clean success contributes fail or unverified, never silence.
-fn suite_disposition(suite: &TestSuite, success: bool, code: Option<i32>) -> (bool, bool, String) {
+fn suite_disposition(
+    suite: &TestSuite,
+    success: bool,
+    code: Option<i32>,
+    output: &str,
+) -> (bool, bool, String) {
     match suite {
         TestSuite::Pytest(_) => match code {
             Some(0) => (false, false, verdict_from_exit(true).to_string()),
+            // `python -m pytest` with pytest absent from the project env exits 1 with this
+            // marker — that is a broken env, not failing tests; a false Fail here would
+            // tell the operator their tests broke when nothing ever ran.
+            Some(1) if output.contains("No module named pytest") => (
+                false,
+                true,
+                "pytest missing from project env (\"No module named pytest\") — suite UNVERIFIED; sync the env's dev/test dependencies".to_string(),
+            ),
             // pytest contract: 1 = tests ran and some FAILED (the only true Fail)
             Some(1) => (true, false, verdict_from_exit(false).to_string()),
             Some(5) => (false, true, "pytest exit 5: NO TESTS COLLECTED — suite UNVERIFIED (wire tests or a bridge-tests.json \"commands\" gate)".to_string()),
@@ -2417,7 +2438,8 @@ fn run_authoritative_tests(target: &std::path::Path) -> TestOutcome {
                 // spawn/wait error already recorded above.
             }
             Some(st) => {
-                let (fail, unverified, verdict) = suite_disposition(suite, st.success(), st.code());
+                let (fail, unverified, verdict) =
+                    suite_disposition(suite, st.success(), st.code(), &output);
                 if fail {
                     all_success = false;
                     any_fail = true;
@@ -8734,24 +8756,35 @@ mod synth_timeout_tests {
         assert_eq!(dropped.len(), 2, "string entry + empty array both dropped");
     }
 
-    // pytest exit map: 1 = real failures (Fail); 5 = no tests collected and 2/3/4 = infra
+    // pytest exit map: 1 = real failures (Fail) UNLESS the output shows pytest itself was
+    // missing from the env (Unverified); 5 = no tests collected and 2/3/4 = infra
     // (Unverified, never a false Fail); 0 = pass. Command/Cargo stay binary.
     #[test]
     fn suite_disposition_pytest_exit_map_never_false_passes() {
         let py = TestSuite::Pytest(vec!["pytest".into()]);
-        let (f, u, _) = suite_disposition(&py, true, Some(0));
+        let (f, u, _) = suite_disposition(&py, true, Some(0), "");
         assert!(!f && !u, "exit 0 = pass");
-        let (f, u, _) = suite_disposition(&py, false, Some(1));
+        let (f, u, _) = suite_disposition(&py, false, Some(1), "1 failed, 3 passed");
         assert!(f && !u, "exit 1 = real test failures");
-        let (f, u, line) = suite_disposition(&py, false, Some(5));
+        let (f, u, line) = suite_disposition(
+            &py,
+            false,
+            Some(1),
+            "/x/.venv/bin/python3: No module named pytest",
+        );
+        assert!(
+            !f && u && line.contains("UNVERIFIED"),
+            "missing-pytest exit 1 = unverified, not a false fail"
+        );
+        let (f, u, line) = suite_disposition(&py, false, Some(5), "");
         assert!(!f && u && line.contains("NO TESTS COLLECTED"), "exit 5 = unverified");
-        let (f, u, _) = suite_disposition(&py, false, Some(2));
+        let (f, u, _) = suite_disposition(&py, false, Some(2), "");
         assert!(!f && u, "infra exit = unverified, not a false fail");
-        let (f, u, _) = suite_disposition(&py, false, None);
+        let (f, u, _) = suite_disposition(&py, false, None, "");
         assert!(!f && u, "killed/no-code = unverified");
         // command gates are binary — the operator's gate said no.
         let c = TestSuite::Command(vec!["true".into()]);
-        let (f, u, _) = suite_disposition(&c, false, Some(5));
+        let (f, u, _) = suite_disposition(&c, false, Some(5), "");
         assert!(f && !u, "non-zero command gate = Fail regardless of code");
     }
 
