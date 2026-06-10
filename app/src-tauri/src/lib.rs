@@ -2865,21 +2865,7 @@ async fn bridge_synthesize(
             let mut fold_note = String::new();
             let mut refreshed: Option<PathBuf> = None;
             {
-                let committed: Vec<String> = pane_ids
-                    .iter()
-                    .filter(|id| {
-                        let branch = format!("agent-teams/{id}");
-                        let base = git_capture(&gr, &["merge-base", "HEAD", &branch])
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "HEAD".to_string());
-                        git_capture(&gr, &["rev-list", "--count", &format!("{base}..{branch}")])
-                            .and_then(|c| c.trim().parse::<u32>().ok())
-                            .map(|n| n > 0)
-                            .unwrap_or(false)
-                    })
-                    .cloned()
-                    .collect();
+                let committed = panes_with_commits(&gr, &pane_ids);
                 if !committed.is_empty() {
                     let res = assemble_integration_blocking(
                         &gr,
@@ -3226,6 +3212,28 @@ fn gc_stale_integrations(git_root: &std::path::Path) {
 /// main target; conflicts/skips are surfaced, never silently shipped). Extracted so BOTH
 /// `bridge_assemble_integration` (async, via spawn_blocking) AND the SYNC flywheel controller
 /// (Phase 2) call ONE implementation — the security-critical fold must not drift between callers.
+/// The panes whose `agent-teams/<id>` branch carries ≥1 commit past its fork-point with
+/// HEAD — i.e. the panes that actually "reported work back" on the git coordination
+/// channel. Fork-point-based (matches the fold, 707074a) so HEAD drift can't fake or
+/// hide a commit; a missing/unresolvable branch counts as no-commit. Pure git reads →
+/// unit-tested against a real temp repo (the late-commit race regression test).
+fn panes_with_commits(git_root: &Path, ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| {
+            let branch = format!("agent-teams/{id}");
+            let base = git_capture(git_root, &["merge-base", "HEAD", &branch])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "HEAD".to_string());
+            git_capture(git_root, &["rev-list", "--count", &format!("{base}..{branch}")])
+                .and_then(|c| c.trim().parse::<u32>().ok())
+                .map(|n| n > 0)
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
 fn assemble_integration_blocking(git_root: &Path, integ_id: &str, panes: &[String]) -> IntegrationResult {
     // version gate (AC-6): merge-tree --write-tree needs git ≥2.38.
     if !git_supports_merge_tree(git_root) {
@@ -7564,6 +7572,32 @@ mod integration_tests {
         // the second pane is recorded as skipped (left for human resolution), NOT merged.
         assert!(skipped.iter().any(|s| s.pane == "p4"), "conflicting pane skipped: {skipped:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // THE LATE-COMMIT RACE (3 live sightings): a pane branch that gains its commit AFTER
+    // the report-settle assembly must still be picked up by the synthesis-time re-fold.
+    // panes_with_commits is the detector: empty before anyone commits (recon path —
+    // re-fold skipped), exactly the committed panes after; a fresh assemble over that
+    // set produces a tree CONTAINING the late work.
+    #[test]
+    fn synthesis_refold_picks_up_late_commits() {
+        let root = fixture();
+        let ids = vec!["p1".to_string(), "p2".to_string()];
+        // p1/p2 branches exist but carry NO commits yet (forked at main, no work).
+        git(&root, &["branch", "agent-teams/p1", "main"]);
+        git(&root, &["branch", "agent-teams/p2", "main"]);
+        assert!(panes_with_commits(&root, &ids).is_empty(), "no commits → recon path, no fold");
+
+        // report-settle happens here in the real flow… then p1 commits LATE:
+        branch_edit(&root, "p1", "a.txt", "alpha\nLATE-COMMIT-BY-P1\n");
+        assert_eq!(panes_with_commits(&root, &ids), vec!["p1".to_string()], "late commit detected");
+
+        // the re-fold over the detected set materializes a tree WITH the late work.
+        let res = assemble_integration_blocking(&root, "bridge-integ-refold-test", &["p1".to_string()]);
+        let wt = res.worktree.expect("integration worktree materialized");
+        let merged = std::fs::read_to_string(Path::new(&wt).join("a.txt")).unwrap();
+        assert!(merged.contains("LATE-COMMIT-BY-P1"), "tested tree carries the late commit");
+        let _ = remove_worktree(&root, "bridge-integ-refold-test", Path::new(&wt));
     }
 
     #[test]
