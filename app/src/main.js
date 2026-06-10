@@ -148,6 +148,16 @@ function ensureSession(id) {
     if (!hasTauri()) return;
     // broadcast mode: one keystroke → every pane in the active workspace
     // (tmux synchronize-panes / iTerm2 broadcast). Otherwise just this pane.
+    // Fan out KEYBOARD input only: xterm emits terminal REPLY traffic through this same
+    // channel — SGR mouse reports (\x1b[<…M/m), focus in/out (\x1b[I / \x1b[O), and OSC
+    // query replies (\x1b]11;rgb:… background-color probe) — and broadcasting those types
+    // them as garbage into every other pane's input line (live-fired on a commandcode
+    // pane: "[<35;28;24M…]11;rgb:0a0a/…"). Replies belong ONLY to the pane whose app
+    // asked. Arrow/function keys (\x1b[A, \x1bOP, …) don't match and still fan out.
+    if (broadcast && /^(?:\x1b\[<|\x1b\[[IO]$|\x1b\])/.test(d)) {
+      invoke("send_input", { id, data: d }); // reply traffic → the focused pane only
+      return;
+    }
     if (broadcast) {
       // a pane that died since the last keystroke rejects → mark it dead (D30) and
       // surface ONE coalesced "N dead, skipped" toast; broadcastTargets drops it next.
