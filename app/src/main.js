@@ -3472,7 +3472,12 @@ async function runFlywheelFromPrd() {
   // tests FAILED] …") from the top of the doc: it's meta about the RECON tree (a recon run's
   // reject just means "bug confirmed, unfixed"), not an instruction — left in, it becomes the
   // visible "prompt" on the History card and reads like the flywheel run itself failed.
-  prd = prd.replace(/^(?:>\s*\[BRIDGE[^\n]*\n+)+/, "").replace(/^\s+/, "");
+  // Same for the IN-BODY "## MACHINE VERDICT: …" heading — relabel it as the pre-fix recon
+  // verdict so the doc stays honest but can't be misread as THIS run's outcome.
+  prd = prd
+    .replace(/^(?:>\s*\[BRIDGE[^\n]*\n+)+/, "")
+    .replace(/^(#{1,3})\s*MACHINE VERDICT:\s*(.*)$/m, "$1 RECON VERDICT (before the fix — superseded by this run): $2")
+    .replace(/^\s+/, "");
   closeBridge();
   await openFlywheel(); // paints the gate + reveals the repo row if no live pane
   const g = document.getElementById("fw-goal");
@@ -4373,8 +4378,10 @@ function dgBuildDetail(runId, run) {
   if (run.goal) {
     const goalEl = document.createElement("div");
     goalEl.className = "dg-result-goal";
-    goalEl.textContent = `💬 ${run.goal}`;
-    goalEl.title = run.goal;
+    // label it: this block is the run's GOAL/prompt, NOT its verdict — a PRD goal can
+    // contain the recon's own verdict text, which read as "this run failed" without it.
+    goalEl.textContent = `💬 goal: ${run.goal}`;
+    goalEl.title = "The prompt this run was given (the verdict badge above is the run's own result):\n\n" + run.goal;
     wrap.appendChild(goalEl);
   }
 
