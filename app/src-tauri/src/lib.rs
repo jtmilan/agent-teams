@@ -4162,11 +4162,43 @@ fn delegate_wrap_task(task: &str, run_dir: &str, id: &str, write_mode: bool) -> 
 /// Per-worker work deadline: how long the controller waits for ALL dispatched workers'
 /// reports to complete before it synthesizes whatever landed (a hung worker is recorded by
 /// absence — the ground-truthed synthesizer notes it UNVERIFIED — never wedges the run).
+/// PROGRESS-AWARE since 2026-06-10: a worker whose stream log is still GROWING at the
+/// deadline is alive and productive — killing it discards real work (live-fired: two
+/// cursor workers were killed mid-tool-call at 15m; one had already committed a fix,
+/// neither had written its report → "no worker outputs" synthesis failure). The settle
+/// loop extends the deadline while any log advanced within DELEGATE_STREAM_WINDOW_SECS,
+/// bounded by the DELEGATE_WORKER_HARD_CAP_SECS backstop. A SILENT hang still dies at
+/// the base deadline exactly as before.
 #[cfg(feature = "delegate-live")]
 const DELEGATE_WORKER_DEADLINE_SECS: u64 = 900;
+/// A worker counts as "streaming" if its log was modified within this window.
+#[cfg(feature = "delegate-live")]
+const DELEGATE_STREAM_WINDOW_SECS: u64 = 120;
+/// Each extension grants this much more time (re-checked against the window each lap).
+#[cfg(feature = "delegate-live")]
+const DELEGATE_EXTEND_SECS: u64 = 300;
+/// Absolute backstop — no run waits longer than this, streaming or not.
+#[cfg(feature = "delegate-live")]
+const DELEGATE_WORKER_HARD_CAP_SECS: u64 = 2700;
 /// Poll interval for the worker-completion settle loop (also the kill-switch check cadence).
 #[cfg(feature = "delegate-live")]
 const DELEGATE_POLL_SECS: u64 = 3;
+
+/// True when ANY dispatched worker's stream log (`<dir>/<id>.log`) was modified within
+/// `window` — i.e. at least one worker is still actively streaming output. Pure FS reads
+/// → unit-testable with backdated mtimes.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn any_worker_streaming(dir: &Path, ids: &[String], window: std::time::Duration) -> bool {
+    let now = std::time::SystemTime::now();
+    ids.iter().any(|id| {
+        std::fs::metadata(dir.join(format!("{id}.log")))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok().or(Some(std::time::Duration::ZERO)))
+            .map(|age| age < window)
+            .unwrap_or(false)
+    })
+}
 
 /// Spawn ONE delegate worker HEADLESS: `claude -p --output-format stream-json <task>` in a
 /// fresh isolated worktree, with the worker permission flags (dontAsk + tight allowlist +
@@ -4945,9 +4977,14 @@ fn delegate_controller(
     let _ = bridge_write_manifest(dir.clone(), dispatched_ids.clone());
 
     // Settle loop: wait until every dispatched worker's report has `## BOUNDARIES` OR its child
-    // exited OR the deadline elapses. Re-check the kill-switch each tick.
-    let deadline =
+    // exited OR the deadline elapses. Re-check the kill-switch each tick. PROGRESS-AWARE: at
+    // the deadline, a worker still STREAMING (log grew within the window) earns an extension
+    // up to the hard cap — a silent hang still dies at the base deadline.
+    let mut deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(DELEGATE_WORKER_DEADLINE_SECS);
+    let hard_cap =
+        std::time::Instant::now() + std::time::Duration::from_secs(DELEGATE_WORKER_HARD_CAP_SECS);
+    let mut said_extending = false;
     loop {
         if cancelled() {
             say_back("[delegate] cancelled — workers stopped");
@@ -4956,8 +4993,27 @@ fn delegate_controller(
         if headless_run_settled(&app, &dirp, &dispatched_ids) {
             break;
         }
-        if std::time::Instant::now() >= deadline {
-            break;
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            if now < hard_cap
+                && any_worker_streaming(
+                    &dirp,
+                    &dispatched_ids,
+                    std::time::Duration::from_secs(DELEGATE_STREAM_WINDOW_SECS),
+                )
+            {
+                deadline = now + std::time::Duration::from_secs(DELEGATE_EXTEND_SECS);
+                if !said_extending {
+                    said_extending = true;
+                    say_back(&format!(
+                        "[delegate] {}m deadline reached but worker(s) are still streaming — extending while progress continues (hard cap {}m)",
+                        DELEGATE_WORKER_DEADLINE_SECS / 60,
+                        DELEGATE_WORKER_HARD_CAP_SECS / 60
+                    ));
+                }
+            } else {
+                break;
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs(DELEGATE_POLL_SECS));
     }
@@ -8310,6 +8366,25 @@ mod synth_timeout_tests {
         let c = TestSuite::Command(vec!["true".into()]);
         let (f, u, _) = suite_disposition(&c, false, Some(5));
         assert!(f && !u, "non-zero command gate = Fail regardless of code");
+    }
+
+    // Progress-aware settle: a worker whose log was JUST written counts as streaming; a
+    // log older than the window (backdated mtime) does not; a missing log never does.
+    #[test]
+    fn any_worker_streaming_keys_on_log_freshness() {
+        let dir = fresh_dir("streaming");
+        let ids = vec!["w0".to_string(), "w1".to_string()];
+        let win = std::time::Duration::from_secs(120);
+        // no logs at all → not streaming
+        assert!(!any_worker_streaming(&dir, &ids, win));
+        // fresh log → streaming
+        std::fs::write(dir.join("w0.log"), "line").unwrap();
+        assert!(any_worker_streaming(&dir, &ids, win));
+        // backdate it past the window → not streaming
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let f = std::fs::OpenOptions::new().write(true).open(dir.join("w0.log")).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+        assert!(!any_worker_streaming(&dir, &ids, win));
     }
 
     // The synthesizer-quality guard: a clarifying-question reply (the live-fired Earnest
