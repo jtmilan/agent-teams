@@ -2822,6 +2822,13 @@ async fn bridge_synthesize(
     // run, retarget the authoritative test at the ASSEMBLED tree (so it can CONFIRM the
     // merged pane work, not only refute stale claims against bare main). Absent → main.
     let integ_target = read_integration_target(&dirp);
+    // Inputs for the synthesis-time RE-FOLD (see below): the dispatched pane ids (their
+    // `agent-teams/<id>` branches are the coordination channel) + this run's label.
+    let pane_ids: Vec<String> = docs.iter().map(|(id, _)| id.clone()).collect();
+    let run_label = sanitize_run_label(
+        &dirp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "run".into()),
+    );
+    let dirp_for_fold = dirp.clone();
     // Gather machine git-truth per pane + run the authoritative test ONCE (blocking →
     // own thread), then build the ground-truthed P0-C prompt.
     let goal_for_prompt = goal.clone();
@@ -2846,9 +2853,67 @@ async fn bridge_synthesize(
                     },
                 })
                 .collect();
-            // AC-5: prefer the assembled integration tree; else fall back to main (07-01).
-            let test_target = integ_target.as_deref().unwrap_or(&gr);
-            let test_outcome = run_authoritative_tests(test_target);
+            // RE-FOLD AT SYNTHESIS (2026-06-10, third live sighting of the late-commit
+            // race): panes commit AFTER writing their reports, and an integration tree
+            // assembled at report-settle misses those commits — the authoritative test
+            // then runs on a tree MISSING real work, every claim downgrades to CLAIMED,
+            // and the verdict HOLDs honest-but-useless (ws88656x0-p1, ws44178x1-p3).
+            // The branches ARE the coordination/reporting channel (machine ground truth,
+            // never a self-report) — so fold them HERE, at the last moment before the
+            // test, guaranteeing the tested tree == the panes' work as it exists NOW.
+            // A pure recon run (no branch carries a commit) skips this entirely.
+            let mut fold_note = String::new();
+            let mut refreshed: Option<PathBuf> = None;
+            {
+                let committed: Vec<String> = pane_ids
+                    .iter()
+                    .filter(|id| {
+                        let branch = format!("agent-teams/{id}");
+                        let base = git_capture(&gr, &["merge-base", "HEAD", &branch])
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "HEAD".to_string());
+                        git_capture(&gr, &["rev-list", "--count", &format!("{base}..{branch}")])
+                            .and_then(|c| c.trim().parse::<u32>().ok())
+                            .map(|n| n > 0)
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect();
+                if !committed.is_empty() {
+                    let res = assemble_integration_blocking(
+                        &gr,
+                        &format!("bridge-integ-{run_label}"),
+                        &committed,
+                    );
+                    if let Some(wt) = &res.worktree {
+                        let body = serde_json::json!({ "worktree": wt }).to_string();
+                        let _ = std::fs::write(integration_marker_path(&dirp_for_fold), body);
+                        refreshed = Some(PathBuf::from(wt));
+                        fold_note = format!(
+                            "INTEGRATION (re-folded at synthesis from the pane branches as they exist NOW): folded [{}]{}{}\n",
+                            committed.join(", "),
+                            if res.conflicts.is_empty() { String::new() } else {
+                                format!("; {} file(s) CONFLICTED — conflicting branch(es) SKIPPED, their work is NOT in the tested tree", res.conflicts.len())
+                            },
+                            if res.skipped.is_empty() { String::new() } else {
+                                format!("; skipped: {}", res.skipped.iter().map(|s| format!("{} ({})", s.pane, s.why)).collect::<Vec<_>>().join(", "))
+                            },
+                        );
+                    } else {
+                        fold_note = format!(
+                            "INTEGRATION re-fold degraded ({}) — testing the prior target\n",
+                            res.note
+                        );
+                    }
+                }
+            }
+            // AC-5: freshest fold wins; else the earlier assembly; else main (07-01).
+            let test_target = refreshed.as_deref().or(integ_target.as_deref()).unwrap_or(&gr);
+            let mut test_outcome = run_authoritative_tests(test_target);
+            if !fold_note.is_empty() {
+                test_outcome.body = format!("{fold_note}{}", test_outcome.body);
+            }
             let verdict = bridge_verdict(test_outcome.verdict, &truth);
             // a concise, human-readable held reason for the banner (the body carries detail).
             let held_reason = match verdict {
