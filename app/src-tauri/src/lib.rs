@@ -2256,10 +2256,15 @@ fn resolve_test_suites(target: &std::path::Path) -> (Vec<TestSuite>, Vec<String>
         .iter()
         .any(|f| target.join(f).is_file())
     {
+        // `-o addopts=` neutralizes the repo's pyproject addopts: the authoritative gate
+        // wants pass/fail, not the repo's coverage/reporting policy — live-fired 2026-06-10:
+        // Earnest's `addopts = --cov=…` with pytest-cov absent from the synced env was a
+        // pytest USAGE error (exit 4) → every run UNVERIFIED/HOLD, never a PR. An operator
+        // who wants the full policy gate wires it explicitly via bridge-tests.json "commands".
         let argv: &[&str] = if target.join("uv.lock").is_file() {
-            &["uv", "run", "pytest", "-q", "--color=no"]
+            &["uv", "run", "pytest", "-q", "--color=no", "-o", "addopts="]
         } else {
-            &["python3", "-m", "pytest", "-q", "--color=no"]
+            &["python3", "-m", "pytest", "-q", "--color=no", "-o", "addopts="]
         };
         return (vec![TestSuite::Pytest(argv.iter().map(|s| s.to_string()).collect())], dropped);
     }
