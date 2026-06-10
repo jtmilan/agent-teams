@@ -271,6 +271,8 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   border-bottom: 1px solid var(--line); cursor: pointer;
 }
 #terminal.grid .term-pane.active { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* file being dragged over this pane → it's the drop target */
+.term-pane.drop-target { outline: 2px dashed var(--accent); outline-offset: -2px; background: color-mix(in srgb, var(--accent) 6%, var(--bg)); }
 /* drag-to-resize column handles — an absolute overlay over the grid (NOT grid
    items, which would corrupt the ceil(sqrt(n)) auto-flow). Thin visual line, a
    wider transparent hit area straddling the 6px gap seam. */

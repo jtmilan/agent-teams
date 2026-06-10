@@ -4475,6 +4475,46 @@ if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("jump-to-top", () => focusTop());
 }
 
+// ---- OS file drag-drop → paste the path(s) into the pane under the cursor ----
+// Tauri's webview intercepts native file drops (dragDropEnabled defaults true)
+// and only emits tauri://drag-* events — nothing reaches xterm, so dragging a
+// file (e.g. from BridgeShot/Finder) onto a terminal silently did nothing.
+// Listen for the events, hit-test the pane under the drop, and send the
+// shell-escaped path(s) to that pane's PTY (trailing space, no newline — the
+// operator decides when to run).
+if (tauriEvent && tauriEvent.listen) {
+  let dropHover = null; // pane id currently highlighted as the drop target
+  const paneAt = (pos) => {
+    if (!pos) return null;
+    const dpr = window.devicePixelRatio || 1;
+    const el = document.elementFromPoint(pos.x / dpr, pos.y / dpr);
+    const paneEl = el && el.closest && el.closest(".term-pane");
+    if (!paneEl) return null;
+    for (const pid of Object.keys(sessions)) if (sessions[pid].el === paneEl) return pid;
+    return null;
+  };
+  const setDropHover = (pid) => {
+    if (dropHover === pid) return;
+    if (dropHover && sessions[dropHover]) sessions[dropHover].el.classList.remove("drop-target");
+    dropHover = pid;
+    if (pid && sessions[pid]) sessions[pid].el.classList.add("drop-target");
+  };
+  const shellQuote = (p) => "'" + String(p).replace(/'/g, "'\\''") + "'";
+  tauriEvent.listen("tauri://drag-over", (e) => setDropHover(paneAt(e.payload && e.payload.position)));
+  tauriEvent.listen("tauri://drag-leave", () => setDropHover(null));
+  tauriEvent.listen("tauri://drag-drop", (e) => {
+    const payload = e.payload || {};
+    const pid = paneAt(payload.position) || activeId;
+    setDropHover(null);
+    const paths = payload.paths || [];
+    if (!pid || !sessions[pid] || !paths.length) return;
+    setActivePane(pid);
+    invoke("send_input", { id: pid, data: paths.map(shellQuote).join(" ") + " " })
+      .catch((err) => showToast("drop failed: " + String(err)));
+    showToast(`${paths.length} path${paths.length > 1 ? "s" : ""} → ${pid}`);
+  });
+}
+
 // 06-02 (MCP Phase B): `team_focus_workspace` over the socket → Rust raises the
 // window + emits "focus-workspace" with the workspace id → select THAT pane (not
 // the queue top, which is `jump-to-top`'s job). Distinct event so the two focus
