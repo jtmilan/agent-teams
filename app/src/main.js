@@ -1277,11 +1277,21 @@ function closeDiff() {
 // A SEPARATE rail section from "who needs you": queued spawns don't need the human,
 // they need a free working slot. The cap (max_concurrent) is the user's rate-limit
 // guardrail (pain #4); the backend gates SPAWNS against the live `working` count.
-const SCHED_MAX_DEFAULT = 3;
+// Default cap MIRRORS the backend's clamp_default_cap (cores-1, floor 3, ceiling 8 —
+// keep the two formulas in sync). The old hardcoded 3 was pushed blindly at startup,
+// clobbering the backend's core-scaled default every launch → a normal 3-pane
+// workspace left ZERO delegate budget ("no free capacity") on a 12-core machine.
+function defaultCap() {
+  const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4;
+  return Math.min(8, Math.max(3, cores - 1));
+}
 
 function schedMax() {
-  const v = parseInt(localStorage.getItem("at_max_concurrent"), 10);
-  return Number.isFinite(v) && v >= 1 ? v : SCHED_MAX_DEFAULT;
+  // at_max_concurrent2: v2 key — the legacy key persisted the old hardcoded 3 for
+  // every user, indistinguishable from a deliberate choice; ignoring it re-defaults
+  // everyone to the core-scaled cap, and only an explicit stepper change persists.
+  const v = parseInt(localStorage.getItem("at_max_concurrent2"), 10);
+  return Number.isFinite(v) && v >= 1 ? v : defaultCap();
 }
 
 // Persist + push the cap to the backend, then re-render. Clamp ≥1 (mirrors the
@@ -1292,7 +1302,7 @@ function schedMax() {
 // an IPC-layer error.
 function setSchedMax(n, surface = false) {
   const v = Math.max(1, n | 0);
-  localStorage.setItem("at_max_concurrent", String(v));
+  localStorage.setItem("at_max_concurrent2", String(v));
   if (hasTauri()) {
     invoke("set_max_concurrent", { n: v }).catch((e) => {
       if (surface) showToast("Couldn't set concurrency cap: " + String(e));
@@ -5382,7 +5392,11 @@ if (tauriEvent && tauriEvent.listen) {
 loadGridFr();  // restore per-workspace drag fractions (relayout's length-guard drops any that no longer fit)
 loadWorkspaces();
 loadPending(); // restore queued Scheduler rows so a webview reload doesn't orphan them
-setSchedMax(schedMax()); // push the persisted cap to the backend + render the surface (silent: not a user action)
+// Push the cap at startup ONLY if the user explicitly set one (v2 key); otherwise just
+// render — the backend already booted with its core-scaled default, and pushing the
+// frontend fallback here is exactly the bug that pinned every machine to cap 3.
+if (Number.isFinite(parseInt(localStorage.getItem("at_max_concurrent2"), 10))) setSchedMax(schedMax());
+else renderScheduler();
 pollOutput();
 pollQueue();
 restoreBridgeRun(); // resume an in-flight Bridge fan-in after a webview reload — else pollBridgeReady's guard (bridgeRunDir && bridgePaneIds.length) stays false and auto-synth is silently inert until the modal is reopened
