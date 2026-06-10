@@ -818,6 +818,89 @@ pub fn workspace_key(pane_id: &str) -> &str {
         .unwrap_or(pane_id)
 }
 
+// ───────────────────────────── bounded pane output ──────────────────────────────
+
+/// Retained output bytes per pane. xterm keeps its own 5000-line scrollback on the
+/// frontend; this buffer only needs (a) enough tail to repaint a TUI + recent
+/// scrollback into a fresh xterm on app reload / re-attach, and (b) poll-gap cover
+/// (the frontend reads deltas every ~120ms; 4 MiB ≈ 14s of cover at a 300 KB/s
+/// repaint burst). 8 panes ⇒ ≤48 MiB resident worst-case (cap + compaction slack).
+pub const RETAIN_CAP: usize = 4 * 1024 * 1024;
+
+/// Bounded pane output: a retained byte tail + the ABSOLUTE stream offset (since
+/// pane start) of its first byte. Replaces the unbounded `Vec<u8>` that grew
+/// forever (perf-2026-06-10 A): the old whole-buffer `snapshot()` clone per pane
+/// per 120ms poll was O(scrollback) under BOTH the pane mutex and the app's
+/// registry mutex — typing queued behind multi-ms holds and the reader thread
+/// stalled (PTY backpressure). Absolute offsets let the app layer serve exact
+/// deltas (`delta(since)`), so a poll costs O(new bytes), never O(history).
+pub struct PaneBuffer {
+    buf: Vec<u8>,
+    /// Absolute stream offset of `buf[0]` — advances only when `push` compacts.
+    base: u64,
+    /// Retention target: compaction drains the front back down to ~this many bytes.
+    cap: usize,
+}
+
+impl PaneBuffer {
+    /// `cap` = retention target ([`RETAIN_CAP`] in production; tests shrink it).
+    pub fn new(cap: usize) -> Self {
+        Self { buf: Vec::new(), base: 0, cap: cap.max(4) }
+    }
+
+    /// Append reader-thread bytes; compact (with hysteresis) once the buffer
+    /// outgrows the cap by 50% — drain the front back to `cap`, advancing the cut
+    /// FORWARD to the next UTF-8 char boundary (≤3 extra bytes) so the retained
+    /// window never starts mid-codepoint. Hysteresis amortizes the drain (one
+    /// sub-ms memmove every ~cap/2 bytes of output, not per push).
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        if self.buf.len() > self.cap + self.cap / 2 {
+            let mut cut = self.buf.len() - self.cap;
+            // A UTF-8 continuation byte is 0b10xxxxxx; a valid stream has ≤3 in a
+            // row, so advance ≤3 (binary garbage: stop after 3, lossy handles it).
+            let mut steps = 0;
+            while steps < 3 && cut < self.buf.len() && self.buf[cut] & 0xC0 == 0x80 {
+                cut += 1;
+                steps += 1;
+            }
+            self.buf.drain(..cut);
+            self.base += cut as u64;
+        }
+    }
+
+    /// Absolute offset of the first retained byte.
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Absolute end offset — the total bytes ever pushed (`base` + retained len).
+    pub fn end(&self) -> u64 {
+        self.base + self.buf.len() as u64
+    }
+
+    /// The retained window itself (for bounded whole-window reads, e.g. `snapshot`).
+    pub fn retained(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Raw bytes from absolute offset `since`, clamped to the retained window.
+    /// Returns `(start, bytes)` — `start` is the absolute offset of `bytes[0]`.
+    /// Clamping (perf-2026-06-10 CONTRACT seam 1):
+    ///   since < base → bytes were evicted under the caller → whole window from base
+    ///   since > end  → STALE cursor (respawned pane id / reload desync) → whole window
+    ///   else         → exact [since..end) — the steady-state O(new bytes) path
+    /// `start != since` is the caller's truncation signal. Never an error — every
+    /// desync self-heals into a full-window replay.
+    pub fn delta(&self, since: u64) -> (u64, Vec<u8>) {
+        if since < self.base || since > self.end() {
+            return (self.base, self.buf.clone());
+        }
+        let off = (since - self.base) as usize;
+        (since, self.buf[off..].to_vec())
+    }
+}
+
 /// A live PTY-backed agent session.
 pub struct Supervisor {
     pub id: String,
@@ -836,7 +919,7 @@ pub struct Supervisor {
     master: Box<dyn MasterPty + Send>, // kept for resize (sync PTY size to the UI terminal)
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
-    output: Arc<Mutex<Vec<u8>>>,
+    output: Arc<Mutex<PaneBuffer>>,
 }
 
 impl Supervisor {
@@ -1009,7 +1092,7 @@ impl Supervisor {
         let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
         let writer = pair.master.take_writer().map_err(io_err)?;
 
-        let output = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::new(Mutex::new(PaneBuffer::new(RETAIN_CAP)));
         let sink = output.clone();
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -1018,7 +1101,7 @@ impl Supervisor {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if let Ok(mut o) = sink.lock() {
-                            o.extend_from_slice(&buf[..n]);
+                            o.push(&buf[..n]);
                         }
                     }
                 }
@@ -1057,13 +1140,22 @@ impl Supervisor {
         });
     }
 
-    /// All output captured so far (lossy UTF-8). The Tauri layer streams deltas;
-    /// this is the simple whole-buffer accessor for the MVP.
+    /// All RETAINED output (lossy UTF-8) — bounded by [`RETAIN_CAP`], so output
+    /// older than the window is gone. Kept for this crate's own PTY tests and the
+    /// probe example; the Tauri layer reads exact deltas via [`Self::output_handle`].
     pub fn snapshot(&self) -> String {
         self.output
             .lock()
-            .map(|o| String::from_utf8_lossy(&o).to_string())
+            .map(|o| String::from_utf8_lossy(o.retained()).to_string())
             .unwrap_or_default()
+    }
+
+    /// Cheap clone of the pane's output buffer handle, so the app layer can read
+    /// OUTSIDE its registry lock (perf-2026-06-10 A2 lock-shedding): O(1) under the
+    /// map lock, then lock only THIS pane's buffer for the µs-scale delta copy —
+    /// typing (`send_input` → the same registry mutex) never queues behind a read.
+    pub fn output_handle(&self) -> Arc<Mutex<PaneBuffer>> {
+        self.output.clone()
     }
 
     pub fn is_alive(&mut self) -> bool {
@@ -1143,6 +1235,72 @@ fn io_err<E: std::fmt::Display>(e: E) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ───────────── PaneBuffer (perf-2026-06-10 A: bounded buffer + delta) ─────────────
+    // Tiny caps so the compaction hysteresis (compact when len > cap + cap/2,
+    // drain back to cap) is exercised without MiB-scale fixtures.
+
+    /// Plain appends below the hysteresis threshold never move `base`; crossing it
+    /// drains the front back to `cap` and advances `base` by exactly the cut.
+    #[test]
+    fn pane_buffer_append_then_compaction_advances_base() {
+        let mut b = PaneBuffer::new(8); // compact when len > 12 → retain 8
+        b.push(b"abcdefgh");
+        assert_eq!((b.base(), b.end()), (0, 8));
+        b.push(b"ijkl"); // len 12 — AT the threshold, not over → no compaction
+        assert_eq!((b.base(), b.end()), (0, 12));
+        b.push(b"m"); // len 13 > 12 → cut 5, retain "fghijklm"
+        assert_eq!((b.base(), b.end()), (5, 13));
+        assert_eq!(b.retained(), b"fghijklm");
+    }
+
+    /// `end()` always equals the TOTAL bytes ever pushed, across many compactions —
+    /// the absolute-offset invariant the delta protocol depends on.
+    #[test]
+    fn pane_buffer_end_is_total_pushed_across_compactions() {
+        let mut b = PaneBuffer::new(8);
+        let mut total = 0u64;
+        for i in 0..100u8 {
+            let chunk = vec![b'a' + (i % 26); 7];
+            b.push(&chunk);
+            total += 7;
+            assert_eq!(b.end(), total, "end() drifted at push {i}");
+            assert!(b.retained().len() <= 12, "len exceeded cap+slack at push {i}");
+            assert_eq!(b.base() + b.retained().len() as u64, b.end());
+        }
+    }
+
+    /// Delta clamp matrix (CONTRACT seam 1): since < base → whole window from base;
+    /// in-window → exact range; since == end → empty; since > end → whole window.
+    #[test]
+    fn pane_buffer_delta_clamp_matrix() {
+        let mut b = PaneBuffer::new(8);
+        b.push(b"abcdefghijklm"); // compacts → base 5, retained "fghijklm", end 13
+        assert_eq!((b.base(), b.end()), (5, 13));
+        // since < base → evicted under the caller → full retained window
+        assert_eq!(b.delta(0), (5, b"fghijklm".to_vec()));
+        // in-window → exact [since..end)
+        assert_eq!(b.delta(9), (9, b"jklm".to_vec()));
+        // since == end → in-window, empty (steady-state idle poll)
+        assert_eq!(b.delta(13), (13, Vec::new()));
+        // since > end → stale cursor (respawn/reload desync) → full window replay
+        assert_eq!(b.delta(99), (5, b"fghijklm".to_vec()));
+    }
+
+    /// The compaction cut never lands mid-codepoint: it advances over UTF-8
+    /// continuation bytes so the retained window starts on a char boundary.
+    #[test]
+    fn pane_buffer_compaction_cut_advances_to_char_boundary() {
+        let mut b = PaneBuffer::new(8);
+        // 10 ASCII + "€€€" (3×3 bytes) = 19 > 12 → natural cut 11 = mid-first-€;
+        // the boundary walk advances it to the second € (offset 13).
+        b.push(b"aaaaaaaaaa");
+        b.push("€€€".as_bytes());
+        assert_eq!(b.base(), 13, "cut must skip the 2 continuation bytes");
+        assert_eq!(b.retained(), "€€".as_bytes());
+        assert!(std::str::from_utf8(b.retained()).is_ok());
+        assert_eq!(b.end(), 19);
+    }
 
     /// `workspace_key` strips the `-p<N>` pane suffix to the team-shared key (C7),
     /// and falls back safely when there is no digit-suffixed `-p` segment.
