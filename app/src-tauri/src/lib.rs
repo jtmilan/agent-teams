@@ -817,7 +817,12 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
         registry_add(&state.worktree_registry, &ps.id, &w.git_root, &w.root);
         (w.git_root, w.root)
     });
-    state.sups.lock().unwrap().insert(ps.id.clone(), sup);
+    // Kill-on-replace (perf-review F1): commands left the main thread (async attr), so a
+    // same-id insert can no longer assume the old Supervisor was closed first. Dropping
+    // it without kill() would orphan a live harness process on a shared PTY/worktree.
+    if let Some(mut old) = state.sups.lock().unwrap().insert(ps.id.clone(), sup) {
+        old.kill();
+    }
     state.meta.lock().unwrap().insert(ps.id.clone(), wt_meta);
 
     // Durable run-log record (best-effort; never fail the spawn on log I/O).

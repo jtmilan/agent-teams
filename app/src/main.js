@@ -207,13 +207,29 @@ function attachWebgl(s) {
     s.term.loadAddon(addon); // throws when WebGL2 is unavailable in this webview
     s.webgl = addon;
   } catch (_) {
-    webglDisabled = true; // no WebGL2 here → DOM renderer everywhere, latched for the session
+    // Per-pane block first (review F1): getContext("webgl2") returns null TRANSIENTLY
+    // under GPU pressure / context churn, not just on missing WebGL2 — one flaky pane
+    // must not downgrade every pane for the whole session. Latch globally only when a
+    // bare capability probe agrees WebGL2 is truly absent from this webview.
+    s.webglBlocked = true;
+    try {
+      if (!document.createElement("canvas").getContext("webgl2")) webglDisabled = true;
+    } catch (_) { webglDisabled = true; }
   }
 }
 function detachWebgl(s) {
   if (!s || !s.webgl) return;
-  try { s.webgl.dispose(); } catch (_) {}
+  // Free the GPU context NOW, not at GC (review F2): the addon's dispose() only removes
+  // its canvas — the GL context survives until GC, and WKWebView evicts the OLDEST live
+  // context when over the cap, which can be a VISIBLE pane (→ context-loss → permanent
+  // DOM fallback). Dispose FIRST (unhooks the addon's own context-loss listener so the
+  // forced loss can't latch webglBlocked), then explicitly lose the orphaned context.
+  const addon = s.webgl;
   s.webgl = null;
+  let gl = null;
+  try { gl = (addon._renderer && addon._renderer._gl) || addon._gl || null; } catch (_) {}
+  try { addon.dispose(); } catch (_) {}
+  try { if (gl) { const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); } } catch (_) {}
 }
 // Reconcile EVERY session's renderer against the visible set: visible panes (active
 // pane first, so it always wins a slot when a >MAX_WEBGL grid hits the cap) attach;
@@ -640,13 +656,17 @@ async function pollPane(id, s) {
   try {
     const delta = await invoke("read_output_delta", { id, since: s.consumed });
     const r = applyDelta(s.consumed, delta);
-    if (r.reset) s.term.reset();
-    if (r.write !== null) {
+    // reset rides the WRITE QUEUE as RIS (ESC c), not term.reset() (review F3): xterm
+    // writes are async-queued, so an immediate reset() would run BEFORE chunks still
+    // queued from prior ticks parse — they'd repaint stale bytes after the "clean"
+    // reset. Through the queue, reset and replay land in order.
+    const payload = r.reset ? "\x1bc" + (r.write || "") : r.write;
+    if (payload) {
       // backpressure accounting: count unflushed term.write callbacks; paneDue skips
       // this pane's reads while too many are outstanding (never queue unboundedly into
       // xterm during an output storm — the backend ring retains, the gap protocol covers).
       s.pendingWrites++;
-      s.term.write(r.write, () => { s.pendingWrites = Math.max(0, s.pendingWrites - 1); });
+      s.term.write(payload, () => { s.pendingWrites = Math.max(0, s.pendingWrites - 1); });
     }
     s.consumed = r.consumed;
   } finally {
@@ -655,19 +675,20 @@ async function pollPane(id, s) {
 }
 
 let _pollTick = 0; // monotonic scheduler tick; hidden panes ride every HIDDEN_EVERY-th
-async function pollOutput() {
+function pollOutput() {
   if (hasTauri()) {
     _pollTick++;
     const vis = new Set(visiblePaneIds());
-    const due = Object.keys(sessions).filter((id) =>
-      paneDue({ visible: vis.has(id), tick: _pollTick, pendingWrites: sessions[id].pendingWrites }));
-    // PARALLEL with per-pane error isolation: one dead/closing pane rejecting its
-    // invoke must not stall — or fail — the others (the old serial loop added every
-    // pane's latency to the cadence and a hung read blocked the whole fleet).
-    await Promise.all(due.map((id) => {
+    // FIRE-AND-FORGET per pane (review F5): the per-pane `polling` latch already makes
+    // overlap with the next tick harmless, so awaiting the fleet bought nothing and a
+    // single never-settling invoke (wedged backend) would have frozen output polling
+    // for EVERY pane, forever. One wedged pane now stays latched alone; the rest poll.
+    for (const id of Object.keys(sessions)) {
       const s = sessions[id];
-      return s ? pollPane(id, s).catch(() => {}) : Promise.resolve();
-    }));
+      if (!s) continue;
+      if (!paneDue({ visible: vis.has(id), tick: _pollTick, pendingWrites: s.pendingWrites })) continue;
+      pollPane(id, s).catch(() => {});
+    }
   }
   setTimeout(pollOutput, POLL_TICK_MS);
 }
@@ -728,10 +749,10 @@ async function pollQueue() {
       });
       const changed = sig !== _qSig;
       if (changed) {
-        _qSig = sig;
         renderRail(queue, all);
         renderWorkspaces(queue);
         renderBoard(queue, all); // 09-03 Tier A: no-op while the board is closed; auto-moves cards on state change (≤1s tick → AC-3 ≤2s)
+        _qSig = sig; // commit AFTER the renders — a throwing render must retry next tick, not freeze stale UI
       }
       // Scheduler is the ONE time-varying surface (elapsedLabel ticks while queued) —
       // keep it repainting while anything is pending; otherwise only on real change.

@@ -41,8 +41,13 @@ describe("applyDelta", () => {
   it("empty data → no write, no reset, consumed = next ALWAYS (held-back codepoint can move it)", () => {
     expect(applyDelta(100, { base: 100, next: 100, data: "", truncated: false }))
       .toEqual({ write: null, reset: false, consumed: 100 });
-    // truncated + empty: still no write/reset (nothing to paint), still adopt next.
+    // truncated + empty + mid-stream cursor: RESET anyway (review F4) — this is the
+    // respawned-empty-buffer shape; skipping the reset would strand the dead
+    // incarnation's screen (the follow-up poll is in-range ⇒ truncated=false).
     expect(applyDelta(100, { base: 0, next: 0, data: "", truncated: true }))
+      .toEqual({ write: null, reset: true, consumed: 0 });
+    // truncated + empty on a FRESH cursor: terminal is already empty — no reset.
+    expect(applyDelta(0, { base: 0, next: 0, data: "", truncated: true }))
       .toEqual({ write: null, reset: false, consumed: 0 });
   });
 

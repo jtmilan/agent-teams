@@ -28,8 +28,12 @@ export const MAX_PENDING_WRITES = 4;   // backpressure: skip a pane's reads whil
 export function applyDelta(consumed, delta) {
   const { next, data, truncated } = delta || {};
   const adopted = typeof next === "number" ? next : consumed; // malformed reply → hold position
+  // truncation outranks empty-data (review F4): a respawned-EMPTY buffer replies
+  // {truncated, data:""} — skipping the reset here would let the new incarnation's
+  // first output paint onto the dead incarnation's stale screen, with the reset
+  // signal gone for good (the follow-up poll is in-range ⇒ truncated=false).
+  if (truncated && consumed > 0) return { write: data || null, reset: true, consumed: adopted };
   if (!data) return { write: null, reset: false, consumed: adopted };
-  if (truncated && consumed > 0) return { write: data, reset: true, consumed: adopted };
   return { write: data, reset: false, consumed: adopted };
 }
 
