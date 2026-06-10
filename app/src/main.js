@@ -2567,6 +2567,7 @@ async function bcSubmit() {
   bcEmit({ type: "goal", text });
   const g = document.getElementById("br-goal");
   if (g) g.value = text;
+  try { localStorage.setItem("at_bridge_goal_draft", text); } catch (_) {} // programmatic set skips the input listener
   if (bridgePhase === "preview") { resetBridgePreview(); setBridgePhase("idle"); }
   else if (bridgePhase === "prd" || bridgePhase === "ready") {
     bcEmit({ type: "info", text: "New goal — re-planning (the previous PRD stays in History)." });
@@ -2628,7 +2629,14 @@ function openBridge() {
   document.getElementById("br-spawn")?.classList.add("hidden");
   setBridgePhase("idle");
   renderBridgePaneRows(panes);
-  document.getElementById("br-goal").value = "";
+  // GOAL = a persistent DRAFT, not per-open scratch: Cancel→reopen used to blank it,
+  // which silently dispatched/synthesized with an empty goal downstream (operator-
+  // caught twice). Restore the draft; it clears only when a PRD completes.
+  {
+    let draft = "";
+    try { draft = localStorage.getItem("at_bridge_goal_draft") || ""; } catch (_) {}
+    document.getElementById("br-goal").value = draft;
+  }
   bridgePrdPath = null;
   resetBridgePreview();
   restoreBridgeRun(); // re-arms an in-flight run (phase "running") or discards a ghost
@@ -3652,6 +3660,7 @@ async function synthesizeResults(auto = false) {
     const path = await invoke("bridge_synthesize", { dir, goal });
     try { await invoke("open_external", { url: path }); } catch (_) {}
     showToast(`PRD ready: ${path}`);
+    try { localStorage.removeItem("at_bridge_goal_draft"); } catch (_) {} // run complete — draft served its purpose
     bridgeAutoFails = 0;
     // 07-04: this run is finished — clear two-wave state so the next run starts clean.
     bridgeVerifyPending = [];
@@ -3807,8 +3816,10 @@ if (brPrimaryEl) brPrimaryEl.onclick = () => {
   else if (bridgePhase === "prd") runFlywheelFromPrd();
 };
 // editing the goal while a plan is previewed = the plan is stale → back to "Plan tasks".
+// Every edit also persists the DRAFT (survives Cancel/reopen/restart).
 const brGoalEl = document.getElementById("br-goal");
 if (brGoalEl) brGoalEl.addEventListener("input", () => {
+  try { localStorage.setItem("at_bridge_goal_draft", brGoalEl.value); } catch (_) {}
   if (bridgePhase === "preview") { resetBridgePreview(); setBridgePhase("idle"); }
 });
 // UNIFY auto-spawn wiring: team-size tiles + "Spawn team".
