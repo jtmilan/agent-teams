@@ -2173,8 +2173,13 @@ fn resolve_test_suites(target: &std::path::Path) -> (Vec<TestSuite>, Vec<String>
         // system python → ModuleNotFoundError exit 2 → UNVERIFIED/HOLD with a misleading
         // body. `python -m pytest` pins the project interpreter; the missing-pytest case
         // then reads "No module named pytest" — the true cause.
+        // `--all-extras`: the suite runs in a FRESH worktree where `uv run` builds a new env
+        // from the lock — a repo whose runtime deps live in optional extras (live-fired
+        // 2026-06-10: fastapi/sqlalchemy as extras → collection died "missing fastapi",
+        // exit 2, every run UNVERIFIED) only imports cleanly with extras synced. The parent
+        // checkout masked this because its .venv was hand-synced with extras.
         let argv: &[&str] = if target.join("uv.lock").is_file() {
-            &["uv", "run", "python", "-m", "pytest", "-q", "--color=no", "-o", "addopts="]
+            &["uv", "run", "--all-extras", "python", "-m", "pytest", "-q", "--color=no", "-o", "addopts="]
         } else {
             &["python3", "-m", "pytest", "-q", "--color=no", "-o", "addopts="]
         };
