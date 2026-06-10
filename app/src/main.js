@@ -565,6 +565,7 @@ async function pollOutput() {
         if (s && out.length > s.consumed) {
           s.term.write(out.slice(s.consumed));
           s.consumed = out.length;
+          s.lastOut = Date.now(); // pane liveness signal — the Bridge stall-detector keys on this
         }
       } catch (_) {}
     }
@@ -3445,6 +3446,7 @@ async function dispatchBridge() {
   bridgeCodePaneIds = twoWave ? dispatchedIds.slice() : [];
   bridgeAutoFails = 0;
   bridgeReadyPrev = {};
+  bridgeNudged = {};
   bridgeDispatchedAt = Date.now();
   try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // a new run supersedes the old PRD
   if (bridgeRunDir) {
@@ -3547,6 +3549,7 @@ async function assembleAndDispatchVerify() {
   bridgePaneIds = allIds;
   bridgeVerifyPending = [];
   bridgeReadyPrev = {};
+  bridgeNudged = {};
   bridgeDispatchedAt = Date.now(); // reset the stuck-timer for the verify wave
   try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir, goal, panes: allIds, at: bridgeDispatchedAt, twoWave: true, verify: [] })); } catch (_) {}
   if (note) {
@@ -3564,6 +3567,13 @@ async function assembleAndDispatchVerify() {
 // AND byte-size-stable since the last poll. A DEAD pane settles when it has no output or
 // its (truncated) output is size-stable. Own ~2.5s timer; inert unless a run is live + idle.
 const BRIDGE_STUCK_MS = 300000; // 5 min → stop auto-waiting, manual only
+// Stall detector (live-fired 2026-06-10: a commandcode pane lost its task after a sandbox
+// "outside workspace" dance and sat idle forever — chip read "working…", auto-synth never
+// fired). A live pane with NO report and NO PTY output for this long gets ONE nudge
+// (re-sends the write protocol); still silent for another window after the nudge → the run
+// CONTINUES without it (counted settled-failed, like a dead pane) instead of blocking.
+const BRIDGE_QUIET_MS = 120000;
+let bridgeNudged = {}; // id -> ts of the one-shot nudge this run (reset per dispatch)
 async function pollBridgeReady() {
   try {
     if (hasTauri() && bridgeRunDir && !bridgeSynthBusy && !bridgeAssembling && bridgePaneIds.length) {
@@ -3575,15 +3585,39 @@ async function pollBridgeReady() {
       for (const r of rows) {
         const stable = r.bytes > 0 && bridgeReadyPrev[r.id] === r.bytes;
         if (r.bytes > 0) anyOutput = true;
-        const settled = r.dead
+        let settled = r.dead
           ? (r.bytes === 0 || stable)               // corpse: nothing, or a stable (non-truncating) doc
           : (r.bytes > 0 && r.complete && stable);   // live: complete report + size-stable
-        if (settled) settledCount++; else allSettled = false;
         // live per-pane chip (open modal only — setPaneState no-ops when the row is absent)
         if (r.dead) setPaneState(r.id, r.bytes > 0 ? "✗ died (partial report)" : "✗ dead", "bad");
         else if (settled) setPaneState(r.id, "✓ report", "ok");
         else if (r.bytes > 0) setPaneState(r.id, "writing report…");
-        else setPaneState(r.id, "working…");
+        else {
+          // No report bytes at all: stall detection. quiet = time since the pane last
+          // produced ANY PTY output (fallback: since dispatch, for a pane with no entry).
+          const s = sessions[r.id];
+          const quiet = Date.now() - ((s && s.lastOut) || bridgeDispatchedAt);
+          if (quiet > BRIDGE_QUIET_MS) {
+            if (!bridgeNudged[r.id]) {
+              bridgeNudged[r.id] = Date.now();
+              sendTaskSubmit(
+                r.id,
+                `REMINDER: write your COMPLETE report as Markdown to this EXACT path NOW (create parent dirs; overwrite; end with a "## BOUNDARIES" section): ${bridgeRunDir}/${r.id}.md — write it with whatever you have so far; if you already finished, write that same report to that exact path.`
+              );
+              setPaneState(r.id, "nudged — write the report…");
+            } else if (Date.now() - bridgeNudged[r.id] > BRIDGE_QUIET_MS) {
+              // nudged AND another full quiet window passed → give up on this pane:
+              // count it settled-failed (like a corpse) so the run can CONTINUE.
+              settled = true;
+              setPaneState(r.id, "✗ stalled — continuing without it", "bad");
+            } else {
+              setPaneState(r.id, "nudged — write the report…");
+            }
+          } else {
+            setPaneState(r.id, "working…");
+          }
+        }
+        if (settled) settledCount++; else allSettled = false;
       }
       bridgeReadyPrev = {};
       for (const r of rows) bridgeReadyPrev[r.id] = r.bytes;
