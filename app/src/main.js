@@ -102,6 +102,19 @@ function ensureSession(id) {
   const phId = document.createElement("span");
   phId.className = "ph-id";
   phId.textContent = id;
+  // model-at-spawn: show WHAT this pane runs (harness · model) beside the id — the
+  // operator had no way to see a pane's model anywhere. idx-keyed like spawnPane.
+  const phMeta = document.createElement("span");
+  phMeta.className = "ph-meta";
+  {
+    const ws = workspaces[paneOwner(id)];
+    const m = /-p(\d+)$/.exec(id);
+    const idx = m ? Number(m[1]) : -1;
+    const harness = (ws && idx >= 0 && (ws.harnesses || [])[idx]) || (ws && ws.harness) || "";
+    const model = (ws && idx >= 0 && (ws.models || [])[idx]) || "";
+    phMeta.textContent = harness ? (model ? `${harness} · ${model}` : harness) : "";
+    phMeta.title = model ? `${harness} running ${model}` : (harness ? `${harness} on its account-default model` : "");
+  }
   const phMax = document.createElement("button");
   phMax.className = "ph-btn ph-max";
   phMax.textContent = "⤢";
@@ -112,7 +125,7 @@ function ensureSession(id) {
   phClose.textContent = "✕";
   phClose.title = "Close";
   phClose.onclick = (e) => { e.stopPropagation(); closeWorkspace(id); };
-  head.append(phId, phMax, phClose);
+  head.append(phId, phMeta, phMax, phClose);
   const mount = document.createElement("div");
   mount.className = "pane-term";
   // click anywhere in the tile body → select it as the active pane (the active
@@ -2260,7 +2273,12 @@ function bridgeLivePanes() {
     .filter((id) => sessions[id] && !deadPanes.has(id))
     .map((id) => {
       const i = idxOf(id);
-      return { id, harness: (i >= 0 && harnesses[i]) || ws.harness, role: (i >= 0 ? roles[i] : null) || null };
+      return {
+        id,
+        harness: (i >= 0 && harnesses[i]) || ws.harness,
+        role: (i >= 0 ? roles[i] : null) || null,
+        model: (i >= 0 ? (ws.models || [])[i] : null) || null, // model-at-spawn (display)
+      };
     });
 }
 
@@ -2384,6 +2402,7 @@ function openBridge() {
     const label = document.createElement("span");
     label.className = "br-pane-id";
     label.textContent = `${p.id} · ${p.harness}`; // role moved to its own pill (label truncates)
+    label.title = `${p.id} · ${p.harness}` + (p.model ? ` · ${p.model}` : " · account-default model"); // model-at-spawn
     // 17-01: the per-pane ROLE as its own always-legible pill (accent when set, a muted
     // "no role" otherwise so every pane's role slot is visible — the same role the
     // backend honors in orchestrate). The cramped .br-pane-id label was hiding it.
