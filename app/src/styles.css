@@ -1303,3 +1303,16 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
     box-shadow: var(--shadow-modal);
   }
 }
+
+/* primary-styled buttons OUTSIDE .modal-actions (spawn card, dock action/send) — the
+   .primary skin was scoped to .modal-actions, so these rendered as UA-default chips
+   (the operator couldn't find the "Spawn team" submit). */
+#br-spawn-go, #bc-action, #bc-send {
+  background: var(--accent); border: 1px solid var(--accent); color: var(--on-accent);
+  border-radius: var(--r-2); padding: var(--s-2) var(--s-4); font-size: 13px;
+  font-weight: var(--fw-medium); cursor: pointer; line-height: 1.4;
+  transition: filter var(--dur-fast) var(--ease-standard);
+}
+#br-spawn-go { width: 100%; margin-top: var(--s-2); }
+#br-spawn-go:hover, #bc-action:hover, #bc-send:hover { filter: brightness(1.1); }
+#br-spawn-go:disabled, #bc-action:disabled, #bc-send:disabled { opacity: .55; cursor: default; filter: none; }

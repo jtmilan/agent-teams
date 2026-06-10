@@ -2766,10 +2766,13 @@ async function spawnBridgeTeam() {
     document.getElementById("br-spawn")?.classList.add("hidden");
     openBridge(); // activeWs is the new team → renders the normal orchestrate view
     const g = document.getElementById("br-goal"); if (g) g.value = goalStash; // restore the typed idea
+    // one-click flow: a goal was already typed → go straight to planning (the operator
+    // shouldn't have to find a second button after "Spawn team").
+    if (goalStash.trim()) synthesizeBridge();
   } catch (e) {
     if (err) err.textContent = "Couldn't spawn the team: " + e;
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Spawn team"; }
+    if (btn) { btn.disabled = false; btn.textContent = "Spawn team & plan →"; }
   }
 }
 
