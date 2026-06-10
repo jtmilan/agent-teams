@@ -567,6 +567,9 @@ struct PendingSpawn {
     /// The controller sets `[run_dir]` so the worker can write its fan-in report (a sibling
     /// of the worktree); empty for humans. Threaded into `WorkspaceSpec.extra_dirs`.
     extra_dirs: Vec<String>,
+    /// model-at-spawn: optional per-pane model override, passed verbatim to the harness
+    /// CLI's model flag (supervisor `model_args`). `None` → account default (back-compat).
+    model: Option<String>,
 }
 
 /// Result of a spawn request: did it queue (cap full) and, if so, its 1-based queue
@@ -585,6 +588,11 @@ struct SpawnResult {
 struct RunRecord {
     id: String,
     harness: String,
+    /// model-at-spawn: the pane's model override, recorded so history/benchmarks can
+    /// attribute runs to a real model. Absent on old lines AND when unset (default) —
+    /// the JSONL stays byte-compatible both directions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     enqueued_at: u64,
     admitted_at: u64,
     queued_ms: u64,
@@ -789,6 +797,7 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
         // = the report dir(s) outside the worktree the worker may write (--add-dir).
         is_worker: ps.is_worker,
         extra_dirs: ps.extra_dirs.iter().map(PathBuf::from).collect(),
+        model: ps.model.clone(),
     };
     let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root, &state.sidecar_bin) {
         Ok(s) => s,
@@ -818,6 +827,7 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
         &RunRecord {
             id: ps.id.clone(),
             harness: ps.harness.clone(),
+            model: ps.model.clone(),
             enqueued_at: ps.enqueued_at,
             admitted_at: now,
             queued_ms: now.saturating_sub(ps.enqueued_at),
@@ -858,6 +868,9 @@ fn spawn_workspace(
     // 17-01: typed agent role in wire form. Optional/additive — Tauri ignores a
     // missing arg, so older call sites (and reopen) spawn a homogeneous pane.
     role: Option<String>,
+    // model-at-spawn: optional per-pane model override (verbatim CLI model flag).
+    // Optional/additive like role — older call sites spawn on the account default.
+    model: Option<String>,
 ) -> Result<SpawnResult, String> {
     let is_reopen = resume.unwrap_or(false);
     let already_live = state.sups.lock().unwrap().contains_key(&id);
@@ -895,6 +908,7 @@ fn spawn_workspace(
                     require_worktree: false,
                     is_worker: false,
                     extra_dirs: vec![],
+                    model,
                 });
             }
             let position = pend
@@ -921,6 +935,7 @@ fn spawn_workspace(
             require_worktree: false,
             is_worker: false,
             extra_dirs: vec![],
+            model,
         },
     )?;
     Ok(SpawnResult { queued: false, position: 0 })
@@ -2540,6 +2555,51 @@ struct PaneReady {
     dead: bool,
 }
 
+/// Self-healing fan-in (operator-hit, 2026-06-09): a pane still chewing on a PRIOR
+/// dispatch delivers its report to the OLD run dir — the new run then waits forever on a
+/// report that exists one folder away (a human had to `cp` it by hand). When this run's
+/// `<id>.md` is missing/empty, scan SIBLING run dirs for an `<id>.md` written AFTER this
+/// run started and ADOPT (copy) the newest one. The mtime gate (>= the manifest's mtime,
+/// i.e. dispatch time) means only LATE DELIVERIES qualify — an ancient report from a
+/// finished old run can never leak in. Best-effort: any error → no adoption, the poll
+/// just keeps waiting (today's behavior).
+fn adopt_stray_report(run_dir: &Path, id: &str) {
+    let target = run_dir.join(format!("{id}.md"));
+    if std::fs::metadata(&target).map(|m| m.len() > 0).unwrap_or(false) {
+        return; // already delivered here
+    }
+    let Some(parent) = run_dir.parent() else { return };
+    // dispatch-time anchor: manifest.json is written once at dispatch (atomic rename).
+    // Fall back to the dir's own mtime if it's somehow absent.
+    let anchor = std::fs::metadata(run_dir.join("manifest.json"))
+        .and_then(|m| m.modified())
+        .or_else(|_| std::fs::metadata(run_dir).and_then(|m| m.modified()));
+    let Ok(anchor) = anchor else { return };
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p == *run_dir || !p.is_dir() {
+            continue;
+        }
+        let cand = p.join(format!("{id}.md"));
+        let Ok(meta) = std::fs::metadata(&cand) else { continue };
+        if meta.len() == 0 {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else { continue };
+        if mtime < anchor {
+            continue; // older than this run's dispatch — a stale report, never adopt
+        }
+        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            best = Some((mtime, cand));
+        }
+    }
+    if let Some((_, src)) = best {
+        let _ = std::fs::copy(&src, &target);
+    }
+}
+
 #[tauri::command]
 fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
     let dirp = PathBuf::from(&dir);
@@ -2548,6 +2608,9 @@ fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
     let mut sups = state.sups.lock().unwrap();
     let mut out = Vec::with_capacity(panes.len());
     for id in panes {
+        // self-heal: a late report delivered to a PRIOR run dir is adopted here, so the
+        // settle→auto-synthesize→PRD chain proceeds with no human file-moving.
+        adopt_stray_report(&dirp, &id);
         // read once: byte size (size-stability) + the completion sentinel. Reports are KB.
         let content = std::fs::read_to_string(dirp.join(format!("{id}.md"))).unwrap_or_default();
         let bytes = content.len() as u64;
@@ -7358,11 +7421,52 @@ mod scheduler_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Self-healing fan-in: a late report delivered to a PRIOR run dir is adopted into
+    /// the live run; a report OLDER than this run's dispatch (stale) never is.
+    #[test]
+    fn adopt_stray_report_takes_late_deliveries_not_stale_ones() {
+        let root = std::env::temp_dir().join(format!("at-stray-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old_run = root.join("2026-01-01-old");
+        let new_run = root.join("2026-01-01-new");
+        std::fs::create_dir_all(&old_run).unwrap();
+        std::fs::create_dir_all(&new_run).unwrap();
+
+        // stale: report written BEFORE the new run's manifest (dispatch) → must NOT adopt
+        std::fs::write(old_run.join("p9.md"), "ancient ## BOUNDARIES").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(new_run.join("manifest.json"), r#"{"panes":["p0","p9"]}"#).unwrap();
+        adopt_stray_report(&new_run, "p9");
+        assert!(
+            !new_run.join("p9.md").exists(),
+            "a report older than dispatch is stale — never adopted"
+        );
+
+        // late delivery: written AFTER dispatch into the OLD dir → adopted
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(old_run.join("p0.md"), "late but real ## BOUNDARIES").unwrap();
+        adopt_stray_report(&new_run, "p0");
+        assert_eq!(
+            std::fs::read_to_string(new_run.join("p0.md")).unwrap(),
+            "late but real ## BOUNDARIES"
+        );
+
+        // already delivered → adoption is a no-op (never overwrites)
+        std::fs::write(old_run.join("p0.md"), "imposter").unwrap();
+        adopt_stray_report(&new_run, "p0");
+        assert_eq!(
+            std::fs::read_to_string(new_run.join("p0.md")).unwrap(),
+            "late but real ## BOUNDARIES"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn run_record_round_trips_and_read_is_tolerant() {
         let rec = RunRecord {
             id: "ws-p0".into(),
             harness: "claude".into(),
+            model: None,
             enqueued_at: 1_000,
             admitted_at: 3_500,
             queued_ms: 2_500,
@@ -7383,6 +7487,7 @@ mod scheduler_tests {
         let rec2 = RunRecord {
             id: "ws-p1".into(),
             harness: "cursor".into(),
+            model: Some("gpt-5.4".into()),
             enqueued_at: 0,
             admitted_at: 0,
             queued_ms: 0,
