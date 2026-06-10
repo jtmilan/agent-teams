@@ -1862,9 +1862,10 @@ function closeModal() { modal.classList.add("hidden"); }
 async function launchWizard() {
   let defaultFolder = localStorage.getItem("at_last_folder") || "";
   if (!defaultFolder && hasTauri()) { try { defaultFolder = await invoke("default_folder"); } catch (_) {} }
-  // model-at-spawn: seed every harness's datalist (curated floor, sync) so the wizard's
-  // per-pane model inputs autocomplete immediately; live lists upgrade them lazily.
-  for (const h of FW_HARNESSES) fillHarnessDatalist(h);
+  // model-at-spawn: load every harness's LIVE model list (curated floor paints sync
+  // inside ensureModelsLoaded; the live enumeration replaces it when it lands — fetched
+  // once per session, cached). Fire-and-forget: the wizard opens instantly.
+  for (const h of FW_HARNESSES) ensureModelsLoaded(h);
   openWizard({
     onCreate: async (args) => {
       // Ruling D: the chosen folder MUST exist before we spawn — a stale pinned
@@ -2927,7 +2928,12 @@ function fwModelTextEl() { return document.getElementById("fw-model-text"); }
 // cursor's 129 / opencode's 84 ids don't become 129 tiles). Session cache only — NEVER persist to
 // disk (state_root is wiped on launch; lists are account/machine-scoped → re-probe per session).
 const fwModelCache = {};   // { harness: { source: "dynamic"|"fallback", models: [...] } }
-let fwModelGen = 0;        // generation token: a slow cursor fetch must not paint over a later switch
+// PER-HARNESS generation tokens: a slow fetch must not paint over a NEWER fetch of the
+// SAME harness — but parallel loads of DIFFERENT harnesses must all land. (A single
+// global token silently discarded 4 of 5 fetches when the Bridge spawn / wizard loaded
+// every harness's list in a loop → datalists stuck at the 3 curated entries, no
+// deepseek under commandcode. Operator-caught.)
+const fwModelGen = {};     // { harness: n }
 
 // ASYNC fetch-into-cache (modeled on refreshFlywheelGate). Cache hit → just repaint. Never blocks
 // the picker: renderFlywheelModels is sync + reads the cache; this fills it then repaints if current.
@@ -2935,11 +2941,11 @@ async function ensureModelsLoaded(harness) {
   if (fwModelCache[harness]) { if (harness === fwHarness) renderFlywheelModels(); fillHarnessDatalist(harness); return; }
   if (!hasTauri()) { fillHarnessDatalist(harness); return; } // dev/web → curated only
   fillHarnessDatalist(harness); // curated floor NOW; live list repaints when it lands
-  const gen = ++fwModelGen;
+  const gen = (fwModelGen[harness] = (fwModelGen[harness] || 0) + 1);
   let res;
   try { res = await invoke("list_harness_models", { harness }); }
   catch (_) { res = { source: "fallback", models: [] }; } // older backend → curated fallback
-  if (gen !== fwModelGen) return; // a newer harness switch superseded this fetch
+  if (gen !== fwModelGen[harness]) return; // a newer fetch of THIS harness superseded us
   fwModelCache[harness] = { source: res && res.source ? res.source : "fallback", models: (res && Array.isArray(res.models)) ? res.models : [] };
   if (harness === fwHarness) renderFlywheelModels();
   fillHarnessDatalist(harness);
