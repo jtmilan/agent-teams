@@ -3723,8 +3723,12 @@ async function runFlywheelFromPrd() {
   // Same for the IN-BODY "## MACHINE VERDICT: …" heading — relabel it as the pre-fix recon
   // verdict so the doc stays honest but can't be misread as THIS run's outcome.
   prd = prd
-    .replace(/^(?:>\s*\[BRIDGE[^\n]*\n+)+/, "")
+    .replace(/^(?:>\s*\[(?:BRIDGE|DELEGATE)[^\n]*\n+)+/, "")
     .replace(/^(#{1,3})\s*MACHINE VERDICT:\s*(.*)$/m, "$1 RECON VERDICT (before the fix — superseded by this run): $2")
+    // bold-inline variant (the synthesizer sometimes emits "**MACHINE VERDICT: HOLD.** …"
+    // instead of a heading — live-fired 2026-06-09; left in, it primes the next synthesizer
+    // to treat the goal as a finished report).
+    .replace(/\*\*MACHINE VERDICT:\s*([^*]*)\*\*/g, "**RECON VERDICT (before the fix — superseded by this run): $1**")
     .replace(/^\s+/, "");
   closeBridge();
   await openFlywheel(); // paints the gate + reveals the repo row if no live pane
