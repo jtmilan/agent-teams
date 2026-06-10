@@ -55,18 +55,21 @@ except Exception:
   fi
 }
 
-# Re-serialise the payload compact, or JSON-encode the first 500 chars on parse
-# failure. python3 (unchanged) -> jq -> "" (handled by the caller's fallback).
+# JSON-encode the first 500 chars of the payload as a BOUNDED JSON STRING.
+# The payload field is observability-only: no reader parses it (the watcher,
+# core/state-adapter/src/watch.rs, consumes only harness/event/decision/ts), yet
+# the old "re-serialise the full payload" path wrote ~22 KB/line (a live pane
+# measured 9.1 MB / 395 lines, 2026-06-10) — which is what made every queue tick
+# re-read megabytes. So we unify on what was previously only the parse-failure
+# branch: always a truncated string. The cursor allow/defer policy reads the RAW
+# stdin via extract_cmd BEFORE this, so decisions are unaffected.
+# python3 (preferred) -> jq -> "" (handled by the caller's '""' fallback).
 compact_json() {
   if command -v python3 >/dev/null 2>&1; then
     printf '%s' "$1" | python3 -c 'import sys,json
-data=sys.stdin.read()
-try:
-    print(json.dumps(json.loads(data)))
-except Exception:
-    print(json.dumps(data[:500]))' 2>/dev/null
+print(json.dumps(sys.stdin.read()[:500]))' 2>/dev/null
   elif command -v jq >/dev/null 2>&1; then
-    printf '%s' "$1" | jq -c . 2>/dev/null || printf '%s' "$1" | head -c 500 | jq -Rs . 2>/dev/null
+    printf '%s' "$1" | head -c 500 | jq -Rs . 2>/dev/null
   fi
 }
 
@@ -84,7 +87,7 @@ case "$HARNESS:$EVENT" in
     ;;
 esac
 
-# --- append the tagged event (payload re-serialised compact, or truncated on parse failure) ---
+# --- append the tagged event (payload = bounded <=500-char JSON string; see compact_json) ---
 PJSON="$(compact_json "$PAYLOAD")"
 [ -z "$PJSON" ] && PJSON='""'
 
