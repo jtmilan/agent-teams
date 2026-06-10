@@ -3,6 +3,7 @@
 // feedback loop). No bundler: ESM-vendored xterm + withGlobalTauri.
 import { Terminal } from "/vendor/xterm.mjs";
 import { FitAddon } from "/vendor/addon-fit.mjs";
+import { WebglAddon } from "/vendor/addon-webgl.mjs";
 import { openWizard } from "./wizard.js";
 import { reconcilePlan, railMeta } from "./rail-core.js";
 import { paneIdx, survivorIdxList } from "./pane-reopen.js";
@@ -10,6 +11,7 @@ import { expandHarnesses } from "./presets.js";
 import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench-core.js";
 import { allLivePanes } from "./bridge-panes.js";
 import { initialChat, chatReduce, classifyInput } from "./bridge-chat-core.js";
+import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -35,7 +37,7 @@ function svgIcon(symbolId) {
 }
 
 const host = document.getElementById("terminal");
-const sessions = {}; // paneId -> { term, fit, el, consumed, lastRows, lastCols }
+const sessions = {}; // paneId -> { term, fit, el, consumed, pendingWrites, polling, webgl, webglBlocked, lastRows, lastCols }
 let activeId = null; // active pane id
 
 // ---- workspaces: a frontend grouping of PTY panes (backend stays per-pane) ----
@@ -158,7 +160,11 @@ function ensureSession(id) {
       invoke("send_input", { id, data: d });
     }
   });
-  const s = { term, fit, el, consumed: 0, lastRows: 0, lastCols: 0 };
+  // consumed = absolute BYTE cursor for read_output_delta (CONTRACT seam 1) — seeded 0
+  // on every fresh attach (the protocol's defined fresh-consumer path: backend returns
+  // the retained tail). pendingWrites/polling = poller backpressure + in-flight latch.
+  // webgl/webglBlocked = renderer policy state (syncRenderers owns them).
+  const s = { term, fit, el, consumed: 0, pendingWrites: 0, polling: false, webgl: null, webglBlocked: false, lastRows: 0, lastCols: 0 };
   sessions[id] = s;
   return s;
 }
@@ -172,6 +178,54 @@ function fitSession(s, id) {
     s.lastRows = s.term.rows;
     s.lastCols = s.term.cols;
     invoke("resize_pty", { id, rows: s.term.rows, cols: s.term.cols });
+  }
+}
+
+// ---- renderer policy: WebGL2 on VISIBLE panes only (perf-2026-06-10, C-plan C1) ----
+// The DOM renderer rebuilds each dirty row's span-DOM per frame — N streaming TUIs ≈
+// 10-30k node churn/s. WebGL moves that to GPU draws. But WKWebView caps live WebGL
+// contexts per page (~16; the OLDEST context gets context-lost when exceeded), so we
+// attach ONLY to visible panes and dispose on hide: live contexts == visible ≤ MAX_WEBGL,
+// deterministic, and another canvas can never evict a visible terminal. Hidden panes
+// fall back to the DOM renderer, which xterm 6 already render-pauses (IntersectionObserver)
+// — they cost nothing until revealed. FitAddon behavior is untouched.
+const MAX_WEBGL = 8;
+// Field kill-switch (rollback without a rebuild): localStorage at_no_webgl="1" → never attach.
+let webglDisabled = (() => { try { return localStorage.getItem("at_no_webgl") === "1"; } catch (_) { return false; } })();
+function attachWebgl(s) {
+  if (webglDisabled || !s || s.webgl || s.webglBlocked || !s.term) return;
+  try {
+    const addon = new WebglAddon();
+    addon.onContextLoss(() => {
+      // GPU context lost (OOM / suspend / cap eviction): dispose() restores the DOM
+      // renderer (README-blessed). PERMANENT fallback for THIS pane — re-attaching on
+      // a memory-pressured GPU just flaps attach→lose→attach, worse than DOM for good.
+      try { addon.dispose(); } catch (_) {}
+      s.webgl = null;
+      s.webglBlocked = true;
+    });
+    s.term.loadAddon(addon); // throws when WebGL2 is unavailable in this webview
+    s.webgl = addon;
+  } catch (_) {
+    webglDisabled = true; // no WebGL2 here → DOM renderer everywhere, latched for the session
+  }
+}
+function detachWebgl(s) {
+  if (!s || !s.webgl) return;
+  try { s.webgl.dispose(); } catch (_) {}
+  s.webgl = null;
+}
+// Reconcile EVERY session's renderer against the visible set: visible panes (active
+// pane first, so it always wins a slot when a >MAX_WEBGL grid hits the cap) attach;
+// everything else disposes (frees its GPU context). Single call site: relayout()'s rAF
+// AFTER the fit pass — loadAddon against a hidden/0×0 element is the classic webgl throw.
+function syncRenderers(visibleIds) {
+  const ordered = [...visibleIds].sort((a, b) => (a === activeId ? -1 : b === activeId ? 1 : 0));
+  const want = new Set(ordered.slice(0, MAX_WEBGL));
+  for (const id of Object.keys(sessions)) {
+    const s = sessions[id];
+    if (want.has(id)) attachWebgl(s);
+    else detachWebgl(s);
   }
 }
 
@@ -223,6 +277,8 @@ function setActivePane(id) {
   }
   const s = sessions[id];
   if (s) requestAnimationFrame(() => s.term.focus());
+  resetQueueSig();  // user-driven selection: force the next queue tick to repaint
+  pollRevealNow();  // a cross-workspace click reveals hidden panes — paint them NOW
 }
 
 function setActive(id) {
@@ -243,6 +299,8 @@ function setActive(id) {
     const s = sessions[id];
     requestAnimationFrame(() => { if (s) { fitSession(s, id); s.term.focus(); } });
   }
+  resetQueueSig();  // belt+braces: active row highlight repaints next tick even if a path forgot
+  pollRevealNow();  // the focused pane may have been in the hidden poll lane — catch it up instantly
 }
 
 // Lay out the terminal host for the ACTIVE workspace only: grid (its panes
@@ -293,6 +351,9 @@ function relayout() {
       const s = sessions[id];
       if (s) fitSession(s, id);
     }
+    // renderer policy AFTER the fit pass (panes are sized + shown): visible panes get
+    // WebGL, newly-hidden ones drop their addon — keeps GPU contexts == visible set.
+    syncRenderers(visible);
     // build + place the resize handles AFTER the fit pass, so they measure the
     // settled geometry (rebuilt every relayout → always matches the current grid).
     if (gridMode && activePanes.length > 0) {
@@ -554,25 +615,85 @@ function toggleBroadcast() {
   if (activeId && sessions[activeId]) sessions[activeId].term.focus();
 }
 
-// Stream each session's output incrementally into its own terminal (in order,
-// never reset). xterm handles partial escape sequences across writes.
+// Stream each session's output incrementally via the read_output_delta byte-cursor
+// protocol (CONTRACT seam 1, perf-2026-06-10). Replaces the old full-snapshot
+// read_output: payload per tick is now the actual PTY delta, not O(total scrollback),
+// and the cursor is an absolute BYTE offset owned by the backend — NEVER derived from
+// JS string lengths (UTF-16 units ≠ bytes; the old `out.length` cursor was both).
+
+// visible panes = the active workspace's panes (grid) or just the focused one — the
+// same definition relayout's rAF uses. Shared by the poller cadence + reveal hook.
+function visiblePaneIds() {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  const panes = ws ? ws.paneIds.filter((id) => sessions[id]) : [];
+  return gridMode ? panes : (activeId && sessions[activeId] ? [activeId] : []);
+}
+
+// One pane, one delta read. `polling` is the per-pane in-flight latch: the scheduler
+// tick and the out-of-band reveal poll may overlap, and two concurrent reads at the
+// same cursor would double-write the same bytes. applyDelta (pure, poll-core.js)
+// decides; this glue applies: reset BEFORE write (truncation = bytes we never saw were
+// evicted, or the pane respawned under our id — either way the parser state is stale).
+async function pollPane(id, s) {
+  if (s.polling) return;
+  s.polling = true;
+  try {
+    const delta = await invoke("read_output_delta", { id, since: s.consumed });
+    const r = applyDelta(s.consumed, delta);
+    if (r.reset) s.term.reset();
+    if (r.write !== null) {
+      // backpressure accounting: count unflushed term.write callbacks; paneDue skips
+      // this pane's reads while too many are outstanding (never queue unboundedly into
+      // xterm during an output storm — the backend ring retains, the gap protocol covers).
+      s.pendingWrites++;
+      s.term.write(r.write, () => { s.pendingWrites = Math.max(0, s.pendingWrites - 1); });
+    }
+    s.consumed = r.consumed;
+  } finally {
+    s.polling = false;
+  }
+}
+
+let _pollTick = 0; // monotonic scheduler tick; hidden panes ride every HIDDEN_EVERY-th
 async function pollOutput() {
   if (hasTauri()) {
-    for (const id of Object.keys(sessions)) {
-      try {
-        const out = await invoke("read_output", { id });
-        const s = sessions[id];
-        if (s && out.length > s.consumed) {
-          s.term.write(out.slice(s.consumed));
-          s.consumed = out.length;
-        }
-      } catch (_) {}
+    _pollTick++;
+    const vis = new Set(visiblePaneIds());
+    const due = Object.keys(sessions).filter((id) =>
+      paneDue({ visible: vis.has(id), tick: _pollTick, pendingWrites: sessions[id].pendingWrites }));
+    // PARALLEL with per-pane error isolation: one dead/closing pane rejecting its
+    // invoke must not stall — or fail — the others (the old serial loop added every
+    // pane's latency to the cadence and a hung read blocked the whole fleet).
+    await Promise.all(due.map((id) => {
+      const s = sessions[id];
+      return s ? pollPane(id, s).catch(() => {}) : Promise.resolve();
+    }));
+  }
+  setTimeout(pollOutput, POLL_TICK_MS);
+}
+
+// Reveal hook (workspace switch / setActive): newly-visible panes must repaint NOW,
+// not up to ~720ms later when the hidden lane's tick comes around. Out-of-band read;
+// the `polling` latch makes overlap with the scheduler tick harmless.
+function pollRevealNow() {
+  if (!hasTauri()) return;
+  for (const id of visiblePaneIds()) {
+    const s = sessions[id];
+    if (s && paneDue({ visible: true, tick: _pollTick, pendingWrites: s.pendingWrites })) {
+      pollPane(id, s).catch(() => {});
     }
   }
-  setTimeout(pollOutput, 120);
 }
 
 // ---- ranked "who needs you" rail ----
+// Render diet (perf-2026-06-10, B-plan finding 3): rail/workspaces/board are PURE
+// functions of the structural tuple queueSignature captures — skip their DOM work
+// (forced layouts + full rebuilds, every 1s, even idle) when nothing changed. The
+// sweep + reconcile side effects above the gate still run EVERY tick. _qSig is reset
+// at user-driven mutation sites (setActive/setActivePane/noteDeadPanes) as belt+braces:
+// even if some path forgot to repaint imperatively, the next tick renders.
+let _qSig = "";
+function resetQueueSig() { _qSig = ""; }
 async function pollQueue() {
   if (hasTauri()) {
     try {
@@ -601,10 +722,20 @@ async function pollQueue() {
         }
       }
       reconcilePending(all); // reload-reconcile: adopt panes admitted while we were gone
-      renderRail(queue, all);
-      renderWorkspaces(queue);
-      renderScheduler(queue);
-      renderBoard(queue, all); // 09-03 Tier A: no-op while the board is closed; auto-moves cards on state change (≤1s tick → AC-3 ≤2s)
+      const sig = queueSignature({
+        queue, all, dead, activeId, activeWs, workspaces,
+        deadPanes, pendingKeys: Object.keys(pending),
+      });
+      const changed = sig !== _qSig;
+      if (changed) {
+        _qSig = sig;
+        renderRail(queue, all);
+        renderWorkspaces(queue);
+        renderBoard(queue, all); // 09-03 Tier A: no-op while the board is closed; auto-moves cards on state change (≤1s tick → AC-3 ≤2s)
+      }
+      // Scheduler is the ONE time-varying surface (elapsedLabel ticks while queued) —
+      // keep it repainting while anything is pending; otherwise only on real change.
+      if (changed || Object.keys(pending).length) renderScheduler(queue);
     } catch (_) {}
   }
   setTimeout(pollQueue, 1000);
@@ -1556,6 +1687,8 @@ function setActiveWs(wsId) {
     const s = sessions[activeId];
     requestAnimationFrame(() => { if (s) { fitSession(s, activeId); s.term.focus(); } });
   }
+  resetQueueSig();  // workspace switch: force the next queue tick to repaint
+  pollRevealNow();  // its panes were in the hidden ~750ms lane — read them NOW so reveal is instant
 }
 
 // Render the WORKSPACES list. `queue` (latest poll) drives the amber dot.
@@ -1971,7 +2104,10 @@ async function closeWorkspace(id) {
   const wsId = paneOwner(id);
   if (hasTauri()) { try { await invoke("close_workspace", { id }); } catch (_) {} }
   const s = sessions[id];
-  if (s) { try { s.term.dispose(); } catch (_) {} s.el.remove(); delete sessions[id]; }
+  // free the WebGL context BEFORE term.dispose — xterm disposes loaded addons anyway,
+  // but the explicit detach keeps the contexts==visible invariant obvious and survives
+  // any addon-manager behavior change.
+  if (s) { detachWebgl(s); try { s.term.dispose(); } catch (_) {} s.el.remove(); delete sessions[id]; }
   if (wsId && workspaces[wsId]) {
     const ws = workspaces[wsId];
     ws.paneIds = ws.paneIds.filter((p) => p !== id);
@@ -2435,12 +2571,28 @@ function renderBridgePaneRows(panes) {
   }
 }
 
-// ---- dock controller: bcEmit → chatReduce → bcRender ------------------------
+// ---- dock controller: bcEmit → chatReduce → bcScheduleRender ----------------
 // bcEmit is the single funnel; a no-op when the flag is off (byte-identical default).
+// State ALWAYS reduces (turns must accumulate while the dock is closed) — only the
+// PAINT is gated + coalesced.
 function bcEmit(event) {
   if (!bridgeChatDock) return;
   try { bcState = chatReduce(bcState, event); } catch (_) { return; }
-  bcRender();
+  bcScheduleRender();
+}
+
+// Render gate (perf-2026-06-10, B-plan finding 4): paint only when the dock is
+// actually VISIBLE (not merely feature-flagged — setPaneState emits per pane per
+// pollBridgeReady tick, and a flag-on/closed dock was full-rebuilding the hidden
+// thread N times per tick), and at most ONE bcRender per animation frame. A dock
+// opened later repaints the accumulated backlog via openBridgeDock's explicit bcRender.
+let _bcRafQueued = false;
+function bcScheduleRender() {
+  const dock = document.getElementById("bridge-dock");
+  if (!dock || dock.classList.contains("hidden")) return;
+  if (_bcRafQueued) return;
+  _bcRafQueued = true;
+  requestAnimationFrame(() => { _bcRafQueued = false; bcRender(); });
 }
 
 // Mirror #br-primary onto the dock's action button: same label, same disabled, same
@@ -2584,6 +2736,7 @@ function openBridgeDock() {
   const dock = document.getElementById("bridge-dock");
   if (!dock) return;
   dock.classList.remove("hidden");
+  bcRender(); // explicit: paint the backlog that accumulated while hidden (bcScheduleRender no-ops on a hidden dock)
   document.getElementById("bridge-btn")?.classList.add("active");
   try { localStorage.setItem("at_bridge_dock_open", "1"); } catch (_) {}
   const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
@@ -3914,6 +4067,7 @@ function noteDeadPanes(ids) {
   let added = false;
   for (const id of ids) { if (id && !deadPanes.has(id)) { deadPanes.add(id); _deadToastIds.add(id); added = true; } }
   if (!added) return;
+  resetQueueSig(); // death changes the rail/board tiers too — make the next tick repaint them
   renderWorkspaces(_lastQueue);
   clearTimeout(_deadToastTimer);
   _deadToastTimer = setTimeout(() => {
@@ -4562,7 +4716,8 @@ if (tauriEvent && tauriEvent.listen) {
 // Delegate workers run via `claude -p --output-format stream-json` in isolated worktrees.
 // They are NOT in list_workspaces, so they never appear in the rail (this panel is the
 // only place to observe them). The backend emits:
-//   "delegate-worker-log"    { run_id, worker, line }   — one stream-json object per line
+//   "delegate-worker-log"    { run_id, worker, lines:[..] } — batched stream-json lines
+//                            (legacy single-{line} shape still accepted; CONTRACT seam 2)
 //   "delegate-worker-status" { run_id?, worker, status, repo? }  — running | retired
 // Two invariants drive the design:
 //   (1) Listeners are registered at module load and accumulate into `dgWorkers` even while
@@ -4663,7 +4818,10 @@ function dgIngestLine(w, rawLine) {
     for (const block of content) {
       if (!block || typeof block !== "object") continue;
       if (block.type === "text" && typeof block.text === "string") {
-        const s = block.text.trim();
+        // cap at ingest (perf-2026-06-10 seam 2): a worker can emit multi-KB text
+        // blocks; the feed is a glanceable stream, and every char ingested is re-laid-
+        // out on each renderWorkers — 400 chars is plenty for the card.
+        const s = block.text.trim().slice(0, 400);
         if (s) dgPush(w, "text", s);
       } else if (block.type === "tool_use") {
         const name = typeof block.name === "string" ? block.name : "tool";
@@ -4990,6 +5148,7 @@ function renderWorkers() {
     h.textContent = `Live workers · ${workers.length}`;
     host.appendChild(h);
   }
+  const feeds = []; // scroll-pinned AFTER the build loop — see below
   for (const [id, w] of workers) {
     const card = document.createElement("div");
     card.className = "dg-worker";
@@ -5027,8 +5186,12 @@ function renderWorkers() {
     }
     card.appendChild(feed);
     host.appendChild(card);
-    feed.scrollTop = feed.scrollHeight; // pin to newest line
+    feeds.push(feed);
   }
+  // Pin every feed to its newest line in ONE trailing pass (perf-2026-06-10, C-plan
+  // finding 2): scrollHeight reads interleaved with appends forced a synchronous
+  // layout PER CARD; batching all appends first costs a single layout flush total.
+  for (const f of feeds) f.scrollTop = f.scrollHeight;
   dgUpdateStop(); // P1.6: keep the Stop button's enabled state in sync
 }
 
@@ -5052,6 +5215,24 @@ function dgUpdateBadge() {
   if (running > 0) { badge.textContent = String(running); badge.classList.remove("hidden"); }
   else if (dgWorkers.size > 0) { badge.textContent = "✓"; badge.classList.remove("hidden"); }
   else { badge.classList.add("hidden"); }
+}
+
+// rAF-coalesced flush for the worker-stream listeners (perf-2026-06-10 seam 2 /
+// B-plan B3, C-plan C-F2): listeners are INGEST-ONLY and arm this; renderWorkers +
+// dgUpdateBadge run at most ONCE per animation frame regardless of event rate —
+// instead of one full panel rebuild (≈workers × 200 line-divs + a forced layout per
+// card) PER OUTPUT LINE, during exactly the period the panel auto-opens for. The
+// armed flag IS the dirty bit; the open-check lives in the flush (not at ingest) so
+// a panel opened mid-burst paints on the very next frame.
+let _dgRafQueued = false;
+function dgScheduleRender() {
+  if (_dgRafQueued) return;
+  _dgRafQueued = true;
+  requestAnimationFrame(() => {
+    _dgRafQueued = false;
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
+    dgUpdateBadge();
+  });
 }
 
 function openDelegations() {
@@ -5236,12 +5417,16 @@ if (tauriEvent && tauriEvent.listen) {
     dgSeenAnyEvent = true;
     const w = dgEntry(p.worker);
     if (p.run_id && !w.runId) w.runId = p.run_id;
-    dgIngestLine(w, typeof p.line === "string" ? p.line : "");
+    // BOTH payload shapes (CONTRACT seam 2): batched {lines:[..]} — lane W1 switches
+    // the backend to per-worker ~120ms pumps in this same build — and legacy {line},
+    // so either side can land first without dropping a single worker's stream.
+    const lines = Array.isArray(p.lines) ? p.lines : (typeof p.line === "string" ? [p.line] : []);
+    for (const ln of lines) dgIngestLine(w, typeof ln === "string" ? ln : "");
     dgMaybeAutoOpen(w);
-    // Stream tick → re-render the WORKERS section ONLY. The history section (which can be large) is
-    // untouched here — that split is what keeps a long history from rebuilding on every output line.
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
-    dgUpdateBadge();
+    // INGEST-ONLY here: rendering is coalesced to ≤1 renderWorkers/frame (the rAF
+    // flush). The history section is untouched either way — that split keeps a long
+    // history from rebuilding on worker output.
+    dgScheduleRender();
   });
   tauriEvent.listen("delegate-worker-status", (e) => {
     const p = e && e.payload;
@@ -5255,9 +5440,9 @@ if (tauriEvent && tauriEvent.listen) {
     if (p.status === "retired") w.status = "retired";
     else if (p.status === "running" && w.status !== "done") w.status = "running";
     dgMaybeAutoOpen(w);
-    // Status change → WORKERS section only (a status pill flip never alters the history rows).
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
-    dgUpdateBadge();
+    // Status flips fold into the same coalesced flush as log lines (a pill change
+    // never alters the history rows, and per-event renders re-amplify under load).
+    dgScheduleRender();
   });
   // P0.2: run-level completion — ONE event per delegation after synthesis. Carries the verdict
   // (lowercase pass|hold|reject), the REAL written path (final.md | final.HELD.md), and the
