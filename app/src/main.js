@@ -3645,6 +3645,7 @@ async function dispatchBridge() {
   bridgeAutoFails = 0;
   bridgeReadyPrev = {};
   bridgeNudged = {};
+  bridgeAnnounced = {};
   bridgeDispatchedAt = Date.now();
   try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // a new run supersedes the old PRD
   if (bridgeRunDir) {
@@ -3748,6 +3749,7 @@ async function assembleAndDispatchVerify() {
   bridgeVerifyPending = [];
   bridgeReadyPrev = {};
   bridgeNudged = {};
+  bridgeAnnounced = {};
   bridgeDispatchedAt = Date.now(); // reset the stuck-timer for the verify wave
   try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir, goal, panes: allIds, at: bridgeDispatchedAt, twoWave: true, verify: [] })); } catch (_) {}
   if (note) {
@@ -3764,6 +3766,31 @@ async function assembleAndDispatchVerify() {
 // final "## BOUNDARIES" section — the agent finished writing, not just paused mid-output)
 // AND byte-size-stable since the last poll. A DEAD pane settles when it has no output or
 // its (truncated) output is size-stable. Own ~2.5s timer; inert unless a run is live + idle.
+// ---- spoken/visible run announcements (operator-requested continuous monitoring) ----
+// Every meaningful pane/run transition gets a toast + a SPOKEN one-liner (existing
+// non-blocking `speak` cmd → /usr/bin/say), so the operator hears which harness
+// finished / stalled / died without watching the grid. Mute: localStorage
+// at_announce = "off" (default ON).
+function paneHarnessName(id) {
+  const ws = workspaces[paneOwner(id)];
+  const m = /-p(\d+)$/.exec(id || "");
+  const idx = m ? Number(m[1]) : -1;
+  return (ws && idx >= 0 && (ws.harnesses || [])[idx]) || (ws && ws.harness) || "agent";
+}
+function announce(text) {
+  let on = true;
+  try { on = localStorage.getItem("at_announce") !== "off"; } catch (_) {}
+  if (!on) return;
+  showToast(text);
+  if (hasTauri()) invoke("speak", { text }).catch(() => {});
+}
+let bridgeAnnounced = {}; // id -> last announced state ("done"|"dead"|"stalled"); reset per dispatch
+function announcePaneOnce(id, state, text) {
+  if (bridgeAnnounced[id] === state) return;
+  bridgeAnnounced[id] = state;
+  announce(text);
+}
+
 const BRIDGE_STUCK_MS = 300000; // 5 min → stop auto-waiting, manual only
 // Stall detector (live-fired 2026-06-10: a commandcode pane lost its task after a sandbox
 // "outside workspace" dance and sat idle forever — chip read "working…", auto-synth never
@@ -3787,8 +3814,14 @@ async function pollBridgeReady() {
           ? (r.bytes === 0 || stable)               // corpse: nothing, or a stable (non-truncating) doc
           : (r.bytes > 0 && r.complete && stable);   // live: complete report + size-stable
         // live per-pane chip (open modal only — setPaneState no-ops when the row is absent)
-        if (r.dead) setPaneState(r.id, r.bytes > 0 ? "✗ died (partial report)" : "✗ dead", "bad");
-        else if (settled) setPaneState(r.id, "✓ report", "ok");
+        if (r.dead) {
+          setPaneState(r.id, r.bytes > 0 ? "✗ died (partial report)" : "✗ dead", "bad");
+          announcePaneOnce(r.id, "dead", `${paneHarnessName(r.id)} pane died${r.bytes > 0 ? " with a partial report" : ""} — needs you.`);
+        }
+        else if (settled) {
+          setPaneState(r.id, "✓ report", "ok");
+          announcePaneOnce(r.id, "done", `${paneHarnessName(r.id)} finished its report.`);
+        }
         else if (r.bytes > 0) setPaneState(r.id, "writing report…");
         else {
           // No report bytes at all: stall detection. quiet = time since the pane last
@@ -3808,6 +3841,7 @@ async function pollBridgeReady() {
               // count it settled-failed (like a corpse) so the run can CONTINUE.
               settled = true;
               setPaneState(r.id, "✗ stalled — continuing without it", "bad");
+              announcePaneOnce(r.id, "stalled", `${paneHarnessName(r.id)} pane stalled after a nudge — continuing without it.`);
             } else {
               setPaneState(r.id, "nudged — write the report…");
             }
@@ -3838,7 +3872,7 @@ async function pollBridgeReady() {
       if (allSettled && anyOutput) {
         if (bridgeAuto && !autoGaveUp) {
           if (note) note.textContent = `All agents done (${settledCount}/${total}) — building the PRD…`;
-          showToast("All agents done — building the PRD…");
+          announcePaneOnce("__all", "done", `All agents done — ${settledCount} of ${total} reports in. Building the PRD.`);
           synthesizeResults(true); // auto; one-shot via bridgeSynthBusy
         } else {
           if (note) note.textContent = `All agents done (${settledCount}/${total}).`;
@@ -3923,6 +3957,9 @@ async function synthesizeResults(auto = false) {
           : "PRD ready (opened) — review it, then Run Flywheel to ship it as a PR.";
         note.classList.remove("hidden");
       }
+      announce(bridgeShipDir
+        ? "Synthesis done — verdict PASS. The integration tree is tested; you can open the PR."
+        : (/HELD/.test(path) ? "Synthesis done — verdict HELD. Review needed." : "PRD ready — review it, then run the flywheel."));
     } else {
       bcEmit({ type: "prd", path }); // card without the ship button (non-unify)
       closeBridge();
@@ -3955,6 +3992,7 @@ async function bridgeOpenPr() {
   try {
     const url = await invoke("bridge_open_pr", { dir: bridgeShipDir });
     try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // shipped — don't re-offer
+    announce("Pull request opened — review and merge it.");
     showToast("PR opened — review + merge it: " + url);
     bcEmit({ type: "info", text: "PR opened: " + url });
     if (note) { note.textContent = "PR opened — review + merge it: " + url; note.classList.remove("hidden"); }
@@ -5588,6 +5626,8 @@ if (tauriEvent && tauriEvent.listen) {
       harness: typeof p.harness === "string" ? p.harness : "",
       model: typeof p.model === "string" ? p.model : "",
     });
+    // spoken completion (continuous-monitoring ask): the flywheel verdict, hands-free.
+    announce(`Flywheel run finished — verdict ${p.verdict || "unknown"}${p.pr_url ? ". A pull request was opened." : "."}`);
     // A run completed → accordion-expand THIS run (newest), collapsing the rest. Re-render the
     // History panel (new row) if open, and the Delegations panel (finishing worker → done) if open.
     dgExpandedId = p.run_id;
