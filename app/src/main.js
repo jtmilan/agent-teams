@@ -3726,7 +3726,18 @@ async function paintBridgeFlywheelGate() {
 }
 
 const bridgeBtnEl = document.getElementById("bridge-btn");
-if (bridgeBtnEl) bridgeBtnEl.onclick = () => (bridgeChatDock ? toggleBridgeDock() : openBridge());
+if (bridgeBtnEl) bridgeBtnEl.onclick = (e) => {
+  // Shift-click = flip the dock flag (the slice-1 test affordance; a Settings toggle
+  // can replace it when the dock flips default-ON in slice 3).
+  if (e.shiftKey) {
+    bridgeChatDock = !bridgeChatDock;
+    try { localStorage.setItem("at_bridge_chat_dock", bridgeChatDock ? "1" : "0"); } catch (_) {}
+    showToast(bridgeChatDock ? "Bridge dock ON — click Bridge to open the chat pane." : "Bridge dock OFF — Bridge opens the modal.");
+    if (!bridgeChatDock) closeBridgeDock();
+    return;
+  }
+  if (bridgeChatDock) toggleBridgeDock(); else openBridge();
+};
 // ---- dock wiring (inert when the flag is off — the dock stays hidden) ----
 const bcFormEl = document.getElementById("bc-form");
 if (bcFormEl) bcFormEl.onsubmit = (e) => { e.preventDefault(); bcSubmit(); };
