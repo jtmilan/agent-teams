@@ -47,6 +47,12 @@
   --shadow-toast: 0 4px 14px rgba(0, 0, 0, 0.45);
   --shadow-modal: 0 16px 48px -8px rgba(0, 0, 0, 0.65), 0 2px 8px rgba(0, 0, 0, 0.4);
 
+  /* ---- Z scale (sticky rail heads 1 · grid handles 5/6 · floated side panels 30 ·
+     modals 40 · toast/settings 50 · update-card 60). Modals MUST outrank the rail's
+     sticky z-1 headers — a z-auto overlay loses to them and the rail paints over an
+     open modal (operator-caught at ~1000px windows). ---- */
+  --z-modal: 40;
+
   /* ---- Spacing (4pt base) ---- */
   --s-1: 4px;  --s-2: 8px;  --s-3: 12px; --s-4: 16px;
   --s-5: 20px; --s-6: 24px; --s-8: 32px;
@@ -225,13 +231,16 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 .sched-run:hover { border-color: var(--accent); color: var(--accent); }
 .sched-run .icon { width: 12px; height: 12px; }
 
-#main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+#main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; overflow-x: clip; }
 #topbar {
   padding: var(--s-2) var(--s-4); border-bottom: 1px solid var(--line);
   font-size: 13px; line-height: 1.4; color: var(--muted);
   display: flex; align-items: center; justify-content: space-between;
+  /* small windows: wrap to a second row instead of overflowing into a window-level
+     horizontal scrollbar (the row's min-content is ~870px). */
+  flex-wrap: wrap; row-gap: var(--s-1); min-width: 0;
 }
-#active-label { font-family: var(--font-mono); color: var(--fg); }
+#active-label { font-family: var(--font-mono); color: var(--fg); min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #grid-btn, #close-btn {
   background: var(--panel); color: var(--fg); border: 1px solid var(--line);
   border-radius: var(--r-2); padding: var(--s-2) var(--s-3); font-size: 12px; font-weight: var(--fw-medium);
@@ -241,7 +250,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 #grid-btn:hover { border-color: var(--accent); }
 #grid-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 #close-btn:hover { border-color: var(--danger); color: var(--danger); }
-.topbar-actions { display: flex; gap: var(--s-2); align-items: center; }
+.topbar-actions { display: flex; gap: var(--s-2); align-items: center; flex-wrap: wrap; row-gap: var(--s-1); justify-content: flex-end; min-width: 0; }
 .topbar-sel {
   background: var(--panel); color: var(--fg); border: 1px solid var(--line);
   border-radius: var(--r-2); padding: var(--s-1) var(--s-2); font-size: 12px; cursor: pointer;
@@ -262,6 +271,8 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   border-bottom: 1px solid var(--line); cursor: pointer;
 }
 #terminal.grid .term-pane.active { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* file being dragged over this pane → it's the drop target */
+.term-pane.drop-target { outline: 2px dashed var(--accent); outline-offset: -2px; background: color-mix(in srgb, var(--accent) 6%, var(--bg)); }
 /* drag-to-resize column handles — an absolute overlay over the grid (NOT grid
    items, which would corrupt the ceil(sqrt(n)) auto-flow). Thin visual line, a
    wider transparent hit area straddling the 6px gap seam. */
@@ -296,11 +307,17 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 #modal, #bridge, #delegate, #speak, #flywheel, #history {
   position: fixed; inset: 0; background: var(--scrim);
   display: flex; align-items: center; justify-content: center;
+  z-index: var(--z-modal);
+  padding: var(--s-4);
 }
 .modal-card {
   background: var(--overlay); border: 1px solid var(--line-strong); border-top-color: var(--hairline-hi);
   border-radius: var(--r-4); box-shadow: var(--shadow-modal);
-  padding: var(--s-5); width: 420px; max-width: 90vw;
+  padding: var(--s-5); width: 420px; max-width: min(90vw, calc(100vw - 2 * var(--s-4)));
+  /* clamp + scroll at any window size: a centered flex item taller than the viewport
+     overflows BOTH edges unreachably (Spawn team was cut off at small heights). */
+  max-height: min(88vh, calc(100vh - 2 * var(--s-4)));
+  overflow-y: auto;
 }
 .modal-card h2 { margin: 0 0 var(--s-4); font-size: 16px; font-weight: var(--fw-semibold); line-height: 1.3; }
 .modal-card label { display: block; font-size: 12px; line-height: 1.45; color: var(--muted); margin-bottom: var(--s-3); }
@@ -569,7 +586,7 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 /* ---- Delegations panel: watch headless delegate workers stream live. Mirrors the
    Bridge modal (reuses .modal-card / .modal-actions). Only the per-worker card, the
    status pill, and the scrolling log feed are new. ---- */
-#delegations { position: fixed; inset: 0; background: var(--scrim); display: flex; align-items: center; justify-content: center; }
+#delegations { position: fixed; inset: 0; background: var(--scrim); display: flex; align-items: center; justify-content: center; z-index: var(--z-modal); padding: var(--s-4); }
 /* Bound the panel to the viewport + lay it out as a column: the title + description stay pinned at
    the top and the Stop/Close actions at the bottom, while ONLY the run list scrolls between them.
    Without this the card grows with history and spills past the top/bottom of the window. */
@@ -987,6 +1004,7 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
   position: fixed; inset: 0; background: var(--scrim);
   display: flex; align-items: center; justify-content: center;
   animation: overlay-in var(--dur-base) var(--ease-standard);
+  z-index: var(--z-modal); padding: var(--s-4);
 }
 /* .hidden (display:none !important) already wins globally; re-stated for clarity:
    the controller toggles #wizard.hidden to open/close. */
@@ -1218,3 +1236,85 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
   color: var(--danger); font-size: 12px; line-height: 1.45;
   min-height: 16px; margin: var(--s-2) 0 0;
 }
+
+/* ---- Bridge docked chat pane (bc-*) — the non-blocking "Hermes" Bridge ---------- */
+/* In-flow flex sibling of #main (the #browser pattern) — no overlay, no z-index war. */
+#bridge-dock {
+  flex: 0 0 380px; min-width: 0; background: var(--panel);
+  border-left: 1px solid var(--line); display: flex; flex-direction: column;
+}
+#bc-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: var(--s-2) var(--s-3); border-bottom: 1px solid var(--line);
+}
+.bc-title { font-size: 12px; color: var(--fg); display: inline-flex; align-items: center; gap: 8px; }
+/* header beacon: pulses while the Bridge is thinking/working (state class on the dock) */
+.bc-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); opacity: .55; }
+#bridge-dock.receiving .bc-dot { opacity: 1; animation: bc-pulse 1.4s ease-in-out infinite; }
+@keyframes bc-pulse { 0%,100% { transform: scale(1); opacity: .7; } 50% { transform: scale(1.45); opacity: 1; } }
+#bc-thread { flex: 1; overflow-y: auto; padding: var(--s-3); display: flex; flex-direction: column; gap: var(--s-2); }
+.bc-turn { max-width: 92%; font-size: 12px; line-height: 1.5; border-radius: var(--r-2); padding: var(--s-2) var(--s-3); white-space: pre-wrap; word-break: break-word; }
+.bc-turn.you { align-self: flex-end; background: var(--accent); color: var(--on-accent); }
+.bc-turn.bridge { align-self: flex-start; background: var(--bg); border: 1px solid var(--line); color: var(--fg); }
+.bc-turn.bc-info { align-self: flex-start; color: var(--muted); background: transparent; border: 0; padding: 0 var(--s-2); font-size: 11px; }
+.bc-turn.bc-error { align-self: flex-start; color: var(--danger); background: transparent; border: 1px solid var(--danger); }
+.bc-typing { align-self: flex-start; color: var(--muted); font-size: 11px; }
+.bc-typing .bc-dots::after { content: "…"; animation: bc-ellipsis 1.2s steps(4, end) infinite; }
+@keyframes bc-ellipsis { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "…"; } }
+.bc-card { align-self: stretch; background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-2); padding: var(--s-3); display: flex; flex-direction: column; gap: var(--s-2); }
+.bc-card-title { font-size: 11px; font-weight: var(--fw-medium); color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.bc-plan-row { display: flex; gap: var(--s-2); font-size: 11px; line-height: 1.45; }
+.bc-plan-id { font-family: var(--font-mono); color: var(--accent); white-space: nowrap; }
+.bc-plan-task { color: var(--fg); }
+.bc-wave { font-family: var(--font-mono); font-size: 9px; color: var(--muted); border: 1px solid var(--line); border-radius: var(--r-pill); padding: 0 6px; align-self: flex-start; white-space: nowrap; }
+.bc-pane-row { display: flex; justify-content: space-between; gap: var(--s-2); font-family: var(--font-mono); font-size: 10px; }
+.bc-pane-id { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bc-pane-state { color: var(--muted); white-space: nowrap; }
+.bc-pane-state.ok { color: var(--ok, #59c98a); }
+.bc-pane-state.bad { color: var(--danger); }
+.bc-prd-path { font-family: var(--font-mono); font-size: 10px; color: var(--muted); cursor: pointer; word-break: break-all; }
+.bc-prd-path:hover { color: var(--fg); text-decoration: underline; }
+#bc-composer { border-top: 1px solid var(--line); padding: var(--s-2) var(--s-3) var(--s-3); display: flex; flex-direction: column; gap: var(--s-2); }
+#bc-action { width: 100%; }
+#bc-form { display: flex; gap: var(--s-2); align-items: flex-end; }
+#bc-input {
+  flex: 1; resize: none; background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+  border-radius: var(--r-2); padding: var(--s-2) var(--s-3); font-size: 12px; line-height: 1.5; font-family: inherit;
+}
+#bc-send { flex: 0 0 auto; }
+.bc-toggles { display: flex; align-items: center; gap: 6px; }
+@media (prefers-reduced-motion: reduce) {
+  #bridge-dock.receiving .bc-dot, .bc-typing .bc-dots::after { animation: none; }
+}
+
+/* ---- small-window shell: rail gives a little, side panels narrow then float ------ */
+@media (max-width: 1100px) {
+  #rail { width: 240px; min-width: 240px; } /* ws/queue text already ellipsizes */
+}
+@media (max-width: 1280px) {
+  #bridge-dock { flex-basis: 320px; }
+  #browser     { flex-basis: 360px; }
+}
+@media (max-width: 1000px) {
+  /* not enough room for rail + main + a docked column: float the panel over #main
+     instead of crushing it. Same DOM, same toggles; relayout()/resize refit still fire. */
+  #bridge-dock, #browser {
+    position: fixed; top: 0; right: 0; bottom: 0;
+    width: min(380px, calc(100vw - 2 * var(--s-8)));
+    z-index: 30; /* above shell chrome (1-6), below modals (40) */
+    box-shadow: var(--shadow-modal);
+  }
+}
+
+/* primary-styled buttons OUTSIDE .modal-actions (spawn card, dock action/send) — the
+   .primary skin was scoped to .modal-actions, so these rendered as UA-default chips
+   (the operator couldn't find the "Spawn team" submit). */
+#br-spawn-go, #bc-action, #bc-send {
+  background: var(--accent); border: 1px solid var(--accent); color: var(--on-accent);
+  border-radius: var(--r-2); padding: var(--s-2) var(--s-4); font-size: 13px;
+  font-weight: var(--fw-medium); cursor: pointer; line-height: 1.4;
+  transition: filter var(--dur-fast) var(--ease-standard);
+}
+#br-spawn-go { width: 100%; margin-top: var(--s-2); }
+#br-spawn-go:hover, #bc-action:hover, #bc-send:hover { filter: brightness(1.1); }
+#br-spawn-go:disabled, #bc-action:disabled, #bc-send:disabled { opacity: .55; cursor: default; filter: none; }

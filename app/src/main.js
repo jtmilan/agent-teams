@@ -9,6 +9,7 @@ import { paneIdx, survivorIdxList } from "./pane-reopen.js";
 import { expandHarnesses } from "./presets.js";
 import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench-core.js";
 import { allLivePanes } from "./bridge-panes.js";
+import { initialChat, chatReduce, classifyInput } from "./bridge-chat-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -564,6 +565,7 @@ async function pollOutput() {
         if (s && out.length > s.consumed) {
           s.term.write(out.slice(s.consumed));
           s.consumed = out.length;
+          s.lastOut = Date.now(); // pane liveness signal — the Bridge stall-detector keys on this
         }
       } catch (_) {}
     }
@@ -1275,11 +1277,21 @@ function closeDiff() {
 // A SEPARATE rail section from "who needs you": queued spawns don't need the human,
 // they need a free working slot. The cap (max_concurrent) is the user's rate-limit
 // guardrail (pain #4); the backend gates SPAWNS against the live `working` count.
-const SCHED_MAX_DEFAULT = 3;
+// Default cap MIRRORS the backend's clamp_default_cap (cores-1, floor 3, ceiling 8 —
+// keep the two formulas in sync). The old hardcoded 3 was pushed blindly at startup,
+// clobbering the backend's core-scaled default every launch → a normal 3-pane
+// workspace left ZERO delegate budget ("no free capacity") on a 12-core machine.
+function defaultCap() {
+  const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4;
+  return Math.min(8, Math.max(3, cores - 1));
+}
 
 function schedMax() {
-  const v = parseInt(localStorage.getItem("at_max_concurrent"), 10);
-  return Number.isFinite(v) && v >= 1 ? v : SCHED_MAX_DEFAULT;
+  // at_max_concurrent2: v2 key — the legacy key persisted the old hardcoded 3 for
+  // every user, indistinguishable from a deliberate choice; ignoring it re-defaults
+  // everyone to the core-scaled cap, and only an explicit stepper change persists.
+  const v = parseInt(localStorage.getItem("at_max_concurrent2"), 10);
+  return Number.isFinite(v) && v >= 1 ? v : defaultCap();
 }
 
 // Persist + push the cap to the backend, then re-render. Clamp ≥1 (mirrors the
@@ -1290,7 +1302,7 @@ function schedMax() {
 // an IPC-layer error.
 function setSchedMax(n, surface = false) {
   const v = Math.max(1, n | 0);
-  localStorage.setItem("at_max_concurrent", String(v));
+  localStorage.setItem("at_max_concurrent2", String(v));
   if (hasTauri()) {
     invoke("set_max_concurrent", { n: v }).catch((e) => {
       if (surface) showToast("Couldn't set concurrency cap: " + String(e));
@@ -1861,9 +1873,10 @@ function closeModal() { modal.classList.add("hidden"); }
 async function launchWizard() {
   let defaultFolder = localStorage.getItem("at_last_folder") || "";
   if (!defaultFolder && hasTauri()) { try { defaultFolder = await invoke("default_folder"); } catch (_) {} }
-  // model-at-spawn: seed every harness's datalist (curated floor, sync) so the wizard's
-  // per-pane model inputs autocomplete immediately; live lists upgrade them lazily.
-  for (const h of FW_HARNESSES) fillHarnessDatalist(h);
+  // model-at-spawn: load every harness's LIVE model list (curated floor paints sync
+  // inside ensureModelsLoaded; the live enumeration replaces it when it lands — fetched
+  // once per session, cached). Fire-and-forget: the wizard opens instantly.
+  for (const h of FW_HARNESSES) ensureModelsLoaded(h);
   openWizard({
     onCreate: async (args) => {
       // Ruling D: the chosen folder MUST exist before we spawn — a stale pinned
@@ -2182,6 +2195,15 @@ let bridgePrdPath = null; // abs path of the last synthesized PRD (carried into 
 let bridgeSpawnHarnesses = ["claude"]; // multi-select team harnesses for auto-spawn (round-robin)
 let bridgeSpawnCount = 3;              // auto-spawn team size
 
+// ---- Bridge DOCKED CHAT PANE (bc-*) — the non-blocking "Hermes" Bridge ----
+// The phase machine stays the SSOT; the dock is a PROJECTOR: wrappers at the existing
+// choke points (setBridgePhase / setPaneState / #br-note / #br-error) emit events into
+// the pure chatReduce timeline, and the controller renders state.turns. Flag-gated
+// default OFF (at_bridge_chat_dock) — off ⇒ bcEmit no-ops + the modal flow is
+// byte-identical. The hidden #bridge modal stays in-DOM as state-holder/fallback.
+let bridgeChatDock = (localStorage.getItem("at_bridge_chat_dock") === "1");
+let bcState = initialChat();
+
 // ---- Bridge primary-button phase machine (UX redesign) ----
 // ONE primary button walks the whole flow; its label tells the user exactly where they are
 // and what the next click does. Replaces the old Synthesize / Dispatch / Synthesize Results /
@@ -2207,13 +2229,15 @@ const BR_PHASE_LABEL = {
 };
 function setBridgePhase(phase, label) {
   bridgePhase = phase;
+  bcEmit({ type: "phase", phase, label: label || BR_PHASE_LABEL[phase] || phase }); // W1 → dock
   const b = document.getElementById("br-primary");
   if (!b) return;
-  if (phase === "spawn") { b.classList.add("hidden"); return; }
+  if (phase === "spawn") { b.classList.add("hidden"); bcSyncAction(); return; }
   b.classList.remove("hidden");
   b.textContent = label || BR_PHASE_LABEL[phase] || phase;
   b.disabled = phase === "planning" || phase === "running" || phase === "collecting";
   if (phase !== "prd") b.title = "";
+  bcSyncAction(); // the dock's action button mirrors #br-primary exactly (one dispatcher)
 }
 
 // Paste-then-Enter dispatch: a long multi-line task pasted into a TUI with a trailing "\n"
@@ -2228,6 +2252,7 @@ async function sendTaskSubmit(id, text) {
 // Per-pane status chip ("sent" → "working…" → "writing…" → "✓ report" / "✗ dead") so the
 // modal answers "is it doing anything?" at a glance.
 function setPaneState(id, text, cls) {
+  bcEmit({ type: "pane", id, text, cls }); // W2 → dock stays live even with the modal closed
   const el = document.querySelector(`.br-pane-state[data-state-for="${CSS.escape(id)}"]`);
   if (!el) return;
   el.textContent = text;
@@ -2379,22 +2404,13 @@ function showBridgeAutoToggle(show) {
   // (07-04 two-wave is now auto-decided per run — no toggle to sync here anymore.)
 }
 
-function openBridge() {
-  const err = document.getElementById("br-error");
-  if (err) err.textContent = "";
-  // UNIFY: distribute across every connected harness (all live workspaces on the active repo);
-  // default Bridge stays scoped to the active workspace.
-  const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
-  if (panes.length === 0) {
-    // UNIFY: ideate-from-nothing — reveal the auto-spawn UI instead of bailing.
-    if (bridgeUnify && document.getElementById("br-spawn")) { showBridgeSpawn(); return; }
-    showToast("Open a workspace with at least one agent first");
-    return;
-  }
-  // normal orchestrate view: spawn UI hidden, primary button starts at "Plan tasks".
-  document.getElementById("br-spawn")?.classList.add("hidden");
-  setBridgePhase("idle");
+// Build the hidden modal's per-pane rows (id · harness · role pill · focus-pin input ·
+// status chip). Extracted from openBridge so the DOCK can seed the same rows —
+// synthesizeBridge reads its pane set from EXACTLY these inputs (#br-panes .br-focus),
+// so whichever surface is active, the SSOT source stays one place.
+function renderBridgePaneRows(panes) {
   const list = document.getElementById("br-panes");
+  if (!list) return;
   list.replaceChildren();
   for (const p of panes) {
     const row = document.createElement("div");
@@ -2428,7 +2444,210 @@ function openBridge() {
     row.append(label, rolePill, input, st);
     list.appendChild(row);
   }
-  document.getElementById("br-goal").value = "";
+}
+
+// ---- dock controller: bcEmit → chatReduce → bcRender ------------------------
+// bcEmit is the single funnel; a no-op when the flag is off (byte-identical default).
+function bcEmit(event) {
+  if (!bridgeChatDock) return;
+  try { bcState = chatReduce(bcState, event); } catch (_) { return; }
+  bcRender();
+}
+
+// Mirror #br-primary onto the dock's action button: same label, same disabled, same
+// title — ONE dispatcher (the click is forwarded), so the two surfaces can never drift.
+function bcSyncAction() {
+  if (!bridgeChatDock) return;
+  const a = document.getElementById("bc-action");
+  const b = document.getElementById("br-primary");
+  if (!a || !b) return;
+  const showable = bridgePhase !== "idle" && bridgePhase !== "spawn";
+  a.classList.toggle("hidden", !showable);
+  a.textContent = b.textContent;
+  a.disabled = b.disabled;
+  a.title = b.title || "";
+  // beacon: pulse while the Bridge is thinking/working
+  const dock = document.getElementById("bridge-dock");
+  if (dock) dock.classList.toggle("receiving", bridgePhase === "planning" || bridgePhase === "running" || bridgePhase === "collecting");
+}
+
+// Render state.turns into #bc-thread. Full rebuild (≤200 turns, 2.5s worst cadence) —
+// textContent only (no innerHTML). NEVER calls .focus() (multitasking is the point);
+// autoscrolls only when the user is already at the bottom.
+function bcRender() {
+  const thread = document.getElementById("bc-thread");
+  if (!thread) return;
+  const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 40;
+  thread.replaceChildren();
+  for (const t of bcState.turns) {
+    let el;
+    if (t.kind === "user") {
+      el = document.createElement("div");
+      el.className = "bc-turn you";
+      el.textContent = t.text;
+    } else if (t.kind === "phase") {
+      el = document.createElement("div");
+      el.className = "bc-turn bc-typing";
+      el.textContent = t.text + " ";
+      const dots = document.createElement("span");
+      dots.className = "bc-dots";
+      el.appendChild(dots);
+    } else if (t.kind === "plan") {
+      el = document.createElement("div");
+      el.className = "bc-card plan";
+      const title = document.createElement("div");
+      title.className = "bc-card-title";
+      title.textContent = `Plan — ${t.tasks.length} task${t.tasks.length === 1 ? "" : "s"}` + (t.twoWave ? " · two-wave" : "");
+      el.appendChild(title);
+      for (const d of t.tasks) {
+        const row = document.createElement("div");
+        row.className = "bc-plan-row";
+        const pid = document.createElement("span");
+        pid.className = "bc-plan-id";
+        pid.textContent = d.id;
+        const task = document.createElement("span");
+        task.className = "bc-plan-task";
+        task.textContent = d.task;
+        row.append(pid, task);
+        if (t.twoWave && d.wave === "verify") {
+          const w = document.createElement("span");
+          w.className = "bc-wave";
+          w.textContent = "verify";
+          row.appendChild(w);
+        }
+        el.appendChild(row);
+      }
+    } else if (t.kind === "status") {
+      el = document.createElement("div");
+      el.className = "bc-card";
+      for (const [pid, st] of Object.entries(t.panes || {})) {
+        const row = document.createElement("div");
+        row.className = "bc-pane-row";
+        const idEl = document.createElement("span");
+        idEl.className = "bc-pane-id";
+        idEl.textContent = pid;
+        const stEl = document.createElement("span");
+        stEl.className = "bc-pane-state" + (st.cls ? " " + st.cls : "");
+        stEl.textContent = st.text;
+        row.append(idEl, stEl);
+        el.appendChild(row);
+      }
+    } else if (t.kind === "prd") {
+      el = document.createElement("div");
+      el.className = "bc-card prd";
+      const title = document.createElement("div");
+      title.className = "bc-card-title";
+      title.textContent = "PRD ready";
+      const path = document.createElement("div");
+      path.className = "bc-prd-path";
+      path.textContent = t.path;
+      path.title = "Open the PRD";
+      path.onclick = () => { if (hasTauri()) invoke("open_external", { url: t.path }).catch(() => {}); };
+      el.append(title, path);
+    } else if (t.kind === "dispatched") {
+      el = document.createElement("div");
+      el.className = "bc-turn bridge";
+      el.textContent = t.text;
+    } else { // info | error
+      el = document.createElement("div");
+      el.className = "bc-turn " + (t.kind === "error" ? "bc-error" : "bc-info");
+      el.textContent = t.text;
+    }
+    el.dataset.seq = String(t.seq);
+    thread.appendChild(el);
+  }
+  if (atBottom) thread.scrollTop = thread.scrollHeight;
+}
+
+// Composer: a typed line is a GOAL (classifyInput guards the spawn verb). The goal is
+// written into the hidden modal's #br-goal (the SSOT field synthesizeBridge reads) and
+// the phase machine drives from there — the dock never forks the flow.
+async function bcSubmit() {
+  const inp = document.getElementById("bc-input");
+  const text = (inp?.value || "").trim();
+  if (!text) return;
+  if (classifyInput(text, FW_HARNESSES) === "spawn") {
+    bcEmit({ type: "info", text: "Team spawning from the dock lands in the next slice — for now use the Bridge modal's spawn (no panes + Ship mode) or ⌘⇧N." });
+    return;
+  }
+  if (bridgePhase === "planning" || bridgePhase === "running" || bridgePhase === "collecting") {
+    bcEmit({ type: "info", text: "A run is in flight — the new goal can go after it settles." });
+    return;
+  }
+  inp.value = "";
+  bcEmit({ type: "goal", text });
+  const g = document.getElementById("br-goal");
+  if (g) g.value = text;
+  try { localStorage.setItem("at_bridge_goal_draft", text); } catch (_) {} // programmatic set skips the input listener
+  if (bridgePhase === "preview") { resetBridgePreview(); setBridgePhase("idle"); }
+  else if (bridgePhase === "prd" || bridgePhase === "ready") {
+    bcEmit({ type: "info", text: "New goal — re-planning (the previous PRD stays in History)." });
+    setBridgePhase("idle");
+  }
+  // make sure the SSOT pane rows exist (the dock may be used without ever opening the modal)
+  if (!document.querySelector("#br-panes .br-focus")) {
+    renderBridgePaneRows(bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes());
+  }
+  synthesizeBridge();
+}
+
+function openBridgeDock() {
+  const dock = document.getElementById("bridge-dock");
+  if (!dock) return;
+  dock.classList.remove("hidden");
+  document.getElementById("bridge-btn")?.classList.add("active");
+  try { localStorage.setItem("at_bridge_dock_open", "1"); } catch (_) {}
+  const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
+  renderBridgePaneRows(panes); // SSOT source for synthesizeBridge, dock or modal
+  bcEmit({
+    type: "info",
+    text: panes.length
+      ? `${panes.length} live pane${panes.length === 1 ? "" : "s"}: ` + panes.map((p) => `${p.id} · ${p.harness}${p.model ? ` · ${p.model}` : ""}${p.role ? ` (${p.role})` : ""}`).join("   ")
+      : "No live agents — open a workspace first (dock spawn lands in the next slice).",
+  });
+  bcSyncAction();
+  relayout(); // xterms refit to the narrower #main (the #browser discipline)
+  requestAnimationFrame(() => document.getElementById("bc-input")?.focus()); // the ONLY focus the dock ever takes
+}
+
+function closeBridgeDock() {
+  document.getElementById("bridge-dock")?.classList.add("hidden");
+  document.getElementById("bridge-btn")?.classList.remove("active");
+  try { localStorage.setItem("at_bridge_dock_open", "0"); } catch (_) {}
+  relayout();
+}
+
+function toggleBridgeDock() {
+  const dock = document.getElementById("bridge-dock");
+  if (!dock) return;
+  if (dock.classList.contains("hidden")) openBridgeDock();
+  else closeBridgeDock();
+}
+
+function openBridge() {
+  const err = document.getElementById("br-error");
+  if (err) err.textContent = "";
+  // UNIFY: distribute across every connected harness (all live workspaces on the active repo);
+  // default Bridge stays scoped to the active workspace.
+  const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
+  if (panes.length === 0) {
+    // UNIFY: ideate-from-nothing — reveal the auto-spawn UI instead of bailing.
+    if (bridgeUnify && document.getElementById("br-spawn")) { showBridgeSpawn(); return; }
+    showToast("Open a workspace with at least one agent first");
+    return;
+  }
+  // normal orchestrate view: spawn UI hidden, primary button starts at "Plan tasks".
+  document.getElementById("br-spawn")?.classList.add("hidden");
+  setBridgePhase("idle");
+  renderBridgePaneRows(panes);
+  // GOAL = a persistent DRAFT, not per-open scratch: Cancel→reopen used to blank it,
+  // which silently dispatched/synthesized with an empty goal downstream (operator-
+  // caught twice). Restore the draft; it clears only when a PRD completes.
+  {
+    let draft = "";
+    try { draft = localStorage.getItem("at_bridge_goal_draft") || ""; } catch (_) {}
+    document.getElementById("br-goal").value = draft;
+  }
   bridgePrdPath = null;
   resetBridgePreview();
   restoreBridgeRun(); // re-arms an in-flight run (phase "running") or discards a ghost
@@ -2441,6 +2660,7 @@ function openBridge() {
     try { prd = JSON.parse(localStorage.getItem("at_bridge_prd") || "null"); } catch (_) { prd = null; }
     if (prd && prd.path && Date.now() - (prd.at || 0) < 86400000) {
       bridgePrdPath = prd.path;
+      bcEmit({ type: "prd", path: prd.path });
       setBridgePhase("prd");
       paintBridgeFlywheelGate();
       const note = document.getElementById("br-note");
@@ -2565,10 +2785,13 @@ async function spawnBridgeTeam() {
     document.getElementById("br-spawn")?.classList.add("hidden");
     openBridge(); // activeWs is the new team → renders the normal orchestrate view
     const g = document.getElementById("br-goal"); if (g) g.value = goalStash; // restore the typed idea
+    // one-click flow: a goal was already typed → go straight to planning (the operator
+    // shouldn't have to find a second button after "Spawn team").
+    if (goalStash.trim()) synthesizeBridge();
   } catch (e) {
     if (err) err.textContent = "Couldn't spawn the team: " + e;
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Spawn team"; }
+    if (btn) { btn.disabled = false; btn.textContent = "Spawn team & plan →"; }
   }
 }
 
@@ -2727,7 +2950,12 @@ function fwModelTextEl() { return document.getElementById("fw-model-text"); }
 // cursor's 129 / opencode's 84 ids don't become 129 tiles). Session cache only — NEVER persist to
 // disk (state_root is wiped on launch; lists are account/machine-scoped → re-probe per session).
 const fwModelCache = {};   // { harness: { source: "dynamic"|"fallback", models: [...] } }
-let fwModelGen = 0;        // generation token: a slow cursor fetch must not paint over a later switch
+// PER-HARNESS generation tokens: a slow fetch must not paint over a NEWER fetch of the
+// SAME harness — but parallel loads of DIFFERENT harnesses must all land. (A single
+// global token silently discarded 4 of 5 fetches when the Bridge spawn / wizard loaded
+// every harness's list in a loop → datalists stuck at the 3 curated entries, no
+// deepseek under commandcode. Operator-caught.)
+const fwModelGen = {};     // { harness: n }
 
 // ASYNC fetch-into-cache (modeled on refreshFlywheelGate). Cache hit → just repaint. Never blocks
 // the picker: renderFlywheelModels is sync + reads the cache; this fills it then repaints if current.
@@ -2735,11 +2963,11 @@ async function ensureModelsLoaded(harness) {
   if (fwModelCache[harness]) { if (harness === fwHarness) renderFlywheelModels(); fillHarnessDatalist(harness); return; }
   if (!hasTauri()) { fillHarnessDatalist(harness); return; } // dev/web → curated only
   fillHarnessDatalist(harness); // curated floor NOW; live list repaints when it lands
-  const gen = ++fwModelGen;
+  const gen = (fwModelGen[harness] = (fwModelGen[harness] || 0) + 1);
   let res;
   try { res = await invoke("list_harness_models", { harness }); }
   catch (_) { res = { source: "fallback", models: [] }; } // older backend → curated fallback
-  if (gen !== fwModelGen) return; // a newer harness switch superseded this fetch
+  if (gen !== fwModelGen[harness]) return; // a newer fetch of THIS harness superseded us
   fwModelCache[harness] = { source: res && res.source ? res.source : "fallback", models: (res && Array.isArray(res.models)) ? res.models : [] };
   if (harness === fwHarness) renderFlywheelModels();
   fillHarnessDatalist(harness);
@@ -3085,6 +3313,7 @@ async function synthesizeBridge() {
     bridgeTwoWaveAuto = !Array.isArray(dispatch) && !!(dispatch && dispatch.two_wave);
     bridgePreview = tasks.filter((d) => d && d.id && d.task);
     if (bridgePreview.length === 0) { err.textContent = "Synthesis produced no tasks."; return; }
+    bcEmit({ type: "plan", tasks: bridgePreview.map((d) => ({ id: d.id, task: d.task, wave: d.wave || "code" })), twoWave: bridgeTwoWaveAuto });
     const plist = document.getElementById("br-preview-list");
     plist.replaceChildren();
     for (const d of bridgePreview) {
@@ -3123,7 +3352,9 @@ function bridgeRunLabel() {
 // to <runDir>/<pane>.md, so the Bridge can FAN-IN and synthesize a final document.
 async function dispatchBridge() {
   if (!bridgePreview.length) return;
-  bridgeGoal = document.getElementById("br-goal").value.trim();
+  // never clobber a known goal with a blanked field (reopen blanks #br-goal; the plan
+  // was synthesized FROM a goal, so keep the last non-empty one).
+  bridgeGoal = document.getElementById("br-goal").value.trim() || bridgeGoal;
   // mint the shared fan-in dir (best-effort: dispatch still works without it)
   bridgeRunDir = null;
   // write under the active workspace's folder (<repo>/bridge/<timestamp>/) so the
@@ -3225,12 +3456,14 @@ async function dispatchBridge() {
   bridgeCodePaneIds = twoWave ? dispatchedIds.slice() : [];
   bridgeAutoFails = 0;
   bridgeReadyPrev = {};
+  bridgeNudged = {};
   bridgeDispatchedAt = Date.now();
   try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // a new run supersedes the old PRD
   if (bridgeRunDir) {
     try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal, panes: dispatchedIds, at: bridgeDispatchedAt, twoWave, verify: bridgeVerifyPending })); } catch (_) {}
   }
   const vN = bridgeVerifyPending.length;
+  bcEmit({ type: "dispatched", n, dead, heldVerify: twoWave && vN > 0 });
   showToast(`Bridge dispatched to ${n} ${twoWave ? "code " : ""}pane${n === 1 ? "" : "s"}` + (twoWave && vN ? ` · ${vN} verify pane${vN === 1 ? "" : "s"} held for assembly` : "") + (dead ? ` · ${dead} dead, skipped` : ""));
   // mark the dispatched panes' chips so the modal shows the send landed.
   for (const id of dispatchedIds) setPaneState(id, "task sent — working…");
@@ -3326,6 +3559,7 @@ async function assembleAndDispatchVerify() {
   bridgePaneIds = allIds;
   bridgeVerifyPending = [];
   bridgeReadyPrev = {};
+  bridgeNudged = {};
   bridgeDispatchedAt = Date.now(); // reset the stuck-timer for the verify wave
   try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir, goal, panes: allIds, at: bridgeDispatchedAt, twoWave: true, verify: [] })); } catch (_) {}
   if (note) {
@@ -3343,6 +3577,13 @@ async function assembleAndDispatchVerify() {
 // AND byte-size-stable since the last poll. A DEAD pane settles when it has no output or
 // its (truncated) output is size-stable. Own ~2.5s timer; inert unless a run is live + idle.
 const BRIDGE_STUCK_MS = 300000; // 5 min → stop auto-waiting, manual only
+// Stall detector (live-fired 2026-06-10: a commandcode pane lost its task after a sandbox
+// "outside workspace" dance and sat idle forever — chip read "working…", auto-synth never
+// fired). A live pane with NO report and NO PTY output for this long gets ONE nudge
+// (re-sends the write protocol); still silent for another window after the nudge → the run
+// CONTINUES without it (counted settled-failed, like a dead pane) instead of blocking.
+const BRIDGE_QUIET_MS = 120000;
+let bridgeNudged = {}; // id -> ts of the one-shot nudge this run (reset per dispatch)
 async function pollBridgeReady() {
   try {
     if (hasTauri() && bridgeRunDir && !bridgeSynthBusy && !bridgeAssembling && bridgePaneIds.length) {
@@ -3354,15 +3595,39 @@ async function pollBridgeReady() {
       for (const r of rows) {
         const stable = r.bytes > 0 && bridgeReadyPrev[r.id] === r.bytes;
         if (r.bytes > 0) anyOutput = true;
-        const settled = r.dead
+        let settled = r.dead
           ? (r.bytes === 0 || stable)               // corpse: nothing, or a stable (non-truncating) doc
           : (r.bytes > 0 && r.complete && stable);   // live: complete report + size-stable
-        if (settled) settledCount++; else allSettled = false;
         // live per-pane chip (open modal only — setPaneState no-ops when the row is absent)
         if (r.dead) setPaneState(r.id, r.bytes > 0 ? "✗ died (partial report)" : "✗ dead", "bad");
         else if (settled) setPaneState(r.id, "✓ report", "ok");
         else if (r.bytes > 0) setPaneState(r.id, "writing report…");
-        else setPaneState(r.id, "working…");
+        else {
+          // No report bytes at all: stall detection. quiet = time since the pane last
+          // produced ANY PTY output (fallback: since dispatch, for a pane with no entry).
+          const s = sessions[r.id];
+          const quiet = Date.now() - ((s && s.lastOut) || bridgeDispatchedAt);
+          if (quiet > BRIDGE_QUIET_MS) {
+            if (!bridgeNudged[r.id]) {
+              bridgeNudged[r.id] = Date.now();
+              sendTaskSubmit(
+                r.id,
+                `REMINDER: write your COMPLETE report as Markdown to this EXACT path NOW (create parent dirs; overwrite; end with a "## BOUNDARIES" section): ${bridgeRunDir}/${r.id}.md — write it with whatever you have so far; if you already finished, write that same report to that exact path.`
+              );
+              setPaneState(r.id, "nudged — write the report…");
+            } else if (Date.now() - bridgeNudged[r.id] > BRIDGE_QUIET_MS) {
+              // nudged AND another full quiet window passed → give up on this pane:
+              // count it settled-failed (like a corpse) so the run can CONTINUE.
+              settled = true;
+              setPaneState(r.id, "✗ stalled — continuing without it", "bad");
+            } else {
+              setPaneState(r.id, "nudged — write the report…");
+            }
+          } else {
+            setPaneState(r.id, "working…");
+          }
+        }
+        if (settled) settledCount++; else allSettled = false;
       }
       bridgeReadyPrev = {};
       for (const r of rows) bridgeReadyPrev[r.id] = r.bytes;
@@ -3420,7 +3685,12 @@ async function synthesizeResults(auto = false) {
   if (auto && bridgeAutoFails >= 3) return; // auto gave up after repeated failures; manual still works
   bridgeSynthBusy = true;
   const dir = bridgeRunDir;
-  const goal = bridgeGoal;
+  // goal fallback chain: the in-memory goal can be lost across spawn→reopen/reload paths
+  // (operator hit "PRD build failed: empty goal" with BOTH reports ready on disk). The
+  // synthesizer must never refuse over a lost label — the reports are the substance.
+  const goal = bridgeGoal
+    || (document.getElementById("br-goal")?.value || "").trim()
+    || "(original goal text unavailable — synthesize the team's reports into one coherent document)";
   const panes = bridgePaneIds.slice();
   // clear the live-run state NOW (before the tens-of-seconds await) so a reopen or the
   // next 2.5s poll sees no live run and cannot start a SECOND concurrent synthesis.
@@ -3434,6 +3704,7 @@ async function synthesizeResults(auto = false) {
     const path = await invoke("bridge_synthesize", { dir, goal });
     try { await invoke("open_external", { url: path }); } catch (_) {}
     showToast(`PRD ready: ${path}`);
+    try { localStorage.removeItem("at_bridge_goal_draft"); } catch (_) {} // run complete — draft served its purpose
     bridgeAutoFails = 0;
     // 07-04: this run is finished — clear two-wave state so the next run starts clean.
     bridgeVerifyPending = [];
@@ -3448,11 +3719,13 @@ async function synthesizeResults(auto = false) {
       // design) — without this, reopening drops the finished PRD and the user reopens to a
       // blank "Plan tasks" with no trace of their run (operator hit exactly that).
       try { localStorage.setItem("at_bridge_prd", JSON.stringify({ path, at: Date.now() })); } catch (_) {}
+      bcEmit({ type: "prd", path });
       setBridgePhase("prd");
       paintBridgeFlywheelGate(); // surface arm-state at the checkpoint (don't click through blind)
       const note = document.getElementById("br-note");
       if (note) { note.textContent = "PRD ready (opened) — review it, then Run Flywheel to ship it as a PR."; note.classList.remove("hidden"); }
     } else {
+      bcEmit({ type: "prd", path }); // card without the ship button (non-unify)
       closeBridge();
       setBridgePhase("idle");
     }
@@ -3494,8 +3767,12 @@ async function runFlywheelFromPrd() {
   // Same for the IN-BODY "## MACHINE VERDICT: …" heading — relabel it as the pre-fix recon
   // verdict so the doc stays honest but can't be misread as THIS run's outcome.
   prd = prd
-    .replace(/^(?:>\s*\[BRIDGE[^\n]*\n+)+/, "")
+    .replace(/^(?:>\s*\[(?:BRIDGE|DELEGATE)[^\n]*\n+)+/, "")
     .replace(/^(#{1,3})\s*MACHINE VERDICT:\s*(.*)$/m, "$1 RECON VERDICT (before the fix — superseded by this run): $2")
+    // bold-inline variant (the synthesizer sometimes emits "**MACHINE VERDICT: HOLD.** …"
+    // instead of a heading — live-fired 2026-06-09; left in, it primes the next synthesizer
+    // to treat the goal as a finished report).
+    .replace(/\*\*MACHINE VERDICT:\s*([^*]*)\*\*/g, "**RECON VERDICT (before the fix — superseded by this run): $1**")
     .replace(/^\s+/, "");
   closeBridge();
   await openFlywheel(); // paints the gate + reveals the repo row if no live pane
@@ -3518,10 +3795,63 @@ async function paintBridgeFlywheelGate() {
     ? "Send this synthesized PRD to the Flywheel — it writes the code and opens one PR"
     : "You can load the PRD now, but the Flywheel isn't armed — you'll arm (mutations + autonomy + delegate-live) before Start cycle.";
   btn.textContent = ready ? "Run Flywheel →" : "Run Flywheel (arm needed) →";
+  bcSyncAction(); // dock's action mirror picks up the gate label
 }
 
 const bridgeBtnEl = document.getElementById("bridge-btn");
-if (bridgeBtnEl) bridgeBtnEl.onclick = () => openBridge();
+if (bridgeBtnEl) bridgeBtnEl.onclick = (e) => {
+  // Shift-click = flip the dock flag (the slice-1 test affordance; a Settings toggle
+  // can replace it when the dock flips default-ON in slice 3).
+  if (e.shiftKey) {
+    bridgeChatDock = !bridgeChatDock;
+    try { localStorage.setItem("at_bridge_chat_dock", bridgeChatDock ? "1" : "0"); } catch (_) {}
+    showToast(bridgeChatDock ? "Bridge dock ON — click Bridge to open the chat pane." : "Bridge dock OFF — Bridge opens the modal.");
+    if (!bridgeChatDock) closeBridgeDock();
+    return;
+  }
+  if (bridgeChatDock) toggleBridgeDock(); else openBridge();
+};
+// ---- dock wiring (inert when the flag is off — the dock stays hidden) ----
+const bcFormEl = document.getElementById("bc-form");
+if (bcFormEl) bcFormEl.onsubmit = (e) => { e.preventDefault(); bcSubmit(); };
+const bcInputEl = document.getElementById("bc-input");
+if (bcInputEl) bcInputEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); bcSubmit(); } // Shift+Enter = newline
+});
+const bcCloseEl = document.getElementById("bc-close");
+if (bcCloseEl) bcCloseEl.onclick = () => closeBridgeDock();
+const bcActionEl = document.getElementById("bc-action");
+if (bcActionEl) bcActionEl.onclick = () => document.getElementById("br-primary")?.click(); // ONE dispatcher
+// Ship-mode mirror: single source = the modal toggle's existing handler.
+const bcUnifyEl = document.getElementById("bc-unify");
+if (bcUnifyEl) {
+  bcUnifyEl.checked = bridgeUnify;
+  bcUnifyEl.onchange = () => {
+    const m = document.getElementById("br-unify");
+    if (m) { m.checked = bcUnifyEl.checked; m.dispatchEvent(new Event("change")); }
+    else { bridgeUnify = bcUnifyEl.checked; try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {} }
+  };
+}
+// W3: project every #br-note / #br-error write into the chat (MutationObserver — zero
+// call-site edits, future sites covered). Dedupe identical text so the 2.5s poll's
+// rewrite of the same progress line can't flood the thread.
+{
+  let lastNote = "", lastErr = "";
+  const noteEl = document.getElementById("br-note");
+  if (noteEl) new MutationObserver(() => {
+    const t = noteEl.textContent.trim();
+    if (!t || t === lastNote) return;
+    lastNote = t;
+    bcEmit({ type: "info", text: t });
+  }).observe(noteEl, { childList: true, characterData: true, subtree: true });
+  const errEl = document.getElementById("br-error");
+  if (errEl) new MutationObserver(() => {
+    const t = errEl.textContent.trim();
+    if (!t || t === lastErr) return;
+    lastErr = t;
+    bcEmit({ type: "error", text: t });
+  }).observe(errEl, { childList: true, characterData: true, subtree: true });
+}
 const brCancelEl = document.getElementById("br-cancel");
 if (brCancelEl) brCancelEl.onclick = () => closeBridge();
 // ONE primary button — the click means whatever the current phase says it means.
@@ -3534,8 +3864,10 @@ if (brPrimaryEl) brPrimaryEl.onclick = () => {
   else if (bridgePhase === "prd") runFlywheelFromPrd();
 };
 // editing the goal while a plan is previewed = the plan is stale → back to "Plan tasks".
+// Every edit also persists the DRAFT (survives Cancel/reopen/restart).
 const brGoalEl = document.getElementById("br-goal");
 if (brGoalEl) brGoalEl.addEventListener("input", () => {
+  try { localStorage.setItem("at_bridge_goal_draft", brGoalEl.value); } catch (_) {}
   if (bridgePhase === "preview") { resetBridgePreview(); setBridgePhase("idle"); }
 });
 // UNIFY auto-spawn wiring: team-size tiles + "Spawn team".
@@ -4164,7 +4496,7 @@ document.addEventListener("keydown", (e) => {
     toggleBroadcast();
   } else if (e.metaKey && e.shiftKey && (e.key === "O" || e.key === "o")) {
     e.preventDefault();
-    openBridge();
+    if (bridgeChatDock) toggleBridgeDock(); else openBridge();
   } else if (e.metaKey && e.shiftKey && (e.key === "R" || e.key === "r")) {
     e.preventDefault();
     openSpeak();
@@ -4189,6 +4521,46 @@ document.addEventListener("keydown", (e) => {
 const tauriEvent = window.__TAURI__ && window.__TAURI__.event;
 if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("jump-to-top", () => focusTop());
+}
+
+// ---- OS file drag-drop → paste the path(s) into the pane under the cursor ----
+// Tauri's webview intercepts native file drops (dragDropEnabled defaults true)
+// and only emits tauri://drag-* events — nothing reaches xterm, so dragging a
+// file (e.g. from BridgeShot/Finder) onto a terminal silently did nothing.
+// Listen for the events, hit-test the pane under the drop, and send the
+// shell-escaped path(s) to that pane's PTY (trailing space, no newline — the
+// operator decides when to run).
+if (tauriEvent && tauriEvent.listen) {
+  let dropHover = null; // pane id currently highlighted as the drop target
+  const paneAt = (pos) => {
+    if (!pos) return null;
+    const dpr = window.devicePixelRatio || 1;
+    const el = document.elementFromPoint(pos.x / dpr, pos.y / dpr);
+    const paneEl = el && el.closest && el.closest(".term-pane");
+    if (!paneEl) return null;
+    for (const pid of Object.keys(sessions)) if (sessions[pid].el === paneEl) return pid;
+    return null;
+  };
+  const setDropHover = (pid) => {
+    if (dropHover === pid) return;
+    if (dropHover && sessions[dropHover]) sessions[dropHover].el.classList.remove("drop-target");
+    dropHover = pid;
+    if (pid && sessions[pid]) sessions[pid].el.classList.add("drop-target");
+  };
+  const shellQuote = (p) => "'" + String(p).replace(/'/g, "'\\''") + "'";
+  tauriEvent.listen("tauri://drag-over", (e) => setDropHover(paneAt(e.payload && e.payload.position)));
+  tauriEvent.listen("tauri://drag-leave", () => setDropHover(null));
+  tauriEvent.listen("tauri://drag-drop", (e) => {
+    const payload = e.payload || {};
+    const pid = paneAt(payload.position) || activeId;
+    setDropHover(null);
+    const paths = payload.paths || [];
+    if (!pid || !sessions[pid] || !paths.length) return;
+    setActivePane(pid);
+    invoke("send_input", { id: pid, data: paths.map(shellQuote).join(" ") + " " })
+      .catch((err) => showToast("drop failed: " + String(err)));
+    showToast(`${paths.length} path${paths.length > 1 ? "s" : ""} → ${pid}`);
+  });
 }
 
 // 06-02 (MCP Phase B): `team_focus_workspace` over the socket → Rust raises the
@@ -5020,8 +5392,19 @@ if (tauriEvent && tauriEvent.listen) {
 loadGridFr();  // restore per-workspace drag fractions (relayout's length-guard drops any that no longer fit)
 loadWorkspaces();
 loadPending(); // restore queued Scheduler rows so a webview reload doesn't orphan them
-setSchedMax(schedMax()); // push the persisted cap to the backend + render the surface (silent: not a user action)
+// Push the cap at startup ONLY if the user explicitly set one (v2 key); otherwise just
+// render — the backend already booted with its core-scaled default, and pushing the
+// frontend fallback here is exactly the bug that pinned every machine to cap 3.
+if (Number.isFinite(parseInt(localStorage.getItem("at_max_concurrent2"), 10))) setSchedMax(schedMax());
+else renderScheduler();
 pollOutput();
 pollQueue();
 restoreBridgeRun(); // resume an in-flight Bridge fan-in after a webview reload — else pollBridgeReady's guard (bridgeRunDir && bridgePaneIds.length) stays false and auto-synth is silently inert until the modal is reopened
+// dock: a reload during a run reopens the dock showing the resumed run (the restore
+// above already emitted its turns via the wrappers/observers).
+if (bridgeChatDock) {
+  let dockOpen = false;
+  try { dockOpen = localStorage.getItem("at_bridge_dock_open") === "1"; } catch (_) {}
+  if (dockOpen) openBridgeDock();
+}
 pollBridgeReady(); // 07-02: auto-synthesize when a dispatched run's agents finish
