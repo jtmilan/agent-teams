@@ -9,6 +9,7 @@ import { paneIdx, survivorIdxList } from "./pane-reopen.js";
 import { expandHarnesses } from "./presets.js";
 import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench-core.js";
 import { allLivePanes } from "./bridge-panes.js";
+import { initialChat, chatReduce, classifyInput } from "./bridge-chat-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -2182,6 +2183,15 @@ let bridgePrdPath = null; // abs path of the last synthesized PRD (carried into 
 let bridgeSpawnHarnesses = ["claude"]; // multi-select team harnesses for auto-spawn (round-robin)
 let bridgeSpawnCount = 3;              // auto-spawn team size
 
+// ---- Bridge DOCKED CHAT PANE (bc-*) — the non-blocking "Hermes" Bridge ----
+// The phase machine stays the SSOT; the dock is a PROJECTOR: wrappers at the existing
+// choke points (setBridgePhase / setPaneState / #br-note / #br-error) emit events into
+// the pure chatReduce timeline, and the controller renders state.turns. Flag-gated
+// default OFF (at_bridge_chat_dock) — off ⇒ bcEmit no-ops + the modal flow is
+// byte-identical. The hidden #bridge modal stays in-DOM as state-holder/fallback.
+let bridgeChatDock = (localStorage.getItem("at_bridge_chat_dock") === "1");
+let bcState = initialChat();
+
 // ---- Bridge primary-button phase machine (UX redesign) ----
 // ONE primary button walks the whole flow; its label tells the user exactly where they are
 // and what the next click does. Replaces the old Synthesize / Dispatch / Synthesize Results /
@@ -2207,13 +2217,15 @@ const BR_PHASE_LABEL = {
 };
 function setBridgePhase(phase, label) {
   bridgePhase = phase;
+  bcEmit({ type: "phase", phase, label: label || BR_PHASE_LABEL[phase] || phase }); // W1 → dock
   const b = document.getElementById("br-primary");
   if (!b) return;
-  if (phase === "spawn") { b.classList.add("hidden"); return; }
+  if (phase === "spawn") { b.classList.add("hidden"); bcSyncAction(); return; }
   b.classList.remove("hidden");
   b.textContent = label || BR_PHASE_LABEL[phase] || phase;
   b.disabled = phase === "planning" || phase === "running" || phase === "collecting";
   if (phase !== "prd") b.title = "";
+  bcSyncAction(); // the dock's action button mirrors #br-primary exactly (one dispatcher)
 }
 
 // Paste-then-Enter dispatch: a long multi-line task pasted into a TUI with a trailing "\n"
@@ -2228,6 +2240,7 @@ async function sendTaskSubmit(id, text) {
 // Per-pane status chip ("sent" → "working…" → "writing…" → "✓ report" / "✗ dead") so the
 // modal answers "is it doing anything?" at a glance.
 function setPaneState(id, text, cls) {
+  bcEmit({ type: "pane", id, text, cls }); // W2 → dock stays live even with the modal closed
   const el = document.querySelector(`.br-pane-state[data-state-for="${CSS.escape(id)}"]`);
   if (!el) return;
   el.textContent = text;
@@ -2379,22 +2392,13 @@ function showBridgeAutoToggle(show) {
   // (07-04 two-wave is now auto-decided per run — no toggle to sync here anymore.)
 }
 
-function openBridge() {
-  const err = document.getElementById("br-error");
-  if (err) err.textContent = "";
-  // UNIFY: distribute across every connected harness (all live workspaces on the active repo);
-  // default Bridge stays scoped to the active workspace.
-  const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
-  if (panes.length === 0) {
-    // UNIFY: ideate-from-nothing — reveal the auto-spawn UI instead of bailing.
-    if (bridgeUnify && document.getElementById("br-spawn")) { showBridgeSpawn(); return; }
-    showToast("Open a workspace with at least one agent first");
-    return;
-  }
-  // normal orchestrate view: spawn UI hidden, primary button starts at "Plan tasks".
-  document.getElementById("br-spawn")?.classList.add("hidden");
-  setBridgePhase("idle");
+// Build the hidden modal's per-pane rows (id · harness · role pill · focus-pin input ·
+// status chip). Extracted from openBridge so the DOCK can seed the same rows —
+// synthesizeBridge reads its pane set from EXACTLY these inputs (#br-panes .br-focus),
+// so whichever surface is active, the SSOT source stays one place.
+function renderBridgePaneRows(panes) {
   const list = document.getElementById("br-panes");
+  if (!list) return;
   list.replaceChildren();
   for (const p of panes) {
     const row = document.createElement("div");
@@ -2428,6 +2432,201 @@ function openBridge() {
     row.append(label, rolePill, input, st);
     list.appendChild(row);
   }
+}
+
+// ---- dock controller: bcEmit → chatReduce → bcRender ------------------------
+// bcEmit is the single funnel; a no-op when the flag is off (byte-identical default).
+function bcEmit(event) {
+  if (!bridgeChatDock) return;
+  try { bcState = chatReduce(bcState, event); } catch (_) { return; }
+  bcRender();
+}
+
+// Mirror #br-primary onto the dock's action button: same label, same disabled, same
+// title — ONE dispatcher (the click is forwarded), so the two surfaces can never drift.
+function bcSyncAction() {
+  if (!bridgeChatDock) return;
+  const a = document.getElementById("bc-action");
+  const b = document.getElementById("br-primary");
+  if (!a || !b) return;
+  const showable = bridgePhase !== "idle" && bridgePhase !== "spawn";
+  a.classList.toggle("hidden", !showable);
+  a.textContent = b.textContent;
+  a.disabled = b.disabled;
+  a.title = b.title || "";
+  // beacon: pulse while the Bridge is thinking/working
+  const dock = document.getElementById("bridge-dock");
+  if (dock) dock.classList.toggle("receiving", bridgePhase === "planning" || bridgePhase === "running" || bridgePhase === "collecting");
+}
+
+// Render state.turns into #bc-thread. Full rebuild (≤200 turns, 2.5s worst cadence) —
+// textContent only (no innerHTML). NEVER calls .focus() (multitasking is the point);
+// autoscrolls only when the user is already at the bottom.
+function bcRender() {
+  const thread = document.getElementById("bc-thread");
+  if (!thread) return;
+  const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 40;
+  thread.replaceChildren();
+  for (const t of bcState.turns) {
+    let el;
+    if (t.kind === "user") {
+      el = document.createElement("div");
+      el.className = "bc-turn you";
+      el.textContent = t.text;
+    } else if (t.kind === "phase") {
+      el = document.createElement("div");
+      el.className = "bc-turn bc-typing";
+      el.textContent = t.text + " ";
+      const dots = document.createElement("span");
+      dots.className = "bc-dots";
+      el.appendChild(dots);
+    } else if (t.kind === "plan") {
+      el = document.createElement("div");
+      el.className = "bc-card plan";
+      const title = document.createElement("div");
+      title.className = "bc-card-title";
+      title.textContent = `Plan — ${t.tasks.length} task${t.tasks.length === 1 ? "" : "s"}` + (t.twoWave ? " · two-wave" : "");
+      el.appendChild(title);
+      for (const d of t.tasks) {
+        const row = document.createElement("div");
+        row.className = "bc-plan-row";
+        const pid = document.createElement("span");
+        pid.className = "bc-plan-id";
+        pid.textContent = d.id;
+        const task = document.createElement("span");
+        task.className = "bc-plan-task";
+        task.textContent = d.task;
+        row.append(pid, task);
+        if (t.twoWave && d.wave === "verify") {
+          const w = document.createElement("span");
+          w.className = "bc-wave";
+          w.textContent = "verify";
+          row.appendChild(w);
+        }
+        el.appendChild(row);
+      }
+    } else if (t.kind === "status") {
+      el = document.createElement("div");
+      el.className = "bc-card";
+      for (const [pid, st] of Object.entries(t.panes || {})) {
+        const row = document.createElement("div");
+        row.className = "bc-pane-row";
+        const idEl = document.createElement("span");
+        idEl.className = "bc-pane-id";
+        idEl.textContent = pid;
+        const stEl = document.createElement("span");
+        stEl.className = "bc-pane-state" + (st.cls ? " " + st.cls : "");
+        stEl.textContent = st.text;
+        row.append(idEl, stEl);
+        el.appendChild(row);
+      }
+    } else if (t.kind === "prd") {
+      el = document.createElement("div");
+      el.className = "bc-card prd";
+      const title = document.createElement("div");
+      title.className = "bc-card-title";
+      title.textContent = "PRD ready";
+      const path = document.createElement("div");
+      path.className = "bc-prd-path";
+      path.textContent = t.path;
+      path.title = "Open the PRD";
+      path.onclick = () => { if (hasTauri()) invoke("open_external", { url: t.path }).catch(() => {}); };
+      el.append(title, path);
+    } else if (t.kind === "dispatched") {
+      el = document.createElement("div");
+      el.className = "bc-turn bridge";
+      el.textContent = t.text;
+    } else { // info | error
+      el = document.createElement("div");
+      el.className = "bc-turn " + (t.kind === "error" ? "bc-error" : "bc-info");
+      el.textContent = t.text;
+    }
+    el.dataset.seq = String(t.seq);
+    thread.appendChild(el);
+  }
+  if (atBottom) thread.scrollTop = thread.scrollHeight;
+}
+
+// Composer: a typed line is a GOAL (classifyInput guards the spawn verb). The goal is
+// written into the hidden modal's #br-goal (the SSOT field synthesizeBridge reads) and
+// the phase machine drives from there — the dock never forks the flow.
+async function bcSubmit() {
+  const inp = document.getElementById("bc-input");
+  const text = (inp?.value || "").trim();
+  if (!text) return;
+  if (classifyInput(text, FW_HARNESSES) === "spawn") {
+    bcEmit({ type: "info", text: "Team spawning from the dock lands in the next slice — for now use the Bridge modal's spawn (no panes + Ship mode) or ⌘⇧N." });
+    return;
+  }
+  if (bridgePhase === "planning" || bridgePhase === "running" || bridgePhase === "collecting") {
+    bcEmit({ type: "info", text: "A run is in flight — the new goal can go after it settles." });
+    return;
+  }
+  inp.value = "";
+  bcEmit({ type: "goal", text });
+  const g = document.getElementById("br-goal");
+  if (g) g.value = text;
+  if (bridgePhase === "preview") { resetBridgePreview(); setBridgePhase("idle"); }
+  else if (bridgePhase === "prd" || bridgePhase === "ready") {
+    bcEmit({ type: "info", text: "New goal — re-planning (the previous PRD stays in History)." });
+    setBridgePhase("idle");
+  }
+  // make sure the SSOT pane rows exist (the dock may be used without ever opening the modal)
+  if (!document.querySelector("#br-panes .br-focus")) {
+    renderBridgePaneRows(bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes());
+  }
+  synthesizeBridge();
+}
+
+function openBridgeDock() {
+  const dock = document.getElementById("bridge-dock");
+  if (!dock) return;
+  dock.classList.remove("hidden");
+  document.getElementById("bridge-btn")?.classList.add("active");
+  try { localStorage.setItem("at_bridge_dock_open", "1"); } catch (_) {}
+  const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
+  renderBridgePaneRows(panes); // SSOT source for synthesizeBridge, dock or modal
+  bcEmit({
+    type: "info",
+    text: panes.length
+      ? `${panes.length} live pane${panes.length === 1 ? "" : "s"}: ` + panes.map((p) => `${p.id} · ${p.harness}${p.model ? ` · ${p.model}` : ""}${p.role ? ` (${p.role})` : ""}`).join("   ")
+      : "No live agents — open a workspace first (dock spawn lands in the next slice).",
+  });
+  bcSyncAction();
+  relayout(); // xterms refit to the narrower #main (the #browser discipline)
+  requestAnimationFrame(() => document.getElementById("bc-input")?.focus()); // the ONLY focus the dock ever takes
+}
+
+function closeBridgeDock() {
+  document.getElementById("bridge-dock")?.classList.add("hidden");
+  document.getElementById("bridge-btn")?.classList.remove("active");
+  try { localStorage.setItem("at_bridge_dock_open", "0"); } catch (_) {}
+  relayout();
+}
+
+function toggleBridgeDock() {
+  const dock = document.getElementById("bridge-dock");
+  if (!dock) return;
+  if (dock.classList.contains("hidden")) openBridgeDock();
+  else closeBridgeDock();
+}
+
+function openBridge() {
+  const err = document.getElementById("br-error");
+  if (err) err.textContent = "";
+  // UNIFY: distribute across every connected harness (all live workspaces on the active repo);
+  // default Bridge stays scoped to the active workspace.
+  const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
+  if (panes.length === 0) {
+    // UNIFY: ideate-from-nothing — reveal the auto-spawn UI instead of bailing.
+    if (bridgeUnify && document.getElementById("br-spawn")) { showBridgeSpawn(); return; }
+    showToast("Open a workspace with at least one agent first");
+    return;
+  }
+  // normal orchestrate view: spawn UI hidden, primary button starts at "Plan tasks".
+  document.getElementById("br-spawn")?.classList.add("hidden");
+  setBridgePhase("idle");
+  renderBridgePaneRows(panes);
   document.getElementById("br-goal").value = "";
   bridgePrdPath = null;
   resetBridgePreview();
@@ -2441,6 +2640,7 @@ function openBridge() {
     try { prd = JSON.parse(localStorage.getItem("at_bridge_prd") || "null"); } catch (_) { prd = null; }
     if (prd && prd.path && Date.now() - (prd.at || 0) < 86400000) {
       bridgePrdPath = prd.path;
+      bcEmit({ type: "prd", path: prd.path });
       setBridgePhase("prd");
       paintBridgeFlywheelGate();
       const note = document.getElementById("br-note");
@@ -3085,6 +3285,7 @@ async function synthesizeBridge() {
     bridgeTwoWaveAuto = !Array.isArray(dispatch) && !!(dispatch && dispatch.two_wave);
     bridgePreview = tasks.filter((d) => d && d.id && d.task);
     if (bridgePreview.length === 0) { err.textContent = "Synthesis produced no tasks."; return; }
+    bcEmit({ type: "plan", tasks: bridgePreview.map((d) => ({ id: d.id, task: d.task, wave: d.wave || "code" })), twoWave: bridgeTwoWaveAuto });
     const plist = document.getElementById("br-preview-list");
     plist.replaceChildren();
     for (const d of bridgePreview) {
@@ -3231,6 +3432,7 @@ async function dispatchBridge() {
     try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal, panes: dispatchedIds, at: bridgeDispatchedAt, twoWave, verify: bridgeVerifyPending })); } catch (_) {}
   }
   const vN = bridgeVerifyPending.length;
+  bcEmit({ type: "dispatched", n, dead, heldVerify: twoWave && vN > 0 });
   showToast(`Bridge dispatched to ${n} ${twoWave ? "code " : ""}pane${n === 1 ? "" : "s"}` + (twoWave && vN ? ` · ${vN} verify pane${vN === 1 ? "" : "s"} held for assembly` : "") + (dead ? ` · ${dead} dead, skipped` : ""));
   // mark the dispatched panes' chips so the modal shows the send landed.
   for (const id of dispatchedIds) setPaneState(id, "task sent — working…");
@@ -3448,11 +3650,13 @@ async function synthesizeResults(auto = false) {
       // design) — without this, reopening drops the finished PRD and the user reopens to a
       // blank "Plan tasks" with no trace of their run (operator hit exactly that).
       try { localStorage.setItem("at_bridge_prd", JSON.stringify({ path, at: Date.now() })); } catch (_) {}
+      bcEmit({ type: "prd", path });
       setBridgePhase("prd");
       paintBridgeFlywheelGate(); // surface arm-state at the checkpoint (don't click through blind)
       const note = document.getElementById("br-note");
       if (note) { note.textContent = "PRD ready (opened) — review it, then Run Flywheel to ship it as a PR."; note.classList.remove("hidden"); }
     } else {
+      bcEmit({ type: "prd", path }); // card without the ship button (non-unify)
       closeBridge();
       setBridgePhase("idle");
     }
@@ -3518,10 +3722,52 @@ async function paintBridgeFlywheelGate() {
     ? "Send this synthesized PRD to the Flywheel — it writes the code and opens one PR"
     : "You can load the PRD now, but the Flywheel isn't armed — you'll arm (mutations + autonomy + delegate-live) before Start cycle.";
   btn.textContent = ready ? "Run Flywheel →" : "Run Flywheel (arm needed) →";
+  bcSyncAction(); // dock's action mirror picks up the gate label
 }
 
 const bridgeBtnEl = document.getElementById("bridge-btn");
-if (bridgeBtnEl) bridgeBtnEl.onclick = () => openBridge();
+if (bridgeBtnEl) bridgeBtnEl.onclick = () => (bridgeChatDock ? toggleBridgeDock() : openBridge());
+// ---- dock wiring (inert when the flag is off — the dock stays hidden) ----
+const bcFormEl = document.getElementById("bc-form");
+if (bcFormEl) bcFormEl.onsubmit = (e) => { e.preventDefault(); bcSubmit(); };
+const bcInputEl = document.getElementById("bc-input");
+if (bcInputEl) bcInputEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); bcSubmit(); } // Shift+Enter = newline
+});
+const bcCloseEl = document.getElementById("bc-close");
+if (bcCloseEl) bcCloseEl.onclick = () => closeBridgeDock();
+const bcActionEl = document.getElementById("bc-action");
+if (bcActionEl) bcActionEl.onclick = () => document.getElementById("br-primary")?.click(); // ONE dispatcher
+// Ship-mode mirror: single source = the modal toggle's existing handler.
+const bcUnifyEl = document.getElementById("bc-unify");
+if (bcUnifyEl) {
+  bcUnifyEl.checked = bridgeUnify;
+  bcUnifyEl.onchange = () => {
+    const m = document.getElementById("br-unify");
+    if (m) { m.checked = bcUnifyEl.checked; m.dispatchEvent(new Event("change")); }
+    else { bridgeUnify = bcUnifyEl.checked; try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {} }
+  };
+}
+// W3: project every #br-note / #br-error write into the chat (MutationObserver — zero
+// call-site edits, future sites covered). Dedupe identical text so the 2.5s poll's
+// rewrite of the same progress line can't flood the thread.
+{
+  let lastNote = "", lastErr = "";
+  const noteEl = document.getElementById("br-note");
+  if (noteEl) new MutationObserver(() => {
+    const t = noteEl.textContent.trim();
+    if (!t || t === lastNote) return;
+    lastNote = t;
+    bcEmit({ type: "info", text: t });
+  }).observe(noteEl, { childList: true, characterData: true, subtree: true });
+  const errEl = document.getElementById("br-error");
+  if (errEl) new MutationObserver(() => {
+    const t = errEl.textContent.trim();
+    if (!t || t === lastErr) return;
+    lastErr = t;
+    bcEmit({ type: "error", text: t });
+  }).observe(errEl, { childList: true, characterData: true, subtree: true });
+}
 const brCancelEl = document.getElementById("br-cancel");
 if (brCancelEl) brCancelEl.onclick = () => closeBridge();
 // ONE primary button — the click means whatever the current phase says it means.
@@ -4164,7 +4410,7 @@ document.addEventListener("keydown", (e) => {
     toggleBroadcast();
   } else if (e.metaKey && e.shiftKey && (e.key === "O" || e.key === "o")) {
     e.preventDefault();
-    openBridge();
+    if (bridgeChatDock) toggleBridgeDock(); else openBridge();
   } else if (e.metaKey && e.shiftKey && (e.key === "R" || e.key === "r")) {
     e.preventDefault();
     openSpeak();
@@ -5024,4 +5270,11 @@ setSchedMax(schedMax()); // push the persisted cap to the backend + render the s
 pollOutput();
 pollQueue();
 restoreBridgeRun(); // resume an in-flight Bridge fan-in after a webview reload — else pollBridgeReady's guard (bridgeRunDir && bridgePaneIds.length) stays false and auto-synth is silently inert until the modal is reopened
+// dock: a reload during a run reopens the dock showing the resumed run (the restore
+// above already emitted its turns via the wrappers/observers).
+if (bridgeChatDock) {
+  let dockOpen = false;
+  try { dockOpen = localStorage.getItem("at_bridge_dock_open") === "1"; } catch (_) {}
+  if (dockOpen) openBridgeDock();
+}
 pollBridgeReady(); // 07-02: auto-synthesize when a dispatched run's agents finish

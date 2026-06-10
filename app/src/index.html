@@ -79,6 +79,21 @@
           <div id="placeholder">Click “+ New” (⌘N) to start an agent · ⌘⇧J jumps to who needs you</div>
         </div>
       </main>
+      <aside id="bridge-dock" class="hidden">
+        <div id="bc-head">
+          <span class="bc-title"><span class="bc-dot"></span> Bridge</span>
+          <button id="bc-close" class="ph-btn" title="Hide dock (the run keeps going)">✕</button>
+        </div>
+        <div id="bc-thread"></div>
+        <div id="bc-composer">
+          <button id="bc-action" class="primary hidden"></button>
+          <form id="bc-form" autocomplete="off">
+            <textarea id="bc-input" rows="2" placeholder="Tell the Bridge what to build…"></textarea>
+            <button type="submit" id="bc-send" class="primary" aria-label="Send"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg></button>
+          </form>
+          <label class="modal-sub bc-toggles"><input type="checkbox" id="bc-unify" /> Ship mode — PRD → Flywheel → one PR</label>
+        </div>
+      </aside>
       <aside id="browser" class="hidden">
         <div id="browser-head">
           <span class="browser-title"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg> Browser</span>

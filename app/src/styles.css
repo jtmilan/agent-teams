@@ -1218,3 +1218,53 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
   color: var(--danger); font-size: 12px; line-height: 1.45;
   min-height: 16px; margin: var(--s-2) 0 0;
 }
+
+/* ---- Bridge docked chat pane (bc-*) — the non-blocking "Hermes" Bridge ---------- */
+/* In-flow flex sibling of #main (the #browser pattern) — no overlay, no z-index war. */
+#bridge-dock {
+  flex: 0 0 380px; min-width: 0; background: var(--panel);
+  border-left: 1px solid var(--line); display: flex; flex-direction: column;
+}
+#bc-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: var(--s-2) var(--s-3); border-bottom: 1px solid var(--line);
+}
+.bc-title { font-size: 12px; color: var(--fg); display: inline-flex; align-items: center; gap: 8px; }
+/* header beacon: pulses while the Bridge is thinking/working (state class on the dock) */
+.bc-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); opacity: .55; }
+#bridge-dock.receiving .bc-dot { opacity: 1; animation: bc-pulse 1.4s ease-in-out infinite; }
+@keyframes bc-pulse { 0%,100% { transform: scale(1); opacity: .7; } 50% { transform: scale(1.45); opacity: 1; } }
+#bc-thread { flex: 1; overflow-y: auto; padding: var(--s-3); display: flex; flex-direction: column; gap: var(--s-2); }
+.bc-turn { max-width: 92%; font-size: 12px; line-height: 1.5; border-radius: var(--r-2); padding: var(--s-2) var(--s-3); white-space: pre-wrap; word-break: break-word; }
+.bc-turn.you { align-self: flex-end; background: var(--accent); color: var(--on-accent); }
+.bc-turn.bridge { align-self: flex-start; background: var(--bg); border: 1px solid var(--line); color: var(--fg); }
+.bc-turn.bc-info { align-self: flex-start; color: var(--muted); background: transparent; border: 0; padding: 0 var(--s-2); font-size: 11px; }
+.bc-turn.bc-error { align-self: flex-start; color: var(--danger); background: transparent; border: 1px solid var(--danger); }
+.bc-typing { align-self: flex-start; color: var(--muted); font-size: 11px; }
+.bc-typing .bc-dots::after { content: "…"; animation: bc-ellipsis 1.2s steps(4, end) infinite; }
+@keyframes bc-ellipsis { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "…"; } }
+.bc-card { align-self: stretch; background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-2); padding: var(--s-3); display: flex; flex-direction: column; gap: var(--s-2); }
+.bc-card-title { font-size: 11px; font-weight: var(--fw-medium); color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.bc-plan-row { display: flex; gap: var(--s-2); font-size: 11px; line-height: 1.45; }
+.bc-plan-id { font-family: var(--font-mono); color: var(--accent); white-space: nowrap; }
+.bc-plan-task { color: var(--fg); }
+.bc-wave { font-family: var(--font-mono); font-size: 9px; color: var(--muted); border: 1px solid var(--line); border-radius: var(--r-pill); padding: 0 6px; align-self: flex-start; white-space: nowrap; }
+.bc-pane-row { display: flex; justify-content: space-between; gap: var(--s-2); font-family: var(--font-mono); font-size: 10px; }
+.bc-pane-id { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bc-pane-state { color: var(--muted); white-space: nowrap; }
+.bc-pane-state.ok { color: var(--ok, #59c98a); }
+.bc-pane-state.bad { color: var(--danger); }
+.bc-prd-path { font-family: var(--font-mono); font-size: 10px; color: var(--muted); cursor: pointer; word-break: break-all; }
+.bc-prd-path:hover { color: var(--fg); text-decoration: underline; }
+#bc-composer { border-top: 1px solid var(--line); padding: var(--s-2) var(--s-3) var(--s-3); display: flex; flex-direction: column; gap: var(--s-2); }
+#bc-action { width: 100%; }
+#bc-form { display: flex; gap: var(--s-2); align-items: flex-end; }
+#bc-input {
+  flex: 1; resize: none; background: var(--bg); color: var(--fg); border: 1px solid var(--line);
+  border-radius: var(--r-2); padding: var(--s-2) var(--s-3); font-size: 12px; line-height: 1.5; font-family: inherit;
+}
+#bc-send { flex: 0 0 auto; }
+.bc-toggles { display: flex; align-items: center; gap: 6px; }
+@media (prefers-reduced-motion: reduce) {
+  #bridge-dock.receiving .bc-dot, .bc-typing .bc-dots::after { animation: none; }
+}
