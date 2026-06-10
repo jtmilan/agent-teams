@@ -4728,7 +4728,9 @@ impl Drop for DelegateGuard {
 /// every error returns `Err` so the caller can say-back the manual command + still render the
 /// verdict card. `gh` runs with `GITHUB_TOKEN` stripped (the machine token is bad; keyring auth
 /// works) and cwd = the repo root so it targets `origin`. Refuses if the repo has no `origin`.
-#[cfg(feature = "delegate-live")]
+/// UNGATED (2026-06-10): also the tail of the DEFAULT-build `bridge_open_pr` human click —
+/// the delegate-live gate stays on the AUTONOMOUS caller (the controller's ship arm), not on
+/// this helper, whose invariants (explicit refspec, no force, no merge) hold for both.
 fn flywheel_push_and_pr(
     repo: &Path,
     integ_wt: &Path,
@@ -4781,6 +4783,45 @@ fn flywheel_push_and_pr(
         return Err(format!("gh pr create failed: {}", String::from_utf8_lossy(&create.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&create.stdout).trim().to_string())
+}
+
+/// Bridge SHIP tail — the missing last link of "ideate → team codes → fold → test → PR":
+/// push THIS run's integration branch and open a PR with the PASS synthesis as the body.
+/// Fires ONLY from an explicit human click (nothing autonomous calls it). HARD GATES:
+///   - `final.md` must exist (a PASS synthesis — `final.HELD.md` NEVER ships);
+///   - the integration marker must point at a live worktree (a real fold happened);
+///   - the repo must be ARMED (§9.3 trusted-repo — the push runs under the human's creds).
+/// The push/PR invariants live in `flywheel_push_and_pr` (explicit refspec, never force,
+/// never merge, within-run idempotent).
+#[tauri::command(async)]
+fn bridge_open_pr(state: tauri::State<AppState>, dir: String) -> Result<String, String> {
+    let dirp = PathBuf::from(&dir);
+    let final_md = dirp.join("final.md");
+    if !final_md.is_file() {
+        return Err("no PASS synthesis (final.md) in this run — a HELD/REJECT run never ships".into());
+    }
+    let integ_wt = read_integration_target(&dirp)
+        .filter(|p| p.is_dir())
+        .ok_or("no integration tree for this run — nothing folded to ship")?;
+    // repo root = parent of `<repo>/bridge/<run>`
+    let repo = dirp
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+        .ok_or("cannot derive the repo root from the run dir")?;
+    if !is_trusted_repo(&trusted_repos_path(&state.state_root), &repo) {
+        return Err(format!(
+            "'{}' is not armed — arm the repo first (the PR push runs under your credentials)",
+            repo.display()
+        ));
+    }
+    let branch = git_capture(&integ_wt, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD")
+        .ok_or("integration worktree has no branch checked out")?;
+    let label = dirp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let title = format!("bridge: integrated team wave — review required ({label})");
+    flywheel_push_and_pr(&repo, &integ_wt, &branch, &final_md, &title)
 }
 
 /// Default concurrency cap, scaled from the host core count. Leaves one core for the UI/
@@ -6869,6 +6910,7 @@ pub fn run() {
             orchestrate,
             bridge_new_run,
             bridge_synthesize,
+            bridge_open_pr,
             bridge_write_manifest,
             bridge_assemble_integration,
             bridge_ready,

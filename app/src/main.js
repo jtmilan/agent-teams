@@ -2823,6 +2823,7 @@ function openBridge() {
     document.getElementById("br-goal").value = draft;
   }
   bridgePrdPath = null;
+  bridgeShipDir = null;
   resetBridgePreview();
   restoreBridgeRun(); // re-arms an in-flight run (phase "running") or discards a ghost
   // No live run? Re-offer the LAST PRD (≤24h) — auto-synth usually finishes with the modal
@@ -2834,12 +2835,15 @@ function openBridge() {
     try { prd = JSON.parse(localStorage.getItem("at_bridge_prd") || "null"); } catch (_) { prd = null; }
     if (prd && prd.path && Date.now() - (prd.at || 0) < 86400000) {
       bridgePrdPath = prd.path;
+      bridgeShipDir = prd.shipDir || null; // PASS+folded runs re-offer "Open PR →"
       bcEmit({ type: "prd", path: prd.path });
-      setBridgePhase("prd");
+      setBridgePhase("prd", bridgeShipDir ? "Open PR →" : undefined);
       paintBridgeFlywheelGate();
       const note = document.getElementById("br-note");
       if (note) {
-        note.textContent = "Your last run's PRD is ready — review it, then Run Flywheel to ship the fix. (A HELD/REJECT verdict on a recon run means the bug is confirmed and not yet fixed — that's the Flywheel's job.)";
+        note.textContent = bridgeShipDir
+          ? "Your last run PASSED with a folded integration tree — review the doc, then Open PR."
+          : "Your last run's PRD is ready — review it, then Run Flywheel to ship the fix. (A HELD/REJECT verdict on a recon run means the bug is confirmed and not yet fixed — that's the Flywheel's job.)";
         note.classList.remove("hidden");
       }
     }
@@ -3886,18 +3890,29 @@ async function synthesizeResults(auto = false) {
     bridgeCodePaneIds = [];
     bridgeIntegPath = null;
     if (bridgeUnify) {
-      // UNIFY seam: keep the modal open — the primary button becomes "Run Flywheel →"
-      // (the human reviews the doc, then the gated controller writes the PR).
+      // UNIFY seam: keep the modal open. TWO tails, picked by what the run actually was:
+      //   PASS synthesis over a REAL integration fold → the team already coded+tested; the
+      //   primary becomes "Open PR →" (push the integ branch — no flywheel re-implementation).
+      //   Anything else (recon/advisory/HELD) → "Run Flywheel →" (workers implement the fix).
       bridgePrdPath = path;
+      bridgeShipDir = null;
+      if (/(^|\/)final\.md$/.test(path)) {
+        try { await invoke("read_text_file", { path: dir + "/integration.json" }); bridgeShipDir = dir; } catch (_) {}
+      }
       // persist: auto-synth often completes with the MODAL CLOSED (the run survives close by
       // design) — without this, reopening drops the finished PRD and the user reopens to a
       // blank "Plan tasks" with no trace of their run (operator hit exactly that).
-      try { localStorage.setItem("at_bridge_prd", JSON.stringify({ path, at: Date.now() })); } catch (_) {}
+      try { localStorage.setItem("at_bridge_prd", JSON.stringify({ path, at: Date.now(), shipDir: bridgeShipDir })); } catch (_) {}
       bcEmit({ type: "prd", path });
-      setBridgePhase("prd");
+      setBridgePhase("prd", bridgeShipDir ? "Open PR →" : undefined);
       paintBridgeFlywheelGate(); // surface arm-state at the checkpoint (don't click through blind)
       const note = document.getElementById("br-note");
-      if (note) { note.textContent = "PRD ready (opened) — review it, then Run Flywheel to ship it as a PR."; note.classList.remove("hidden"); }
+      if (note) {
+        note.textContent = bridgeShipDir
+          ? "PASS — the team's work is folded + tested. Review the doc, then Open PR to ship the integration branch."
+          : "PRD ready (opened) — review it, then Run Flywheel to ship it as a PR.";
+        note.classList.remove("hidden");
+      }
     } else {
       bcEmit({ type: "prd", path }); // card without the ship button (non-unify)
       closeBridge();
@@ -3913,6 +3928,34 @@ async function synthesizeResults(auto = false) {
     setBridgePhase("ready", "Retry — build PRD →");
   } finally {
     bridgeSynthBusy = false;
+  }
+}
+
+// SHIP tail state: the run dir of a PASS synthesis over a real integration fold. When set,
+// the PRD-phase primary is "Open PR →" (push the integ branch) instead of "Run Flywheel →"
+// (re-implement from findings) — the team's code is already written, folded, and tested.
+let bridgeShipDir = null;
+
+async function bridgeOpenPr() {
+  if (!bridgeShipDir || !hasTauri()) return;
+  const err = document.getElementById("br-error");
+  const note = document.getElementById("br-note");
+  if (err) err.textContent = "";
+  setBridgePhase("collecting", "Opening PR…");
+  try {
+    const url = await invoke("bridge_open_pr", { dir: bridgeShipDir });
+    try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // shipped — don't re-offer
+    showToast("PR opened — review + merge it: " + url);
+    bcEmit({ type: "info", text: "PR opened: " + url });
+    if (note) { note.textContent = "PR opened — review + merge it: " + url; note.classList.remove("hidden"); }
+    try { await invoke("open_external", { url }); } catch (_) {}
+    bridgeShipDir = null;
+    bridgePrdPath = null;
+    setBridgePhase("idle", "PR opened ✓ — new goal →");
+  } catch (e) {
+    if (err) err.textContent = "PR failed: " + String(e);
+    if (note) { note.textContent = "Manual fallback: push the integration branch from its worktree, then `gh pr create --base main --body-file <run>/final.md`."; note.classList.remove("hidden"); }
+    setBridgePhase("prd", "Open PR → (retry)");
   }
 }
 
@@ -4035,7 +4078,7 @@ if (brPrimaryEl) brPrimaryEl.onclick = () => {
   if (bridgePhase === "idle") synthesizeBridge();
   else if (bridgePhase === "preview") dispatchBridge();
   else if (bridgePhase === "ready") synthesizeResults();
-  else if (bridgePhase === "prd") runFlywheelFromPrd();
+  else if (bridgePhase === "prd") { if (bridgeShipDir) bridgeOpenPr(); else runFlywheelFromPrd(); }
 };
 // editing the goal while a plan is previewed = the plan is stale → back to "Plan tasks".
 // Every edit also persists the DRAFT (survives Cancel/reopen/restart).
@@ -4071,7 +4114,7 @@ if (brUnifyEl) {
     bridgeUnify = brUnifyEl.checked;
     try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {}
     // ship-mode turned OFF at the PRD checkpoint → there's nothing left to do here; reset.
-    if (!bridgeUnify && bridgePhase === "prd") { bridgePrdPath = null; setBridgePhase("idle"); }
+    if (!bridgeUnify && bridgePhase === "prd") { bridgePrdPath = null; bridgeShipDir = null; setBridgePhase("idle"); }
   };
 }
 // 07-04 two-wave is auto-decided per run (orchestrator emits `two_wave`) — no toggle to wire.
