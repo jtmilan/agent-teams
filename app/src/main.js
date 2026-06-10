@@ -3333,7 +3333,9 @@ function bridgeRunLabel() {
 // to <runDir>/<pane>.md, so the Bridge can FAN-IN and synthesize a final document.
 async function dispatchBridge() {
   if (!bridgePreview.length) return;
-  bridgeGoal = document.getElementById("br-goal").value.trim();
+  // never clobber a known goal with a blanked field (reopen blanks #br-goal; the plan
+  // was synthesized FROM a goal, so keep the last non-empty one).
+  bridgeGoal = document.getElementById("br-goal").value.trim() || bridgeGoal;
   // mint the shared fan-in dir (best-effort: dispatch still works without it)
   bridgeRunDir = null;
   // write under the active workspace's folder (<repo>/bridge/<timestamp>/) so the
@@ -3631,7 +3633,12 @@ async function synthesizeResults(auto = false) {
   if (auto && bridgeAutoFails >= 3) return; // auto gave up after repeated failures; manual still works
   bridgeSynthBusy = true;
   const dir = bridgeRunDir;
-  const goal = bridgeGoal;
+  // goal fallback chain: the in-memory goal can be lost across spawn→reopen/reload paths
+  // (operator hit "PRD build failed: empty goal" with BOTH reports ready on disk). The
+  // synthesizer must never refuse over a lost label — the reports are the substance.
+  const goal = bridgeGoal
+    || (document.getElementById("br-goal")?.value || "").trim()
+    || "(original goal text unavailable — synthesize the team's reports into one coherent document)";
   const panes = bridgePaneIds.slice();
   // clear the live-run state NOW (before the tens-of-seconds await) so a reopen or the
   // next 2.5s poll sees no live run and cannot start a SECOND concurrent synthesis.
