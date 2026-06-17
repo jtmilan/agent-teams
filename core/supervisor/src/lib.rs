@@ -922,6 +922,37 @@ pub struct Supervisor {
     output: Arc<Mutex<PaneBuffer>>,
 }
 
+/// Write a synthetic `SessionStart` event for a STATE-BLIND harness (codex /
+/// commandcode / opencode) so the state-adapter sees the pane the instant it spawns.
+///
+/// These harnesses have no native `SessionStart` hook (unlike claude/cursor), so they
+/// otherwise produce ZERO `events.jsonl` and are INVISIBLE to the ranked queue — the bug
+/// surfaced by dogfooding against a real repo (codex/commandcode panes had no state dir
+/// at all). This appends the EXACT line shape `state-writer.sh` writes
+/// (`{ts,harness,event,workspace_id,decision,payload}`) so the existing reader
+/// (`watch::parse_latest_line`) + `normalize` map it to `Working` — the same baseline
+/// claude/cursor get from their real `SessionStart`.
+///
+/// Best-effort: a write failure must NEVER fail the spawn (parity with the inject
+/// blocks). `wire` is the harness's `descriptor().wire` string ("codex" etc.).
+fn write_spawn_ready_event(state_root: &Path, wsid: &str, wire: &str) -> std::io::Result<()> {
+    let dir = state_root.join(wsid);
+    std::fs::create_dir_all(&dir)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    // Same JSONL shape state-writer.sh appends; payload is an (escaped) empty object.
+    let line = format!(
+        "{{\"ts\":{ts},\"harness\":\"{wire}\",\"event\":\"SessionStart\",\"workspace_id\":\"{wsid}\",\"decision\":\"na\",\"payload\":\"{{}}\"}}\n"
+    );
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("events.jsonl"))?;
+    f.write_all(line.as_bytes())
+}
+
 impl Supervisor {
     /// Inject hooks (unless Bash test harness), open a PTY, spawn the harness in
     /// the worktree with `AGENT_TEAMS_STATE_DIR` set, and start draining output.
@@ -1013,6 +1044,25 @@ impl Supervisor {
             ) {
                 eprintln!(
                     "[agent-teams] inject_commandcode_mcp failed (commandcode pane will have no MCP): {e}"
+                );
+            }
+        }
+
+        // State-blind harnesses (codex/commandcode/opencode) have no native SessionStart
+        // hook → they'd produce no events and be invisible to the ranked queue. Write a
+        // synthetic ready event at spawn so the adapter sees them (as Working, like
+        // claude/cursor's real SessionStart). Skips claude/cursor (they fire their own),
+        // Bash (a test harness, not an agent), and workers (human-invisible by design).
+        // Best-effort — a write failure never fails the spawn.
+        if spec.harness.inject_harness().is_none()
+            && !matches!(spec.harness, Harness::Bash)
+            && !spec.is_worker
+        {
+            if let Err(e) =
+                write_spawn_ready_event(state_root, &spec.id, spec.harness.descriptor().wire)
+            {
+                eprintln!(
+                    "[agent-teams] write_spawn_ready_event failed (pane may stay state-blind): {e}"
                 );
             }
         }
@@ -1252,6 +1302,41 @@ mod tests {
         b.push(b"m"); // len 13 > 12 → cut 5, retain "fghijklm"
         assert_eq!((b.base(), b.end()), (5, 13));
         assert_eq!(b.retained(), b"fghijklm");
+    }
+
+    // Dogfood fix: a state-blind harness (codex/commandcode/opencode) gets a SYNTHETIC
+    // SessionStart at spawn so the adapter isn't blind to it. Assert the helper writes
+    // the exact JSONL shape `state-writer.sh` produces, under <root>/<wsid>/events.jsonl,
+    // and APPENDS (never clobbers) on a repeat call.
+    #[test]
+    fn write_spawn_ready_event_appends_sessionstart_line() {
+        let root = std::env::temp_dir().join(format!(
+            "at-ready-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        write_spawn_ready_event(&root, "ws9-p1", "codex").expect("write ready event");
+
+        let log = root.join("ws9-p1/events.jsonl");
+        let body = std::fs::read_to_string(&log).expect("events.jsonl written");
+        assert_eq!(body.lines().count(), 1, "exactly one synthetic event: {body:?}");
+        let l = body.lines().next().unwrap();
+        assert!(l.contains(r#""harness":"codex""#), "harness wire: {l}");
+        assert!(l.contains(r#""event":"SessionStart""#), "event: {l}");
+        assert!(l.contains(r#""workspace_id":"ws9-p1""#), "wsid: {l}");
+        assert!(l.contains(r#""decision":"na""#), "decision: {l}");
+
+        // a second call APPENDS (does not clobber) — same contract as the shell writer
+        write_spawn_ready_event(&root, "ws9-p1", "codex").expect("append again");
+        let body2 = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(body2.lines().count(), 2, "second call appends");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `end()` always equals the TOTAL bytes ever pushed, across many compactions —

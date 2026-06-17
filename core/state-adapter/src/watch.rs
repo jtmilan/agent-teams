@@ -129,6 +129,11 @@ fn parse_latest_line(line: &str) -> Option<(Harness, AgentState)> {
     let harness = match str_field(line, "harness")? {
         "claude" => Harness::Claude,
         "cursor" => Harness::Cursor,
+        // state-blind harnesses: recognized so the supervisor's synthetic SessionStart
+        // (write_spawn_ready_event) is parsed instead of dropped as an unknown harness.
+        "codex" => Harness::Codex,
+        "commandcode" => Harness::CommandCode,
+        "opencode" => Harness::OpenCode,
         _ => return None,
     };
     let event = str_field(line, "event")?.to_string();
@@ -351,8 +356,22 @@ mod tests {
             latest(&ws_with("u", r#"{"harness":"cursor","event":"stop","ts":2}"#)),
             Some((Harness::Cursor, _))
         ));
-        // unknown harness, missing harness, missing event, torn line → all None.
-        assert!(latest(&ws_with("x", r#"{"harness":"codex","event":"stop","ts":3}"#)).is_none());
+        // state-blind harnesses now PARSE (the dogfood fix) — their synthetic SessionStart
+        // is recognized instead of dropped as an unknown harness.
+        assert!(matches!(
+            latest(&ws_with("cx", r#"{"harness":"codex","event":"SessionStart","ts":3}"#)),
+            Some((Harness::Codex, _))
+        ));
+        assert!(matches!(
+            latest(&ws_with("cc", r#"{"harness":"commandcode","event":"SessionStart","ts":3}"#)),
+            Some((Harness::CommandCode, _))
+        ));
+        assert!(matches!(
+            latest(&ws_with("oc", r#"{"harness":"opencode","event":"SessionStart","ts":3}"#)),
+            Some((Harness::OpenCode, _))
+        ));
+        // genuinely-unknown harness, missing harness, missing event, torn line → all None.
+        assert!(latest(&ws_with("x", r#"{"harness":"gemini","event":"stop","ts":3}"#)).is_none());
         assert!(latest(&ws_with("nh", r#"{"event":"stop","ts":4}"#)).is_none());
         assert!(latest(&ws_with("ne", r#"{"harness":"claude","ts":5}"#)).is_none());
         assert!(latest(&ws_with("torn", r#"{"harness":"cla"#)).is_none());
