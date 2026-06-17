@@ -11,8 +11,8 @@ use agent_teams_core::{
 // 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
 // 06-03 Context Router: the structured payload + per-op timeout SSOT.
 use agent_teams_core::{
-    op_timeout, read_mcp_config, response_code, socket_path, DispatchEntry, SocketData,
-    SocketRequest, SocketResponse,
+    op_timeout, read_mcp_config, response_code, socket_path, DispatchEntry, PaneVerdictWire,
+    SocketData, SocketRequest, SocketResponse,
 };
 // 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
 // NO peer euid (macOS gives no clean TCP peer-cred), so the Bearer token + Host/Origin
@@ -2916,13 +2916,12 @@ fn adopt_stray_report(run_dir: &Path, id: &str) {
     }
 }
 
-/// (async): disk I/O (manifest + per-pane report reads), polled every 2.5s during
-/// a live Bridge run — exactly the "PRD generation" sluggishness window.
-#[tauri::command(async)]
-fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
-    let dirp = PathBuf::from(&dir);
+/// Core of [`bridge_ready`], factored out (06-05) so the socket fan-in
+/// ([`socket_synthesize`]) and the verdict command ([`bridge_verify`]) read pane
+/// readiness through the EXACT SAME path instead of re-deriving it.
+fn compute_pane_ready(state: &AppState, dirp: &Path) -> Vec<PaneReady> {
     // manifest is the authoritative dispatched-id set (07-01 P2-B); none → empty.
-    let panes: Vec<String> = read_manifest_panes(&dirp).unwrap_or_default();
+    let panes: Vec<String> = read_manifest_panes(dirp).unwrap_or_default();
     // Liveness snapshot under ONE short registry hold (perf-2026-06-10 lock hoist):
     // is_alive() is a µs waitpid poll, but the per-pane report reads below are disk
     // I/O — holding `sups` across them queued typing (`send_input` needs the same
@@ -2944,7 +2943,7 @@ fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
             // the settle→auto-synthesize→PRD chain proceeds with no human file-moving.
             // Runs in the LOCK-FREE phase — it stats/copies sibling run dirs (disk work
             // that must never sit under the sups mutex).
-            adopt_stray_report(&dirp, &id);
+            adopt_stray_report(dirp, &id);
             // read once: byte size (size-stability) + the completion sentinel. Reports are KB.
             let content =
                 std::fs::read_to_string(dirp.join(format!("{id}.md"))).unwrap_or_default();
@@ -2953,6 +2952,13 @@ fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
             PaneReady { id, bytes, complete, dead }
         })
         .collect()
+}
+
+/// (async): disk I/O (manifest + per-pane report reads), polled every 2.5s during
+/// a live Bridge run — exactly the "PRD generation" sluggishness window.
+#[tauri::command(async)]
+fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
+    compute_pane_ready(state.inner(), &PathBuf::from(&dir))
 }
 
 /// Minimum bytes for a pane report to count as non-empty (a bare heading set is only tens
@@ -2972,10 +2978,22 @@ enum VerifyStatus {
     Missing,
 }
 
+impl VerifyStatus {
+    /// The wire string the frontend settle surface + the MCP `Synthesis` payload key on.
+    /// Stable identifiers (NOT human prose) — UI/host maps them to its own labels.
+    fn wire(&self) -> &'static str {
+        match self {
+            VerifyStatus::Ok => "ok",
+            VerifyStatus::Empty => "empty",
+            VerifyStatus::Incomplete => "incomplete",
+            VerifyStatus::Missing => "missing",
+        }
+    }
+}
+
 /// One pane's verification verdict — id + status + the raw signals it was derived from, so
 /// the surface can read "p3 (cursor): missing — dispatched, never wrote its report".
 #[derive(Debug)]
-#[allow(dead_code)] // engine landed + unit-tested; wired into the Bridge settle surface next.
 struct PaneVerdict {
     id: String,
     status: VerifyStatus,
@@ -2988,7 +3006,8 @@ struct PaneVerdict {
 /// verdict — the machine answer to "did we get correct input from every harness", replacing
 /// the operator's eyeball of "N/M reports". A dispatched-but-never-written pane shows up as a
 /// 0-byte row → `Missing`. Pure → unit-tested like `dispatch_plan` / `partition_normalizable`.
-#[allow(dead_code)] // wired into pollBridgeReady's settle verdict next (see SYNTHESIS notes).
+/// Wired into the Bridge settle surface via [`bridge_verify`] (frontend) + the MCP fan-in
+/// ([`socket_synthesize`]); both map [`PaneVerdict`] → the `verify_dispatched` wire form.
 fn verify_dispatched(ready: &[PaneReady]) -> Vec<PaneVerdict> {
     ready
         .iter()
@@ -3005,6 +3024,31 @@ fn verify_dispatched(ready: &[PaneReady]) -> Vec<PaneVerdict> {
             PaneVerdict { id: r.id.clone(), status, bytes: r.bytes, dead: r.dead }
         })
         .collect()
+}
+
+/// Map [`verify_dispatched`] verdicts to the shared wire form ([`PaneVerdictWire`]) — used by
+/// both the frontend settle surface ([`bridge_verify`]) and the MCP fan-in `Synthesis` payload
+/// ([`socket_synthesize`]) so the "did every harness report" answer has ONE definition.
+fn pane_verdicts_wire(ready: &[PaneReady]) -> Vec<PaneVerdictWire> {
+    verify_dispatched(ready)
+        .into_iter()
+        .map(|v| PaneVerdictWire {
+            id: v.id,
+            status: v.status.wire().to_string(),
+            bytes: v.bytes,
+            dead: v.dead,
+        })
+        .collect()
+}
+
+/// (async): the SAME manifest+report read as [`bridge_ready`], classified by the
+/// [`verify_dispatched`] reconciler into per-pane verdicts. `pollBridgeReady` renders this as
+/// the authoritative "N/M reports usable" settle summary (the machine answer that replaces the
+/// operator eyeballing "N/M reports").
+#[tauri::command(async)]
+fn bridge_verify(state: tauri::State<AppState>, dir: String) -> Vec<PaneVerdictWire> {
+    let ready = compute_pane_ready(state.inner(), &PathBuf::from(&dir));
+    pane_verdicts_wire(&ready)
 }
 
 /// Fan-in is OUTPUT-bound (generates a long final.md from large, already-inlined pane
@@ -4052,6 +4096,94 @@ fn socket_handoff(app: &tauri::AppHandle, from: &str, to: &str, instruction: &st
     }
 }
 
+/// `Synthesize` handler (06-05 fan-in). Reads the run dir's manifest + each dispatched
+/// pane's `<id>.md`, runs the EXISTING in-app synthesizer (`build_synthesis_prompt` →
+/// headless claude, same discipline as `bridge_synthesize`) into `final.md`, and returns
+/// the path PLUS the per-pane [`verify_dispatched`] verdicts. ADVISORY: NO git ground-truth
+/// is gathered and NO authoritative test is run over the socket (the MCP path has no
+/// integration tree in hand), so the prompt tells the synthesizer to mark every claim
+/// `[CLAIMED]`. Runs on the socket accept thread (like `socket_orchestrate`); the per-op
+/// long window (`Synthesize` ⇒ `ORCHESTRATE_TIMEOUT`) covers the headless-claude wall-clock.
+fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketResponse {
+    let dirp = PathBuf::from(dir);
+    // manifest is the authoritative dispatched-id set; absent ⇒ this isn't a run dir.
+    let Some(ids) = read_manifest_panes(&dirp) else {
+        return SocketResponse::err(
+            response_code::BAD_REQUEST,
+            format!("no manifest.json in run dir (not a dispatched Bridge run): {dir}"),
+        );
+    };
+    // Verdicts FIRST (the verify_dispatched engine) — the machine answer to "did every
+    // dispatched harness produce a usable report", returned even when synthesis proceeds on
+    // a partial set so the host sees exactly what was / was not consolidated.
+    let st = app.state::<AppState>();
+    let verdicts = pane_verdicts_wire(&compute_pane_ready(st.inner(), &dirp));
+    // Read the usable reports (manifest ids → non-empty <id>.md). The synthesizer consolidates
+    // whatever LANDED; a missing/empty pane shows in `verdicts`, not as a hard failure.
+    let mut docs: Vec<(String, String)> = Vec::new();
+    for id in &ids {
+        if let Ok(body) = std::fs::read_to_string(dirp.join(format!("{id}.md"))) {
+            if !body.trim().is_empty() {
+                docs.push((id.clone(), body));
+            }
+        }
+    }
+    if docs.is_empty() {
+        return SocketResponse::err(
+            response_code::BAD_REQUEST,
+            "no agent reports written yet in the run dir — let the panes finish writing their <id>.md",
+        );
+    }
+    let goal = if goal.trim().is_empty() {
+        "(no goal supplied — consolidate the team's reports into one coherent document)"
+    } else {
+        goal
+    };
+    // ADVISORY prompt: empty ground-truth + an explicit no-test note. Reuses the HARDENED
+    // `build_synthesis_prompt` (its <<<GOAL>>>-marker injection guard matters — `goal` arrives
+    // over the socket from the MCP host and must never be treated as instructions).
+    let tests = "MCP FAN-IN (advisory): NO authoritative test was run and NO machine git \
+                 ground-truth was gathered. Treat every pane claim as [CLAIMED]; never assert \
+                 any item [VERIFIED]. List unresolved gaps under a '## UNVERIFIED' section.";
+    let prompt = build_synthesis_prompt(goal, &docs, &[], tests, BridgeVerdict::Pass);
+    let raw = match run_claude_capture(
+        &prompt,
+        std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
+        None,
+        None,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return SocketResponse::err(response_code::BAD_REQUEST, format!("synthesis failed: {e}"))
+        }
+    };
+    let doc = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(str::to_string))
+        .filter(|s| !s.trim().is_empty());
+    let Some(doc) = doc else {
+        return SocketResponse::err(
+            response_code::BAD_REQUEST,
+            "synthesis returned an empty/garbled document",
+        );
+    };
+    let write_path = dirp.join("final.md");
+    if let Err(e) = std::fs::write(&write_path, &doc) {
+        return SocketResponse::err(response_code::BAD_REQUEST, format!("write final.md: {e}"));
+    }
+    let run_id = dirp
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "run".into());
+    SocketResponse::ok(format!("synthesized {} report(s) → final.md", docs.len())).with_data(
+        SocketData::Synthesis {
+            report_path: write_path.to_string_lossy().to_string(),
+            run_id,
+            verdicts,
+        },
+    )
+}
+
 /// Handle ONE already-authorized (peer euid checked) [`SocketRequest`] → a
 /// [`SocketResponse`]. Re-checks the capability gate (the app is authoritative).
 /// Routes `SendInput` through the EXISTING gated [`write_to_pane`] (inherits the D30
@@ -4103,6 +4235,10 @@ fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketRe
         SocketRequest::Handoff { from, to, instruction } => {
             socket_handoff(app, &from, &to, &instruction)
         }
+        // 06-05 fan-in: consolidate a run dir's pane reports into final.md + return the
+        // per-pane verify_dispatched verdicts. Inherits the capability gate above; runs the
+        // EXISTING in-app synthesizer (no second copy). The long per-op timeout covers it.
+        SocketRequest::Synthesize { dir, goal } => socket_synthesize(app, &dir, &goal),
         // Autonomous workers (MVP, depth-1). Inherits the allow_mutations gate above;
         // socket_delegate applies the SECOND (autonomy) gate + depth/goal/parent checks,
         // then fast-acks (the real work runs detached app-side — no listener wedge).
@@ -7195,6 +7331,7 @@ pub fn run() {
             bridge_write_manifest,
             bridge_assemble_integration,
             bridge_ready,
+            bridge_verify,
             apply_update,
             set_max_concurrent,
             run_now,
@@ -9355,6 +9492,28 @@ mod socket_seam_tests {
         assert_eq!(v[4].status, Missing);
         assert!(v[4].dead, "dead pane is surfaced so the operator knows it'll never write");
         assert_eq!(v.iter().filter(|x| x.status == Ok).count(), 1, "only p0 is usable");
+    }
+
+    #[test]
+    fn pane_verdicts_wire_maps_stable_status_strings() {
+        // The frontend settle surface (bridge_verify) AND the MCP Synthesis payload both
+        // key on these exact strings — pin them so a VerifyStatus rename can't silently
+        // change the wire contract.
+        let rows = vec![
+            PaneReady { id: "p0".into(), bytes: 2000, complete: true, dead: false },
+            PaneReady { id: "p1".into(), bytes: 30, complete: true, dead: false },
+            PaneReady { id: "p2".into(), bytes: 500, complete: false, dead: false },
+            PaneReady { id: "p3".into(), bytes: 0, complete: false, dead: true },
+        ];
+        let w = pane_verdicts_wire(&rows);
+        let by: std::collections::HashMap<&str, &PaneVerdictWire> =
+            w.iter().map(|v| (v.id.as_str(), v)).collect();
+        assert_eq!(by["p0"].status, "ok");
+        assert_eq!(by["p1"].status, "empty");
+        assert_eq!(by["p2"].status, "incomplete");
+        assert_eq!(by["p3"].status, "missing");
+        assert_eq!(by["p3"].bytes, 0);
+        assert!(by["p3"].dead);
     }
 
     #[test]

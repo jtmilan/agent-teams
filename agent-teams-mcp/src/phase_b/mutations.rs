@@ -205,6 +205,20 @@ pub struct DelegateArgs {
     pub depth: Option<u32>,
 }
 
+/// Args for `team_synthesize` (06-05 fan-in). The run dir is REQUIRED (the sidecar has
+/// no notion of "the current run"); `goal` is optional context for the consolidation.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SynthesizeArgs {
+    /// Absolute path to the Bridge run directory — the folder holding `manifest.json`
+    /// (the authoritative dispatched-id set) and each dispatched pane's `<id>.md` report.
+    /// Fan-in reads EXACTLY the manifest's ids; `final.md` is written into this dir.
+    pub dir: String,
+    /// The shared goal the panes worked toward (frames the consolidation, anti-injection
+    /// guarded app-side). Optional — a neutral default is used when omitted/empty.
+    #[serde(default)]
+    pub goal: Option<String>,
+}
+
 /// Acknowledgement a Context Router tool returns. Object-rooted (MCP `outputSchema`
 /// discipline) and carries the OPTIONAL typed [`SocketData`] payload — the
 /// `team_orchestrate{dispatch:false}` preview mapping or the `team_broadcast`
@@ -262,6 +276,17 @@ pub fn team_handoff(socket_path: &Path, args: HandoffArgs) -> Result<RouterAck, 
     map_router_reply(socket::dial_op(socket_path, &req))
 }
 
+/// `team_synthesize` (06-05 fan-in). Dials [`SocketRequest::Synthesize`]`{dir,goal}`; the
+/// app reads the run dir's manifest + per-pane reports, runs the EXISTING in-app
+/// synthesizer (no second copy) into `final.md`, and returns the path + the per-pane
+/// `verify_dispatched` verdicts in [`SocketData::Synthesis`]. WRAPS headless claude → the
+/// LONG read window (`dial_op` resolves it via the per-op SSOT timeout). `goal` defaults
+/// to empty (the app substitutes a neutral consolidation objective).
+pub fn team_synthesize(socket_path: &Path, args: SynthesizeArgs) -> Result<RouterAck, MutationError> {
+    let req = SocketRequest::Synthesize { dir: args.dir, goal: args.goal.unwrap_or_default() };
+    map_router_reply(socket::dial_op(socket_path, &req))
+}
+
 /// `team_delegate` (autonomous workers MVP). Dials [`SocketRequest::Delegate`]
 /// `{parent_id,goal,max_workers,depth}`; the app's `socket_delegate` controller spawns
 /// invisible PTY workers, fans their results in, and writes ONE line back to
@@ -294,7 +319,8 @@ pub const DELEGATE_TOOLS: &[&str] = &["team_delegate"];
 
 /// The 06-03 Context Router tool names (registered alongside the mutation tools
 /// under `phase-b-mutations`). Listed so the gated surface is reviewable.
-pub const CONTEXT_ROUTER_TOOLS: &[&str] = &["team_orchestrate", "team_broadcast", "team_handoff"];
+pub const CONTEXT_ROUTER_TOOLS: &[&str] =
+    &["team_orchestrate", "team_broadcast", "team_handoff", "team_synthesize"];
 
 #[cfg(test)]
 mod tests {
@@ -373,7 +399,7 @@ mod tests {
     fn context_router_tool_surface_is_stable() {
         assert_eq!(
             CONTEXT_ROUTER_TOOLS,
-            &["team_orchestrate", "team_broadcast", "team_handoff"]
+            &["team_orchestrate", "team_broadcast", "team_handoff", "team_synthesize"]
         );
     }
 

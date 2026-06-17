@@ -314,6 +314,15 @@ pub enum SocketRequest {
     /// from `from` + the operator's `instruction`) to pane `to` through the gate.
     /// ONE relay hop — NO multi-turn agent-to-agent loop, NO second synthesizer.
     Handoff { from: String, to: String, instruction: String },
+    /// Context Router (06-05): fan-in. Synthesize the dispatched panes' reports in run
+    /// dir `dir` (its `manifest.json` is the authoritative id set; each `<id>.md` is a
+    /// pane's self-report) into ONE consolidated `final.md`, and return its path PLUS
+    /// the per-pane `verify_dispatched` verdicts (the machine answer to "did every
+    /// dispatched harness produce a usable report"). ADVISORY: the MCP path gathers NO
+    /// git ground-truth and runs NO authoritative test (no integration tree in hand), so
+    /// the synthesizer marks every claim `[CLAIMED]`. WRAPS headless claude → the LONG
+    /// read window (see [`op_timeout`]). `goal` frames the consolidation (may be empty).
+    Synthesize { dir: String, goal: String },
     /// Autonomous delegation (MVP spine, depth=1, UDS-only). The app's `socket_delegate`
     /// controller, run on a DETACHED thread so the serial accept loop is never wedged:
     /// bridge_new_run → spawn `max_workers` invisible PTY workers FIRST → orchestrate_sync
@@ -333,12 +342,14 @@ pub enum SocketRequest {
 /// `Broadcast`/`Handoff`) are a single lock+write and must stay snappy (5s) so a
 /// wedged peer can't tie up the serial listener. But `Orchestrate` WRAPS the
 /// in-app synthesizer, which runs headless `claude` up to the D43 120s
-/// kill-timeout — a 5s window would abort it ~24× too early. Only the synthesis op
-/// gets the long window ([`ORCHESTRATE_TIMEOUT`], 120s + margin); everything else
-/// stays bounded at [`FAST_OP_TIMEOUT`].
+/// kill-timeout — a 5s window would abort it ~24× too early. Only the synthesis ops
+/// (`Orchestrate`, `Synthesize`) get the long window ([`ORCHESTRATE_TIMEOUT`], 120s +
+/// margin); everything else stays bounded at [`FAST_OP_TIMEOUT`].
 pub fn op_timeout(req: &SocketRequest) -> std::time::Duration {
     match req {
-        SocketRequest::Orchestrate { .. } => ORCHESTRATE_TIMEOUT,
+        // Both wrap the in-app headless-claude synthesizer (D43 120s budget): Orchestrate
+        // synthesizes per-pane tasks, Synthesize fans the pane reports into final.md.
+        SocketRequest::Orchestrate { .. } | SocketRequest::Synthesize { .. } => ORCHESTRATE_TIMEOUT,
         _ => FAST_OP_TIMEOUT,
     }
 }
@@ -391,6 +402,23 @@ pub struct DispatchEntry {
     pub task: String,
 }
 
+/// One pane's report verdict (06-05) — the wire form of the app's `verify_dispatched`
+/// reconciler. Defined HERE so the app emits and the sidecar deserializes the SAME
+/// shape. `status` is one of `"ok"` / `"empty"` / `"incomplete"` / `"missing"` (a pane
+/// dispatched but with no report on disk is `missing`; `dead` ⇒ it will never write it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PaneVerdictWire {
+    /// Pane id (matches `QueueRow.id` / the manifest entry).
+    pub id: String,
+    /// `"ok"` | `"empty"` | `"incomplete"` | `"missing"`.
+    pub status: String,
+    /// Byte size of the pane's `<id>.md` report (0 = never written).
+    pub bytes: u64,
+    /// The pane's PTY is gone — a `missing`/`empty` report will never improve.
+    pub dead: bool,
+}
+
 /// Structured payload a [`SocketResponse`] may carry (06-03). The 06-02 responses
 /// are flat `{ok,code,detail}` and carry NO `data`; this is the typed channel for
 /// the Context Router ops that must return DATA (a preview mapping, a broadcast
@@ -412,6 +440,11 @@ pub enum SocketData {
     /// `Delegate` accepted: the controller is running detached. `run_id` is the bridge
     /// run dir name; `workers` is the admitted worker count after the fairness clamp.
     Delegate { run_id: String, workers: u32 },
+    /// `Synthesize` fan-in result (06-05): the written consolidated report + the per-pane
+    /// verdicts. `report_path` is the absolute `final.md`; `run_id` is the run dir name;
+    /// `verdicts` is the `verify_dispatched` engine's answer to "did every dispatched
+    /// harness produce a usable report" (so the host sees what was/wasn't consolidated).
+    Synthesis { report_path: String, run_id: String, verdicts: Vec<PaneVerdictWire> },
 }
 
 /// The app's structured reply to a [`SocketRequest`] (one line of JSON). NEVER
@@ -1148,11 +1181,15 @@ mod tests {
 
     #[test]
     fn op_timeout_is_long_only_for_orchestrate_fast_for_everything_else() {
-        // GAP 2: only the synthesis-wrapping op gets the >120s window; the rest stay
+        // GAP 2: only the synthesis-wrapping ops get the >120s window; the rest stay
         // bounded so a wedged peer on a fast op can't tie up the listener unbounded.
         let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true });
         assert_eq!(long, ORCHESTRATE_TIMEOUT);
         assert!(long.as_secs() > 120, "orchestrate must outlast the D43 120s kill-timeout");
+        // 06-05: Synthesize ALSO wraps headless claude (the fan-in) → the long window too,
+        // else the socket read-wait aborts the synthesis ~24× early.
+        let synth = op_timeout(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() });
+        assert_eq!(synth, ORCHESTRATE_TIMEOUT, "synthesize fan-in needs the long window");
         for fast in [
             SocketRequest::SendInput { id: "w".into(), text: "y".into() },
             SocketRequest::Focus { id: "w".into() },
