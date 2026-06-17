@@ -3884,12 +3884,25 @@ async function pollBridgeReady() {
       // stomp planning/collecting/prd, which belong to in-flight actions or the seam).
       const runOwnsButton = bridgePhase === "running" || bridgePhase === "ready";
       if (allSettled && anyOutput) {
+        // Authoritative verdict (the backend verify_dispatched engine, NOT a JS re-derive):
+        // the machine answer to "did every dispatched harness produce a USABLE report",
+        // surfaced in the settle note so the operator sees ok/empty/incomplete/missing
+        // per pane instead of just "N/M reports".
+        let verifyNote = "";
+        try {
+          const verdicts = await invoke("bridge_verify", { dir: bridgeRunDir });
+          const usable = verdicts.filter((v) => v.status === "ok").length;
+          const bad = verdicts.filter((v) => v.status !== "ok");
+          verifyNote =
+            ` — verified ${usable}/${verdicts.length} usable` +
+            (bad.length ? ` (${bad.map((v) => `${paneHarnessName(v.id)}:${v.status}`).join(", ")})` : "");
+        } catch (_) {}
         if (bridgeAuto && !autoGaveUp) {
-          if (note) note.textContent = `All agents done (${settledCount}/${total}) — building the PRD…`;
+          if (note) note.textContent = `All agents done (${settledCount}/${total})${verifyNote} — building the PRD…`;
           announcePaneOnce("__all", "done", `All agents done — ${settledCount} of ${total} reports in. Building the PRD.`);
           synthesizeResults(true); // auto; one-shot via bridgeSynthBusy
         } else {
-          if (note) note.textContent = `All agents done (${settledCount}/${total}).`;
+          if (note) note.textContent = `All agents done (${settledCount}/${total})${verifyNote}.`;
           if (runOwnsButton) setBridgePhase("ready"); // "Build PRD →" unlocked
         }
       } else {

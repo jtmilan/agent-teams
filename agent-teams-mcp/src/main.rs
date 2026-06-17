@@ -394,6 +394,31 @@ impl TeamServer {
         .await
     }
 
+    #[tool(
+        name = "team_synthesize",
+        description = "Context Router fan-in: consolidate the dispatched panes' reports \
+            in a Bridge run dir into ONE final.md, and return its path + the per-pane \
+            verdicts (the machine answer to 'did every dispatched harness produce a \
+            usable report': ok/empty/incomplete/missing). Pass `dir` = the absolute run \
+            directory holding manifest.json + each <id>.md report (the dir bridge_write_manifest \
+            wrote); `goal` is optional framing. Uses the SAME in-app synthesizer as the \
+            Bridge (no second copy). ADVISORY: no git ground-truth / authoritative test \
+            is run over the socket, so every claim is marked [CLAIMED] — read final.md as \
+            a consolidation, not a verified result. Requires the app running AND \
+            allow_mutations=true. Errors BAD_REQUEST if the dir has no manifest or no \
+            reports written yet, APP_NOT_RUNNING if the app is down."
+    )]
+    async fn team_synthesize(
+        &self,
+        Parameters(args): Parameters<phase_b::mutations::SynthesizeArgs>,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        self.run_router_op(phase_b::socket::SocketRequest::Synthesize {
+            dir: args.dir,
+            goal: args.goal.unwrap_or_default(),
+        })
+        .await
+    }
+
     // ──────────── Autonomous workers (MVP, depth-1, gated) ──────────────────────
     // The one new verb. Spawns invisible PTY workers to autonomously pursue a goal;
     // results fan in to the caller's pane as ONE line. Double-gated app-side
@@ -570,7 +595,8 @@ impl ServerHandler for TeamServer {
              (synthesize the goal into per-pane tasks; dispatch=false PREVIEWS the \
              mapping, dispatch=true fans it out), team_broadcast (one line to every \
              live pane → {sent,skipped}), team_handoff (relay one line from→to, one \
-             hop).",
+             hop), team_synthesize (fan-in: consolidate a run dir's pane reports into \
+             final.md + return per-pane verdicts ok/empty/incomplete/missing).",
         );
         #[cfg(not(feature = "phase-b-mutations"))]
         instructions.push_str(" Phase A: no mutations.");
