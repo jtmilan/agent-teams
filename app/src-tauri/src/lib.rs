@@ -1144,15 +1144,58 @@ fn reveal_path(path: String) -> Result<(), String> {
 /// check, no second write path. Errors: `"no such workspace"` (unknown id) /
 /// `"workspace is no longer alive"` (dead PTY) / the underlying write error.
 fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> {
-    let mut m = state.sups.lock().unwrap();
-    let sup = m.get_mut(id).ok_or("no such workspace")?;
-    // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
-    // silently swallowing them — the caller surfaces the error rather than the input
-    // vanishing into a corpse.
-    if !sup.is_alive() {
-        return Err("workspace is no longer alive".into());
+    // Phase 1 (under lock): the D30 alive gate + the body write. Paste-burst-coalescing
+    // TUIs (codex's paste detection, commandcode's Ink `isNewlineShortcutKey`) fold a
+    // trailing \r that's GLUED to the text into a newline-insert and never submit — the
+    // submit CR must arrive as its OWN PTY read event (PTY-probe-proven, both 0.140 /
+    // 0.38.5). So for those harnesses, write the body now and DEFER a lone \r. Every
+    // other harness (claude/opencode/cursor/bash) submits fine on the single concat
+    // write, so it takes the unchanged fast path.
+    let defer_cr = {
+        let mut m = state.sups.lock().unwrap();
+        let sup = m.get_mut(id).ok_or("no such workspace")?;
+        // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
+        // silently swallowing them — the caller surfaces the error rather than the input
+        // vanishing into a corpse.
+        if !sup.is_alive() {
+            return Err("workspace is no longer alive".into());
+        }
+        match data.strip_suffix(b"\r") {
+            Some(body) if harness_needs_split_submit(sup.harness) => {
+                sup.write(body).map_err(|e| e.to_string())?;
+                true
+            }
+            _ => {
+                sup.write(data).map_err(|e| e.to_string())?;
+                false
+            }
+        }
+    }; // lock released BEFORE the settle sleep — never hold the sups lock across a sleep
+    if defer_cr {
+        // Settle window: the \r must land as a distinct PTY read event (~30-50ms for
+        // codex's paste-burst window, ~60-120ms for commandcode's Ink stdin batching).
+        // 120ms covers both; this blocks only the calling thread, not the lock.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let mut m = state.sups.lock().unwrap();
+        if let Some(sup) = m.get_mut(id) {
+            if sup.is_alive() {
+                sup.write(b"\r").map_err(|e| e.to_string())?;
+            }
+        }
     }
-    sup.write(data).map_err(|e| e.to_string())
+    Ok(())
+}
+
+/// Paste-burst-coalescing TUIs misread a trailing `\r` GLUED to the text as a
+/// newline-insert instead of submit — codex (paste-burst detection folds the CR into
+/// the composer) and the Ink-based TUIs commandcode + cursor (`isNewlineShortcutKey`
+/// only treats `\r` as `key.return` when it arrives as its OWN keypress). For these the
+/// submit `\r` must be a SEPARATE PTY write (see [`write_to_pane`]); claude/opencode/
+/// bash submit fine on the single concat write. codex+commandcode proven via headless
+/// PTY probe; cursor confirmed live (trust-modal cleared, text then stuck unsent on a
+/// single-write `\r`, submits once the `\r` is split off — same Ink stdin batching).
+fn harness_needs_split_submit(h: Harness) -> bool {
+    matches!(h, Harness::Codex | Harness::CommandCode | Harness::Cursor)
 }
 
 /// Send input bytes to a session's PTY (what the user types). Thin wrapper over the
@@ -9169,6 +9212,18 @@ mod socket_seam_tests {
         assert_eq!(normalize_input("approve\r\n").unwrap(), "approve\r");
         // empty text ⇒ a bare Enter
         assert_eq!(normalize_input("").unwrap(), "\r");
+    }
+
+    #[test]
+    fn split_submit_only_for_paste_coalescing_harnesses() {
+        // codex + commandcode need the submit \r as a SEPARATE PTY write (paste-burst
+        // coalescing); the rest submit on the single concat write.
+        assert!(harness_needs_split_submit(Harness::Codex));
+        assert!(harness_needs_split_submit(Harness::CommandCode));
+        assert!(harness_needs_split_submit(Harness::Cursor));
+        assert!(!harness_needs_split_submit(Harness::Claude));
+        assert!(!harness_needs_split_submit(Harness::OpenCode));
+        assert!(!harness_needs_split_submit(Harness::Bash));
     }
 
     #[test]
