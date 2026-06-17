@@ -817,7 +817,12 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
         registry_add(&state.worktree_registry, &ps.id, &w.git_root, &w.root);
         (w.git_root, w.root)
     });
-    state.sups.lock().unwrap().insert(ps.id.clone(), sup);
+    // Kill-on-replace (perf-review F1): commands left the main thread (async attr), so a
+    // same-id insert can no longer assume the old Supervisor was closed first. Dropping
+    // it without kill() would orphan a live harness process on a shared PTY/worktree.
+    if let Some(mut old) = state.sups.lock().unwrap().insert(ps.id.clone(), sup) {
+        old.kill();
+    }
     state.meta.lock().unwrap().insert(ps.id.clone(), wt_meta);
 
     // Durable run-log record (best-effort; never fail the spawn on log I/O).
@@ -854,7 +859,9 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
 /// Fresh creates over the cap are recorded as pending (no PTY yet) and auto-admitted
 /// by the HUD timer as slots free; reopens and under-cap creates spawn immediately
 /// exactly as before. Returns whether it queued (+ 1-based position).
-#[tauri::command]
+/// (async): worktree creation + PTY spawn are subprocess/disk work — run on the
+/// async runtime, never the main thread (perf-2026-06-10 async-command policy).
+#[tauri::command(async)]
 fn spawn_workspace(
     state: tauri::State<AppState>,
     id: String,
@@ -1034,7 +1041,8 @@ fn mcp_http_reveal_token(state: tauri::State<AppState>) -> Result<String, String
 }
 
 /// Close a session: kill the PTY, remove its git worktree (if any), drop state.
-#[tauri::command]
+/// (async): `remove_worktree` is a git subprocess + `remove_dir_all` is disk I/O.
+#[tauri::command(async)]
 fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), String> {
     if let Some(mut sup) = state.sups.lock().unwrap().remove(&id) {
         sup.kill();
@@ -1163,16 +1171,98 @@ fn resize_pty(state: tauri::State<AppState>, id: String, rows: u16, cols: u16) -
     Ok(())
 }
 
-/// Full output captured for a session so far (the frontend diffs against its
-/// last length to append into xterm).
-#[tauri::command]
-fn read_output(state: tauri::State<AppState>, id: String) -> Result<String, String> {
-    let m = state.sups.lock().unwrap();
-    let sup = m.get(&id).ok_or("no such workspace")?;
-    Ok(sup.snapshot())
+/// One poll's worth of new pane output (perf-2026-06-10 seam 1). `base` is the
+/// absolute byte offset where `data` begins; `next` is the `since` to pass on the
+/// next call (= base + the RAW byte count emitted — byte offsets, never UTF-16
+/// units, so a multi-byte glyph split across polls can't shift the cursor — the
+/// old `consumed = out.length` protocol's duplication bug). `truncated` = the
+/// requested `since` fell outside the retained window (bytes evicted under the
+/// caller, or a stale cursor after a respawn/reload desync); the frontend treats
+/// it as "history gap: reset + replay", never an error.
+#[derive(Serialize)]
+struct DeltaOut {
+    base: u64,
+    next: u64,
+    data: String,
+    truncated: bool,
 }
 
-#[tauri::command]
+/// Delta read of a pane's output. Replaces the whole-buffer `read_output`, which
+/// cloned + JSON-escaped the ENTIRE scrollback per pane per 120ms poll — the
+/// perf-2026-06-10 sluggishness. async ⇒ runs on the tauri async runtime, so even
+/// the one-time ≤4 MiB replay on app reload never blocks the main thread;
+/// steady-state cost is µs.
+///
+/// Lock shedding (A2): clone the pane's buffer handle under the registry lock
+/// (O(1) lookup), DROP the map lock, then read this pane's buffer alone — typing
+/// (`send_input` → the same registry mutex) never queues behind an output read.
+#[tauri::command(async)]
+async fn read_output_delta(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    since: u64,
+) -> Result<DeltaOut, String> {
+    let handle = {
+        let m = state.sups.lock().unwrap();
+        m.get(&id).ok_or("no such workspace")?.output_handle()
+    }; // registry lock dropped here — only this pane's buffer is locked below
+    let (start, bytes) = handle.lock().unwrap().delta(since);
+    Ok(delta_payload(since, start, &bytes))
+}
+
+/// Pure payload assembly: the UTF-8 boundary policy + truncation flag (testable
+/// without Tauri). Never split a codepoint across deltas: if the tail bytes are an
+/// incomplete (so-far-valid) multibyte sequence, hold them back — `next` excludes
+/// them, so the NEXT poll re-emits them once complete and the glyph renders whole.
+/// A pane that dies mid-codepoint strands ≤3 bytes of one glyph (accepted).
+fn delta_payload(since: u64, start: u64, bytes: &[u8]) -> DeltaOut {
+    let cut = bytes.len() - incomplete_utf8_suffix_len(bytes);
+    DeltaOut {
+        base: start,
+        next: start + cut as u64,
+        data: String::from_utf8_lossy(&bytes[..cut]).into_owned(),
+        truncated: start != since,
+    }
+}
+
+/// Length (0–3) of a trailing INCOMPLETE-but-so-far-valid UTF-8 sequence: walk
+/// back over ≤3 continuation bytes to a lead byte; if its declared length overruns
+/// the slice end, those bytes are an in-flight codepoint (PTY reads split at
+/// arbitrary 4096-byte boundaries) → hold them for the next delta. Lone/invalid
+/// continuations and bogus leads are NOT held (emitted; lossy conversion renders
+/// U+FFFD — correct for genuinely non-UTF-8 output).
+fn incomplete_utf8_suffix_len(b: &[u8]) -> usize {
+    let n = b.len();
+    let mut i = n;
+    let mut cont = 0;
+    while i > 0 && cont < 3 && b[i - 1] & 0xC0 == 0x80 {
+        i -= 1;
+        cont += 1;
+    }
+    if i == 0 {
+        return 0; // nothing but continuations — no lead in range, nothing in flight
+    }
+    let lead = b[i - 1];
+    let need = if lead & 0xE0 == 0xC0 {
+        2
+    } else if lead & 0xF0 == 0xE0 {
+        3
+    } else if lead & 0xF8 == 0xF0 {
+        4
+    } else {
+        return 0; // ASCII or invalid lead — nothing in flight
+    };
+    let have = n - (i - 1);
+    if have < need {
+        have
+    } else {
+        0 // sequence is complete (or over-long garbage) — emit it
+    }
+}
+
+/// (async): µs-cheap (key clone), but polled at 1 Hz — keep every poll off the
+/// main thread so it can never queue behind a long main-thread frame.
+#[tauri::command(async)]
 fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
     state.sups.lock().unwrap().keys().cloned().collect()
 }
@@ -1184,7 +1274,9 @@ fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
 /// app-up exact match: the SAME ranked rows / order / needs_human as before (ranking
 /// is still the one `state_adapter::rank`). The only wire deltas are `reason` now
 /// emitting `null` (was `"-"`) and the additive `since` (06-01 AC-2/AC-3).
-#[tauri::command]
+/// (async): `compute_queue` scans + parses every `events.jsonl` under state_root
+/// (disk I/O), polled at 1 Hz — keep it off the main thread.
+#[tauri::command(async)]
 fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
     let live: std::collections::HashSet<String> =
         state.sups.lock().unwrap().keys().cloned().collect();
@@ -1202,7 +1294,9 @@ fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
 /// `is_alive()` (`child.try_wait()`) flips false on agent exit. `is_alive` needs `&mut`
 /// (try_wait polls the child); `filter_map` hands each `(id, &mut sup)` by value so the
 /// `&mut` call typechecks (a `filter` closure would borrow the tuple immutably).
-#[tauri::command]
+/// (async): N waitpid syscalls per call at 1 Hz — cheap, but off the main thread
+/// per the perf-2026-06-10 async-command policy (only typing-order paths stay sync).
+#[tauri::command(async)]
 fn dead_pane_ids(state: tauri::State<AppState>) -> Vec<String> {
     let mut m = state.sups.lock().unwrap();
     m.iter_mut()
@@ -1907,7 +2001,8 @@ fn contain_in_worktree(worktree_root: &std::path::Path, rel: &str) -> Result<Pat
 }
 
 /// READ-ONLY: the changed-file list for a pane's worktree (`git status --porcelain`).
-#[tauri::command]
+/// (async): git subprocess.
+#[tauri::command(async)]
 fn diff_changed_files(
     state: tauri::State<AppState>,
     id: String,
@@ -1921,8 +2016,8 @@ fn diff_changed_files(
     Ok(parse_porcelain(&out))
 }
 
-/// READ-ONLY: the unified `git diff` for a pane's worktree.
-#[tauri::command]
+/// READ-ONLY: the unified `git diff` for a pane's worktree. (async): git subprocess.
+#[tauri::command(async)]
 fn diff_unified(state: tauri::State<AppState>, id: String) -> Result<String, String> {
     let (_git_root, wt) = {
         let m = state.meta.lock().unwrap();
@@ -1934,7 +2029,8 @@ fn diff_unified(state: tauri::State<AppState>, id: String) -> Result<String, Str
 
 /// READ-ONLY: a single file's contents from a pane's worktree, guarded so an untrusted
 /// relpath cannot escape the worktree (`contain_in_worktree`). No write path.
-#[tauri::command]
+/// (async): disk read of an arbitrarily large worktree file.
+#[tauri::command(async)]
 fn diff_read_file(
     state: tauri::State<AppState>,
     id: String,
@@ -2165,8 +2261,21 @@ fn resolve_test_suites(target: &std::path::Path) -> (Vec<TestSuite>, Vec<String>
         // Earnest's `addopts = --cov=…` with pytest-cov absent from the synced env was a
         // pytest USAGE error (exit 4) → every run UNVERIFIED/HOLD, never a PR. An operator
         // who wants the full policy gate wires it explicitly via bridge-tests.json "commands".
+        //
+        // `python -m pytest` (not bare `pytest`): when pytest is absent from the project
+        // env, `uv run pytest` silently falls back to a PATH pytest running a FOREIGN
+        // interpreter — live-fired 2026-06-10 round 2: the project venv had fastapi but no
+        // pytest (dev deps lived in an un-synced extra), system pytest collected with
+        // system python → ModuleNotFoundError exit 2 → UNVERIFIED/HOLD with a misleading
+        // body. `python -m pytest` pins the project interpreter; the missing-pytest case
+        // then reads "No module named pytest" — the true cause.
+        // `--all-extras`: the suite runs in a FRESH worktree where `uv run` builds a new env
+        // from the lock — a repo whose runtime deps live in optional extras (live-fired
+        // 2026-06-10: fastapi/sqlalchemy as extras → collection died "missing fastapi",
+        // exit 2, every run UNVERIFIED) only imports cleanly with extras synced. The parent
+        // checkout masked this because its .venv was hand-synced with extras.
         let argv: &[&str] = if target.join("uv.lock").is_file() {
-            &["uv", "run", "pytest", "-q", "--color=no", "-o", "addopts="]
+            &["uv", "run", "--all-extras", "python", "-m", "pytest", "-q", "--color=no", "-o", "addopts="]
         } else {
             &["python3", "-m", "pytest", "-q", "--color=no", "-o", "addopts="]
         };
@@ -2178,10 +2287,23 @@ fn resolve_test_suites(target: &std::path::Path) -> (Vec<TestSuite>, Vec<String>
 /// Per-suite outcome contribution (pure → unit-tested). `success`/`code` from the exit
 /// status. Returns (fail, unverified, verdict-line). Never-false-pass: anything that is
 /// not a clean success contributes fail or unverified, never silence.
-fn suite_disposition(suite: &TestSuite, success: bool, code: Option<i32>) -> (bool, bool, String) {
+fn suite_disposition(
+    suite: &TestSuite,
+    success: bool,
+    code: Option<i32>,
+    output: &str,
+) -> (bool, bool, String) {
     match suite {
         TestSuite::Pytest(_) => match code {
             Some(0) => (false, false, verdict_from_exit(true).to_string()),
+            // `python -m pytest` with pytest absent from the project env exits 1 with this
+            // marker — that is a broken env, not failing tests; a false Fail here would
+            // tell the operator their tests broke when nothing ever ran.
+            Some(1) if output.contains("No module named pytest") => (
+                false,
+                true,
+                "pytest missing from project env (\"No module named pytest\") — suite UNVERIFIED; sync the env's dev/test dependencies".to_string(),
+            ),
             // pytest contract: 1 = tests ran and some FAILED (the only true Fail)
             Some(1) => (true, false, verdict_from_exit(false).to_string()),
             Some(5) => (false, true, "pytest exit 5: NO TESTS COLLECTED — suite UNVERIFIED (wire tests or a bridge-tests.json \"commands\" gate)".to_string()),
@@ -2321,7 +2443,8 @@ fn run_authoritative_tests(target: &std::path::Path) -> TestOutcome {
                 // spawn/wait error already recorded above.
             }
             Some(st) => {
-                let (fail, unverified, verdict) = suite_disposition(suite, st.success(), st.code());
+                let (fail, unverified, verdict) =
+                    suite_disposition(suite, st.success(), st.code(), &output);
                 if fail {
                     all_success = false;
                     any_fail = true;
@@ -2702,27 +2825,43 @@ fn adopt_stray_report(run_dir: &Path, id: &str) {
     }
 }
 
-#[tauri::command]
+/// (async): disk I/O (manifest + per-pane report reads), polled every 2.5s during
+/// a live Bridge run — exactly the "PRD generation" sluggishness window.
+#[tauri::command(async)]
 fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
     let dirp = PathBuf::from(&dir);
     // manifest is the authoritative dispatched-id set (07-01 P2-B); none → empty.
     let panes: Vec<String> = read_manifest_panes(&dirp).unwrap_or_default();
-    let mut sups = state.sups.lock().unwrap();
-    let mut out = Vec::with_capacity(panes.len());
-    for id in panes {
-        // self-heal: a late report delivered to a PRIOR run dir is adopted here, so the
-        // settle→auto-synthesize→PRD chain proceeds with no human file-moving.
-        adopt_stray_report(&dirp, &id);
-        // read once: byte size (size-stability) + the completion sentinel. Reports are KB.
-        let content = std::fs::read_to_string(dirp.join(format!("{id}.md"))).unwrap_or_default();
-        let bytes = content.len() as u64;
-        let complete = content.contains("## BOUNDARIES");
-        // is_alive() polls the child (&mut self); absent from the registry ⇒
-        // gone/never-live ⇒ treat as dead (it will never write).
-        let dead = sups.get_mut(&id).map(|s| !s.is_alive()).unwrap_or(true);
-        out.push(PaneReady { id, bytes, complete, dead });
-    }
-    out
+    // Liveness snapshot under ONE short registry hold (perf-2026-06-10 lock hoist):
+    // is_alive() is a µs waitpid poll, but the per-pane report reads below are disk
+    // I/O — holding `sups` across them queued typing (`send_input` needs the same
+    // mutex) behind file reads every 2.5s poll. Snapshot, RELEASE, then read files.
+    let dead: Vec<bool> = {
+        let mut sups = state.sups.lock().unwrap();
+        panes
+            .iter()
+            // is_alive() polls the child (&mut self); absent from the registry ⇒
+            // gone/never-live ⇒ treat as dead (it will never write).
+            .map(|id| sups.get_mut(id).map(|s| !s.is_alive()).unwrap_or(true))
+            .collect()
+    }; // registry lock dropped here — ALL file work below is lock-free
+    panes
+        .into_iter()
+        .zip(dead)
+        .map(|(id, dead)| {
+            // self-heal: a late report delivered to a PRIOR run dir is adopted here, so
+            // the settle→auto-synthesize→PRD chain proceeds with no human file-moving.
+            // Runs in the LOCK-FREE phase — it stats/copies sibling run dirs (disk work
+            // that must never sit under the sups mutex).
+            adopt_stray_report(&dirp, &id);
+            // read once: byte size (size-stability) + the completion sentinel. Reports are KB.
+            let content =
+                std::fs::read_to_string(dirp.join(format!("{id}.md"))).unwrap_or_default();
+            let bytes = content.len() as u64;
+            let complete = content.contains("## BOUNDARIES");
+            PaneReady { id, bytes, complete, dead }
+        })
+        .collect()
 }
 
 /// Fan-in is OUTPUT-bound (generates a long final.md from large, already-inlined pane
@@ -2795,6 +2934,13 @@ async fn bridge_synthesize(
     // run, retarget the authoritative test at the ASSEMBLED tree (so it can CONFIRM the
     // merged pane work, not only refute stale claims against bare main). Absent → main.
     let integ_target = read_integration_target(&dirp);
+    // Inputs for the synthesis-time RE-FOLD (see below): the dispatched pane ids (their
+    // `agent-teams/<id>` branches are the coordination channel) + this run's label.
+    let pane_ids: Vec<String> = docs.iter().map(|(id, _)| id.clone()).collect();
+    let run_label = sanitize_run_label(
+        &dirp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "run".into()),
+    );
+    let dirp_for_fold = dirp.clone();
     // Gather machine git-truth per pane + run the authoritative test ONCE (blocking →
     // own thread), then build the ground-truthed P0-C prompt.
     let goal_for_prompt = goal.clone();
@@ -2819,9 +2965,53 @@ async fn bridge_synthesize(
                     },
                 })
                 .collect();
-            // AC-5: prefer the assembled integration tree; else fall back to main (07-01).
-            let test_target = integ_target.as_deref().unwrap_or(&gr);
-            let test_outcome = run_authoritative_tests(test_target);
+            // RE-FOLD AT SYNTHESIS (2026-06-10, third live sighting of the late-commit
+            // race): panes commit AFTER writing their reports, and an integration tree
+            // assembled at report-settle misses those commits — the authoritative test
+            // then runs on a tree MISSING real work, every claim downgrades to CLAIMED,
+            // and the verdict HOLDs honest-but-useless (ws88656x0-p1, ws44178x1-p3).
+            // The branches ARE the coordination/reporting channel (machine ground truth,
+            // never a self-report) — so fold them HERE, at the last moment before the
+            // test, guaranteeing the tested tree == the panes' work as it exists NOW.
+            // A pure recon run (no branch carries a commit) skips this entirely.
+            let mut fold_note = String::new();
+            let mut refreshed: Option<PathBuf> = None;
+            {
+                let committed = panes_with_commits(&gr, &pane_ids);
+                if !committed.is_empty() {
+                    let res = assemble_integration_blocking(
+                        &gr,
+                        &format!("bridge-integ-{run_label}"),
+                        &committed,
+                    );
+                    if let Some(wt) = &res.worktree {
+                        let body = serde_json::json!({ "worktree": wt }).to_string();
+                        let _ = std::fs::write(integration_marker_path(&dirp_for_fold), body);
+                        refreshed = Some(PathBuf::from(wt));
+                        fold_note = format!(
+                            "INTEGRATION (re-folded at synthesis from the pane branches as they exist NOW): folded [{}]{}{}\n",
+                            committed.join(", "),
+                            if res.conflicts.is_empty() { String::new() } else {
+                                format!("; {} file(s) CONFLICTED — conflicting branch(es) SKIPPED, their work is NOT in the tested tree", res.conflicts.len())
+                            },
+                            if res.skipped.is_empty() { String::new() } else {
+                                format!("; skipped: {}", res.skipped.iter().map(|s| format!("{} ({})", s.pane, s.why)).collect::<Vec<_>>().join(", "))
+                            },
+                        );
+                    } else {
+                        fold_note = format!(
+                            "INTEGRATION re-fold degraded ({}) — testing the prior target\n",
+                            res.note
+                        );
+                    }
+                }
+            }
+            // AC-5: freshest fold wins; else the earlier assembly; else main (07-01).
+            let test_target = refreshed.as_deref().or(integ_target.as_deref()).unwrap_or(&gr);
+            let mut test_outcome = run_authoritative_tests(test_target);
+            if !fold_note.is_empty() {
+                test_outcome.body = format!("{fold_note}{}", test_outcome.body);
+            }
             let verdict = bridge_verdict(test_outcome.verdict, &truth);
             // a concise, human-readable held reason for the banner (the body carries detail).
             let held_reason = match verdict {
@@ -3134,6 +3324,28 @@ fn gc_stale_integrations(git_root: &std::path::Path) {
 /// main target; conflicts/skips are surfaced, never silently shipped). Extracted so BOTH
 /// `bridge_assemble_integration` (async, via spawn_blocking) AND the SYNC flywheel controller
 /// (Phase 2) call ONE implementation — the security-critical fold must not drift between callers.
+/// The panes whose `agent-teams/<id>` branch carries ≥1 commit past its fork-point with
+/// HEAD — i.e. the panes that actually "reported work back" on the git coordination
+/// channel. Fork-point-based (matches the fold, 707074a) so HEAD drift can't fake or
+/// hide a commit; a missing/unresolvable branch counts as no-commit. Pure git reads →
+/// unit-tested against a real temp repo (the late-commit race regression test).
+fn panes_with_commits(git_root: &Path, ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| {
+            let branch = format!("agent-teams/{id}");
+            let base = git_capture(git_root, &["merge-base", "HEAD", &branch])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "HEAD".to_string());
+            git_capture(git_root, &["rev-list", "--count", &format!("{base}..{branch}")])
+                .and_then(|c| c.trim().parse::<u32>().ok())
+                .map(|n| n > 0)
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
 fn assemble_integration_blocking(git_root: &Path, integ_id: &str, panes: &[String]) -> IntegrationResult {
     // version gate (AC-6): merge-tree --write-tree needs git ≥2.38.
     if !git_supports_merge_tree(git_root) {
@@ -3981,7 +4193,8 @@ fn parse_run_history(body: &str) -> Vec<DelegateRunRecord> {
     out
 }
 
-#[tauri::command]
+/// (async): disk read of the whole runs JSONL (grows with history).
+#[tauri::command(async)]
 fn delegate_run_history(state: tauri::State<AppState>) -> Vec<DelegateRunRecord> {
     // SIBLING of state_root (survives the startup wipe) — must match append_delegate_run_record.
     let body = std::fs::read_to_string(state_sibling(&state.state_root, "delegate-runs.jsonl")).unwrap_or_default();
@@ -4162,11 +4375,153 @@ fn delegate_wrap_task(task: &str, run_dir: &str, id: &str, write_mode: bool) -> 
 /// Per-worker work deadline: how long the controller waits for ALL dispatched workers'
 /// reports to complete before it synthesizes whatever landed (a hung worker is recorded by
 /// absence — the ground-truthed synthesizer notes it UNVERIFIED — never wedges the run).
+/// PROGRESS-AWARE since 2026-06-10: a worker whose stream log is still GROWING at the
+/// deadline is alive and productive — killing it discards real work (live-fired: two
+/// cursor workers were killed mid-tool-call at 15m; one had already committed a fix,
+/// neither had written its report → "no worker outputs" synthesis failure). The settle
+/// loop extends the deadline while any log advanced within DELEGATE_STREAM_WINDOW_SECS,
+/// bounded by the DELEGATE_WORKER_HARD_CAP_SECS backstop. A SILENT hang still dies at
+/// the base deadline exactly as before.
 #[cfg(feature = "delegate-live")]
 const DELEGATE_WORKER_DEADLINE_SECS: u64 = 900;
+/// A worker counts as "streaming" if its log was modified within this window.
+#[cfg(feature = "delegate-live")]
+const DELEGATE_STREAM_WINDOW_SECS: u64 = 120;
+/// Each extension grants this much more time (re-checked against the window each lap).
+#[cfg(feature = "delegate-live")]
+const DELEGATE_EXTEND_SECS: u64 = 300;
+/// Absolute backstop — no run waits longer than this, streaming or not.
+#[cfg(feature = "delegate-live")]
+const DELEGATE_WORKER_HARD_CAP_SECS: u64 = 2700;
 /// Poll interval for the worker-completion settle loop (also the kill-switch check cadence).
 #[cfg(feature = "delegate-live")]
 const DELEGATE_POLL_SECS: u64 = 3;
+
+/// True when ANY dispatched worker's stream log (`<dir>/<id>.log`) was modified within
+/// `window` — i.e. at least one worker is still actively streaming output. Pure FS reads
+/// → unit-testable with backdated mtimes.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn any_worker_streaming(dir: &Path, ids: &[String], window: std::time::Duration) -> bool {
+    let now = std::time::SystemTime::now();
+    ids.iter().any(|id| {
+        std::fs::metadata(dir.join(format!("{id}.log")))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok().or(Some(std::time::Duration::ZERO)))
+            .map(|age| age < window)
+            .unwrap_or(false)
+    })
+}
+
+// ───────────────── delegate-worker-log batching (perf-2026-06-10 seam 2) ─────────────────
+// Each Tauri emit is ONE `WKWebView evaluateJavaScript` on the webview MAIN thread with the
+// payload inlined as JS source (tauri 2.x event emit_js_script → webview eval) — a per-LINE
+// flood from N stream-json workers starves keystroke processing in exactly the delegate/
+// flywheel window the sluggishness was reported in. So the reader threads feed a per-worker
+// PUMP that coalesces lines into ONE `delegate-worker-log` event per flush window; payload
+// gains `lines: [..]` (array) instead of `line`. The per-line append to the on-disk
+// `<run_dir>/<id>.log` is UNCHANGED — only the EVENT is batched (the file is the full record).
+
+/// Max latency from the first buffered line to its emit.
+const WLOG_FLUSH_MS: u64 = 120;
+/// Early-flush bound on one eval's payload (bounds the worst-case single eval).
+const WLOG_MAX_BATCH_BYTES: usize = 256 * 1024;
+/// Per-line truncation — a monster stream-json line (a worker `Read` of a big file
+/// inlines it as tool_result) stays whole in the log FILE, capped on the event wire.
+const WLOG_MAX_LINE_BYTES: usize = 32 * 1024;
+/// Pathological-spew guard (crashing harness: hundreds of stderr lines/s): above
+/// this many buffered lines, keep head+tail and elide the middle with a marker.
+const WLOG_MAX_BUFFERED_LINES: usize = 5_000;
+
+/// Pure pump loop: drain `rx`, flush batches via `flush`. Deadline-based — the FIRST
+/// line into an empty buffer arms a [`WLOG_FLUSH_MS`] deadline; the batch flushes at
+/// the deadline, or early past [`WLOG_MAX_BATCH_BYTES`] / [`WLOG_MAX_BUFFERED_LINES`].
+/// EOF (all senders dropped) → final flush + exit, so worker exit needs no cleanup
+/// coordination. Ungated + private so the default-build `cargo test` gate compiles
+/// and exercises it (the delegate-live emit wrapper below is the only gated part).
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn pump_worker_log_lines(
+    rx: std::sync::mpsc::Receiver<String>,
+    mut flush: impl FnMut(Vec<String>),
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+    let mut buf: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let timeout = match deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()),
+            None => Duration::from_millis(250), // idle wake just to observe disconnect
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(mut line) => {
+                if line.len() > WLOG_MAX_LINE_BYTES {
+                    // floor_char_boundary is unstable; walk back to a char boundary
+                    // so the truncation can't split a codepoint (invalid-UTF-8 panic).
+                    let mut cut = WLOG_MAX_LINE_BYTES;
+                    while !line.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    line.truncate(cut);
+                    line.push_str(" …[truncated — full line in the run log]");
+                }
+                bytes += line.len();
+                buf.push(line);
+                if deadline.is_none() {
+                    deadline = Some(Instant::now() + Duration::from_millis(WLOG_FLUSH_MS));
+                }
+                if bytes >= WLOG_MAX_BATCH_BYTES || buf.len() >= WLOG_MAX_BUFFERED_LINES {
+                    if buf.len() >= WLOG_MAX_BUFFERED_LINES {
+                        // keep head+tail, drop the middle (the on-disk log keeps everything)
+                        let dropped = buf.len() - 200;
+                        let tail = buf.split_off(buf.len() - 100);
+                        buf.truncate(100);
+                        buf.push(format!("…[{dropped} lines elided — see the run log]"));
+                        buf.extend(tail);
+                    }
+                    flush(std::mem::take(&mut buf));
+                    bytes = 0;
+                    deadline = None;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if deadline.is_some_and(|d| Instant::now() >= d) && !buf.is_empty() {
+                    flush(std::mem::take(&mut buf));
+                    bytes = 0;
+                    deadline = None;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if !buf.is_empty() {
+                    flush(buf);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Spawn the pump thread for one worker; returns the Sender both reader threads feed.
+/// Thread budget: +1 per worker (≤5 workers → ≤5 pumps); it exits when the readers
+/// EOF and drop their sender clones — no registration, no retire-path interaction.
+#[cfg(feature = "delegate-live")]
+fn spawn_worker_log_pump(
+    app: tauri::AppHandle,
+    run_id: String,
+    wid: String,
+) -> std::sync::mpsc::Sender<String> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        pump_worker_log_lines(rx, |lines| {
+            let _ = app.emit(
+                "delegate-worker-log",
+                serde_json::json!({ "run_id": run_id, "worker": wid, "lines": lines }),
+            );
+        });
+    });
+    tx
+}
 
 /// Spawn ONE delegate worker HEADLESS: `claude -p --output-format stream-json <task>` in a
 /// fresh isolated worktree, with the worker permission flags (dontAsk + tight allowlist +
@@ -4246,11 +4601,18 @@ fn spawn_headless_worker(
     // is always being consumed; otherwise a large prompt plus a filling stdout pipe could
     // deadlock (main thread blocked writing stdin while the child blocks writing stdout). The
     // wrapped task is small today, but readers-first is the correct, deadlock-proof order.
-    // drain stdout → log file + UI events (one stream-json object per line).
+    //
+    // UI events go through the per-worker batch PUMP (perf-2026-06-10 seam 2): both readers
+    // send into one channel; the pump emits ONE `delegate-worker-log` per flush window. The
+    // per-line log-FILE writes stay (the file is the durable, untruncated record). Merging
+    // stdout+stderr into one channel preserves arrival order at least as well as the two
+    // racing per-line emit threads it replaces. `wlog_tx` drops at the end of this fn, so the
+    // readers' clones are the pump's only senders → child exit → readers EOF → senders drop
+    // → pump final-flushes and exits.
+    let wlog_tx = spawn_worker_log_pump(app.clone(), run_id.to_string(), wid.to_string());
+    // drain stdout → log file + batched UI events (one stream-json object per line).
     if let Some(out) = child.stdout.take() {
-        let app2 = app.clone();
-        let run = run_id.to_string();
-        let w = wid.to_string();
+        let tx = wlog_tx.clone();
         let lp = log_path.clone();
         std::thread::spawn(move || {
             let mut logf = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
@@ -4258,21 +4620,21 @@ fn spawn_headless_worker(
                 if let Some(f) = logf.as_mut() {
                     let _ = writeln!(f, "{line}");
                 }
-                let _ = app2.emit(
-                    "delegate-worker-log",
-                    serde_json::json!({ "run_id": run, "worker": w, "line": line }),
-                );
+                // the frontend ingest discards empties anyway — skip the event traffic
+                if line.is_empty() {
+                    continue;
+                }
+                let _ = tx.send(line);
             }
         });
     }
-    // stderr → log file AND a `delegate-worker-log` event (prefixed "[stderr]"). It used to be
-    // log-only, which made a FAILED worker (e.g. a transient "Service temporarily unavailable" from
-    // the harness backend) look like a silent "waiting for first output" freeze — the error never
-    // reached the UI. Surface it so the panel shows WHY a worker retired.
+    // stderr → log file AND batched events (prefixed "[stderr]" — the frontend keys its
+    // error styling on it). It used to be log-only, which made a FAILED worker (e.g. a
+    // transient "Service temporarily unavailable" from the harness backend) look like a
+    // silent "waiting for first output" freeze — the error never reached the UI. Surface
+    // it so the panel shows WHY a worker retired.
     if let Some(err) = child.stderr.take() {
-        let app3 = app.clone();
-        let run3 = run_id.to_string();
-        let w3 = wid.to_string();
+        let tx_err = wlog_tx.clone();
         let lp = log_path.clone();
         std::thread::spawn(move || {
             let mut logf = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
@@ -4280,10 +4642,10 @@ fn spawn_headless_worker(
                 if let Some(f) = logf.as_mut() {
                     let _ = writeln!(f, "[stderr] {line}");
                 }
-                let _ = app3.emit(
-                    "delegate-worker-log",
-                    serde_json::json!({ "run_id": run3, "worker": w3, "line": format!("[stderr] {line}") }),
-                );
+                if line.is_empty() {
+                    continue;
+                }
+                let _ = tx_err.send(format!("[stderr] {line}"));
             }
         });
     }
@@ -4439,7 +4801,9 @@ impl Drop for DelegateGuard {
 /// every error returns `Err` so the caller can say-back the manual command + still render the
 /// verdict card. `gh` runs with `GITHUB_TOKEN` stripped (the machine token is bad; keyring auth
 /// works) and cwd = the repo root so it targets `origin`. Refuses if the repo has no `origin`.
-#[cfg(feature = "delegate-live")]
+/// UNGATED (2026-06-10): also the tail of the DEFAULT-build `bridge_open_pr` human click —
+/// the delegate-live gate stays on the AUTONOMOUS caller (the controller's ship arm), not on
+/// this helper, whose invariants (explicit refspec, no force, no merge) hold for both.
 fn flywheel_push_and_pr(
     repo: &Path,
     integ_wt: &Path,
@@ -4492,6 +4856,45 @@ fn flywheel_push_and_pr(
         return Err(format!("gh pr create failed: {}", String::from_utf8_lossy(&create.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&create.stdout).trim().to_string())
+}
+
+/// Bridge SHIP tail — the missing last link of "ideate → team codes → fold → test → PR":
+/// push THIS run's integration branch and open a PR with the PASS synthesis as the body.
+/// Fires ONLY from an explicit human click (nothing autonomous calls it). HARD GATES:
+///   - `final.md` must exist (a PASS synthesis — `final.HELD.md` NEVER ships);
+///   - the integration marker must point at a live worktree (a real fold happened);
+///   - the repo must be ARMED (§9.3 trusted-repo — the push runs under the human's creds).
+/// The push/PR invariants live in `flywheel_push_and_pr` (explicit refspec, never force,
+/// never merge, within-run idempotent).
+#[tauri::command(async)]
+fn bridge_open_pr(state: tauri::State<AppState>, dir: String) -> Result<String, String> {
+    let dirp = PathBuf::from(&dir);
+    let final_md = dirp.join("final.md");
+    if !final_md.is_file() {
+        return Err("no PASS synthesis (final.md) in this run — a HELD/REJECT run never ships".into());
+    }
+    let integ_wt = read_integration_target(&dirp)
+        .filter(|p| p.is_dir())
+        .ok_or("no integration tree for this run — nothing folded to ship")?;
+    // repo root = parent of `<repo>/bridge/<run>`
+    let repo = dirp
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+        .ok_or("cannot derive the repo root from the run dir")?;
+    if !is_trusted_repo(&trusted_repos_path(&state.state_root), &repo) {
+        return Err(format!(
+            "'{}' is not armed — arm the repo first (the PR push runs under your credentials)",
+            repo.display()
+        ));
+    }
+    let branch = git_capture(&integ_wt, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD")
+        .ok_or("integration worktree has no branch checked out")?;
+    let label = dirp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let title = format!("bridge: integrated team wave — review required ({label})");
+    flywheel_push_and_pr(&repo, &integ_wt, &branch, &final_md, &title)
 }
 
 /// Default concurrency cap, scaled from the host core count. Leaves one core for the UI/
@@ -4945,9 +5348,14 @@ fn delegate_controller(
     let _ = bridge_write_manifest(dir.clone(), dispatched_ids.clone());
 
     // Settle loop: wait until every dispatched worker's report has `## BOUNDARIES` OR its child
-    // exited OR the deadline elapses. Re-check the kill-switch each tick.
-    let deadline =
+    // exited OR the deadline elapses. Re-check the kill-switch each tick. PROGRESS-AWARE: at
+    // the deadline, a worker still STREAMING (log grew within the window) earns an extension
+    // up to the hard cap — a silent hang still dies at the base deadline.
+    let mut deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(DELEGATE_WORKER_DEADLINE_SECS);
+    let hard_cap =
+        std::time::Instant::now() + std::time::Duration::from_secs(DELEGATE_WORKER_HARD_CAP_SECS);
+    let mut said_extending = false;
     loop {
         if cancelled() {
             say_back("[delegate] cancelled — workers stopped");
@@ -4956,8 +5364,27 @@ fn delegate_controller(
         if headless_run_settled(&app, &dirp, &dispatched_ids) {
             break;
         }
-        if std::time::Instant::now() >= deadline {
-            break;
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            if now < hard_cap
+                && any_worker_streaming(
+                    &dirp,
+                    &dispatched_ids,
+                    std::time::Duration::from_secs(DELEGATE_STREAM_WINDOW_SECS),
+                )
+            {
+                deadline = now + std::time::Duration::from_secs(DELEGATE_EXTEND_SECS);
+                if !said_extending {
+                    said_extending = true;
+                    say_back(&format!(
+                        "[delegate] {}m deadline reached but worker(s) are still streaming — extending while progress continues (hard cap {}m)",
+                        DELEGATE_WORKER_DEADLINE_SECS / 60,
+                        DELEGATE_WORKER_HARD_CAP_SECS / 60
+                    ));
+                }
+            } else {
+                break;
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs(DELEGATE_POLL_SECS));
     }
@@ -4966,6 +5393,57 @@ fn delegate_controller(
         return;
     }
 
+    // The security-critical TAIL (fold → COORDINATE slot → verdict/synthesize → push+PR → emit)
+    // is factored into `flywheel_tail` so BOTH entry substrates (headless auto-create AND the
+    // live-pane reuse path, SYNTHESIS §3/§4) share ONE owner for the kill-switch re-check, the
+    // integ_clean gate, and the single PR action. Pure code-motion — behavior byte-identical.
+    flywheel_tail(
+        &app,
+        &repo,
+        run_id,
+        &dirp,
+        &dispatched_ids,
+        goal,
+        model.as_deref(),
+        &harness_wire,
+        write_mode,
+        ship_mode,
+        workspace_id,
+        initiator,
+        mapping.usage,
+        &cancelled,
+        &say_back,
+    );
+    // `_guard` drops here → kills+sweeps the workers + releases the in-flight slot.
+}
+
+/// The security-critical FLYWHEEL TAIL, factored out of `delegate_controller` (SYNTHESIS §4).
+/// Runs INSIDE the same detached thread under the controller's `DelegateGuard`, so the kill-switch
+/// re-check immediately before the push, the `integ_clean` PR gate, and the single
+/// `flywheel_push_and_pr` action all stay in ONE Rust owner. Pure extraction — byte-identical to
+/// the inline tail it replaced (no gate, kill-switch, integ_clean, or PR-condition change).
+///
+/// `cancelled` is the controller's kill-switch poll (`delegate_cancel` OR `autonomy_ceiling`→L0,
+/// FR-14); `say_back` writes one normalized line to the parent PTY.
+#[cfg(feature = "delegate-live")]
+#[allow(clippy::too_many_arguments)]
+fn flywheel_tail(
+    app: &tauri::AppHandle,
+    repo: &str,
+    run_id: &str,
+    dirp: &Path,
+    dispatched_ids: &[String],
+    goal: &str,
+    model: Option<&str>,
+    harness_wire: &str,
+    write_mode: bool,
+    ship_mode: bool,
+    workspace_id: &str,
+    initiator: &str,
+    orchestrator_usage: ClaudeUsage,
+    cancelled: &dyn Fn() -> bool,
+    say_back: &dyn Fn(&str),
+) {
     // Fail-loud non-committer guard (esp. the experimental non-claude harnesses, which can't be
     // live-verified without their own auth/credits): a write-mode worker's contract is to COMMIT
     // its fix on `agent-teams/<id>`. If a worker exited with NO commit, the fold silently skips it
@@ -5042,10 +5520,10 @@ fn delegate_controller(
                         Path::new(wt),
                         &pending,
                         goal,
-                        model.as_deref(),
+                        model,
                         DELEGATE_COORD_ITER_CAP,
-                        &cancelled,
-                        &say_back,
+                        cancelled,
+                        say_back,
                     );
                     say_back(if integ_clean {
                         "[flywheel] coordinator reconciled every conflict — integration tree is coherent + tests green"
@@ -5058,14 +5536,20 @@ fn delegate_controller(
         }
     }
 
+    // COORDINATE slot (P2, gated) — inert pass-through in P0; no coordinator runs here.
+    // SYNTHESIS §3 ⑩/§6 reserve this seam (between the FOLD above and the VERDICT below) for the
+    // future cross-slice coordinator gate. In P0 it is a deliberate no-op: it must NOT call any
+    // coordinator, MUST NOT touch the fold result or `integ_clean`. The conflict-path reconcile
+    // inside the FOLD block above is the existing WIP behavior and is left byte-for-byte unchanged.
+
     // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the controller
     // thread is already blocking, so no async/spawn_blocking re-entry).
     match delegate_synthesize(app.state::<AppState>().inner(), &dirp, goal) {
         Ok(res) => {
             // Token/cost meter: orchestrator (mapping.usage) + EVERY worker (its stream-json log's
             // result event) + the synthesizer (res.usage), summed into ONE run total for the card.
-            let mut usage = mapping.usage;
-            for id in &dispatched_ids {
+            let mut usage = orchestrator_usage;
+            for id in dispatched_ids {
                 usage.add(&ClaudeUsage::from_stream_log(&dirp.join(format!("{id}.log"))));
             }
             usage.add(&res.usage);
@@ -5136,7 +5620,7 @@ fn delegate_controller(
             let record = DelegateRunRecord {
                 run_id: run_id.to_string(),
                 ts_ms,
-                repo: repo.clone(),
+                repo: repo.to_string(),
                 // FULL prompt preserved (no truncation) — the audit trail's whole point is "what
                 // exactly did I send + what did it cost". Goals are human-typed; size is a non-issue.
                 goal: goal.to_string(),
@@ -5147,8 +5631,8 @@ fn delegate_controller(
                 usage,
                 workspace_id: workspace_id.to_string(), // History scope (v2)
                 initiator: initiator.to_string(),       // "human" | "agent" — History shows human only
-                harness: harness_wire.clone(),          // which worker harness ran (History comparison)
-                model: model.clone().unwrap_or_default(), // pinned model ("" = harness default)
+                harness: harness_wire.to_string(),       // which worker harness ran (History comparison)
+                model: model.map(|s| s.to_string()).unwrap_or_default(), // pinned model ("" = harness default)
             };
             append_delegate_run_record(&app.state::<AppState>().state_root, &record);
             // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
@@ -5172,14 +5656,15 @@ fn delegate_controller(
                     "initiator": initiator,
                     // Harness/model used — History shows it for cross-run comparison.
                     "harness": harness_wire,
-                    "model": model.clone().unwrap_or_default(),
+                    "model": model.map(|s| s.to_string()).unwrap_or_default(),
                 }),
             );
             say_back(&digest);
         }
         Err(e) => say_back(&format!("[delegate] synthesis failed: {e}")),
     }
-    // `_guard` drops here → kills+sweeps the workers + releases the in-flight slot.
+    // Returns to delegate_controller, whose `_guard` then drops → kills+sweeps the workers +
+    // releases the in-flight slot.
 }
 
 /// SYNC fan-in for the delegate controller. Mirrors `bridge_synthesize`'s ground-truthing —
@@ -6465,9 +6950,14 @@ pub fn run() {
                     {
                         let st = timer_handle.state::<AppState>();
                         let max = *st.max_concurrent.lock().unwrap();
-                        let live: std::collections::HashSet<String> =
-                            st.sups.lock().unwrap().keys().cloned().collect();
-                        let wc = working_count(&state_root_timer, &live);
+                        // Derive the working count from the `rows` THIS tick already
+                        // computed (perf-2026-06-10): `compute_queue(_, Some(&live))`
+                        // is the same full state scan `working_count` would redo,
+                        // already live-filtered — `state == "working"` is the same
+                        // predicate in wire form. The tick-start snapshot is fine
+                        // here: admission is a heuristic reservation on a 1s cadence
+                        // (the hook-landing race already dwarfs any intra-tick skew).
+                        let wc = rows.iter().filter(|r| r.state == "working").count();
                         let _ = admit_pending(
                             wc,
                             max,
@@ -6544,13 +7034,14 @@ pub fn run() {
             delegate_is_repo_trusted,
             send_input,
             resize_pty,
-            read_output,
+            read_output_delta,
             list_workspaces,
             list_queue,
             dead_pane_ids,
             orchestrate,
             bridge_new_run,
             bridge_synthesize,
+            bridge_open_pr,
             bridge_write_manifest,
             bridge_assemble_integration,
             bridge_ready,
@@ -6666,6 +7157,214 @@ mod diff_viewer_tests {
         assert_eq!(rows[2].path, "added.rs");
         // a clean worktree (empty status) → no rows
         assert!(parse_porcelain("").is_empty());
+    }
+}
+
+// perf-2026-06-10 seam 1: the pure half of `read_output_delta` — UTF-8 boundary
+// hold-back + payload shape — pinned without a Tauri runtime or a live PTY.
+#[cfg(test)]
+mod pane_delta_tests {
+    use super::*;
+
+    #[test]
+    fn suffix_len_ascii_and_empty_hold_nothing() {
+        assert_eq!(incomplete_utf8_suffix_len(b""), 0);
+        assert_eq!(incomplete_utf8_suffix_len(b"plain ascii"), 0);
+    }
+
+    /// Every truncation point of a 2/3/4-byte sequence holds exactly the dangling
+    /// prefix; the complete sequence holds nothing.
+    #[test]
+    fn suffix_len_split_multibyte_at_each_point() {
+        let two = "é".as_bytes(); // C3 A9
+        assert_eq!(incomplete_utf8_suffix_len(&two[..1]), 1);
+        assert_eq!(incomplete_utf8_suffix_len(two), 0);
+        let three = "€".as_bytes(); // E2 82 AC
+        assert_eq!(incomplete_utf8_suffix_len(&three[..1]), 1);
+        assert_eq!(incomplete_utf8_suffix_len(&three[..2]), 2);
+        assert_eq!(incomplete_utf8_suffix_len(three), 0);
+        let four = "🚀".as_bytes(); // F0 9F 9A 80
+        assert_eq!(incomplete_utf8_suffix_len(&four[..1]), 1);
+        assert_eq!(incomplete_utf8_suffix_len(&four[..2]), 2);
+        assert_eq!(incomplete_utf8_suffix_len(&four[..3]), 3);
+        assert_eq!(incomplete_utf8_suffix_len(four), 0);
+        // with an ASCII prefix in front (the realistic delta tail)
+        let mut v = b"output: ".to_vec();
+        v.extend_from_slice(&four[..2]);
+        assert_eq!(incomplete_utf8_suffix_len(&v), 2);
+    }
+
+    /// Garbage tails are EMITTED (lossy → U+FFFD), never held: lone/over-long
+    /// continuation runs and invalid leads are not an in-flight codepoint.
+    #[test]
+    fn suffix_len_invalid_tails_not_held() {
+        assert_eq!(incomplete_utf8_suffix_len(&[0x82, 0x82, 0x82, 0x82]), 0); // 4 conts, no lead
+        assert_eq!(incomplete_utf8_suffix_len(&[0x82]), 0); // lone continuation
+        assert_eq!(incomplete_utf8_suffix_len(&[b'a', 0xFF]), 0); // invalid lead
+        // complete € + a stray continuation — complete, emit (lossy handles the stray)
+        let mut v = "€".as_bytes().to_vec();
+        v.push(0x82);
+        assert_eq!(incomplete_utf8_suffix_len(&v), 0);
+    }
+
+    /// Payload math: `next` never overruns the emitted bytes; `truncated` flags
+    /// BOTH out-of-window clamps (since < base → start=base > since after eviction,
+    /// AND the stale-cursor replay where start < since); in-window is exact.
+    #[test]
+    fn delta_payload_next_and_truncated() {
+        // in-window, ASCII: next advances by the full byte count, not truncated
+        let p = delta_payload(10, 10, b"hello");
+        assert_eq!((p.base, p.next, p.truncated), (10, 15, false));
+        assert_eq!(p.data, "hello");
+        // evicted window: start (=base) > since → truncated
+        let p = delta_payload(0, 5, b"tail");
+        assert!(p.truncated);
+        assert_eq!((p.base, p.next), (5, 9));
+        // stale cursor: start (=base) < since → ALSO truncated (full-window replay)
+        let p = delta_payload(99, 5, b"tail");
+        assert!(p.truncated);
+        assert_eq!((p.base, p.next), (5, 9));
+        // empty delta at the cursor (steady-state idle poll)
+        let p = delta_payload(7, 7, b"");
+        assert_eq!((p.base, p.next, p.truncated), (7, 7, false));
+        assert!(p.data.is_empty());
+    }
+
+    /// Hold-back round-trip: a 🚀 split across two deltas reassembles EXACTLY —
+    /// the first call emits only the complete prefix (next stops at the split),
+    /// the second call (re-serving from `next`) emits the whole codepoint.
+    #[test]
+    fn delta_payload_holdback_reassembles_split_codepoint() {
+        let stream = "ok 🚀".as_bytes(); // splits inside the 4-byte rocket
+        let (head, _tail) = stream.split_at(5); // "ok " + F0 9F
+        let p1 = delta_payload(0, 0, head);
+        assert_eq!(p1.data, "ok ");
+        assert_eq!(p1.next, 3, "next must exclude the 2 held-back bytes");
+        assert!(!p1.data.contains('\u{FFFD}'), "held bytes must not be lossy-emitted");
+        // next poll re-reads from next=3 and the codepoint has completed
+        let p2 = delta_payload(p1.next, p1.next, &stream[p1.next as usize..]);
+        assert_eq!(p2.data, "🚀");
+        assert_eq!(p2.next, 7);
+        assert_eq!(format!("{}{}", p1.data, p2.data), "ok 🚀");
+    }
+
+    /// Genuinely invalid bytes still surface as U+FFFD (not held forever).
+    #[test]
+    fn delta_payload_lossy_for_invalid_bytes() {
+        let p = delta_payload(0, 0, &[b'a', 0xFF, b'b']);
+        assert_eq!(p.data, "a\u{FFFD}b");
+        assert_eq!(p.next, 3);
+    }
+}
+
+// perf-2026-06-10 seam 2: the pure worker-log pump — batching/truncation/EOF
+// semantics, no Tauri types. Ungated (compiled + run by the default test gate).
+#[cfg(test)]
+mod worker_log_pump_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// Run the pump on a thread, returning (sender, collected-batches, join).
+    fn pump_harness() -> (
+        std::sync::mpsc::Sender<String>,
+        Arc<Mutex<Vec<Vec<String>>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (tx, rx) = channel::<String>();
+        let batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = batches.clone();
+        let h = std::thread::spawn(move || {
+            pump_worker_log_lines(rx, |lines| sink.lock().unwrap().push(lines));
+        });
+        (tx, batches, h)
+    }
+
+    /// Lines sent inside one flush window coalesce into ONE batch at the deadline.
+    #[test]
+    fn pump_flushes_one_batch_on_deadline() {
+        let (tx, batches, h) = pump_harness();
+        for i in 0..3 {
+            tx.send(format!("line {i}")).unwrap();
+        }
+        // a deadline (~120ms) must pass; generous margin for CI scheduling jitter
+        std::thread::sleep(Duration::from_millis(WLOG_FLUSH_MS * 3));
+        {
+            let b = batches.lock().unwrap();
+            assert_eq!(b.len(), 1, "3 quick lines → exactly one deadline flush");
+            assert_eq!(b[0], vec!["line 0", "line 1", "line 2"]);
+        }
+        drop(tx);
+        h.join().unwrap();
+    }
+
+    /// Crossing WLOG_MAX_BATCH_BYTES flushes immediately (not at the deadline).
+    /// Deterministic: pre-load the channel + drop the sender, then run the pump
+    /// inline — it drains without ever waiting, so no scheduling jitter.
+    #[test]
+    fn pump_early_flushes_on_byte_cap() {
+        let (tx, rx) = channel::<String>();
+        let big = "x".repeat(WLOG_MAX_LINE_BYTES - 1); // under the line cap
+        let n = WLOG_MAX_BATCH_BYTES / big.len() + 1; // first n-1 stay under the cap
+        for _ in 0..n {
+            tx.send(big.clone()).unwrap();
+        }
+        tx.send("straggler".into()).unwrap();
+        drop(tx);
+        let mut batches: Vec<Vec<String>> = Vec::new();
+        pump_worker_log_lines(rx, |lines| batches.push(lines));
+        // batch 1 = the byte-cap flush (all n big lines), batch 2 = the EOF flush
+        assert_eq!(batches.len(), 2, "byte cap then EOF remainder");
+        assert_eq!(batches[0].len(), n);
+        assert_eq!(batches[1], vec!["straggler".to_string()]);
+    }
+
+    /// A monster line is truncated to ≤ cap + marker, cut on a char boundary.
+    #[test]
+    fn pump_truncates_monster_lines_on_char_boundary() {
+        let (tx, batches, h) = pump_harness();
+        // multibyte content straddling the 32 KiB cut — must not split a codepoint
+        let monster = "é".repeat(WLOG_MAX_LINE_BYTES); // 2 bytes each → 64 KiB
+        tx.send(monster).unwrap();
+        drop(tx); // EOF → final flush
+        h.join().unwrap();
+        let b = batches.lock().unwrap();
+        assert_eq!(b.len(), 1);
+        let line = &b[0][0];
+        assert!(line.len() < WLOG_MAX_LINE_BYTES + 64, "truncated + small marker");
+        assert!(line.ends_with("…[truncated — full line in the run log]"));
+        assert!(!line.contains('\u{FFFD}'), "char-boundary cut → still valid UTF-8");
+    }
+
+    /// EOF (all senders dropped) final-flushes the remainder and exits the loop.
+    #[test]
+    fn pump_final_flush_on_disconnect() {
+        let (tx, batches, h) = pump_harness();
+        tx.send("last words".into()).unwrap();
+        drop(tx);
+        h.join().unwrap(); // join proves the loop EXITED (no leaked pump thread)
+        assert_eq!(*batches.lock().unwrap(), vec![vec!["last words".to_string()]]);
+    }
+
+    /// Pathological spew (≥ WLOG_MAX_BUFFERED_LINES buffered) keeps head+tail and
+    /// elides the middle with a marker — the eval payload stays bounded.
+    /// Deterministic: pre-loaded channel, pump run inline (never waits → one window).
+    #[test]
+    fn pump_drops_middle_on_spew() {
+        let (tx, rx) = channel::<String>();
+        for i in 0..WLOG_MAX_BUFFERED_LINES {
+            tx.send(format!("{i}")).unwrap();
+        }
+        drop(tx);
+        let mut batches: Vec<Vec<String>> = Vec::new();
+        pump_worker_log_lines(rx, |lines| batches.push(lines));
+        assert_eq!(batches.len(), 1, "one spew flush, nothing left for EOF");
+        let spew = &batches[0];
+        assert_eq!(spew.len(), 201, "head(100) + marker + tail(100)");
+        assert_eq!(spew[0], "0");
+        assert!(spew[100].contains("lines elided"));
+        assert_eq!(spew[200], format!("{}", WLOG_MAX_BUFFERED_LINES - 1));
     }
 }
 
@@ -7374,6 +8073,32 @@ mod integration_tests {
         // the second pane is recorded as skipped (left for human resolution), NOT merged.
         assert!(skipped.iter().any(|s| s.pane == "p4"), "conflicting pane skipped: {skipped:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // THE LATE-COMMIT RACE (3 live sightings): a pane branch that gains its commit AFTER
+    // the report-settle assembly must still be picked up by the synthesis-time re-fold.
+    // panes_with_commits is the detector: empty before anyone commits (recon path —
+    // re-fold skipped), exactly the committed panes after; a fresh assemble over that
+    // set produces a tree CONTAINING the late work.
+    #[test]
+    fn synthesis_refold_picks_up_late_commits() {
+        let root = fixture();
+        let ids = vec!["p1".to_string(), "p2".to_string()];
+        // p1/p2 branches exist but carry NO commits yet (forked at main, no work).
+        git(&root, &["branch", "agent-teams/p1", "main"]);
+        git(&root, &["branch", "agent-teams/p2", "main"]);
+        assert!(panes_with_commits(&root, &ids).is_empty(), "no commits → recon path, no fold");
+
+        // report-settle happens here in the real flow… then p1 commits LATE:
+        branch_edit(&root, "p1", "a.txt", "alpha\nLATE-COMMIT-BY-P1\n");
+        assert_eq!(panes_with_commits(&root, &ids), vec!["p1".to_string()], "late commit detected");
+
+        // the re-fold over the detected set materializes a tree WITH the late work.
+        let res = assemble_integration_blocking(&root, "bridge-integ-refold-test", &["p1".to_string()]);
+        let wt = res.worktree.expect("integration worktree materialized");
+        let merged = std::fs::read_to_string(Path::new(&wt).join("a.txt")).unwrap();
+        assert!(merged.contains("LATE-COMMIT-BY-P1"), "tested tree carries the late commit");
+        let _ = remove_worktree(&root, "bridge-integ-refold-test", Path::new(&wt));
     }
 
     #[test]
@@ -8291,25 +9016,55 @@ mod synth_timeout_tests {
         assert_eq!(dropped.len(), 2, "string entry + empty array both dropped");
     }
 
-    // pytest exit map: 1 = real failures (Fail); 5 = no tests collected and 2/3/4 = infra
+    // pytest exit map: 1 = real failures (Fail) UNLESS the output shows pytest itself was
+    // missing from the env (Unverified); 5 = no tests collected and 2/3/4 = infra
     // (Unverified, never a false Fail); 0 = pass. Command/Cargo stay binary.
     #[test]
     fn suite_disposition_pytest_exit_map_never_false_passes() {
         let py = TestSuite::Pytest(vec!["pytest".into()]);
-        let (f, u, _) = suite_disposition(&py, true, Some(0));
+        let (f, u, _) = suite_disposition(&py, true, Some(0), "");
         assert!(!f && !u, "exit 0 = pass");
-        let (f, u, _) = suite_disposition(&py, false, Some(1));
+        let (f, u, _) = suite_disposition(&py, false, Some(1), "1 failed, 3 passed");
         assert!(f && !u, "exit 1 = real test failures");
-        let (f, u, line) = suite_disposition(&py, false, Some(5));
+        let (f, u, line) = suite_disposition(
+            &py,
+            false,
+            Some(1),
+            "/x/.venv/bin/python3: No module named pytest",
+        );
+        assert!(
+            !f && u && line.contains("UNVERIFIED"),
+            "missing-pytest exit 1 = unverified, not a false fail"
+        );
+        let (f, u, line) = suite_disposition(&py, false, Some(5), "");
         assert!(!f && u && line.contains("NO TESTS COLLECTED"), "exit 5 = unverified");
-        let (f, u, _) = suite_disposition(&py, false, Some(2));
+        let (f, u, _) = suite_disposition(&py, false, Some(2), "");
         assert!(!f && u, "infra exit = unverified, not a false fail");
-        let (f, u, _) = suite_disposition(&py, false, None);
+        let (f, u, _) = suite_disposition(&py, false, None, "");
         assert!(!f && u, "killed/no-code = unverified");
         // command gates are binary — the operator's gate said no.
         let c = TestSuite::Command(vec!["true".into()]);
-        let (f, u, _) = suite_disposition(&c, false, Some(5));
+        let (f, u, _) = suite_disposition(&c, false, Some(5), "");
         assert!(f && !u, "non-zero command gate = Fail regardless of code");
+    }
+
+    // Progress-aware settle: a worker whose log was JUST written counts as streaming; a
+    // log older than the window (backdated mtime) does not; a missing log never does.
+    #[test]
+    fn any_worker_streaming_keys_on_log_freshness() {
+        let dir = fresh_dir("streaming");
+        let ids = vec!["w0".to_string(), "w1".to_string()];
+        let win = std::time::Duration::from_secs(120);
+        // no logs at all → not streaming
+        assert!(!any_worker_streaming(&dir, &ids, win));
+        // fresh log → streaming
+        std::fs::write(dir.join("w0.log"), "line").unwrap();
+        assert!(any_worker_streaming(&dir, &ids, win));
+        // backdate it past the window → not streaming
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let f = std::fs::OpenOptions::new().write(true).open(dir.join("w0.log")).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+        assert!(!any_worker_streaming(&dir, &ids, win));
     }
 
     // The synthesizer-quality guard: a clarifying-question reply (the live-fired Earnest

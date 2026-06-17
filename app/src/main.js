@@ -3,13 +3,15 @@
 // feedback loop). No bundler: ESM-vendored xterm + withGlobalTauri.
 import { Terminal } from "/vendor/xterm.mjs";
 import { FitAddon } from "/vendor/addon-fit.mjs";
+import { WebglAddon } from "/vendor/addon-webgl.mjs";
 import { openWizard } from "./wizard.js";
 import { reconcilePlan, railMeta } from "./rail-core.js";
 import { paneIdx, survivorIdxList } from "./pane-reopen.js";
 import { expandHarnesses } from "./presets.js";
 import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench-core.js";
 import { allLivePanes } from "./bridge-panes.js";
-import { initialChat, chatReduce, classifyInput } from "./bridge-chat-core.js";
+import { initialChat, chatReduce, classifyInput, formatRoleBadge } from "./bridge-chat-core.js";
+import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -35,7 +37,7 @@ function svgIcon(symbolId) {
 }
 
 const host = document.getElementById("terminal");
-const sessions = {}; // paneId -> { term, fit, el, consumed, lastRows, lastCols }
+const sessions = {}; // paneId -> { term, fit, el, consumed, pendingWrites, polling, webgl, webglBlocked, lastRows, lastCols }
 let activeId = null; // active pane id
 
 // ---- workspaces: a frontend grouping of PTY panes (backend stays per-pane) ----
@@ -148,6 +150,16 @@ function ensureSession(id) {
     if (!hasTauri()) return;
     // broadcast mode: one keystroke → every pane in the active workspace
     // (tmux synchronize-panes / iTerm2 broadcast). Otherwise just this pane.
+    // Fan out KEYBOARD input only: xterm emits terminal REPLY traffic through this same
+    // channel — SGR mouse reports (\x1b[<…M/m), focus in/out (\x1b[I / \x1b[O), and OSC
+    // query replies (\x1b]11;rgb:… background-color probe) — and broadcasting those types
+    // them as garbage into every other pane's input line (live-fired on a commandcode
+    // pane: "[<35;28;24M…]11;rgb:0a0a/…"). Replies belong ONLY to the pane whose app
+    // asked. Arrow/function keys (\x1b[A, \x1bOP, …) don't match and still fan out.
+    if (broadcast && /^(?:\x1b\[<|\x1b\[[IO]$|\x1b\])/.test(d)) {
+      invoke("send_input", { id, data: d }); // reply traffic → the focused pane only
+      return;
+    }
     if (broadcast) {
       // a pane that died since the last keystroke rejects → mark it dead (D30) and
       // surface ONE coalesced "N dead, skipped" toast; broadcastTargets drops it next.
@@ -158,7 +170,11 @@ function ensureSession(id) {
       invoke("send_input", { id, data: d });
     }
   });
-  const s = { term, fit, el, consumed: 0, lastRows: 0, lastCols: 0 };
+  // consumed = absolute BYTE cursor for read_output_delta (CONTRACT seam 1) — seeded 0
+  // on every fresh attach (the protocol's defined fresh-consumer path: backend returns
+  // the retained tail). pendingWrites/polling = poller backpressure + in-flight latch.
+  // webgl/webglBlocked = renderer policy state (syncRenderers owns them).
+  const s = { term, fit, el, consumed: 0, pendingWrites: 0, polling: false, webgl: null, webglBlocked: false, lastRows: 0, lastCols: 0 };
   sessions[id] = s;
   return s;
 }
@@ -172,6 +188,70 @@ function fitSession(s, id) {
     s.lastRows = s.term.rows;
     s.lastCols = s.term.cols;
     invoke("resize_pty", { id, rows: s.term.rows, cols: s.term.cols });
+  }
+}
+
+// ---- renderer policy: WebGL2 on VISIBLE panes only (perf-2026-06-10, C-plan C1) ----
+// The DOM renderer rebuilds each dirty row's span-DOM per frame — N streaming TUIs ≈
+// 10-30k node churn/s. WebGL moves that to GPU draws. But WKWebView caps live WebGL
+// contexts per page (~16; the OLDEST context gets context-lost when exceeded), so we
+// attach ONLY to visible panes and dispose on hide: live contexts == visible ≤ MAX_WEBGL,
+// deterministic, and another canvas can never evict a visible terminal. Hidden panes
+// fall back to the DOM renderer, which xterm 6 already render-pauses (IntersectionObserver)
+// — they cost nothing until revealed. FitAddon behavior is untouched.
+const MAX_WEBGL = 8;
+// Field kill-switch (rollback without a rebuild): localStorage at_no_webgl="1" → never attach.
+let webglDisabled = (() => { try { return localStorage.getItem("at_no_webgl") === "1"; } catch (_) { return false; } })();
+function attachWebgl(s) {
+  if (webglDisabled || !s || s.webgl || s.webglBlocked || !s.term) return;
+  try {
+    const addon = new WebglAddon();
+    addon.onContextLoss(() => {
+      // GPU context lost (OOM / suspend / cap eviction): dispose() restores the DOM
+      // renderer (README-blessed). PERMANENT fallback for THIS pane — re-attaching on
+      // a memory-pressured GPU just flaps attach→lose→attach, worse than DOM for good.
+      try { addon.dispose(); } catch (_) {}
+      s.webgl = null;
+      s.webglBlocked = true;
+    });
+    s.term.loadAddon(addon); // throws when WebGL2 is unavailable in this webview
+    s.webgl = addon;
+  } catch (_) {
+    // Per-pane block first (review F1): getContext("webgl2") returns null TRANSIENTLY
+    // under GPU pressure / context churn, not just on missing WebGL2 — one flaky pane
+    // must not downgrade every pane for the whole session. Latch globally only when a
+    // bare capability probe agrees WebGL2 is truly absent from this webview.
+    s.webglBlocked = true;
+    try {
+      if (!document.createElement("canvas").getContext("webgl2")) webglDisabled = true;
+    } catch (_) { webglDisabled = true; }
+  }
+}
+function detachWebgl(s) {
+  if (!s || !s.webgl) return;
+  // Free the GPU context NOW, not at GC (review F2): the addon's dispose() only removes
+  // its canvas — the GL context survives until GC, and WKWebView evicts the OLDEST live
+  // context when over the cap, which can be a VISIBLE pane (→ context-loss → permanent
+  // DOM fallback). Dispose FIRST (unhooks the addon's own context-loss listener so the
+  // forced loss can't latch webglBlocked), then explicitly lose the orphaned context.
+  const addon = s.webgl;
+  s.webgl = null;
+  let gl = null;
+  try { gl = (addon._renderer && addon._renderer._gl) || addon._gl || null; } catch (_) {}
+  try { addon.dispose(); } catch (_) {}
+  try { if (gl) { const x = gl.getExtension("WEBGL_lose_context"); if (x) x.loseContext(); } } catch (_) {}
+}
+// Reconcile EVERY session's renderer against the visible set: visible panes (active
+// pane first, so it always wins a slot when a >MAX_WEBGL grid hits the cap) attach;
+// everything else disposes (frees its GPU context). Single call site: relayout()'s rAF
+// AFTER the fit pass — loadAddon against a hidden/0×0 element is the classic webgl throw.
+function syncRenderers(visibleIds) {
+  const ordered = [...visibleIds].sort((a, b) => (a === activeId ? -1 : b === activeId ? 1 : 0));
+  const want = new Set(ordered.slice(0, MAX_WEBGL));
+  for (const id of Object.keys(sessions)) {
+    const s = sessions[id];
+    if (want.has(id)) attachWebgl(s);
+    else detachWebgl(s);
   }
 }
 
@@ -223,6 +303,8 @@ function setActivePane(id) {
   }
   const s = sessions[id];
   if (s) requestAnimationFrame(() => s.term.focus());
+  resetQueueSig();  // user-driven selection: force the next queue tick to repaint
+  pollRevealNow();  // a cross-workspace click reveals hidden panes — paint them NOW
 }
 
 function setActive(id) {
@@ -243,6 +325,8 @@ function setActive(id) {
     const s = sessions[id];
     requestAnimationFrame(() => { if (s) { fitSession(s, id); s.term.focus(); } });
   }
+  resetQueueSig();  // belt+braces: active row highlight repaints next tick even if a path forgot
+  pollRevealNow();  // the focused pane may have been in the hidden poll lane — catch it up instantly
 }
 
 // Lay out the terminal host for the ACTIVE workspace only: grid (its panes
@@ -293,6 +377,9 @@ function relayout() {
       const s = sessions[id];
       if (s) fitSession(s, id);
     }
+    // renderer policy AFTER the fit pass (panes are sized + shown): visible panes get
+    // WebGL, newly-hidden ones drop their addon — keeps GPU contexts == visible set.
+    syncRenderers(visible);
     // build + place the resize handles AFTER the fit pass, so they measure the
     // settled geometry (rebuilt every relayout → always matches the current grid).
     if (gridMode && activePanes.length > 0) {
@@ -554,26 +641,91 @@ function toggleBroadcast() {
   if (activeId && sessions[activeId]) sessions[activeId].term.focus();
 }
 
-// Stream each session's output incrementally into its own terminal (in order,
-// never reset). xterm handles partial escape sequences across writes.
-async function pollOutput() {
+// Stream each session's output incrementally via the read_output_delta byte-cursor
+// protocol (CONTRACT seam 1, perf-2026-06-10). Replaces the old full-snapshot
+// read_output: payload per tick is now the actual PTY delta, not O(total scrollback),
+// and the cursor is an absolute BYTE offset owned by the backend — NEVER derived from
+// JS string lengths (UTF-16 units ≠ bytes; the old `out.length` cursor was both).
+
+// visible panes = the active workspace's panes (grid) or just the focused one — the
+// same definition relayout's rAF uses. Shared by the poller cadence + reveal hook.
+function visiblePaneIds() {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  const panes = ws ? ws.paneIds.filter((id) => sessions[id]) : [];
+  return gridMode ? panes : (activeId && sessions[activeId] ? [activeId] : []);
+}
+
+// One pane, one delta read. `polling` is the per-pane in-flight latch: the scheduler
+// tick and the out-of-band reveal poll may overlap, and two concurrent reads at the
+// same cursor would double-write the same bytes. applyDelta (pure, poll-core.js)
+// decides; this glue applies: reset BEFORE write (truncation = bytes we never saw were
+// evicted, or the pane respawned under our id — either way the parser state is stale).
+async function pollPane(id, s) {
+  if (s.polling) return;
+  s.polling = true;
+  try {
+    const delta = await invoke("read_output_delta", { id, since: s.consumed });
+    const r = applyDelta(s.consumed, delta);
+    // reset rides the WRITE QUEUE as RIS (ESC c), not term.reset() (review F3): xterm
+    // writes are async-queued, so an immediate reset() would run BEFORE chunks still
+    // queued from prior ticks parse — they'd repaint stale bytes after the "clean"
+    // reset. Through the queue, reset and replay land in order.
+    const payload = r.reset ? "\x1bc" + (r.write || "") : r.write;
+    if (payload) {
+      // backpressure accounting: count unflushed term.write callbacks; paneDue skips
+      // this pane's reads while too many are outstanding (never queue unboundedly into
+      // xterm during an output storm — the backend ring retains, the gap protocol covers).
+      s.pendingWrites++;
+      s.term.write(payload, () => { s.pendingWrites = Math.max(0, s.pendingWrites - 1); });
+      s.lastOut = Date.now(); // pane liveness signal — the Bridge stall-detector keys on this
+    }
+    s.consumed = r.consumed;
+  } finally {
+    s.polling = false;
+  }
+}
+
+let _pollTick = 0; // monotonic scheduler tick; hidden panes ride every HIDDEN_EVERY-th
+function pollOutput() {
   if (hasTauri()) {
+    _pollTick++;
+    const vis = new Set(visiblePaneIds());
+    // FIRE-AND-FORGET per pane (review F5): the per-pane `polling` latch already makes
+    // overlap with the next tick harmless, so awaiting the fleet bought nothing and a
+    // single never-settling invoke (wedged backend) would have frozen output polling
+    // for EVERY pane, forever. One wedged pane now stays latched alone; the rest poll.
     for (const id of Object.keys(sessions)) {
-      try {
-        const out = await invoke("read_output", { id });
-        const s = sessions[id];
-        if (s && out.length > s.consumed) {
-          s.term.write(out.slice(s.consumed));
-          s.consumed = out.length;
-          s.lastOut = Date.now(); // pane liveness signal — the Bridge stall-detector keys on this
-        }
-      } catch (_) {}
+      const s = sessions[id];
+      if (!s) continue;
+      if (!paneDue({ visible: vis.has(id), tick: _pollTick, pendingWrites: s.pendingWrites })) continue;
+      pollPane(id, s).catch(() => {});
     }
   }
-  setTimeout(pollOutput, 120);
+  setTimeout(pollOutput, POLL_TICK_MS);
+}
+
+// Reveal hook (workspace switch / setActive): newly-visible panes must repaint NOW,
+// not up to ~720ms later when the hidden lane's tick comes around. Out-of-band read;
+// the `polling` latch makes overlap with the scheduler tick harmless.
+function pollRevealNow() {
+  if (!hasTauri()) return;
+  for (const id of visiblePaneIds()) {
+    const s = sessions[id];
+    if (s && paneDue({ visible: true, tick: _pollTick, pendingWrites: s.pendingWrites })) {
+      pollPane(id, s).catch(() => {});
+    }
+  }
 }
 
 // ---- ranked "who needs you" rail ----
+// Render diet (perf-2026-06-10, B-plan finding 3): rail/workspaces/board are PURE
+// functions of the structural tuple queueSignature captures — skip their DOM work
+// (forced layouts + full rebuilds, every 1s, even idle) when nothing changed. The
+// sweep + reconcile side effects above the gate still run EVERY tick. _qSig is reset
+// at user-driven mutation sites (setActive/setActivePane/noteDeadPanes) as belt+braces:
+// even if some path forgot to repaint imperatively, the next tick renders.
+let _qSig = "";
+function resetQueueSig() { _qSig = ""; }
 async function pollQueue() {
   if (hasTauri()) {
     try {
@@ -602,10 +754,20 @@ async function pollQueue() {
         }
       }
       reconcilePending(all); // reload-reconcile: adopt panes admitted while we were gone
-      renderRail(queue, all);
-      renderWorkspaces(queue);
-      renderScheduler(queue);
-      renderBoard(queue, all); // 09-03 Tier A: no-op while the board is closed; auto-moves cards on state change (≤1s tick → AC-3 ≤2s)
+      const sig = queueSignature({
+        queue, all, dead, activeId, activeWs, workspaces,
+        deadPanes, pendingKeys: Object.keys(pending),
+      });
+      const changed = sig !== _qSig;
+      if (changed) {
+        renderRail(queue, all);
+        renderWorkspaces(queue);
+        renderBoard(queue, all); // 09-03 Tier A: no-op while the board is closed; auto-moves cards on state change (≤1s tick → AC-3 ≤2s)
+        _qSig = sig; // commit AFTER the renders — a throwing render must retry next tick, not freeze stale UI
+      }
+      // Scheduler is the ONE time-varying surface (elapsedLabel ticks while queued) —
+      // keep it repainting while anything is pending; otherwise only on real change.
+      if (changed || Object.keys(pending).length) renderScheduler(queue);
     } catch (_) {}
   }
   setTimeout(pollQueue, 1000);
@@ -1567,6 +1729,8 @@ function setActiveWs(wsId) {
     const s = sessions[activeId];
     requestAnimationFrame(() => { if (s) { fitSession(s, activeId); s.term.focus(); } });
   }
+  resetQueueSig();  // workspace switch: force the next queue tick to repaint
+  pollRevealNow();  // its panes were in the hidden ~750ms lane — read them NOW so reveal is instant
 }
 
 // Render the WORKSPACES list. `queue` (latest poll) drives the amber dot.
@@ -1982,7 +2146,10 @@ async function closeWorkspace(id) {
   const wsId = paneOwner(id);
   if (hasTauri()) { try { await invoke("close_workspace", { id }); } catch (_) {} }
   const s = sessions[id];
-  if (s) { try { s.term.dispose(); } catch (_) {} s.el.remove(); delete sessions[id]; }
+  // free the WebGL context BEFORE term.dispose — xterm disposes loaded addons anyway,
+  // but the explicit detach keeps the contexts==visible invariant obvious and survives
+  // any addon-manager behavior change.
+  if (s) { detachWebgl(s); try { s.term.dispose(); } catch (_) {} s.el.remove(); delete sessions[id]; }
   if (wsId && workspaces[wsId]) {
     const ws = workspaces[wsId];
     ws.paneIds = ws.paneIds.filter((p) => p !== id);
@@ -2446,12 +2613,28 @@ function renderBridgePaneRows(panes) {
   }
 }
 
-// ---- dock controller: bcEmit → chatReduce → bcRender ------------------------
+// ---- dock controller: bcEmit → chatReduce → bcScheduleRender ----------------
 // bcEmit is the single funnel; a no-op when the flag is off (byte-identical default).
+// State ALWAYS reduces (turns must accumulate while the dock is closed) — only the
+// PAINT is gated + coalesced.
 function bcEmit(event) {
   if (!bridgeChatDock) return;
   try { bcState = chatReduce(bcState, event); } catch (_) { return; }
-  bcRender();
+  bcScheduleRender();
+}
+
+// Render gate (perf-2026-06-10, B-plan finding 4): paint only when the dock is
+// actually VISIBLE (not merely feature-flagged — setPaneState emits per pane per
+// pollBridgeReady tick, and a flag-on/closed dock was full-rebuilding the hidden
+// thread N times per tick), and at most ONE bcRender per animation frame. A dock
+// opened later repaints the accumulated backlog via openBridgeDock's explicit bcRender.
+let _bcRafQueued = false;
+function bcScheduleRender() {
+  const dock = document.getElementById("bridge-dock");
+  if (!dock || dock.classList.contains("hidden")) return;
+  if (_bcRafQueued) return;
+  _bcRafQueued = true;
+  requestAnimationFrame(() => { _bcRafQueued = false; bcRender(); });
 }
 
 // Mirror #br-primary onto the dock's action button: same label, same disabled, same
@@ -2509,6 +2692,14 @@ function bcRender() {
         task.className = "bc-plan-task";
         task.textContent = d.task;
         row.append(pid, task);
+        // Surface the typed sub-agent role (omnigent envelope) when present.
+        const roleBadge = formatRoleBadge(d.role);
+        if (roleBadge) {
+          const rl = document.createElement("span");
+          rl.className = "bc-role";
+          rl.textContent = roleBadge;
+          row.appendChild(rl);
+        }
         if (t.twoWave && d.wave === "verify") {
           const w = document.createElement("span");
           w.className = "bc-wave";
@@ -2595,6 +2786,7 @@ function openBridgeDock() {
   const dock = document.getElementById("bridge-dock");
   if (!dock) return;
   dock.classList.remove("hidden");
+  bcRender(); // explicit: paint the backlog that accumulated while hidden (bcScheduleRender no-ops on a hidden dock)
   document.getElementById("bridge-btn")?.classList.add("active");
   try { localStorage.setItem("at_bridge_dock_open", "1"); } catch (_) {}
   const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
@@ -2649,6 +2841,7 @@ function openBridge() {
     document.getElementById("br-goal").value = draft;
   }
   bridgePrdPath = null;
+  bridgeShipDir = null;
   resetBridgePreview();
   restoreBridgeRun(); // re-arms an in-flight run (phase "running") or discards a ghost
   // No live run? Re-offer the LAST PRD (≤24h) — auto-synth usually finishes with the modal
@@ -2660,12 +2853,15 @@ function openBridge() {
     try { prd = JSON.parse(localStorage.getItem("at_bridge_prd") || "null"); } catch (_) { prd = null; }
     if (prd && prd.path && Date.now() - (prd.at || 0) < 86400000) {
       bridgePrdPath = prd.path;
+      bridgeShipDir = prd.shipDir || null; // PASS+folded runs re-offer "Open PR →"
       bcEmit({ type: "prd", path: prd.path });
-      setBridgePhase("prd");
+      setBridgePhase("prd", bridgeShipDir ? "Open PR →" : undefined);
       paintBridgeFlywheelGate();
       const note = document.getElementById("br-note");
       if (note) {
-        note.textContent = "Your last run's PRD is ready — review it, then Run Flywheel to ship the fix. (A HELD/REJECT verdict on a recon run means the bug is confirmed and not yet fixed — that's the Flywheel's job.)";
+        note.textContent = bridgeShipDir
+          ? "Your last run PASSED with a folded integration tree — review the doc, then Open PR."
+          : "Your last run's PRD is ready — review it, then Run Flywheel to ship the fix. (A HELD/REJECT verdict on a recon run means the bug is confirmed and not yet fixed — that's the Flywheel's job.)";
         note.classList.remove("hidden");
       }
     }
@@ -3313,7 +3509,13 @@ async function synthesizeBridge() {
     bridgeTwoWaveAuto = !Array.isArray(dispatch) && !!(dispatch && dispatch.two_wave);
     bridgePreview = tasks.filter((d) => d && d.id && d.task);
     if (bridgePreview.length === 0) { err.textContent = "Synthesis produced no tasks."; return; }
-    bcEmit({ type: "plan", tasks: bridgePreview.map((d) => ({ id: d.id, task: d.task, wave: d.wave || "code" })), twoWave: bridgeTwoWaveAuto });
+    // Carry the typed role + owns hint (omnigent Dispatch envelope) into the plan card
+    // when the backend supplied them; absent → no-op, same {id,task,wave} shape.
+    bcEmit({ type: "plan", tasks: bridgePreview.map((d) => ({
+      id: d.id, task: d.task, wave: d.wave || "code",
+      ...(d.role != null && d.role !== "" ? { role: d.role } : {}),
+      ...(Array.isArray(d.owns) && d.owns.length ? { owns: d.owns } : {}),
+    })), twoWave: bridgeTwoWaveAuto });
     const plist = document.getElementById("br-preview-list");
     plist.replaceChildren();
     for (const d of bridgePreview) {
@@ -3457,6 +3659,7 @@ async function dispatchBridge() {
   bridgeAutoFails = 0;
   bridgeReadyPrev = {};
   bridgeNudged = {};
+  bridgeAnnounced = {};
   bridgeDispatchedAt = Date.now();
   try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // a new run supersedes the old PRD
   if (bridgeRunDir) {
@@ -3560,6 +3763,7 @@ async function assembleAndDispatchVerify() {
   bridgeVerifyPending = [];
   bridgeReadyPrev = {};
   bridgeNudged = {};
+  bridgeAnnounced = {};
   bridgeDispatchedAt = Date.now(); // reset the stuck-timer for the verify wave
   try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir, goal, panes: allIds, at: bridgeDispatchedAt, twoWave: true, verify: [] })); } catch (_) {}
   if (note) {
@@ -3576,6 +3780,31 @@ async function assembleAndDispatchVerify() {
 // final "## BOUNDARIES" section — the agent finished writing, not just paused mid-output)
 // AND byte-size-stable since the last poll. A DEAD pane settles when it has no output or
 // its (truncated) output is size-stable. Own ~2.5s timer; inert unless a run is live + idle.
+// ---- spoken/visible run announcements (operator-requested continuous monitoring) ----
+// Every meaningful pane/run transition gets a toast + a SPOKEN one-liner (existing
+// non-blocking `speak` cmd → /usr/bin/say), so the operator hears which harness
+// finished / stalled / died without watching the grid. Mute: localStorage
+// at_announce = "off" (default ON).
+function paneHarnessName(id) {
+  const ws = workspaces[paneOwner(id)];
+  const m = /-p(\d+)$/.exec(id || "");
+  const idx = m ? Number(m[1]) : -1;
+  return (ws && idx >= 0 && (ws.harnesses || [])[idx]) || (ws && ws.harness) || "agent";
+}
+function announce(text) {
+  let on = true;
+  try { on = localStorage.getItem("at_announce") !== "off"; } catch (_) {}
+  if (!on) return;
+  showToast(text);
+  if (hasTauri()) invoke("speak", { text }).catch(() => {});
+}
+let bridgeAnnounced = {}; // id -> last announced state ("done"|"dead"|"stalled"); reset per dispatch
+function announcePaneOnce(id, state, text) {
+  if (bridgeAnnounced[id] === state) return;
+  bridgeAnnounced[id] = state;
+  announce(text);
+}
+
 const BRIDGE_STUCK_MS = 300000; // 5 min → stop auto-waiting, manual only
 // Stall detector (live-fired 2026-06-10: a commandcode pane lost its task after a sandbox
 // "outside workspace" dance and sat idle forever — chip read "working…", auto-synth never
@@ -3599,8 +3828,14 @@ async function pollBridgeReady() {
           ? (r.bytes === 0 || stable)               // corpse: nothing, or a stable (non-truncating) doc
           : (r.bytes > 0 && r.complete && stable);   // live: complete report + size-stable
         // live per-pane chip (open modal only — setPaneState no-ops when the row is absent)
-        if (r.dead) setPaneState(r.id, r.bytes > 0 ? "✗ died (partial report)" : "✗ dead", "bad");
-        else if (settled) setPaneState(r.id, "✓ report", "ok");
+        if (r.dead) {
+          setPaneState(r.id, r.bytes > 0 ? "✗ died (partial report)" : "✗ dead", "bad");
+          announcePaneOnce(r.id, "dead", `${paneHarnessName(r.id)} pane died${r.bytes > 0 ? " with a partial report" : ""} — needs you.`);
+        }
+        else if (settled) {
+          setPaneState(r.id, "✓ report", "ok");
+          announcePaneOnce(r.id, "done", `${paneHarnessName(r.id)} finished its report.`);
+        }
         else if (r.bytes > 0) setPaneState(r.id, "writing report…");
         else {
           // No report bytes at all: stall detection. quiet = time since the pane last
@@ -3620,6 +3855,7 @@ async function pollBridgeReady() {
               // count it settled-failed (like a corpse) so the run can CONTINUE.
               settled = true;
               setPaneState(r.id, "✗ stalled — continuing without it", "bad");
+              announcePaneOnce(r.id, "stalled", `${paneHarnessName(r.id)} pane stalled after a nudge — continuing without it.`);
             } else {
               setPaneState(r.id, "nudged — write the report…");
             }
@@ -3650,7 +3886,7 @@ async function pollBridgeReady() {
       if (allSettled && anyOutput) {
         if (bridgeAuto && !autoGaveUp) {
           if (note) note.textContent = `All agents done (${settledCount}/${total}) — building the PRD…`;
-          showToast("All agents done — building the PRD…");
+          announcePaneOnce("__all", "done", `All agents done — ${settledCount} of ${total} reports in. Building the PRD.`);
           synthesizeResults(true); // auto; one-shot via bridgeSynthBusy
         } else {
           if (note) note.textContent = `All agents done (${settledCount}/${total}).`;
@@ -3712,18 +3948,32 @@ async function synthesizeResults(auto = false) {
     bridgeCodePaneIds = [];
     bridgeIntegPath = null;
     if (bridgeUnify) {
-      // UNIFY seam: keep the modal open — the primary button becomes "Run Flywheel →"
-      // (the human reviews the doc, then the gated controller writes the PR).
+      // UNIFY seam: keep the modal open. TWO tails, picked by what the run actually was:
+      //   PASS synthesis over a REAL integration fold → the team already coded+tested; the
+      //   primary becomes "Open PR →" (push the integ branch — no flywheel re-implementation).
+      //   Anything else (recon/advisory/HELD) → "Run Flywheel →" (workers implement the fix).
       bridgePrdPath = path;
+      bridgeShipDir = null;
+      if (/(^|\/)final\.md$/.test(path)) {
+        try { await invoke("read_text_file", { path: dir + "/integration.json" }); bridgeShipDir = dir; } catch (_) {}
+      }
       // persist: auto-synth often completes with the MODAL CLOSED (the run survives close by
       // design) — without this, reopening drops the finished PRD and the user reopens to a
       // blank "Plan tasks" with no trace of their run (operator hit exactly that).
-      try { localStorage.setItem("at_bridge_prd", JSON.stringify({ path, at: Date.now() })); } catch (_) {}
+      try { localStorage.setItem("at_bridge_prd", JSON.stringify({ path, at: Date.now(), shipDir: bridgeShipDir })); } catch (_) {}
       bcEmit({ type: "prd", path });
-      setBridgePhase("prd");
+      setBridgePhase("prd", bridgeShipDir ? "Open PR →" : undefined);
       paintBridgeFlywheelGate(); // surface arm-state at the checkpoint (don't click through blind)
       const note = document.getElementById("br-note");
-      if (note) { note.textContent = "PRD ready (opened) — review it, then Run Flywheel to ship it as a PR."; note.classList.remove("hidden"); }
+      if (note) {
+        note.textContent = bridgeShipDir
+          ? "PASS — the team's work is folded + tested. Review the doc, then Open PR to ship the integration branch."
+          : "PRD ready (opened) — review it, then Run Flywheel to ship it as a PR.";
+        note.classList.remove("hidden");
+      }
+      announce(bridgeShipDir
+        ? "Synthesis done — verdict PASS. The integration tree is tested; you can open the PR."
+        : (/HELD/.test(path) ? "Synthesis done — verdict HELD. Review needed." : "PRD ready — review it, then run the flywheel."));
     } else {
       bcEmit({ type: "prd", path }); // card without the ship button (non-unify)
       closeBridge();
@@ -3739,6 +3989,35 @@ async function synthesizeResults(auto = false) {
     setBridgePhase("ready", "Retry — build PRD →");
   } finally {
     bridgeSynthBusy = false;
+  }
+}
+
+// SHIP tail state: the run dir of a PASS synthesis over a real integration fold. When set,
+// the PRD-phase primary is "Open PR →" (push the integ branch) instead of "Run Flywheel →"
+// (re-implement from findings) — the team's code is already written, folded, and tested.
+let bridgeShipDir = null;
+
+async function bridgeOpenPr() {
+  if (!bridgeShipDir || !hasTauri()) return;
+  const err = document.getElementById("br-error");
+  const note = document.getElementById("br-note");
+  if (err) err.textContent = "";
+  setBridgePhase("collecting", "Opening PR…");
+  try {
+    const url = await invoke("bridge_open_pr", { dir: bridgeShipDir });
+    try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // shipped — don't re-offer
+    announce("Pull request opened — review and merge it.");
+    showToast("PR opened — review + merge it: " + url);
+    bcEmit({ type: "info", text: "PR opened: " + url });
+    if (note) { note.textContent = "PR opened — review + merge it: " + url; note.classList.remove("hidden"); }
+    try { await invoke("open_external", { url }); } catch (_) {}
+    bridgeShipDir = null;
+    bridgePrdPath = null;
+    setBridgePhase("idle", "PR opened ✓ — new goal →");
+  } catch (e) {
+    if (err) err.textContent = "PR failed: " + String(e);
+    if (note) { note.textContent = "Manual fallback: push the integration branch from its worktree, then `gh pr create --base main --body-file <run>/final.md`."; note.classList.remove("hidden"); }
+    setBridgePhase("prd", "Open PR → (retry)");
   }
 }
 
@@ -3861,7 +4140,7 @@ if (brPrimaryEl) brPrimaryEl.onclick = () => {
   if (bridgePhase === "idle") synthesizeBridge();
   else if (bridgePhase === "preview") dispatchBridge();
   else if (bridgePhase === "ready") synthesizeResults();
-  else if (bridgePhase === "prd") runFlywheelFromPrd();
+  else if (bridgePhase === "prd") { if (bridgeShipDir) bridgeOpenPr(); else runFlywheelFromPrd(); }
 };
 // editing the goal while a plan is previewed = the plan is stale → back to "Plan tasks".
 // Every edit also persists the DRAFT (survives Cancel/reopen/restart).
@@ -3897,7 +4176,7 @@ if (brUnifyEl) {
     bridgeUnify = brUnifyEl.checked;
     try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {}
     // ship-mode turned OFF at the PRD checkpoint → there's nothing left to do here; reset.
-    if (!bridgeUnify && bridgePhase === "prd") { bridgePrdPath = null; setBridgePhase("idle"); }
+    if (!bridgeUnify && bridgePhase === "prd") { bridgePrdPath = null; bridgeShipDir = null; setBridgePhase("idle"); }
   };
 }
 // 07-04 two-wave is auto-decided per run (orchestrator emits `two_wave`) — no toggle to wire.
@@ -3958,6 +4237,7 @@ function noteDeadPanes(ids) {
   let added = false;
   for (const id of ids) { if (id && !deadPanes.has(id)) { deadPanes.add(id); _deadToastIds.add(id); added = true; } }
   if (!added) return;
+  resetQueueSig(); // death changes the rail/board tiers too — make the next tick repaint them
   renderWorkspaces(_lastQueue);
   clearTimeout(_deadToastTimer);
   _deadToastTimer = setTimeout(() => {
@@ -4606,7 +4886,8 @@ if (tauriEvent && tauriEvent.listen) {
 // Delegate workers run via `claude -p --output-format stream-json` in isolated worktrees.
 // They are NOT in list_workspaces, so they never appear in the rail (this panel is the
 // only place to observe them). The backend emits:
-//   "delegate-worker-log"    { run_id, worker, line }   — one stream-json object per line
+//   "delegate-worker-log"    { run_id, worker, lines:[..] } — batched stream-json lines
+//                            (legacy single-{line} shape still accepted; CONTRACT seam 2)
 //   "delegate-worker-status" { run_id?, worker, status, repo? }  — running | retired
 // Two invariants drive the design:
 //   (1) Listeners are registered at module load and accumulate into `dgWorkers` even while
@@ -4707,7 +4988,10 @@ function dgIngestLine(w, rawLine) {
     for (const block of content) {
       if (!block || typeof block !== "object") continue;
       if (block.type === "text" && typeof block.text === "string") {
-        const s = block.text.trim();
+        // cap at ingest (perf-2026-06-10 seam 2): a worker can emit multi-KB text
+        // blocks; the feed is a glanceable stream, and every char ingested is re-laid-
+        // out on each renderWorkers — 400 chars is plenty for the card.
+        const s = block.text.trim().slice(0, 400);
         if (s) dgPush(w, "text", s);
       } else if (block.type === "tool_use") {
         const name = typeof block.name === "string" ? block.name : "tool";
@@ -5034,6 +5318,7 @@ function renderWorkers() {
     h.textContent = `Live workers · ${workers.length}`;
     host.appendChild(h);
   }
+  const feeds = []; // scroll-pinned AFTER the build loop — see below
   for (const [id, w] of workers) {
     const card = document.createElement("div");
     card.className = "dg-worker";
@@ -5071,8 +5356,12 @@ function renderWorkers() {
     }
     card.appendChild(feed);
     host.appendChild(card);
-    feed.scrollTop = feed.scrollHeight; // pin to newest line
+    feeds.push(feed);
   }
+  // Pin every feed to its newest line in ONE trailing pass (perf-2026-06-10, C-plan
+  // finding 2): scrollHeight reads interleaved with appends forced a synchronous
+  // layout PER CARD; batching all appends first costs a single layout flush total.
+  for (const f of feeds) f.scrollTop = f.scrollHeight;
   dgUpdateStop(); // P1.6: keep the Stop button's enabled state in sync
 }
 
@@ -5096,6 +5385,24 @@ function dgUpdateBadge() {
   if (running > 0) { badge.textContent = String(running); badge.classList.remove("hidden"); }
   else if (dgWorkers.size > 0) { badge.textContent = "✓"; badge.classList.remove("hidden"); }
   else { badge.classList.add("hidden"); }
+}
+
+// rAF-coalesced flush for the worker-stream listeners (perf-2026-06-10 seam 2 /
+// B-plan B3, C-plan C-F2): listeners are INGEST-ONLY and arm this; renderWorkers +
+// dgUpdateBadge run at most ONCE per animation frame regardless of event rate —
+// instead of one full panel rebuild (≈workers × 200 line-divs + a forced layout per
+// card) PER OUTPUT LINE, during exactly the period the panel auto-opens for. The
+// armed flag IS the dirty bit; the open-check lives in the flush (not at ingest) so
+// a panel opened mid-burst paints on the very next frame.
+let _dgRafQueued = false;
+function dgScheduleRender() {
+  if (_dgRafQueued) return;
+  _dgRafQueued = true;
+  requestAnimationFrame(() => {
+    _dgRafQueued = false;
+    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
+    dgUpdateBadge();
+  });
 }
 
 function openDelegations() {
@@ -5280,12 +5587,16 @@ if (tauriEvent && tauriEvent.listen) {
     dgSeenAnyEvent = true;
     const w = dgEntry(p.worker);
     if (p.run_id && !w.runId) w.runId = p.run_id;
-    dgIngestLine(w, typeof p.line === "string" ? p.line : "");
+    // BOTH payload shapes (CONTRACT seam 2): batched {lines:[..]} — lane W1 switches
+    // the backend to per-worker ~120ms pumps in this same build — and legacy {line},
+    // so either side can land first without dropping a single worker's stream.
+    const lines = Array.isArray(p.lines) ? p.lines : (typeof p.line === "string" ? [p.line] : []);
+    for (const ln of lines) dgIngestLine(w, typeof ln === "string" ? ln : "");
     dgMaybeAutoOpen(w);
-    // Stream tick → re-render the WORKERS section ONLY. The history section (which can be large) is
-    // untouched here — that split is what keeps a long history from rebuilding on every output line.
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
-    dgUpdateBadge();
+    // INGEST-ONLY here: rendering is coalesced to ≤1 renderWorkers/frame (the rAF
+    // flush). The history section is untouched either way — that split keeps a long
+    // history from rebuilding on worker output.
+    dgScheduleRender();
   });
   tauriEvent.listen("delegate-worker-status", (e) => {
     const p = e && e.payload;
@@ -5299,9 +5610,9 @@ if (tauriEvent && tauriEvent.listen) {
     if (p.status === "retired") w.status = "retired";
     else if (p.status === "running" && w.status !== "done") w.status = "running";
     dgMaybeAutoOpen(w);
-    // Status change → WORKERS section only (a status pill flip never alters the history rows).
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
-    dgUpdateBadge();
+    // Status flips fold into the same coalesced flush as log lines (a pill change
+    // never alters the history rows, and per-event renders re-amplify under load).
+    dgScheduleRender();
   });
   // P0.2: run-level completion — ONE event per delegation after synthesis. Carries the verdict
   // (lowercase pass|hold|reject), the REAL written path (final.md | final.HELD.md), and the
@@ -5329,6 +5640,8 @@ if (tauriEvent && tauriEvent.listen) {
       harness: typeof p.harness === "string" ? p.harness : "",
       model: typeof p.model === "string" ? p.model : "",
     });
+    // spoken completion (continuous-monitoring ask): the flywheel verdict, hands-free.
+    announce(`Flywheel run finished — verdict ${p.verdict || "unknown"}${p.pr_url ? ". A pull request was opened." : "."}`);
     // A run completed → accordion-expand THIS run (newest), collapsing the rest. Re-render the
     // History panel (new row) if open, and the Delegations panel (finishing worker → done) if open.
     dgExpandedId = p.run_id;

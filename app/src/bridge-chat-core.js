@@ -48,6 +48,25 @@ function replaceLast(state, turn) {
   return { ...state, turns: [...state.turns.slice(0, -1), { ...turn, seq: last.seq }] };
 }
 
+// Typed sub-agent roles the omnigent Dispatch envelope may carry (core/roles SSOT).
+export const KNOWN_ROLES = ["coder", "builder", "tester", "coordinator", "reviewer", "scout"];
+
+// Normalize a plan task: keep id/task/wave, and CARRY role + owns when present (no-op
+// when absent — never invent fields, never drop the back-compat shape).
+function planTask(d) {
+  const t = { id: d.id, task: d.task, wave: d.wave };
+  if (d.role != null && d.role !== "") t.role = d.role;
+  if (Array.isArray(d.owns) && d.owns.length) t.owns = d.owns;
+  return t;
+}
+
+// Pure formatter for a per-task role label, e.g. "[reviewer]". Returns "" when no role
+// (main.js calls this to render the badge; DOM stays out of the pure core).
+export function formatRoleBadge(role) {
+  const r = String(role || "").trim();
+  return r ? `[${r}]` : "";
+}
+
 export function chatReduce(state, event) {
   const e = event || {};
   switch (e.type) {
@@ -64,7 +83,9 @@ export function chatReduce(state, event) {
     }
 
     case "plan":
-      return push(state, { kind: "plan", tasks: e.tasks || [], twoWave: !!e.twoWave });
+      // Preserve each task's typed role (omnigent Dispatch envelope) + owns hint when
+      // present; back-compat: a task with neither still reduces to {id,task,wave}.
+      return push(state, { kind: "plan", tasks: (e.tasks || []).map(planTask), twoWave: !!e.twoWave });
 
     case "pane": {
       const paneStates = { ...state.paneStates, [e.id]: { text: e.text, cls: e.cls || null } };
