@@ -985,6 +985,32 @@ fn codex_notify_args(
     vec!["-c".to_string(), value]
 }
 
+/// opencode turn-end wiring. opencode has no hook config, but it AUTO-LOADS plugins from
+/// `~/.config/opencode/plugins/`. Ensure-install `opencode-state-plugin.js` there
+/// (idempotent, copy-always so updates land) BEFORE an opencode pane spawns; on
+/// `session.idle` it appends a `stop` event the state-adapter maps to Done/TurnEnd.
+/// The plugin is GUARDED on `AGENT_TEAMS_PANE_ID` (set on the opencode process env), so
+/// it no-ops for the user's own opencode sessions. Best-effort: a failure never fails
+/// the spawn. (commandcode has no equivalent hook surface, so it gets no turn-end wiring.)
+fn ensure_opencode_plugin(hooks_dir: &Path) -> std::io::Result<()> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no HOME"))?;
+    install_opencode_plugin(hooks_dir, &home.join(".config/opencode/plugins"))
+}
+
+/// The copy step (split from HOME resolution so it unit-tests without env mutation):
+/// stage `opencode-state-plugin.js` from `hooks_dir` into `dest_dir` as the
+/// auto-loaded `agent-teams-state.js`. Idempotent (copy-always overwrites).
+fn install_opencode_plugin(hooks_dir: &Path, dest_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest_dir)?;
+    std::fs::copy(
+        hooks_dir.join("opencode-state-plugin.js"),
+        dest_dir.join("agent-teams-state.js"),
+    )?;
+    Ok(())
+}
+
 impl Supervisor {
     /// Inject hooks (unless Bash test harness), open a PTY, spawn the harness in
     /// the worktree with `AGENT_TEAMS_STATE_DIR` set, and start draining output.
@@ -1095,6 +1121,17 @@ impl Supervisor {
             {
                 eprintln!(
                     "[agent-teams] write_spawn_ready_event failed (pane may stay state-blind): {e}"
+                );
+            }
+        }
+
+        // opencode turn-end: ensure the auto-loaded plugin is installed BEFORE the
+        // opencode process starts (it writes `stop` on session.idle → Done/TurnEnd).
+        // Non-worker opencode panes only; best-effort.
+        if matches!(spec.harness, Harness::OpenCode) && !spec.is_worker {
+            if let Err(e) = ensure_opencode_plugin(hooks_dir) {
+                eprintln!(
+                    "[agent-teams] ensure_opencode_plugin failed (opencode pane has no turn-end): {e}"
                 );
             }
         }
@@ -1401,6 +1438,34 @@ mod tests {
         assert!(codex_notify_args(Harness::Claude, false, hooks, "ws7-p0", state).is_empty());
         assert!(codex_notify_args(Harness::CommandCode, false, hooks, "ws7-p3", state).is_empty());
         assert!(codex_notify_args(Harness::Codex, true, hooks, "ws7-w1", state).is_empty());
+    }
+
+    // opencode turn-end: the plugin stages into the (auto-load) dest dir as
+    // agent-teams-state.js, idempotently (copy-always overwrites on a repeat call).
+    #[test]
+    fn install_opencode_plugin_stages_into_dest() {
+        let root = std::env::temp_dir().join(format!(
+            "at-ocplugin-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let hooks = root.join("hooks");
+        let dest = root.join("plugins");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("opencode-state-plugin.js"), "// plugin v1\n").unwrap();
+
+        install_opencode_plugin(&hooks, &dest).expect("install");
+        let out = dest.join("agent-teams-state.js");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "// plugin v1\n");
+
+        // copy-always: a changed source overwrites on the next call (idempotent install)
+        std::fs::write(hooks.join("opencode-state-plugin.js"), "// plugin v2\n").unwrap();
+        install_opencode_plugin(&hooks, &dest).expect("install again");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "// plugin v2\n");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `end()` always equals the TOTAL bytes ever pushed, across many compactions —
