@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { initialChat, chatReduce, classifyInput, parseSpawn, KNOWN_HARNESSES } from "./bridge-chat-core.js";
+import { initialChat, chatReduce, classifyInput, parseSpawn, formatRoleBadge, KNOWN_HARNESSES, KNOWN_ROLES } from "./bridge-chat-core.js";
 
 const reduceAll = (events, s = initialChat()) => events.reduce(chatReduce, s);
 
@@ -94,6 +94,33 @@ describe("chatReduce", () => {
     expect(s.prd).toMatchObject({ path: "/tmp/final.md", verdictHint: "hold" });
   });
 
+  it("plan carries each task's typed role + owns when present (omnigent envelope)", () => {
+    const s = chatReduce(initialChat(), {
+      type: "plan",
+      twoWave: true,
+      tasks: [
+        { id: "a-p0", task: "write core", wave: "code", role: "coder", owns: ["core/foo/src"] },
+        { id: "a-p1", task: "review tree", wave: "verify", role: "reviewer" },
+        { id: "a-p2", task: "recon", wave: "code" }, // no role → still reduces fine
+      ],
+    });
+    const tasks = s.turns[0].tasks;
+    expect(tasks[0]).toMatchObject({ id: "a-p0", role: "coder", owns: ["core/foo/src"] });
+    expect(tasks[1]).toMatchObject({ id: "a-p1", role: "reviewer" });
+    expect(tasks[1].owns).toBeUndefined(); // no owns supplied → field absent, not []
+    expect(tasks[2]).toMatchObject({ id: "a-p2", task: "recon", wave: "code" });
+    expect(tasks[2].role).toBeUndefined(); // back-compat: roleless task carries no role
+  });
+
+  it("plan back-compat: empty-string role and empty owns are dropped, not stored", () => {
+    const s = chatReduce(initialChat(), {
+      type: "plan",
+      tasks: [{ id: "a-p0", task: "t", wave: "code", role: "", owns: [] }],
+    });
+    expect(s.turns[0].tasks[0].role).toBeUndefined();
+    expect(s.turns[0].tasks[0].owns).toBeUndefined();
+  });
+
   it("caps at 200 turns from the front but retains the latest plan + prd cards", () => {
     let s = reduceAll([
       { type: "plan", tasks: [], twoWave: false },
@@ -176,5 +203,19 @@ describe("parseSpawn", () => {
     expect(parseSpawn("spin up 2 codex", ["claude"])).toBeNull();
     expect(parseSpawn("spin up 2 mybox", ["mybox"])).toEqual({ count: 2, harnesses: ["mybox", "mybox"] });
     expect(KNOWN_HARNESSES).toContain("claude");
+  });
+});
+
+describe("formatRoleBadge", () => {
+  it("brackets a present role and is empty for absent/blank role", () => {
+    expect(formatRoleBadge("reviewer")).toBe("[reviewer]");
+    expect(formatRoleBadge("  tester ")).toBe("[tester]");
+    expect(formatRoleBadge("")).toBe("");
+    expect(formatRoleBadge(null)).toBe("");
+    expect(formatRoleBadge(undefined)).toBe("");
+  });
+
+  it("KNOWN_ROLES covers the orchestration role vocabulary", () => {
+    expect(KNOWN_ROLES).toEqual(expect.arrayContaining(["coder", "tester", "coordinator", "reviewer", "scout"]));
   });
 });

@@ -5393,6 +5393,57 @@ fn delegate_controller(
         return;
     }
 
+    // The security-critical TAIL (fold → COORDINATE slot → verdict/synthesize → push+PR → emit)
+    // is factored into `flywheel_tail` so BOTH entry substrates (headless auto-create AND the
+    // live-pane reuse path, SYNTHESIS §3/§4) share ONE owner for the kill-switch re-check, the
+    // integ_clean gate, and the single PR action. Pure code-motion — behavior byte-identical.
+    flywheel_tail(
+        &app,
+        &repo,
+        run_id,
+        &dirp,
+        &dispatched_ids,
+        goal,
+        model.as_deref(),
+        &harness_wire,
+        write_mode,
+        ship_mode,
+        workspace_id,
+        initiator,
+        mapping.usage,
+        &cancelled,
+        &say_back,
+    );
+    // `_guard` drops here → kills+sweeps the workers + releases the in-flight slot.
+}
+
+/// The security-critical FLYWHEEL TAIL, factored out of `delegate_controller` (SYNTHESIS §4).
+/// Runs INSIDE the same detached thread under the controller's `DelegateGuard`, so the kill-switch
+/// re-check immediately before the push, the `integ_clean` PR gate, and the single
+/// `flywheel_push_and_pr` action all stay in ONE Rust owner. Pure extraction — byte-identical to
+/// the inline tail it replaced (no gate, kill-switch, integ_clean, or PR-condition change).
+///
+/// `cancelled` is the controller's kill-switch poll (`delegate_cancel` OR `autonomy_ceiling`→L0,
+/// FR-14); `say_back` writes one normalized line to the parent PTY.
+#[cfg(feature = "delegate-live")]
+#[allow(clippy::too_many_arguments)]
+fn flywheel_tail(
+    app: &tauri::AppHandle,
+    repo: &str,
+    run_id: &str,
+    dirp: &Path,
+    dispatched_ids: &[String],
+    goal: &str,
+    model: Option<&str>,
+    harness_wire: &str,
+    write_mode: bool,
+    ship_mode: bool,
+    workspace_id: &str,
+    initiator: &str,
+    orchestrator_usage: ClaudeUsage,
+    cancelled: &dyn Fn() -> bool,
+    say_back: &dyn Fn(&str),
+) {
     // Fail-loud non-committer guard (esp. the experimental non-claude harnesses, which can't be
     // live-verified without their own auth/credits): a write-mode worker's contract is to COMMIT
     // its fix on `agent-teams/<id>`. If a worker exited with NO commit, the fold silently skips it
@@ -5469,10 +5520,10 @@ fn delegate_controller(
                         Path::new(wt),
                         &pending,
                         goal,
-                        model.as_deref(),
+                        model,
                         DELEGATE_COORD_ITER_CAP,
-                        &cancelled,
-                        &say_back,
+                        cancelled,
+                        say_back,
                     );
                     say_back(if integ_clean {
                         "[flywheel] coordinator reconciled every conflict — integration tree is coherent + tests green"
@@ -5485,14 +5536,20 @@ fn delegate_controller(
         }
     }
 
+    // COORDINATE slot (P2, gated) — inert pass-through in P0; no coordinator runs here.
+    // SYNTHESIS §3 ⑩/§6 reserve this seam (between the FOLD above and the VERDICT below) for the
+    // future cross-slice coordinator gate. In P0 it is a deliberate no-op: it must NOT call any
+    // coordinator, MUST NOT touch the fold result or `integ_clean`. The conflict-path reconcile
+    // inside the FOLD block above is the existing WIP behavior and is left byte-for-byte unchanged.
+
     // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the controller
     // thread is already blocking, so no async/spawn_blocking re-entry).
     match delegate_synthesize(app.state::<AppState>().inner(), &dirp, goal) {
         Ok(res) => {
             // Token/cost meter: orchestrator (mapping.usage) + EVERY worker (its stream-json log's
             // result event) + the synthesizer (res.usage), summed into ONE run total for the card.
-            let mut usage = mapping.usage;
-            for id in &dispatched_ids {
+            let mut usage = orchestrator_usage;
+            for id in dispatched_ids {
                 usage.add(&ClaudeUsage::from_stream_log(&dirp.join(format!("{id}.log"))));
             }
             usage.add(&res.usage);
@@ -5563,7 +5620,7 @@ fn delegate_controller(
             let record = DelegateRunRecord {
                 run_id: run_id.to_string(),
                 ts_ms,
-                repo: repo.clone(),
+                repo: repo.to_string(),
                 // FULL prompt preserved (no truncation) — the audit trail's whole point is "what
                 // exactly did I send + what did it cost". Goals are human-typed; size is a non-issue.
                 goal: goal.to_string(),
@@ -5574,8 +5631,8 @@ fn delegate_controller(
                 usage,
                 workspace_id: workspace_id.to_string(), // History scope (v2)
                 initiator: initiator.to_string(),       // "human" | "agent" — History shows human only
-                harness: harness_wire.clone(),          // which worker harness ran (History comparison)
-                model: model.clone().unwrap_or_default(), // pinned model ("" = harness default)
+                harness: harness_wire.to_string(),       // which worker harness ran (History comparison)
+                model: model.map(|s| s.to_string()).unwrap_or_default(), // pinned model ("" = harness default)
             };
             append_delegate_run_record(&app.state::<AppState>().state_root, &record);
             // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
@@ -5599,14 +5656,15 @@ fn delegate_controller(
                     "initiator": initiator,
                     // Harness/model used — History shows it for cross-run comparison.
                     "harness": harness_wire,
-                    "model": model.clone().unwrap_or_default(),
+                    "model": model.map(|s| s.to_string()).unwrap_or_default(),
                 }),
             );
             say_back(&digest);
         }
         Err(e) => say_back(&format!("[delegate] synthesis failed: {e}")),
     }
-    // `_guard` drops here → kills+sweeps the workers + releases the in-flight slot.
+    // Returns to delegate_controller, whose `_guard` then drops → kills+sweeps the workers +
+    // releases the in-flight slot.
 }
 
 /// SYNC fan-in for the delegate controller. Mirrors `bridge_synthesize`'s ground-truthing —

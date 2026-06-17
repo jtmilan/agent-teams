@@ -10,7 +10,7 @@ import { paneIdx, survivorIdxList } from "./pane-reopen.js";
 import { expandHarnesses } from "./presets.js";
 import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench-core.js";
 import { allLivePanes } from "./bridge-panes.js";
-import { initialChat, chatReduce, classifyInput } from "./bridge-chat-core.js";
+import { initialChat, chatReduce, classifyInput, formatRoleBadge } from "./bridge-chat-core.js";
 import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
 
 function tauriInvoke() {
@@ -2692,6 +2692,14 @@ function bcRender() {
         task.className = "bc-plan-task";
         task.textContent = d.task;
         row.append(pid, task);
+        // Surface the typed sub-agent role (omnigent envelope) when present.
+        const roleBadge = formatRoleBadge(d.role);
+        if (roleBadge) {
+          const rl = document.createElement("span");
+          rl.className = "bc-role";
+          rl.textContent = roleBadge;
+          row.appendChild(rl);
+        }
         if (t.twoWave && d.wave === "verify") {
           const w = document.createElement("span");
           w.className = "bc-wave";
@@ -3501,7 +3509,13 @@ async function synthesizeBridge() {
     bridgeTwoWaveAuto = !Array.isArray(dispatch) && !!(dispatch && dispatch.two_wave);
     bridgePreview = tasks.filter((d) => d && d.id && d.task);
     if (bridgePreview.length === 0) { err.textContent = "Synthesis produced no tasks."; return; }
-    bcEmit({ type: "plan", tasks: bridgePreview.map((d) => ({ id: d.id, task: d.task, wave: d.wave || "code" })), twoWave: bridgeTwoWaveAuto });
+    // Carry the typed role + owns hint (omnigent Dispatch envelope) into the plan card
+    // when the backend supplied them; absent → no-op, same {id,task,wave} shape.
+    bcEmit({ type: "plan", tasks: bridgePreview.map((d) => ({
+      id: d.id, task: d.task, wave: d.wave || "code",
+      ...(d.role != null && d.role !== "" ? { role: d.role } : {}),
+      ...(Array.isArray(d.owns) && d.owns.length ? { owns: d.owns } : {}),
+    })), twoWave: bridgeTwoWaveAuto });
     const plist = document.getElementById("br-preview-list");
     plist.replaceChildren();
     for (const d of bridgePreview) {
