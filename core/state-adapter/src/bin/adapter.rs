@@ -144,6 +144,9 @@ fn harness_str(h: Harness) -> &'static str {
     match h {
         Harness::Claude => "claude",
         Harness::Cursor => "cursor",
+        Harness::Codex => "codex",
+        Harness::CommandCode => "commandcode",
+        Harness::OpenCode => "opencode",
     }
 }
 

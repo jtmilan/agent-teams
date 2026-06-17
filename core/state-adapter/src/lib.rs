@@ -23,6 +23,13 @@ pub mod watch;
 pub enum Harness {
     Claude,
     Cursor,
+    /// State-blind agent harnesses — no native `SessionStart`/`Stop` hooks. The
+    /// supervisor writes a SYNTHETIC `SessionStart` event at spawn (see supervisor
+    /// `write_spawn_ready_event`) so the adapter sees them as `Working` the instant
+    /// they spawn, instead of producing ZERO events and being invisible to the queue.
+    Codex,
+    CommandCode,
+    OpenCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +140,18 @@ pub fn normalize(ev: &RawEvent) -> AgentState {
         (Cursor, "stop") => (Done, Some(TurnEnd)),
         // Not a hook — surfaced via stderr by a Phase-02 supervisor; needs_human=false.
         (Cursor, "resource_exhausted") => (Waiting, Some(RateLimit)),
+
+        // ---- codex / commandcode / opencode: state-blind harnesses ----
+        // No native SessionStart hook, so the supervisor writes a SYNTHETIC one at
+        // spawn (write_spawn_ready_event) → Working, the SAME baseline claude/cursor
+        // get from their real SessionStart. codex's only turn-end signal is `notify`
+        // (its global config hook) → Done; commandcode/opencode have no turn-end hook
+        // yet, so they stay Working until one lands (the catch-all keeps any other
+        // event Working — never a false block).
+        (Codex, "SessionStart")
+        | (CommandCode, "SessionStart")
+        | (OpenCode, "SessionStart") => (Working, None),
+        (Codex, "notify") => (Done, Some(TurnEnd)),
 
         // ---- unknown event: assume the agent is working, never a false block ----
         _ => (Working, None),
@@ -394,7 +413,13 @@ mod tests {
 
     #[test]
     fn normalize_never_panics_over_matrix() {
-        let harnesses = [Harness::Claude, Harness::Cursor];
+        let harnesses = [
+            Harness::Claude,
+            Harness::Cursor,
+            Harness::Codex,
+            Harness::CommandCode,
+            Harness::OpenCode,
+        ];
         let events = [
             // claude
             "SessionStart",
@@ -453,7 +478,13 @@ mod tests {
             "permissionrequest",
             "Stop ",
         ];
-        for &h in &[Harness::Claude, Harness::Cursor] {
+        for &h in &[
+            Harness::Claude,
+            Harness::Cursor,
+            Harness::Codex,
+            Harness::CommandCode,
+            Harness::OpenCode,
+        ] {
             for &e in &unknowns {
                 for &d in &[None, Some(Decision::Allow), Some(Decision::Defer)] {
                     let st = normalize(&ev(h, e, d));
@@ -473,6 +504,25 @@ mod tests {
         assert_eq!(st.state, State::Waiting);
         assert_eq!(st.waiting_reason, Some(WaitingReason::RateLimit));
         assert!(!st.needs_human);
+    }
+
+    #[test]
+    fn state_blind_harness_synthetic_sessionstart_is_working_visible() {
+        // The dogfood fix: codex/commandcode/opencode have no native SessionStart hook,
+        // so the supervisor writes a SYNTHETIC one at spawn (write_spawn_ready_event).
+        // The adapter must recognize these harnesses and surface them as Working — the
+        // same baseline claude/cursor get — instead of dropping them / blocking.
+        for h in [Harness::Codex, Harness::CommandCode, Harness::OpenCode] {
+            let st = normalize(&ev(h, "SessionStart", None));
+            assert_eq!(st.state, State::Working, "{h:?} SessionStart → Working");
+            assert_eq!(st.waiting_reason, None, "{h:?} SessionStart has no reason");
+            assert!(!st.needs_human, "{h:?} SessionStart never needs human");
+        }
+        // codex's only turn-end signal (its `notify` hook) → Done/TurnEnd, not a block.
+        let done = normalize(&ev(Harness::Codex, "notify", None));
+        assert_eq!(done.state, State::Done);
+        assert_eq!(done.waiting_reason, Some(WaitingReason::TurnEnd));
+        assert!(!done.needs_human);
     }
 
     #[test]
