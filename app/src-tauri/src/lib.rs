@@ -1381,6 +1381,8 @@ fn stage_hooks(src: &std::path::Path) -> Option<PathBuf> {
     std::fs::create_dir_all(&dest).ok()?;
     for name in [
         "state-writer.sh",
+        // codex turn-end writer (invoked via the supervisor's per-pane `-c notify=...`).
+        "codex-notify.sh",
         "claude-hooks.tmpl.json",
         "cursor-hooks.tmpl.json",
         // 16-01 / D56: the MCP-config templates inject_mcp_config renders per pane.
@@ -1397,11 +1399,14 @@ fn stage_hooks(src: &std::path::Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let writer = dest.join("state-writer.sh");
-        if let Ok(meta) = std::fs::metadata(&writer) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = std::fs::set_permissions(&writer, perms);
+        // Both injected shell writers must be executable in the staged (packaged) dir.
+        for sh in ["state-writer.sh", "codex-notify.sh"] {
+            let p = dest.join(sh);
+            if let Ok(meta) = std::fs::metadata(&p) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&p, perms);
+            }
         }
     }
     Some(dest)

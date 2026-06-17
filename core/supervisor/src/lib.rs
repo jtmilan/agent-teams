@@ -953,6 +953,38 @@ fn write_spawn_ready_event(state_root: &Path, wsid: &str, wire: &str) -> std::io
     f.write_all(line.as_bytes())
 }
 
+/// codex turn-end wiring. codex's ONLY turn signal is its `notify` hook, so the
+/// supervisor overrides it PER-PANE (keeping the user's GLOBAL `notify` — e.g.
+/// BridgeSpace — untouched) to point at `codex-notify.sh`, which appends a `notify`
+/// event the state-adapter maps to `Done`/`TurnEnd`. (The synthetic `SessionStart` only
+/// covers spawn/ready; this covers turn-end.) Returns the `-c notify=[...]` override
+/// args; `[]` for non-codex / worker panes. `wsid` + `state_root` ride as args
+/// (deterministic — does NOT rely on the notify subprocess inheriting the pane env);
+/// codex appends its own JSON payload after these. The value is TOML (codex `-c` parses
+/// it; arrays supported, verified against codex-cli 0.139).
+fn codex_notify_args(
+    harness: Harness,
+    is_worker: bool,
+    hooks_dir: &Path,
+    wsid: &str,
+    state_root: &Path,
+) -> Vec<String> {
+    if is_worker || !matches!(harness, Harness::Codex) {
+        return vec![];
+    }
+    let script = hooks_dir.join("codex-notify.sh");
+    // TOML array; `{:?}` double-quotes each element. macOS paths/wsid carry no quotes or
+    // backslashes, so Rust debug-quoting is valid TOML — and a space inside a quoted
+    // element is fine (codex passes each array element as a separate argv to `bash`).
+    let value = format!(
+        "notify=[\"bash\", {:?}, {:?}, {:?}]",
+        script.to_string_lossy(),
+        wsid,
+        state_root.to_string_lossy(),
+    );
+    vec!["-c".to_string(), value]
+}
+
 impl Supervisor {
     /// Inject hooks (unless Bash test harness), open a PTY, spawn the harness in
     /// the worktree with `AGENT_TEAMS_STATE_DIR` set, and start draining output.
@@ -1116,6 +1148,12 @@ impl Supervisor {
         // PTY workers are never flywheel write-mode (write-mode is the headless flywheel path
         // in spawn_headless_worker); report-only allowlist here.
         for arg in worker_args(spec.harness, spec.is_worker, false, &spec.extra_dirs) {
+            cmd.arg(arg);
+        }
+        // codex turn-end: per-pane `-c notify=...` override → codex-notify.sh appends a
+        // `notify` event (→ Done/TurnEnd). `[]` for non-codex / worker panes; the user's
+        // global notify is untouched.
+        for arg in codex_notify_args(spec.harness, spec.is_worker, hooks_dir, &spec.id, state_root) {
             cmd.arg(arg);
         }
         cmd.cwd(&spec.worktree);
@@ -1337,6 +1375,32 @@ mod tests {
         assert_eq!(body2.lines().count(), 2, "second call appends");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // codex turn-end: the `-c notify=[...]` override is emitted ONLY for a codex human
+    // pane, carries the script + wsid + (spaced) state dir, and is empty for non-codex
+    // and for codex WORKERS (human-invisible) — so the user's global notify is untouched.
+    #[test]
+    fn codex_notify_args_overrides_only_codex_human_panes() {
+        let hooks = std::path::Path::new("/abs/hooks");
+        let state = std::path::Path::new("/Users/x/Application Support/agent-teams");
+
+        let a = codex_notify_args(Harness::Codex, false, hooks, "ws7-p1", state);
+        assert_eq!(a.len(), 2, "two args: -c <value>");
+        assert_eq!(a[0], "-c");
+        assert!(a[1].starts_with("notify=["), "TOML notify array: {}", a[1]);
+        assert!(a[1].contains("/abs/hooks/codex-notify.sh"), "script path: {}", a[1]);
+        assert!(a[1].contains("ws7-p1"), "wsid: {}", a[1]);
+        assert!(
+            a[1].contains("Application Support/agent-teams"),
+            "state dir (spaced path preserved): {}",
+            a[1]
+        );
+
+        // non-codex panes + codex workers → no override (global notify untouched)
+        assert!(codex_notify_args(Harness::Claude, false, hooks, "ws7-p0", state).is_empty());
+        assert!(codex_notify_args(Harness::CommandCode, false, hooks, "ws7-p3", state).is_empty());
+        assert!(codex_notify_args(Harness::Codex, true, hooks, "ws7-w1", state).is_empty());
     }
 
     /// `end()` always equals the TOTAL bytes ever pushed, across many compactions —
