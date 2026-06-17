@@ -111,6 +111,50 @@ struct WorkspaceResult {
     workspace: Option<QueueRow>,
 }
 
+/// schemars (1.x) tags `u64`/`u32` fields with `"format":"uint64"`/`"uint32"`,
+/// which are NOT standard JSON-Schema formats. Strict MCP clients (e.g. opencode)
+/// log `unknown format … ignored in schema` for every such field on connect. This
+/// strips those numeric format hints from a schema object in place. Purely
+/// cosmetic — the field stays an integer; only the unrecognized `format` tag goes.
+fn strip_numeric_formats(map: &mut serde_json::Map<String, serde_json::Value>) {
+    const NUMERIC_FORMATS: &[&str] = &[
+        "uint", "uint8", "uint16", "uint32", "uint64", "uint128", "int", "int8",
+        "int16", "int32", "int64", "int128", "float", "double",
+    ];
+    if let Some(serde_json::Value::String(fmt)) = map.get("format") {
+        if NUMERIC_FORMATS.contains(&fmt.as_str()) {
+            map.remove("format");
+        }
+    }
+    for value in map.values_mut() {
+        strip_numeric_formats_in_value(value);
+    }
+}
+
+fn strip_numeric_formats_in_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => strip_numeric_formats(map),
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                strip_numeric_formats_in_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Apply [`strip_numeric_formats`] to every registered tool's input + output schema
+/// (walks `$defs` too). Called once after the routers are merged, so every served
+/// tool — read, memory, task, mutation — is sanitized regardless of feature flags.
+fn sanitize_tool_schemas(router: &mut ToolRouter<TeamServer>) {
+    for route in router.map.values_mut() {
+        strip_numeric_formats(std::sync::Arc::make_mut(&mut route.attr.input_schema));
+        if let Some(output) = route.attr.output_schema.as_mut() {
+            strip_numeric_formats(std::sync::Arc::make_mut(output));
+        }
+    }
+}
+
 #[tool_router]
 impl TeamServer {
     fn new(state_dir: PathBuf) -> Self {
@@ -127,6 +171,9 @@ impl TeamServer {
         router.merge(Self::memory_tool_router());
         #[cfg(feature = "task-tools")]
         router.merge(Self::task_tool_router());
+        // Strip non-standard numeric `format` hints (schemars u64/u32 → "uint64"/
+        // "uint32") so strict clients (opencode) don't log `unknown format` per field.
+        sanitize_tool_schemas(&mut router);
         Self {
             state_dir,
             tool_router: router,
@@ -705,5 +752,41 @@ mod gate_tests {
             panic!("disabled mutations must be refused on the router path too");
         };
         assert!(err.message.contains("MUTATIONS_DISABLED"), "got: {}", err.message);
+    }
+}
+
+#[cfg(test)]
+mod format_strip_tests {
+    use super::strip_numeric_formats_in_value;
+    use serde_json::json;
+
+    #[test]
+    fn strips_numeric_formats_at_every_depth_but_keeps_string_formats() {
+        let mut v = json!({
+            "type": "object",
+            "properties": { "since": { "type": "integer", "format": "uint64" } },
+            "$defs": {
+                "Row": {
+                    "type": "object",
+                    "properties": {
+                        "score": { "type": "integer", "format": "uint32" },
+                        "when": { "type": "string", "format": "date-time" },
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "integer", "format": "int64" }
+                        }
+                    }
+                }
+            }
+        });
+        strip_numeric_formats_in_value(&mut v);
+        // numeric formats gone at top level, inside $defs, and in array items
+        assert!(v["properties"]["since"].get("format").is_none());
+        assert!(v["$defs"]["Row"]["properties"]["score"].get("format").is_none());
+        assert!(v["$defs"]["Row"]["properties"]["items"]["items"]
+            .get("format")
+            .is_none());
+        // standard string formats are preserved
+        assert_eq!(v["$defs"]["Row"]["properties"]["when"]["format"], "date-time");
     }
 }
