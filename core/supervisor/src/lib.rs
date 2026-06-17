@@ -1025,6 +1025,67 @@ fn iso8601_utc_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
+/// Serializes the read-modify-write of the SHARED `~/.claude.json` so concurrent claude
+/// pane spawns can't corrupt the operator's real config.
+static CLAUDE_JSON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Pure: given the existing `~/.claude.json` text + an absolute project path, return the
+/// patched JSON with `projects[path]` carrying the trust/onboarding keys claude gates on.
+/// Preserves all other content losslessly (serde round-trip). Errs if the input is not a
+/// JSON object, so the caller SKIPS rather than clobbering a malformed/foreign file.
+fn claude_trust_patched_json(existing: &str, project_path: &str) -> Result<String, String> {
+    let mut root: serde_json::Value =
+        serde_json::from_str(existing).map_err(|e| format!("parse: {e}"))?;
+    let obj = root.as_object_mut().ok_or("~/.claude.json is not a JSON object")?;
+    let projects = obj
+        .entry("projects")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or("projects is not an object")?;
+    let entry = projects
+        .entry(project_path.to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or("project entry is not an object")?;
+    entry.insert("hasTrustDialogAccepted".into(), serde_json::Value::Bool(true));
+    entry.insert("hasCompletedProjectOnboarding".into(), serde_json::Value::Bool(true));
+    let seen_ok = entry
+        .get("projectOnboardingSeenCount")
+        .and_then(|v| v.as_u64())
+        .map_or(false, |n| n >= 1);
+    if !seen_ok {
+        entry.insert("projectOnboardingSeenCount".into(), serde_json::Value::from(1));
+    }
+    serde_json::to_string(&root).map_err(|e| format!("serialize: {e}"))
+}
+
+/// Pre-seed Claude's per-project trust so a freshly-spawned claude PANE (interactive TUI)
+/// doesn't block on the first-launch "Do you trust the files in this folder?" dialog — the
+/// pane's cwd is a brand-new per-workspace worktree absent from ~/.claude.json, so the dialog
+/// fires and EATS the first dispatched input (a second send works once it's dismissed). claude
+/// exposes NO interactive trust-skip flag, so (mirroring [`preseed_cursor_trust`]) we pre-seed
+/// the config keys it gates on. Best-effort + idempotent; serialized ([`CLAUDE_JSON_LOCK`]) +
+/// atomic (tmp+rename) so a concurrent spawn never corrupts the real config. Reads `$HOME`,
+/// never changes it. Skips (Err) if ~/.claude.json is absent/unparseable — never writes a
+/// partial config that could shadow the operator's real one.
+fn preseed_claude_trust(worktree: &Path) -> std::io::Result<()> {
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "HOME unset"))?;
+    let cfg = PathBuf::from(home).join(".claude.json");
+    let abs = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    let key = abs.to_string_lossy();
+
+    let _guard = CLAUDE_JSON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = std::fs::read_to_string(&cfg)?; // absent ⇒ Err ⇒ best-effort skip upstream
+    let patched = claude_trust_patched_json(&existing, &key)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = cfg.with_extension("json.agent-teams.tmp");
+    std::fs::write(&tmp, patched)?;
+    std::fs::rename(&tmp, &cfg)
+}
+
 /// codex turn-end wiring. codex's ONLY turn signal is its `notify` hook, so the
 /// supervisor overrides it PER-PANE (keeping the user's GLOBAL `notify` — e.g.
 /// BridgeSpace — untouched) to point at `codex-notify.sh`, which appends a `notify`
@@ -1139,6 +1200,16 @@ impl Supervisor {
             // Claude does NOT get a rule file — it gets the --append-system-prompt
             // CLI flag below; bash gets neither. Best-effort: a write failure degrades
             // to "no persona in this cursor pane" rather than failing the spawn.
+            // Claude pane: pre-seed per-project trust so the interactive TUI doesn't stall on
+            // the first-launch "Do you trust the files in this folder?" dialog (no CLI flag
+            // skips it — see preseed_claude_trust). Best-effort, mirrors the cursor pre-seed.
+            if matches!(spec.harness, Harness::Claude) {
+                if let Err(e) = preseed_claude_trust(&spec.worktree) {
+                    eprintln!(
+                        "[agent-teams] preseed_claude_trust failed (claude pane may show the trust dialog): {e}"
+                    );
+                }
+            }
             if matches!(spec.harness, Harness::Cursor) {
                 // Pre-seed cursor's workspace-trust marker BEFORE the pane spawns, so the
                 // interactive TUI doesn't stall on the "Workspace Trust Required" modal
@@ -1522,6 +1593,38 @@ mod tests {
         assert!(s.ends_with('Z'), "trailing Z: {s}");
         assert_eq!(s.as_bytes()[10], b'T', "date/time separator: {s}");
         assert!(&s[0..4] >= "2020", "year sane: {s}");
+    }
+
+    #[test]
+    fn claude_trust_patch_sets_keys_and_preserves_existing() {
+        // a real config has auth + other projects — all must survive the patch.
+        let existing = r#"{"oauthAccount":{"token":"SECRET"},"projects":{"/old":{"hasTrustDialogAccepted":true}}}"#;
+        let v: serde_json::Value =
+            serde_json::from_str(&claude_trust_patched_json(existing, "/new/worktree").unwrap()).unwrap();
+        assert_eq!(v["oauthAccount"]["token"], "SECRET"); // preserved
+        assert_eq!(v["projects"]["/old"]["hasTrustDialogAccepted"], true); // preserved
+        assert_eq!(v["projects"]["/new/worktree"]["hasTrustDialogAccepted"], true);
+        assert_eq!(v["projects"]["/new/worktree"]["hasCompletedProjectOnboarding"], true);
+        assert_eq!(v["projects"]["/new/worktree"]["projectOnboardingSeenCount"], 1);
+    }
+
+    #[test]
+    fn claude_trust_patch_creates_projects_map_and_keeps_higher_seen_count() {
+        // no projects map → created
+        let v: serde_json::Value = serde_json::from_str(&claude_trust_patched_json("{}", "/w").unwrap()).unwrap();
+        assert_eq!(v["projects"]["/w"]["hasTrustDialogAccepted"], true);
+        // a pre-existing higher seen count is NOT clobbered down to 1
+        let pre = serde_json::json!({"projects":{"/w":{"projectOnboardingSeenCount":5}}}).to_string();
+        let v2: serde_json::Value = serde_json::from_str(&claude_trust_patched_json(&pre, "/w").unwrap()).unwrap();
+        assert_eq!(v2["projects"]["/w"]["projectOnboardingSeenCount"], 5);
+        assert_eq!(v2["projects"]["/w"]["hasTrustDialogAccepted"], true);
+    }
+
+    #[test]
+    fn claude_trust_patch_rejects_non_object() {
+        // never clobber a malformed/foreign ~/.claude.json — skip (Err) instead.
+        assert!(claude_trust_patched_json("[1,2,3]", "/w").is_err());
+        assert!(claude_trust_patched_json("not json", "/w").is_err());
     }
 
     // codex turn-end: the `-c notify=[...]` override is emitted ONLY for a codex human

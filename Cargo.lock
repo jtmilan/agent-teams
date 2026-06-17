@@ -792,6 +792,7 @@ version = "0.1.0"
 dependencies = [
  "portable-pty",
  "roles",
+ "serde_json",
  "state-adapter",
 ]
 
