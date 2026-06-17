@@ -1712,6 +1712,18 @@ fn extract_json_array(s: &str) -> Option<&str> {
 /// first TASK object and mis-slice a single-element array — compare the positions instead.
 /// Fail-safe: any error / zero kept → Err (the UI dispatches NOTHING). A bare array (older
 /// backend / degraded parse) → `two_wave:false` (single-wave, the safe default).
+/// Peel one outer markdown code fence (```json … ``` / ``` … ```) the synthesizer may
+/// emit despite the "no code fence" instruction. No fence ⇒ the input (trimmed) unchanged.
+fn strip_code_fence(s: &str) -> &str {
+    let t = s.trim();
+    let Some(rest) = t.strip_prefix("```") else {
+        return t;
+    };
+    // Drop the optional language tag remaining on the fence's first line, then the close.
+    let inner = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
+    inner.strip_suffix("```").unwrap_or(inner).trim()
+}
+
 fn parse_orchestration(
     envelope: &str,
     known: &std::collections::HashSet<String>,
@@ -1722,6 +1734,10 @@ fn parse_orchestration(
         .get("result")
         .and_then(|r| r.as_str())
         .ok_or("no .result in claude envelope")?;
+    // The synthesizer is told "no code fence" but sometimes wraps the JSON in
+    // ```json … ``` anyway — peel one outer fence so the brace-scan below isn't at the
+    // mercy of stray fence backticks (e.g. trailing prose after the closing ```).
+    let result = strip_code_fence(result);
     let obj_at = result.find('{');
     let arr_at = result.find('[');
     let is_object = match (obj_at, arr_at) {
@@ -1770,6 +1786,11 @@ fn parse_dispatch(
 const ORCH_MODEL: &str = "claude-haiku-4-5";
 /// Kill-timeout margin (D43). With ORCH_MODEL the observed max is ~18s; 120s is pure safety.
 const ORCH_DEADLINE_SECS: u64 = 120;
+/// Synthesis attempts within the single [`ORCH_DEADLINE_SECS`] budget (resilience: a lone
+/// transient/fenced-envelope hiccup retries instead of failing the whole dispatch). Each
+/// attempt gets the REMAINING time, so the total never exceeds the deadline (or the socket
+/// orchestrate window).
+const ORCH_ATTEMPTS: u32 = 2;
 
 /// The SYNCHRONOUS core of the Bridge synthesizer: build the prompt → run the
 /// headless, session-less claude (D43-time-boxed) → parse the `{id,task}` mapping.
@@ -1789,20 +1810,40 @@ fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Resul
     // D43: time-boxed so a hung synthesizer can't wedge the orchestrate flow.
     // 17-01: run rooted at the target repo (when given) so a Scout/Coordinator pass
     // can read it; falls back to $HOME for the no-repo case (unchanged behavior).
-    let raw = run_claude_capture(
-        &prompt,
-        std::time::Duration::from_secs(ORCH_DEADLINE_SECS),
-        Some(ORCH_MODEL),
-        repo,
-    )?;
-    let mut orch = parse_orchestration(&raw, &known)?;
-    // Carry the orchestrator's own token/cost so the flywheel run total includes the split call
-    // (the envelope's usage is otherwise discarded once we extract .result). Best-effort: a
-    // bad-parse envelope → zero usage, never an error.
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-        orch.usage = ClaudeUsage::from_value(&v);
+    // Resilience: the headless synthesizer occasionally fails transiently (a momentarily
+    // malformed/fenced envelope, a slow first call). Retry WITHIN the single deadline —
+    // each attempt gets the REMAINING budget — so a lone hiccup doesn't fail the whole
+    // dispatch, while the total never exceeds ORCH_DEADLINE_SECS (fits the socket window).
+    let total = std::time::Duration::from_secs(ORCH_DEADLINE_SECS);
+    let start = std::time::Instant::now();
+    let mut last_err = String::new();
+    for attempt in 1..=ORCH_ATTEMPTS {
+        let remaining = total.checked_sub(start.elapsed()).unwrap_or_default();
+        // Not enough budget left for a non-doomed call → stop and surface the last error.
+        if remaining < std::time::Duration::from_secs(15) {
+            break;
+        }
+        match run_claude_capture(&prompt, remaining, Some(ORCH_MODEL), repo) {
+            Ok(raw) => match parse_orchestration(&raw, &known) {
+                Ok(mut orch) => {
+                    // Carry the orchestrator's own token/cost so the flywheel run total includes
+                    // the split call (the envelope usage is otherwise discarded once .result is
+                    // extracted). Best-effort: a bad-parse envelope → zero usage, never an error.
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        orch.usage = ClaudeUsage::from_value(&v);
+                    }
+                    return Ok(orch);
+                }
+                Err(e) => last_err = format!("synthesis attempt {attempt}/{ORCH_ATTEMPTS}: {e}"),
+            },
+            Err(e) => last_err = format!("synthesis attempt {attempt}/{ORCH_ATTEMPTS}: {e}"),
+        }
     }
-    Ok(orch)
+    Err(if last_err.is_empty() {
+        "synthesis failed: no attempt had budget".into()
+    } else {
+        last_err
+    })
 }
 
 /// Bridge: synthesize one tailored task per pane from a single goal, via a headless,
@@ -7571,6 +7612,24 @@ mod orchestrate_tests {
         let o = parse_orchestration(&env, &known(&["a", "b"])).unwrap();
         assert!(o.two_wave);
         assert_eq!(o.tasks.len(), 2);
+    }
+
+    #[test]
+    fn strip_code_fence_peels_one_outer_fence() {
+        assert_eq!(strip_code_fence("```json\n{\"x\":1}\n```"), "{\"x\":1}");
+        assert_eq!(strip_code_fence("```\n[1,2]\n```"), "[1,2]");
+        assert_eq!(strip_code_fence("{\"x\":1}"), "{\"x\":1}"); // no fence → unchanged
+        assert_eq!(strip_code_fence("  {\"x\":1}  "), "{\"x\":1}"); // trimmed
+    }
+
+    #[test]
+    fn parse_tolerates_markdown_code_fence_around_the_object() {
+        // claude wraps the plan in ```json … ``` despite the "no code fence" instruction
+        // (observed live) — parse it anyway instead of failing the dispatch.
+        let fenced =
+            "```json\n{\"two_wave\":false,\"tasks\":[{\"id\":\"a\",\"task\":\"do x\",\"wave\":\"code\"}]}\n```";
+        let o = parse_orchestration(&envelope(fenced), &known(&["a"])).unwrap();
+        assert_eq!(o.tasks.len(), 1);
     }
 
     #[test]
