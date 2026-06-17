@@ -152,6 +152,10 @@ pub fn normalize(ev: &RawEvent) -> AgentState {
         | (CommandCode, "SessionStart")
         | (OpenCode, "SessionStart") => (Working, None),
         (Codex, "notify") => (Done, Some(TurnEnd)),
+        // opencode's turn-end: its plugin (opencode-state-plugin.js) writes `stop` on
+        // `session.idle`. (commandcode has no hook surface, so no turn-end arm — it
+        // stays Working after its synthetic SessionStart.)
+        (OpenCode, "stop") => (Done, Some(TurnEnd)),
 
         // ---- unknown event: assume the agent is working, never a false block ----
         _ => (Working, None),
@@ -523,6 +527,11 @@ mod tests {
         assert_eq!(done.state, State::Done);
         assert_eq!(done.waiting_reason, Some(WaitingReason::TurnEnd));
         assert!(!done.needs_human);
+        // opencode turn-end: its plugin writes `stop` on session.idle → Done/TurnEnd.
+        let oc = normalize(&ev(Harness::OpenCode, "stop", None));
+        assert_eq!(oc.state, State::Done);
+        assert_eq!(oc.waiting_reason, Some(WaitingReason::TurnEnd));
+        assert!(!oc.needs_human);
     }
 
     #[test]

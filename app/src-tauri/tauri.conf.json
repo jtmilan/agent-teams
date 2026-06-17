@@ -28,6 +28,7 @@
     "resources": {
       "../../core/hooks/state-writer.sh": "hooks/state-writer.sh",
       "../../core/hooks/codex-notify.sh": "hooks/codex-notify.sh",
+      "../../core/hooks/opencode-state-plugin.js": "hooks/opencode-state-plugin.js",
       "../../core/hooks/claude-hooks.tmpl.json": "hooks/claude-hooks.tmpl.json",
       "../../core/hooks/cursor-hooks.tmpl.json": "hooks/cursor-hooks.tmpl.json",
       "../../core/hooks/claude-mcp.tmpl.json": "hooks/claude-mcp.tmpl.json",

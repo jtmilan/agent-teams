@@ -1383,6 +1383,8 @@ fn stage_hooks(src: &std::path::Path) -> Option<PathBuf> {
         "state-writer.sh",
         // codex turn-end writer (invoked via the supervisor's per-pane `-c notify=...`).
         "codex-notify.sh",
+        // opencode turn-end plugin (ensure-installed to ~/.config/opencode/plugins/).
+        "opencode-state-plugin.js",
         "claude-hooks.tmpl.json",
         "cursor-hooks.tmpl.json",
         // 16-01 / D56: the MCP-config templates inject_mcp_config renders per pane.
