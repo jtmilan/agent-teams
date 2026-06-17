@@ -10,3 +10,7 @@ state-adapter = { path = "../state-adapter" }
 # 17-01: typed agent-role personas — injected as a system prompt at spawn
 # (claude --append-system-prompt; cursor .cursor/rules/agent-role.mdc).
 roles = { path = "../roles" }
+# preseed_claude_trust: read-modify-write ~/.claude.json (set per-project trust keys so
+# a fresh worktree's claude pane doesn't block on the first-launch trust dialog). Needs a
+# real JSON parse to preserve the operator's existing config losslessly.
+serde_json = "1"
