@@ -1144,15 +1144,58 @@ fn reveal_path(path: String) -> Result<(), String> {
 /// check, no second write path. Errors: `"no such workspace"` (unknown id) /
 /// `"workspace is no longer alive"` (dead PTY) / the underlying write error.
 fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> {
-    let mut m = state.sups.lock().unwrap();
-    let sup = m.get_mut(id).ok_or("no such workspace")?;
-    // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
-    // silently swallowing them — the caller surfaces the error rather than the input
-    // vanishing into a corpse.
-    if !sup.is_alive() {
-        return Err("workspace is no longer alive".into());
+    // Phase 1 (under lock): the D30 alive gate + the body write. Paste-burst-coalescing
+    // TUIs (codex's paste detection, commandcode's Ink `isNewlineShortcutKey`) fold a
+    // trailing \r that's GLUED to the text into a newline-insert and never submit — the
+    // submit CR must arrive as its OWN PTY read event (PTY-probe-proven, both 0.140 /
+    // 0.38.5). So for those harnesses, write the body now and DEFER a lone \r. Every
+    // other harness (claude/opencode/cursor/bash) submits fine on the single concat
+    // write, so it takes the unchanged fast path.
+    let defer_cr = {
+        let mut m = state.sups.lock().unwrap();
+        let sup = m.get_mut(id).ok_or("no such workspace")?;
+        // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
+        // silently swallowing them — the caller surfaces the error rather than the input
+        // vanishing into a corpse.
+        if !sup.is_alive() {
+            return Err("workspace is no longer alive".into());
+        }
+        match data.strip_suffix(b"\r") {
+            Some(body) if harness_needs_split_submit(sup.harness) => {
+                sup.write(body).map_err(|e| e.to_string())?;
+                true
+            }
+            _ => {
+                sup.write(data).map_err(|e| e.to_string())?;
+                false
+            }
+        }
+    }; // lock released BEFORE the settle sleep — never hold the sups lock across a sleep
+    if defer_cr {
+        // Settle window: the \r must land as a distinct PTY read event (~30-50ms for
+        // codex's paste-burst window, ~60-120ms for commandcode's Ink stdin batching).
+        // 120ms covers both; this blocks only the calling thread, not the lock.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let mut m = state.sups.lock().unwrap();
+        if let Some(sup) = m.get_mut(id) {
+            if sup.is_alive() {
+                sup.write(b"\r").map_err(|e| e.to_string())?;
+            }
+        }
     }
-    sup.write(data).map_err(|e| e.to_string())
+    Ok(())
+}
+
+/// Paste-burst-coalescing TUIs misread a trailing `\r` GLUED to the text as a
+/// newline-insert instead of submit — codex (paste-burst detection folds the CR into
+/// the composer) and the Ink-based TUIs commandcode + cursor (`isNewlineShortcutKey`
+/// only treats `\r` as `key.return` when it arrives as its OWN keypress). For these the
+/// submit `\r` must be a SEPARATE PTY write (see [`write_to_pane`]); claude/opencode/
+/// bash submit fine on the single concat write. codex+commandcode proven via headless
+/// PTY probe; cursor confirmed live (trust-modal cleared, text then stuck unsent on a
+/// single-write `\r`, submits once the `\r` is split off — same Ink stdin batching).
+fn harness_needs_split_submit(h: Harness) -> bool {
+    matches!(h, Harness::Codex | Harness::CommandCode | Harness::Cursor)
 }
 
 /// Send input bytes to a session's PTY (what the user types). Thin wrapper over the
@@ -3637,15 +3680,18 @@ fn speak(text: String) {
 //    auto-confirm risk).
 
 /// The \n-rule normalizer (pure → unit-tested). Mutation text MUST be exactly one
-/// line of LITERAL text; this returns `text` with a single trailing `\n` appended
-/// (the `\n`-submits-TUI invariant). A trailing `\n`/`\r\n` the caller already added
+/// line of LITERAL text; this returns `text` with a single trailing `\r` appended
+/// (the Enter-submits-TUI invariant: raw-mode agent TUIs — claude/codex/opencode —
+/// submit on CR `\r`, not LF `\n`; cooked shells map CR→LF via the tty's ICRNL, so a
+/// trailing `\r` submits in BOTH modes while a bare `\n` only submits a cooked shell).
+/// A trailing `\n`/`\r\n` the caller already added
 /// is collapsed to one. INTERIOR newlines are REJECTED (`Err`) — a multi-line payload
 /// could submit a second TUI line (e.g. sneak an extra "yes"), the Model-A auto-confirm
 /// risk. Any other CONTROL character is also REJECTED: ESC (`\x1b`), Ctrl-C (`\x03`),
 /// backspace, tab, DEL, C1 controls, etc. drive the TUI (cursor/history/signals/
 /// completion) rather than delivering literal text, which would violate the Model-A
 /// "literal text only" invariant for a socket peer (security review A.4, D38). The
-/// trailing `\n` we append below is the ONLY control byte allowed to reach the PTY.
+/// trailing `\r` we append below is the ONLY control byte allowed to reach the PTY.
 /// Empty text is allowed (a bare Enter).
 fn normalize_input(text: &str) -> Result<String, &'static str> {
     // Strip a single trailing newline the caller may have included, then forbid any
@@ -3659,7 +3705,11 @@ fn normalize_input(text: &str) -> Result<String, &'static str> {
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("control character rejected (input must be literal single-line text)");
     }
-    Ok(format!("{trimmed}\n"))
+    // Submit with CR (`\r`), not LF (`\n`): raw-mode agent TUIs (claude/codex/opencode/
+    // commandcode) bind Enter to CR and ignore a bare LF, so `\n` left the text sitting
+    // unsubmitted in the input box. Cooked shells map CR→LF via the tty's ICRNL, so a
+    // trailing `\r` submits in BOTH raw and cooked panes. Still exactly one control byte.
+    Ok(format!("{trimmed}\r"))
 }
 
 /// Same-user peer-credential decision (pure → unit-tested). The connecting peer's
@@ -9153,15 +9203,27 @@ mod socket_seam_tests {
     use super::*;
 
     #[test]
-    fn normalize_appends_single_trailing_newline() {
-        // bare text gains exactly one \n
-        assert_eq!(normalize_input("approve").unwrap(), "approve\n");
-        // a caller-supplied trailing \n is collapsed to one (not doubled)
-        assert_eq!(normalize_input("approve\n").unwrap(), "approve\n");
-        // \r\n trailing is also collapsed to a single \n
-        assert_eq!(normalize_input("approve\r\n").unwrap(), "approve\n");
+    fn normalize_appends_single_trailing_carriage_return() {
+        // bare text gains exactly one \r (Enter for raw-mode TUIs)
+        assert_eq!(normalize_input("approve").unwrap(), "approve\r");
+        // a caller-supplied trailing \n is collapsed to the single \r submit
+        assert_eq!(normalize_input("approve\n").unwrap(), "approve\r");
+        // \r\n trailing is also collapsed to a single \r
+        assert_eq!(normalize_input("approve\r\n").unwrap(), "approve\r");
         // empty text ⇒ a bare Enter
-        assert_eq!(normalize_input("").unwrap(), "\n");
+        assert_eq!(normalize_input("").unwrap(), "\r");
+    }
+
+    #[test]
+    fn split_submit_only_for_paste_coalescing_harnesses() {
+        // codex + commandcode need the submit \r as a SEPARATE PTY write (paste-burst
+        // coalescing); the rest submit on the single concat write.
+        assert!(harness_needs_split_submit(Harness::Codex));
+        assert!(harness_needs_split_submit(Harness::CommandCode));
+        assert!(harness_needs_split_submit(Harness::Cursor));
+        assert!(!harness_needs_split_submit(Harness::Claude));
+        assert!(!harness_needs_split_submit(Harness::OpenCode));
+        assert!(!harness_needs_split_submit(Harness::Bash));
     }
 
     #[test]
@@ -9169,9 +9231,9 @@ mod socket_seam_tests {
         // "y"/"yes" are normalized EXACTLY like any other token — no special branch,
         // no shortcut. That uniformity IS the Model-A invariant: the seam delivers
         // the operator's literal text, it never synthesizes an approval.
-        assert_eq!(normalize_input("y").unwrap(), "y\n");
-        assert_eq!(normalize_input("yes").unwrap(), "yes\n");
-        assert_eq!(normalize_input("Approve PR #5").unwrap(), "Approve PR #5\n");
+        assert_eq!(normalize_input("y").unwrap(), "y\r");
+        assert_eq!(normalize_input("yes").unwrap(), "yes\r");
+        assert_eq!(normalize_input("Approve PR #5").unwrap(), "Approve PR #5\r");
     }
 
     #[test]
@@ -9196,8 +9258,8 @@ mod socket_seam_tests {
         assert!(normalize_input("a\tb").is_err()); // tab — completion trigger
         assert!(normalize_input("x\x7f").is_err()); // DEL
         assert!(normalize_input("\u{0085}").is_err()); // C1 (NEL)
-        // the trailing \n we manage is still the ONLY control byte allowed through
-        assert_eq!(normalize_input("deploy now").unwrap(), "deploy now\n");
+        // the trailing \r we manage is still the ONLY control byte allowed through
+        assert_eq!(normalize_input("deploy now").unwrap(), "deploy now\r");
     }
 
     #[test]

@@ -953,6 +953,78 @@ fn write_spawn_ready_event(state_root: &Path, wsid: &str, wire: &str) -> std::io
     f.write_all(line.as_bytes())
 }
 
+/// Pre-seed cursor-agent's workspace-trust marker so a freshly-spawned cursor PANE
+/// (the interactive TUI) does NOT block on the "Workspace Trust Required" modal. The
+/// `--trust` CLI flag can't help here — it errors outside `--print`/headless mode (and
+/// we only pass it on the worker leg), so the interactive pane stalls until trust is
+/// granted. cursor stores trust as a file `.workspace-trusted` under
+/// `${CURSOR_DATA_DIR:-~/.cursor}/projects/<slug>/` and gates on the file's EXISTENCE,
+/// so the JSON body is cosmetic. Best-effort + idempotent. Reads `$HOME` but never
+/// CHANGES it (the spawn env-HOME invariant). slug rule + path decompiled from the
+/// cursor-agent bundle and verified against on-disk markers.
+fn preseed_cursor_trust(worktree: &Path) -> std::io::Result<()> {
+    let base = match std::env::var_os("CURSOR_DATA_DIR").filter(|s| !s.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(
+            std::env::var_os("HOME")
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "HOME unset"))?,
+        )
+        .join(".cursor"),
+    };
+    let abs = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    let abs_str = abs.to_string_lossy();
+    let dir = base.join("projects").join(cursor_trust_slug(&abs_str));
+    std::fs::create_dir_all(&dir)?;
+    let path_json = abs_str.replace('\\', "\\\\").replace('"', "\\\"");
+    let body = format!(
+        "{{\"trustedAt\":\"{}\",\"workspacePath\":\"{}\",\"trustMethod\":\"agent-teams-preseed\"}}",
+        iso8601_utc_now(),
+        path_json,
+    );
+    std::fs::write(dir.join(".workspace-trusted"), body)
+}
+
+/// cursor's project-slug rule (decompiled): every non-alphanumeric char → '-', runs of
+/// '-' collapsed to one, leading/trailing '-' trimmed.
+fn cursor_trust_slug(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut prev_dash = false;
+    for c in path.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Minimal UTC ISO-8601 (second precision) from the wall clock — no chrono dep. The
+/// cursor trust marker checks only file EXISTENCE, so this is cosmetic, but we emit a
+/// real valid value (Howard Hinnant's civil-from-days).
+fn iso8601_utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
 /// codex turn-end wiring. codex's ONLY turn signal is its `notify` hook, so the
 /// supervisor overrides it PER-PANE (keeping the user's GLOBAL `notify` — e.g.
 /// BridgeSpace — untouched) to point at `codex-notify.sh`, which appends a `notify`
@@ -1068,6 +1140,17 @@ impl Supervisor {
             // CLI flag below; bash gets neither. Best-effort: a write failure degrades
             // to "no persona in this cursor pane" rather than failing the spawn.
             if matches!(spec.harness, Harness::Cursor) {
+                // Pre-seed cursor's workspace-trust marker BEFORE the pane spawns, so the
+                // interactive TUI doesn't stall on the "Workspace Trust Required" modal
+                // (--trust only works in --print/headless mode — see preseed_cursor_trust).
+                // Unconditional for cursor (not role-gated). Best-effort like the sibling
+                // injects: a failure degrades to "pane may prompt for trust", never a
+                // failed spawn.
+                if let Err(e) = preseed_cursor_trust(&spec.worktree) {
+                    eprintln!(
+                        "[agent-teams] preseed_cursor_trust failed (cursor pane may block on the trust modal): {e}"
+                    );
+                }
                 if let Some(role) = spec.role {
                     if let Err(e) = inject_cursor_role(
                         &spec.worktree,
@@ -1412,6 +1495,33 @@ mod tests {
         assert_eq!(body2.lines().count(), 2, "second call appends");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cursor_trust_slug_matches_cursor_rule() {
+        // every non-alphanumeric → '-', runs collapsed, ends trimmed (verified vs the
+        // decompiled cursor-agent rule + on-disk markers).
+        assert_eq!(
+            cursor_trust_slug("/Users/jeffrymilan/Memory"),
+            "Users-jeffrymilan-Memory"
+        );
+        assert_eq!(
+            cursor_trust_slug(
+                "/Users/jeffrymilan/Personal/agent-teams/.agent-teams-worktrees/ws28901x0-p5"
+            ),
+            "Users-jeffrymilan-Personal-agent-teams-agent-teams-worktrees-ws28901x0-p5"
+        );
+        // leading/trailing separators trimmed; dots + repeated separators collapse to one
+        assert_eq!(cursor_trust_slug("/a//b.c/"), "a-b-c");
+    }
+
+    #[test]
+    fn iso8601_utc_now_is_well_formed() {
+        let s = iso8601_utc_now();
+        assert_eq!(s.len(), 20, "YYYY-MM-DDTHH:MM:SSZ: {s}");
+        assert!(s.ends_with('Z'), "trailing Z: {s}");
+        assert_eq!(s.as_bytes()[10], b'T', "date/time separator: {s}");
+        assert!(&s[0..4] >= "2020", "year sane: {s}");
     }
 
     // codex turn-end: the `-c notify=[...]` override is emitted ONLY for a codex human
