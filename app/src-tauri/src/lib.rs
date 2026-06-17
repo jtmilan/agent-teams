@@ -3637,15 +3637,18 @@ fn speak(text: String) {
 //    auto-confirm risk).
 
 /// The \n-rule normalizer (pure → unit-tested). Mutation text MUST be exactly one
-/// line of LITERAL text; this returns `text` with a single trailing `\n` appended
-/// (the `\n`-submits-TUI invariant). A trailing `\n`/`\r\n` the caller already added
+/// line of LITERAL text; this returns `text` with a single trailing `\r` appended
+/// (the Enter-submits-TUI invariant: raw-mode agent TUIs — claude/codex/opencode —
+/// submit on CR `\r`, not LF `\n`; cooked shells map CR→LF via the tty's ICRNL, so a
+/// trailing `\r` submits in BOTH modes while a bare `\n` only submits a cooked shell).
+/// A trailing `\n`/`\r\n` the caller already added
 /// is collapsed to one. INTERIOR newlines are REJECTED (`Err`) — a multi-line payload
 /// could submit a second TUI line (e.g. sneak an extra "yes"), the Model-A auto-confirm
 /// risk. Any other CONTROL character is also REJECTED: ESC (`\x1b`), Ctrl-C (`\x03`),
 /// backspace, tab, DEL, C1 controls, etc. drive the TUI (cursor/history/signals/
 /// completion) rather than delivering literal text, which would violate the Model-A
 /// "literal text only" invariant for a socket peer (security review A.4, D38). The
-/// trailing `\n` we append below is the ONLY control byte allowed to reach the PTY.
+/// trailing `\r` we append below is the ONLY control byte allowed to reach the PTY.
 /// Empty text is allowed (a bare Enter).
 fn normalize_input(text: &str) -> Result<String, &'static str> {
     // Strip a single trailing newline the caller may have included, then forbid any
@@ -3659,7 +3662,11 @@ fn normalize_input(text: &str) -> Result<String, &'static str> {
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("control character rejected (input must be literal single-line text)");
     }
-    Ok(format!("{trimmed}\n"))
+    // Submit with CR (`\r`), not LF (`\n`): raw-mode agent TUIs (claude/codex/opencode/
+    // commandcode) bind Enter to CR and ignore a bare LF, so `\n` left the text sitting
+    // unsubmitted in the input box. Cooked shells map CR→LF via the tty's ICRNL, so a
+    // trailing `\r` submits in BOTH raw and cooked panes. Still exactly one control byte.
+    Ok(format!("{trimmed}\r"))
 }
 
 /// Same-user peer-credential decision (pure → unit-tested). The connecting peer's
@@ -9153,15 +9160,15 @@ mod socket_seam_tests {
     use super::*;
 
     #[test]
-    fn normalize_appends_single_trailing_newline() {
-        // bare text gains exactly one \n
-        assert_eq!(normalize_input("approve").unwrap(), "approve\n");
-        // a caller-supplied trailing \n is collapsed to one (not doubled)
-        assert_eq!(normalize_input("approve\n").unwrap(), "approve\n");
-        // \r\n trailing is also collapsed to a single \n
-        assert_eq!(normalize_input("approve\r\n").unwrap(), "approve\n");
+    fn normalize_appends_single_trailing_carriage_return() {
+        // bare text gains exactly one \r (Enter for raw-mode TUIs)
+        assert_eq!(normalize_input("approve").unwrap(), "approve\r");
+        // a caller-supplied trailing \n is collapsed to the single \r submit
+        assert_eq!(normalize_input("approve\n").unwrap(), "approve\r");
+        // \r\n trailing is also collapsed to a single \r
+        assert_eq!(normalize_input("approve\r\n").unwrap(), "approve\r");
         // empty text ⇒ a bare Enter
-        assert_eq!(normalize_input("").unwrap(), "\n");
+        assert_eq!(normalize_input("").unwrap(), "\r");
     }
 
     #[test]
@@ -9169,9 +9176,9 @@ mod socket_seam_tests {
         // "y"/"yes" are normalized EXACTLY like any other token — no special branch,
         // no shortcut. That uniformity IS the Model-A invariant: the seam delivers
         // the operator's literal text, it never synthesizes an approval.
-        assert_eq!(normalize_input("y").unwrap(), "y\n");
-        assert_eq!(normalize_input("yes").unwrap(), "yes\n");
-        assert_eq!(normalize_input("Approve PR #5").unwrap(), "Approve PR #5\n");
+        assert_eq!(normalize_input("y").unwrap(), "y\r");
+        assert_eq!(normalize_input("yes").unwrap(), "yes\r");
+        assert_eq!(normalize_input("Approve PR #5").unwrap(), "Approve PR #5\r");
     }
 
     #[test]
@@ -9196,8 +9203,8 @@ mod socket_seam_tests {
         assert!(normalize_input("a\tb").is_err()); // tab — completion trigger
         assert!(normalize_input("x\x7f").is_err()); // DEL
         assert!(normalize_input("\u{0085}").is_err()); // C1 (NEL)
-        // the trailing \n we manage is still the ONLY control byte allowed through
-        assert_eq!(normalize_input("deploy now").unwrap(), "deploy now\n");
+        // the trailing \r we manage is still the ONLY control byte allowed through
+        assert_eq!(normalize_input("deploy now").unwrap(), "deploy now\r");
     }
 
     #[test]
