@@ -2955,6 +2955,58 @@ fn bridge_ready(state: tauri::State<AppState>, dir: String) -> Vec<PaneReady> {
         .collect()
 }
 
+/// Minimum bytes for a pane report to count as non-empty (a bare heading set is only tens
+/// of bytes — below this the pane effectively wrote nothing usable).
+const MIN_REPORT_BYTES: u64 = 64;
+
+/// Per-pane verification status: "did this dispatched harness produce a usable report?"
+#[derive(Debug, PartialEq, Eq)]
+enum VerifyStatus {
+    /// Report present, past the min size, and carries the `## BOUNDARIES` completion sentinel.
+    Ok,
+    /// A report exists but is below [`MIN_REPORT_BYTES`] — effectively nothing usable.
+    Empty,
+    /// Has content but no `## BOUNDARIES` — the pane paused / was cut off mid-report.
+    Incomplete,
+    /// Dispatched but no report on disk (0 bytes); `dead` ⇒ the pane will never write it.
+    Missing,
+}
+
+/// One pane's verification verdict — id + status + the raw signals it was derived from, so
+/// the surface can read "p3 (cursor): missing — dispatched, never wrote its report".
+#[derive(Debug)]
+#[allow(dead_code)] // engine landed + unit-tested; wired into the Bridge settle surface next.
+struct PaneVerdict {
+    id: String,
+    status: VerifyStatus,
+    bytes: u64,
+    dead: bool,
+}
+
+/// Pure reconciler: classify each dispatched pane's report (the [`PaneReady`] rows
+/// [`bridge_ready`] returns, derived from the AUTHORITATIVE manifest) into a PASS/FAIL
+/// verdict — the machine answer to "did we get correct input from every harness", replacing
+/// the operator's eyeball of "N/M reports". A dispatched-but-never-written pane shows up as a
+/// 0-byte row → `Missing`. Pure → unit-tested like `dispatch_plan` / `partition_normalizable`.
+#[allow(dead_code)] // wired into pollBridgeReady's settle verdict next (see SYNTHESIS notes).
+fn verify_dispatched(ready: &[PaneReady]) -> Vec<PaneVerdict> {
+    ready
+        .iter()
+        .map(|r| {
+            let status = if r.bytes == 0 {
+                VerifyStatus::Missing
+            } else if r.bytes < MIN_REPORT_BYTES {
+                VerifyStatus::Empty
+            } else if !r.complete {
+                VerifyStatus::Incomplete
+            } else {
+                VerifyStatus::Ok
+            };
+            PaneVerdict { id: r.id.clone(), status, bytes: r.bytes, dead: r.dead }
+        })
+        .collect()
+}
+
 /// Fan-in is OUTPUT-bound (generates a long final.md from large, already-inlined pane
 /// reports) — a weak model degrades synthesis quality and longer generation needs more
 /// wall-clock, so it keeps the account-default (stronger) model and a generous margin.
@@ -9283,6 +9335,26 @@ mod socket_seam_tests {
         assert!(!harness_needs_split_submit(Harness::Claude));
         assert!(!harness_needs_split_submit(Harness::OpenCode));
         assert!(!harness_needs_split_submit(Harness::Bash));
+    }
+
+    #[test]
+    fn verify_dispatched_classifies_each_pane() {
+        use VerifyStatus::*;
+        let rows = vec![
+            PaneReady { id: "p0".into(), bytes: 2000, complete: true, dead: false }, // Ok
+            PaneReady { id: "p1".into(), bytes: 30, complete: true, dead: false },    // Empty (< min)
+            PaneReady { id: "p2".into(), bytes: 500, complete: false, dead: false },  // no BOUNDARIES
+            PaneReady { id: "p3".into(), bytes: 0, complete: false, dead: false },    // never wrote
+            PaneReady { id: "p4".into(), bytes: 0, complete: false, dead: true },     // missing + dead
+        ];
+        let v = verify_dispatched(&rows);
+        assert_eq!(v[0].status, Ok);
+        assert_eq!(v[1].status, Empty);
+        assert_eq!(v[2].status, Incomplete);
+        assert_eq!(v[3].status, Missing);
+        assert_eq!(v[4].status, Missing);
+        assert!(v[4].dead, "dead pane is surfaced so the operator knows it'll never write");
+        assert_eq!(v.iter().filter(|x| x.status == Ok).count(), 1, "only p0 is usable");
     }
 
     #[test]
