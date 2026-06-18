@@ -930,6 +930,10 @@ pub struct Supervisor {
     /// delegation). Lets the human-facing surfaces (queue / orchestrate set) exclude
     /// workers, and lets delegation cleanup identify the panes it owns.
     pub is_worker: bool,
+    /// 06-11: the model the pane was spawned with (`spec.model`), kept for report
+    /// attribution so the fan-in can label each contribution by harness + model. `None`
+    /// = account default (no `--model` pinned at spawn).
+    pub model: Option<String>,
     master: Box<dyn MasterPty + Send>, // kept for resize (sync PTY size to the UI terminal)
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
@@ -1409,6 +1413,7 @@ impl Supervisor {
             // Phase-16: carried from the spec at construction (B5). worker_args above
             // already keyed the permission flags off spec.is_worker.
             is_worker: spec.is_worker,
+            model: spec.model.clone(),
             master: pair.master,
             child,
             writer,

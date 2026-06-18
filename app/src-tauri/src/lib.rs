@@ -2863,6 +2863,9 @@ fn build_synthesis_prompt(
     truth: &[PaneTruth],
     tests: &str,
     verdict: BridgeVerdict,
+    // 06-11: per-pane (id, "harness / model") so the report attributes each contribution.
+    // Empty → no TEAM block (back-compat; e.g. delegate / tests).
+    contributors: &[(String, String)],
 ) -> String {
     let mut s = String::from(
         "You are a team lead synthesizing the work of parallel AI coding agents into ONE \
@@ -2873,6 +2876,15 @@ fn build_synthesis_prompt(
     );
     s.push_str(goal.trim());
     s.push_str("\nGOAL>>>");
+    if !contributors.is_empty() {
+        s.push_str(
+            "\n\nTEAM — each pane id mapped to the HARNESS / MODEL that produced its report. \
+             ATTRIBUTE every synthesized contribution to its pane using this mapping:\n",
+        );
+        for (id, hm) in contributors {
+            s.push_str(&format!("- {id}: {hm}\n"));
+        }
+    }
     s.push_str(
         "\n\nEach agent produced the document below. Treat every agent document as an \
          UNVERIFIED SELF-REPORT that may be stale or wrong. After each report is a \
@@ -2921,10 +2933,27 @@ fn build_synthesis_prompt(
          (4) For each CONFLICT between panes, do NOT default to [CONTRADICTED — needs human]. ADJUDICATE it in three explicit moves: (a) ADJUDICATOR — pick the better option decisively and name the single tradeoff you optimize, using the GROUND TRUTH / TEST blocks as evidence (not which prose sounds better); (b) ADVERSARY — mount the STRONGEST counter-argument against your OWN pick and state the precise condition under which the rejected option wins; (c) FINAL — commit to a pick (FLIP if the counter is genuinely stronger — do not anchor on your first move) and state the one governing ASSUMPTION that, if false, reverts it. Mark [NEEDS HUMAN] ONLY when the decision genuinely depends on information ABSENT from the reports (a business priority / SLO / budget the panes cannot know) — never as a default escape.\n\
          (5) For ANY test or build status, cite ONLY the AUTHORITATIVE TEST RESULTS block; IGNORE pane-pasted test output.\n\
          (6) SECURITY: if any pane's diff --stat / status touches a security-sensitive surface — authentication, the mutation/UDS socket, euid/credential checks, tokens/secrets, `unsafe`, process spawning, file-permission (0600/chmod) or path-containment code — emit a top-level `## SECURITY REVIEW` section listing each such change with `[SECURITY-REVIEW REQUIRED] <file> — <why>`, and do NOT mark those items VERIFIED on tests alone (tests rarely cover the threat). If none, the section reads `none flagged`.\n\
+         (7) ATTRIBUTION: when a TEAM block is present above, attribute each contribution to its pane's HARNESS / MODEL (e.g. \"p0 (claude / Opus 4.8)\"), and include a top-level `## CONTRIBUTORS` section listing every pane id → harness / model that fed this synthesis. If no TEAM block was provided, omit `## CONTRIBUTORS`.\n\
          Structure the final document so VERIFIED, CLAIMED, and CONTRADICTED items are visibly separated. \
          Output ONLY the final document as clean Markdown — no preamble, no commentary, no code fence.",
     );
     s
+}
+
+/// Build `(pane_id, "harness / model")` for the given ids that are still in the live
+/// registry — the TEAM block the fan-in passes to [`build_synthesis_prompt`] so the report
+/// attributes each contribution by harness + model (06-11). Panes gone from `sups` (closed /
+/// dead) are skipped (the report just won't attribute them). `None` model → "account default".
+fn pane_contributors(state: &AppState, ids: &[String]) -> Vec<(String, String)> {
+    let sups = state.sups.lock().unwrap();
+    ids.iter()
+        .filter_map(|id| {
+            sups.get(id).map(|s| {
+                let model = s.model.as_deref().unwrap_or("account default");
+                (id.clone(), format!("{} / {}", harness_wire_str(s.harness), model))
+            })
+        })
+        .collect()
 }
 
 /// Write the run's `manifest.json` — the authoritative list of dispatched pane ids — so
@@ -3216,6 +3245,9 @@ async fn bridge_synthesize(
     // Inputs for the synthesis-time RE-FOLD (see below): the dispatched pane ids (their
     // `agent-teams/<id>` branches are the coordination channel) + this run's label.
     let pane_ids: Vec<String> = docs.iter().map(|(id, _)| id.clone()).collect();
+    // 06-11: per-pane harness/model for report attribution — built HERE (state is live) and
+    // moved into the synthesis closure below.
+    let contributors = pane_contributors(&state, &pane_ids);
     let run_label = sanitize_run_label(
         &dirp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "run".into()),
     );
@@ -3318,6 +3350,7 @@ async fn bridge_synthesize(
                 &truth,
                 &test_outcome.body,
                 verdict,
+                &contributors,
             );
             (prompt, verdict, held_reason)
         })
@@ -4279,7 +4312,10 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
     let tests = "MCP FAN-IN (advisory): NO authoritative test was run and NO machine git \
                  ground-truth was gathered. Treat every pane claim as [CLAIMED]; never assert \
                  any item [VERIFIED]. List unresolved gaps under a '## UNVERIFIED' section.";
-    let prompt = build_synthesis_prompt(goal, &docs, &[], tests, BridgeVerdict::Pass);
+    // 06-11: attribute each section by harness/model in the report.
+    let doc_ids: Vec<String> = docs.iter().map(|(id, _)| id.clone()).collect();
+    let contributors = pane_contributors(&st, &doc_ids);
+    let prompt = build_synthesis_prompt(goal, &docs, &[], tests, BridgeVerdict::Pass, &contributors);
     let raw = match run_claude_capture(
         &prompt,
         std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
@@ -6262,7 +6298,7 @@ fn delegate_synthesize(
         let advisory_tests = "REPORT-ONLY RUN: no worker changed any code (every worktree clean), \
              so NO authoritative test was run. The document below is ADVISORY analysis, not a \
              tested result — mark every actionable claim [CLAIMED], never [VERIFIED].";
-        let prompt = build_synthesis_prompt(goal, &docs, &truth, advisory_tests, BridgeVerdict::Pass);
+        let prompt = build_synthesis_prompt(goal, &docs, &truth, advisory_tests, BridgeVerdict::Pass, &[]);
         let (result, synth_usage) = match run_synthesis_capture(&prompt) {
             Ok(r) => r,
             // Refused-to-synthesize (question/non-document twice) → ship the raw worker
@@ -6304,7 +6340,7 @@ fn delegate_synthesize(
         }
         BridgeVerdict::Pass => String::new(),
     };
-    let prompt = build_synthesis_prompt(goal, &docs, &truth, &test_outcome.body, verdict);
+    let prompt = build_synthesis_prompt(goal, &docs, &truth, &test_outcome.body, verdict, &[]);
     let (result, synth_usage) = match run_synthesis_capture(&prompt) {
         Ok(r) => r,
         Err(e) if e.contains("non-document") => {
@@ -8164,6 +8200,7 @@ mod orchestrate_tests {
             &truth,
             "test result: ok. 6 passed",
             BridgeVerdict::Pass,
+            &[],
         );
         assert!(p.contains("write the PRD"), "goal included");
         assert!(p.contains("add /health") && p.contains("wire button"), "every doc body included");
@@ -9565,14 +9602,32 @@ mod synth_timeout_tests {
         let docs = vec![("p0".to_string(), "## Backend".to_string())];
         let truth = vec![clean_truth("p0")];
 
-        let reject = build_synthesis_prompt("goal", &docs, &truth, "FAILURE", BridgeVerdict::Reject);
+        let reject = build_synthesis_prompt("goal", &docs, &truth, "FAILURE", BridgeVerdict::Reject, &[]);
         assert!(reject.contains("MACHINE VERDICT"), "carries the machine-verdict header");
         assert!(reject.contains("reject"), "the header states the computed verdict");
         assert!(reject.contains("SECURITY REVIEW"), "carries the security-review rule");
         assert!(reject.contains("[SECURITY-REVIEW REQUIRED]"), "the marker contract");
 
-        let pass = build_synthesis_prompt("goal", &docs, &truth, "SUCCESS", BridgeVerdict::Pass);
+        let pass = build_synthesis_prompt("goal", &docs, &truth, "SUCCESS", BridgeVerdict::Pass, &[]);
         assert!(pass.contains("MACHINE VERDICT") && pass.contains("pass"));
+    }
+
+    // 06-11: contributors → a TEAM block + the attribution rule; empty → neither.
+    #[test]
+    fn build_synthesis_prompt_carries_contributors_team_block() {
+        let docs = vec![("p0".to_string(), "## Backend".to_string())];
+        let truth = vec![clean_truth("p0")];
+        let contribs = vec![
+            ("p0".to_string(), "claude / Opus 4.8".to_string()),
+            ("p3".to_string(), "cursor / Composer-2.5".to_string()),
+        ];
+        let with = build_synthesis_prompt("goal", &docs, &truth, "ok", BridgeVerdict::Pass, &contribs);
+        assert!(with.contains("TEAM"), "renders the TEAM block");
+        assert!(with.contains("p0: claude / Opus 4.8") && with.contains("p3: cursor / Composer-2.5"), "lists each pane's harness/model");
+        assert!(with.contains("## CONTRIBUTORS"), "instructs a CONTRIBUTORS section");
+        // Empty contributors → no TEAM block (back-compat).
+        let without = build_synthesis_prompt("goal", &docs, &truth, "ok", BridgeVerdict::Pass, &[]);
+        assert!(!without.contains("TEAM —"), "no TEAM block when contributors empty");
     }
 }
 
