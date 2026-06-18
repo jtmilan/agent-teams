@@ -1186,7 +1186,9 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
     // 0.38.5). So for those harnesses, write the body now and DEFER a lone \r. Every
     // other harness (claude/opencode/cursor/bash) submits fine on the single concat
     // write, so it takes the unchanged fast path.
-    let defer_cr = {
+    // Capture (harness, body_len) when we split, so the settle can scale to BOTH the harness
+    // AND the payload size (a long orchestrate paste needs a wider window than a short reply).
+    let defer: Option<(Harness, usize)> = {
         let mut m = state.sups.lock().unwrap();
         let sup = m.get_mut(id).ok_or("no such workspace")?;
         // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
@@ -1198,19 +1200,21 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
         match data.strip_suffix(b"\r") {
             Some(body) if harness_needs_split_submit(sup.harness) => {
                 sup.write(body).map_err(|e| e.to_string())?;
-                true
+                Some((sup.harness, body.len()))
             }
             _ => {
                 sup.write(data).map_err(|e| e.to_string())?;
-                false
+                None
             }
         }
     }; // lock released BEFORE the settle sleep — never hold the sups lock across a sleep
-    if defer_cr {
-        // Settle window: the \r must land as a distinct PTY read event (~30-50ms for
-        // codex's paste-burst window, ~60-120ms for commandcode's Ink stdin batching).
-        // 120ms covers both; this blocks only the calling thread, not the lock.
-        std::thread::sleep(std::time::Duration::from_millis(120));
+    if let Some((harness, body_len)) = defer {
+        // Per-harness, payload-scaled settle before the lone submit \r (see split_settle_ms):
+        // the \r must land as a distinct PTY read event AFTER the harness's paste/Ink coalescer
+        // has flushed the whole body — a fixed short window fires mid-paste on a LONG task and
+        // the \r gets folded in (observed: a ~600B orchestrate task stuck on commandcode/opencode
+        // at 120ms). Blocks only the calling thread, not the lock.
+        std::thread::sleep(std::time::Duration::from_millis(split_settle_ms(harness, body_len)));
         let mut m = state.sups.lock().unwrap();
         if let Some(sup) = m.get_mut(id) {
             if sup.is_alive() {
@@ -1219,6 +1223,27 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Per-harness settle (ms) between the body write and the lone submit `\r`. The window the
+/// harness's paste-burst / Ink stdin coalescer needs to flush the body BEFORE the `\r` arrives
+/// as its OWN keypress. SCALED by payload: a long paste (an orchestrated task) arrives in more
+/// TTY chunks, so the coalescer debounces LATER — a fixed short window fires mid-paste and the
+/// `\r` is folded into the composer instead of submitting (06-08: a ~600B orchestrate task hung
+/// on commandcode + opencode at the old fixed 120ms; a lone `\r` seconds later submitted it).
+/// Base is per-harness (Ink TUIs batch slower than codex's paste-burst); `+1ms / 3 bytes` over
+/// it, capped at 1200ms. Dispatch is not latency-sensitive, so a generous window is cheap
+/// insurance against a stuck task.
+fn split_settle_ms(h: Harness, payload_len: usize) -> u64 {
+    let base = match h {
+        Harness::Codex => 80,        // paste-burst detection flushes fast
+        Harness::Claude => 100,      // v2.1.181 glued-\r coalescing
+        Harness::Cursor => 150,      // Ink stdin batching
+        Harness::OpenCode => 180,    // joined the coalescing set (06-08)
+        Harness::CommandCode => 200, // Ink, slowest batching observed
+        Harness::Bash => return 0,   // never splits (harness_needs_split_submit=false)
+    };
+    (base + (payload_len as u64) / 3).min(1200)
 }
 
 /// Paste-burst-coalescing TUIs misread a trailing `\r` GLUED to the text as a
@@ -1230,17 +1255,15 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
 /// (06-06): the upgrade made it coalesce a glued `\r` too — once the v2.1.181 startup
 /// banner was cleared (via the Esc-prime), the task text still sat unsent until the `\r`
 /// was split off (operator-confirmed on flywheel-verify). v2.1.168 submitted on the single
-/// write. codex+commandcode proven via headless PTY probe; cursor + claude confirmed live.
+/// write. **OpenCode JOINED at 06-08** — a long orchestrate paste glued to `\r` coalesced on
+/// it too (lone `\r` submitted the stuck buffer live). Only bash submits on the single concat
+/// write now. codex+commandcode proven via headless PTY probe; cursor/claude/opencode live.
 fn harness_needs_split_submit(h: Harness) -> bool {
-    // 06-06: Claude JOINED this set at claude Code v2.1.181 — it now coalesces a trailing
-    // `\r` GLUED to the text into a newline-insert (same as the Ink TUIs) instead of
-    // submitting, so the buffered task sat unsent even after the startup banner was cleared.
-    // v2.1.168 submitted on the single concat write; the upgrade changed it. Split the `\r`
-    // off as its own PTY event. opencode/bash still submit on the single write.
-    matches!(
-        h,
-        Harness::Claude | Harness::Codex | Harness::CommandCode | Harness::Cursor
-    )
+    // Every interactive agent TUI now coalesces a trailing `\r` GLUED to the text into a
+    // newline-insert (paste-burst for codex; Ink stdin batching for cursor/commandcode/opencode;
+    // claude Code v2.1.181 joined). The submit `\r` must be its OWN PTY event. Only bash (a raw
+    // shell, ICRNL maps CR→LF) submits on the single concat write.
+    !matches!(h, Harness::Bash)
 }
 
 /// Send input bytes to a session's PTY (what the user types). Thin wrapper over the
@@ -9551,14 +9574,25 @@ mod socket_seam_tests {
 
     #[test]
     fn split_submit_only_for_paste_coalescing_harnesses() {
-        // codex + commandcode need the submit \r as a SEPARATE PTY write (paste-burst
-        // coalescing); the rest submit on the single concat write.
+        // Every interactive agent TUI coalesces a glued submit \r → needs it as a SEPARATE
+        // PTY write. Only bash (raw shell, ICRNL maps CR→LF) submits on the single concat write.
         assert!(harness_needs_split_submit(Harness::Codex));
         assert!(harness_needs_split_submit(Harness::CommandCode));
         assert!(harness_needs_split_submit(Harness::Cursor));
         assert!(harness_needs_split_submit(Harness::Claude)); // 06-06: v2.1.181 coalesces glued \r
-        assert!(!harness_needs_split_submit(Harness::OpenCode));
+        assert!(harness_needs_split_submit(Harness::OpenCode)); // 06-08: joined (long-paste coalesce)
         assert!(!harness_needs_split_submit(Harness::Bash));
+    }
+
+    #[test]
+    fn split_settle_scales_with_payload_and_caps() {
+        // Per-harness base + payload scaling; a long paste gets a wider window than a short one.
+        assert!(split_settle_ms(Harness::CommandCode, 0) >= split_settle_ms(Harness::Codex, 0),
+            "Ink batches slower than codex paste-burst");
+        assert!(split_settle_ms(Harness::CommandCode, 3000) > split_settle_ms(Harness::CommandCode, 0),
+            "a longer paste must settle longer");
+        assert_eq!(split_settle_ms(Harness::CommandCode, 1_000_000), 1200, "capped");
+        assert_eq!(split_settle_ms(Harness::Bash, 5000), 0, "bash never splits");
     }
 
     #[test]
