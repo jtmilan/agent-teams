@@ -2203,6 +2203,27 @@ fn diff_unified(state: tauri::State<AppState>, id: String) -> Result<String, Str
         .ok_or_else(|| "git diff failed (worktree missing or not a repo)".to_string())
 }
 
+/// The git args for a pane's current branch — a read-only `rev-parse --abbrev-ref HEAD`.
+/// Pulled into a fn so the read-only-form test can assert the exact wire.
+fn branch_name_args() -> [&'static str; 3] {
+    ["rev-parse", "--abbrev-ref", "HEAD"]
+}
+
+/// READ-ONLY: the current branch name for a pane's worktree (`git rev-parse --abbrev-ref
+/// HEAD`). A detached HEAD yields the literal "HEAD" (git's own sentinel) — the frontend
+/// renders that as "detached". A pane with no git worktree (`Some(None)`) or an unknown id
+/// is a clean Err, so the pane-head branch chip is simply hidden. Reuses the same read-only
+/// `git_capture` wire as the diff viewer — NO new write path. (async): git subprocess.
+#[tauri::command(async)]
+fn pane_branch(state: tauri::State<AppState>, id: String) -> Result<String, String> {
+    let (_git_root, wt) = {
+        let m = state.meta.lock().unwrap();
+        worktree_from_meta(&m, &id)?
+    };
+    git_capture(&wt, &branch_name_args())
+        .ok_or_else(|| "git branch lookup failed (worktree missing or not a repo)".to_string())
+}
+
 /// READ-ONLY: a single file's contents from a pane's worktree, guarded so an untrusted
 /// relpath cannot escape the worktree (`contain_in_worktree`). No write path.
 /// (async): disk read of an arbitrarily large worktree file.
@@ -7789,6 +7810,7 @@ pub fn run() {
             // cfg(unix) mcp_http block) — they run on every platform.
             diff_changed_files,
             diff_unified,
+            pane_branch,
             diff_read_file,
             // 06-02 Phase-B HTTP transport (DRAFT — security review). cfg(unix) like
             // the listener; the frontend settings surface consumes these.
@@ -7817,8 +7839,10 @@ mod diff_viewer_tests {
     fn changed_files_and_diff_use_readonly_git_forms() {
         assert_eq!(changed_files_args(), ["status", "--porcelain"]);
         assert_eq!(unified_diff_args(), ["diff"]);
+        assert_eq!(branch_name_args(), ["rev-parse", "--abbrev-ref", "HEAD"]);
         assert!(is_readonly_git(&changed_files_args()));
         assert!(is_readonly_git(&unified_diff_args()));
+        assert!(is_readonly_git(&branch_name_args()));
         // write forms are rejected — a guard against a careless future edit.
         assert!(!is_readonly_git(&["commit", "-m", "x"]));
         assert!(!is_readonly_git(&["add", "."]));

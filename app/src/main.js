@@ -5,6 +5,7 @@ import { Terminal } from "/vendor/xterm.mjs";
 import { FitAddon } from "/vendor/addon-fit.mjs";
 import { WebglAddon } from "/vendor/addon-webgl.mjs";
 import { openWizard } from "./wizard.js";
+import * as ltree from "./layout-tree.js";
 import { reconcilePlan, railMeta } from "./rail-core.js";
 import { paneIdx, survivorIdxList } from "./pane-reopen.js";
 import { expandHarnesses } from "./presets.js";
@@ -94,6 +95,258 @@ function paneOwner(paneId) {
   return null;
 }
 
+// ---- Per-pane DISPLAY label (rename, 2026-06-18) ----------------------------------------
+// Display-only. NEVER the machine pane/branch id (which stays the git-safe `ws…-pN` used for
+// worktrees). Session-scoped + best-effort localStorage; absent → show the id. Fully isolated
+// from the PTY/session lifecycle, so a rename interaction can never wedge pane creation.
+const PANE_LABELS_KEY = "at_pane_labels";
+let paneLabels = (() => { try { return JSON.parse(localStorage.getItem(PANE_LABELS_KEY) || "{}") || {}; } catch (_) { return {}; } })();
+function paneLabel(id) { return (paneLabels && typeof paneLabels[id] === "string" && paneLabels[id]) ? paneLabels[id] : id; }
+function setPaneLabel(id, label) {
+  const v = (label || "").trim();
+  if (v && v !== id) paneLabels[id] = v; else delete paneLabels[id];
+  try { localStorage.setItem(PANE_LABELS_KEY, JSON.stringify(paneLabels)); } catch (_) {}
+}
+// Inline rename: dblclick the pane-head id → swap for an input; Enter/blur commits, Esc cancels.
+function beginPaneRename(id, phId, head) {
+  if (head.querySelector("input.ph-rename")) return;
+  const input = document.createElement("input");
+  input.className = "ph-rename";
+  input.value = paneLabel(id);
+  input.spellcheck = false;
+  head.classList.add("renaming");
+  phId.textContent = "";
+  phId.appendChild(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = (commit) => {
+    if (done) return;
+    done = true;
+    head.classList.remove("renaming");
+    if (commit) setPaneLabel(id, input.value);
+    phId.textContent = paneLabel(id);
+    phId.title = "Double-click to rename · " + id;
+  };
+  input.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener("blur", () => finish(true));
+  input.addEventListener("click", (e) => e.stopPropagation());
+  input.addEventListener("mousedown", (e) => e.stopPropagation());
+}
+
+// Pane-head kebab menu (display-only popover; every action routes to an EXISTING handler so
+// it can never wedge a pane; the ⤢/✕ buttons remain the source of truth). Mounted on
+// document.body (fixed layer) so grid overflow can't clip it; rebuilt each open.
+let paneMenuEl = null;
+function closePaneMenu() {
+  if (!paneMenuEl) return;
+  try { paneMenuEl.remove(); } catch (_) {}
+  paneMenuEl = null;
+  document.removeEventListener("mousedown", onPaneMenuOutside, true);
+  document.removeEventListener("keydown", onPaneMenuKey, true);
+  window.removeEventListener("scroll", closePaneMenu, true);
+  window.removeEventListener("resize", closePaneMenu, true);
+}
+function onPaneMenuOutside(e) { if (paneMenuEl && !paneMenuEl.contains(e.target)) closePaneMenu(); }
+function onPaneMenuKey(e) { if (e.key === "Escape") { e.stopPropagation(); closePaneMenu(); } }
+function openPaneMenu(id, anchorEl, phId, head) {
+  if (paneMenuEl) { closePaneMenu(); return; }
+  const menu = document.createElement("div");
+  menu.className = "ph-menu";
+  menu.setAttribute("role", "menu");
+  const addItem = (label, glyph, onClick, opts) => {
+    const it = document.createElement("button");
+    it.className = "ph-menu-item" + (opts && opts.danger ? " danger" : "") + (opts && opts.disabled ? " disabled" : "");
+    it.setAttribute("role", "menuitem");
+    if (opts && opts.disabled) it.disabled = true;
+    const g = document.createElement("span"); g.className = "ph-menu-ico"; g.textContent = glyph;
+    const t = document.createElement("span"); t.className = "ph-menu-label"; t.textContent = label;
+    it.append(g, t);
+    it.onclick = (opts && opts.disabled) ? (e) => e.stopPropagation()
+      : (e) => { e.stopPropagation(); closePaneMenu(); onClick(); };
+    menu.appendChild(it);
+  };
+  const sep = () => { const s = document.createElement("div"); s.className = "ph-menu-sep"; menu.appendChild(s); };
+  addItem("Rename", "✎", () => beginPaneRename(id, phId, head));
+  addItem("Maximize", "⤢", () => maximizePane(id));
+  addItem("Split right", "⬌", () => { setActivePane(id); splitPane("v"); });
+  addItem("Split down", "⬍", () => { setActivePane(id); splitPane("h"); });
+  addItem("View diff", "⌗", () => { setActivePane(id); openDiff(); });
+  addItem("Copy id", "⧉", () => {
+    try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(id).then(() => { try { showToast("Copied " + id); } catch (_) {} }).catch(() => {}); } catch (_) {}
+  });
+  {
+    // "Copy branch" — only when this pane resolved a git branch (chip visible). The branch
+    // is the genuinely-useful head value (the id is the internal worktree root); mirror the
+    // "Copy id" clipboard path. Reads the raw label off the .ph-branch chip in this head.
+    const bEl = head.querySelector(".ph-branch");
+    const branch = bEl && bEl.style.display !== "none" ? (bEl.dataset.branch || "") : "";
+    if (branch) addItem("Copy branch", "⎇", () => {
+      try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(branch).then(() => { try { showToast("Copied " + branch); } catch (_) {} }).catch(() => {}); } catch (_) {}
+    });
+  }
+  {
+    // "Move to workspace" — migrate THIS pane to another live workspace (#2). One item per target.
+    const targets = Object.keys(workspaces).filter((w) => w !== paneOwner(id) && !workspaces[w].dormant);
+    if (targets.length) {
+      sep();
+      const lab = document.createElement("div"); lab.className = "ph-menu-collabel"; lab.textContent = "Move to workspace";
+      menu.appendChild(lab);
+      for (const w of targets) addItem(workspaces[w].name, "⇄", () => movePaneToWorkspace(id, w));
+    }
+  }
+  sep();
+  addItem("Open in editor", "↗", () => {}, { disabled: true });
+  addItem("Generate handoff", "⎘", () => {}, { disabled: true });
+  sep();
+  addItem("Close", "✕", () => closeWorkspace(id), { danger: true });
+  document.body.appendChild(menu);
+  paneMenuEl = menu;
+  const r = anchorEl.getBoundingClientRect();
+  const mw = menu.offsetWidth || 200, mh = menu.offsetHeight || 180;
+  let left = Math.min(r.right - mw, window.innerWidth - mw - 8);
+  if (left < 8) left = 8;
+  let top = r.bottom + 4;
+  if (top + mh > window.innerHeight - 8) top = Math.max(8, r.top - mh - 4);
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+  document.addEventListener("mousedown", onPaneMenuOutside, true);
+  document.addEventListener("keydown", onPaneMenuKey, true);
+  window.addEventListener("scroll", closePaneMenu, true);
+  window.addEventListener("resize", closePaneMenu, true);
+}
+
+// ── pane drag-to-reorder (#6) ──────────────────────────────────────────────
+// Grab a pane header and drop it on another pane in the SAME workspace to move it
+// there. Pointer-based, NOT HTML5 `draggable` — Tauri's webview intercepts native
+// drag-drop (see the tauri://drag-* file-drop handler), so element DnD is unreliable;
+// a mouse-tracked drag sidesteps that entirely. Cross-workspace combine isn't supported.
+let paneDrag = null;       // { id, sx, sy, active }
+let dropZoneEl = null;     // the live drop-zone overlay element
+function paneIdAtPoint(x, y) {
+  const el = document.elementFromPoint(x, y);
+  const paneEl = el && el.closest && el.closest(".term-pane");
+  if (!paneEl) return null;
+  for (const pid of Object.keys(sessions)) if (sessions[pid].el === paneEl) return pid;
+  return null;
+}
+// which edge-zone of the target pane the cursor is over (left/right/top/bottom thirds → split
+// in that direction; center → no split).
+function paneZoneAt(targetId, x, y) {
+  const el = sessions[targetId] && sessions[targetId].el; if (!el) return null;
+  const r = el.getBoundingClientRect();
+  const fx = (x - r.left) / r.width, fy = (y - r.top) / r.height;
+  const edge = 0.34;
+  if (fx < edge) return "left";
+  if (fx > 1 - edge) return "right";
+  if (fy < edge) return "top";
+  if (fy > 1 - edge) return "bottom";
+  return "center";
+}
+function hideDropZone() { if (dropZoneEl) { dropZoneEl.remove(); dropZoneEl = null; } }
+function showDropZone(targetId, zone) {
+  hideDropZone();
+  const el = sessions[targetId] && sessions[targetId].el;
+  if (!el || !zone || zone === "center") return;
+  let x = el.offsetLeft, y = el.offsetTop, w = el.offsetWidth, h = el.offsetHeight;
+  if (zone === "left") w = w / 2;
+  else if (zone === "right") { x += w / 2; w = w / 2; }
+  else if (zone === "top") h = h / 2;
+  else if (zone === "bottom") { y += h / 2; h = h / 2; }
+  const z = document.createElement("div");
+  z.className = "drop-zone";
+  z.style.left = x + "px"; z.style.top = y + "px"; z.style.width = w + "px"; z.style.height = h + "px";
+  host.appendChild(z); dropZoneEl = z;
+}
+function onPaneDragMove(e) {
+  if (!paneDrag) return;
+  if (!paneDrag.active) {
+    if (Math.abs(e.clientX - paneDrag.sx) + Math.abs(e.clientY - paneDrag.sy) < 6) return; // click, not drag
+    paneDrag.active = true;
+    document.body.classList.add("pane-dragging");
+    const s = sessions[paneDrag.id]; if (s) s.el.classList.add("pane-drag-src");
+  }
+  const target = paneIdAtPoint(e.clientX, e.clientY);
+  if (target && target !== paneDrag.id && paneOwner(target) === paneOwner(paneDrag.id)) {
+    showDropZone(target, paneZoneAt(target, e.clientX, e.clientY));
+  } else hideDropZone();
+}
+function onPaneDragUp(e) {
+  document.removeEventListener("mousemove", onPaneDragMove, true);
+  document.removeEventListener("mouseup", onPaneDragUp, true);
+  const drag = paneDrag; paneDrag = null;
+  document.body.classList.remove("pane-dragging");
+  hideDropZone();
+  if (drag) { const s = sessions[drag.id]; if (s) s.el.classList.remove("pane-drag-src"); }
+  if (!drag || !drag.active) return;
+  const ws = workspaces[paneOwner(drag.id)];
+  if (!ws || paneOwner(drag.id) !== activeWs) return;
+  const live = ws.paneIds.filter((id) => sessions[id]);
+  const target = paneIdAtPoint(e.clientX, e.clientY);
+  if (target && target !== drag.id && sessions[target] && paneOwner(target) === activeWs) {
+    const zone = paneZoneAt(target, e.clientX, e.clientY);
+    if (zone && zone !== "center") {
+      const dir = (zone === "left" || zone === "right") ? "v" : "h";
+      const where = (zone === "left" || zone === "top") ? "before" : "after";
+      ws.layout = ltree.moveLeaf(ws.layout, drag.id, target, dir, where);
+      ws.layout = ltree.reconcileTree(ws.layout, live, activeId).tree;
+      persistLayout(ws); relayout();
+    }
+  } else if (!target && live.length > 1) {
+    // dropped on empty host area → detach into its own root sibling (split the root, v).
+    const others = ltree.removeLeaf(ws.layout, drag.id);
+    const firstLeaf = ltree.leafPanes(others)[0];
+    if (firstLeaf) { ws.layout = ltree.splitLeaf(others, firstLeaf, "v", drag.id, "before"); persistLayout(ws); relayout(); }
+  }
+}
+function startPaneDrag(id, e) {
+  if (e.button !== 0) return;               // left button only
+  if (e.target.closest(".ph-btn")) return;  // header buttons keep their own clicks
+  if (e.target.closest("input")) return;    // don't hijack the inline rename input
+  paneDrag = { id, sx: e.clientX, sy: e.clientY, active: false };
+  document.addEventListener("mousemove", onPaneDragMove, true);
+  document.addEventListener("mouseup", onPaneDragUp, true);
+}
+
+// Per-harness Shift+Enter newline sequence — the bytes that insert a newline WITHOUT
+// submitting the prompt. Agent TUIs (Claude Code, codex, cursor, opencode, …) accept ESC+CR
+// (= Option/Alt+Enter) as "newline, keep editing"; a raw shell uses a backslash continuation
+// (\\ + Enter). Keyed by harness so each pane gets the right one — add/adjust an entry here if
+// a harness needs a different sequence.
+// The reliable cross-TUI newline is Ctrl+J (LF, byte 0x0a): plain Enter sends CR (\r) → submit,
+// Ctrl+J sends LF (\n) → insert newline. Confirmed for codex / opencode / cursor / gemini CLIs
+// (all document Ctrl+J as the newline key). Claude Code instead uses backslash-continuation
+// (\\ + Enter), VERIFIED working. A raw shell submits on Ctrl+J, so shells use \\ + CR.
+const HARNESS_NEWLINE = {
+  claude: "\\\r",       // backslash-continuation — verified in Claude Code
+  codex: "\n",          // Ctrl+J (LF)
+  opencode: "\n",       // Ctrl+J
+  cursor: "\n",         // Ctrl+J
+  gemini: "\n",         // Ctrl+J
+  commandcode: "\n",    // Ctrl+J (assumed — adjust if it differs)
+  bash: "\\\r", sh: "\\\r", zsh: "\\\r", // shell line continuation (Ctrl+J would submit)
+};
+const DEFAULT_NEWLINE = "\n"; // Ctrl+J — the most common TUI newline
+// Pane harness/model keyed BY ID (recorded at spawn) — id-keyed so it survives a cross-workspace
+// migrate (the per-idx ws.harnesses arrays would mis-key after a move). Falls back to the idx
+// arrays for any pane spawned before this map existed.
+const paneMetaById = {};
+function paneInfo(id) {
+  if (paneMetaById[id]) return paneMetaById[id];
+  const ws = workspaces[paneOwner(id)];
+  const m = /-p(\d+)$/.exec(id);
+  const idx = m ? Number(m[1]) : -1;
+  const harness = (ws && idx >= 0 && (ws.harnesses || [])[idx]) || (ws && ws.harness) || "";
+  const model = (ws && idx >= 0 && (ws.models || [])[idx]) || "";
+  return { harness, model };
+}
+function harnessOf(id) { return paneInfo(id).harness; }
+function newlineSeqFor(id) { return HARNESS_NEWLINE[harnessOf(id)] || DEFAULT_NEWLINE; }
+
 function ensureSession(id) {
   if (sessions[id]) return sessions[id];
   const el = document.createElement("div");
@@ -102,33 +355,63 @@ function ensureSession(id) {
   const head = document.createElement("div");
   head.className = "pane-head";
   head.onclick = () => setActivePane(id); // click header → select this tile (stay in grid)
+  head.addEventListener("mousedown", (e) => startPaneDrag(id, e)); // grab header → drag-to-reorder (#6)
   const phId = document.createElement("span");
   phId.className = "ph-id";
-  phId.textContent = id;
+  phId.textContent = paneLabel(id);
+  phId.title = "Double-click to rename · " + id;
+  phId.addEventListener("dblclick", (e) => { e.stopPropagation(); beginPaneRename(id, phId, head); });
   // model-at-spawn: show WHAT this pane runs (harness · model) beside the id — the
   // operator had no way to see a pane's model anywhere. idx-keyed like spawnPane.
   const phMeta = document.createElement("span");
   phMeta.className = "ph-meta";
   {
-    const ws = workspaces[paneOwner(id)];
-    const m = /-p(\d+)$/.exec(id);
-    const idx = m ? Number(m[1]) : -1;
-    const harness = (ws && idx >= 0 && (ws.harnesses || [])[idx]) || (ws && ws.harness) || "";
-    const model = (ws && idx >= 0 && (ws.models || [])[idx]) || "";
+    const { harness, model } = paneInfo(id); // id-keyed (survives a workspace migrate)
     phMeta.textContent = harness ? (model ? `${harness} · ${model}` : harness) : "";
     phMeta.title = model ? `${harness} running ${model}` : (harness ? `${harness} on its account-default model` : "");
   }
+  // git branch chip (#3): read-only `pane_branch` (git rev-parse --abbrev-ref HEAD on the
+  // pane's worktree). Display-only — NEVER the machine ws…-pN id. Hidden when the pane has
+  // no worktree (ran in folder) or the lookup errs. One delayed retry covers the restart-
+  // attach race where the worktree meta isn't registered yet when this head is first built.
+  const phBranch = document.createElement("span");
+  phBranch.className = "ph-branch";
+  phBranch.style.display = "none";
+  const populateBranch = (attempt) => {
+    // bail if this pane was torn down (closeWorkspace deletes sessions[id]) — the deferred
+    // retry must not invoke against a removed worktree or write to a detached node.
+    if (!hasTauri() || !sessions[id]) return;
+    invoke("pane_branch", { id }).then((b) => {
+      const name = (b || "").trim();
+      if (!name) return;
+      const label = name === "HEAD" ? "detached" : name;
+      phBranch.dataset.branch = label;          // raw label for the kebab "Copy branch" item
+      phBranch.textContent = "⎇ " + label;
+      phBranch.title = "git branch · " + label;
+      phBranch.style.display = "";
+    }).catch(() => {
+      // no worktree / not a repo yet → leave the chip hidden; retry once for the
+      // restart-attach race, then give up silently (a missing chip is graceful).
+      if (attempt < 1) setTimeout(() => populateBranch(attempt + 1), 1500);
+    });
+  };
   const phMax = document.createElement("button");
   phMax.className = "ph-btn ph-max";
   phMax.textContent = "⤢";
-  phMax.title = "Maximize / focus";
-  phMax.onclick = (e) => { e.stopPropagation(); setActive(id); };
+  phMax.title = "Maximize / restore";
+  phMax.onclick = (e) => { e.stopPropagation(); maximizePane(id); };
   const phClose = document.createElement("button");
   phClose.className = "ph-btn ph-close";
   phClose.textContent = "✕";
   phClose.title = "Close";
   phClose.onclick = (e) => { e.stopPropagation(); closeWorkspace(id); };
-  head.append(phId, phMeta, phMax, phClose);
+  const phMenu = document.createElement("button");
+  phMenu.className = "ph-btn ph-kebab";
+  phMenu.textContent = "⋯";
+  phMenu.title = "More…";
+  phMenu.setAttribute("aria-haspopup", "true");
+  phMenu.onclick = (e) => { e.stopPropagation(); openPaneMenu(id, phMenu, phId, head); };
+  head.append(phId, phMeta, phBranch, phMenu, phMax, phClose);
   const mount = document.createElement("div");
   mount.className = "pane-term";
   // click anywhere in the tile body → select it as the active pane (the active
@@ -146,6 +429,33 @@ function ensureSession(id) {
   let fit = null;
   try { fit = new FitAddon(); term.loadAddon(fit); } catch (_) { fit = null; }
   term.open(mount);
+  // Shift+Enter → insert a NEWLINE, don't submit. In a raw PTY, Enter and Shift+Enter both
+  // emit a bare \r, so the agent CLI can't tell them apart and treats both as submit. We
+  // intercept the keydown and instead send ESC+CR (= Alt/Option+Enter) — the sequence the
+  // harness TUIs (Claude Code's documented Option+Enter, etc.) map to "newline, no submit".
+  // Returning false suppresses xterm's default \r so the prompt isn't sent.
+  // xterm 6's API is attachCustomKeyEventHandler (NOT attachCustomKeyHandler — that earlier
+  // typo threw a TypeError here, aborting ensureSession before sessions[id]=s, which left the
+  // backend pane orphaned → the "phantom" queue row). typeof-guard + try/catch so a key-handler
+  // problem can NEVER abort pane registration. Returning false suppresses xterm's default \r.
+  try {
+    if (typeof term.attachCustomKeyEventHandler === "function") {
+      term.attachCustomKeyEventHandler((e) => {
+        if (e.key === "Enter" && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          // Send the per-harness newline ONCE (on keydown). Return false on EVERY event type
+          // (keydown/keypress/keyup) to fully suppress this key — otherwise the Enter *keypress*
+          // still reaches xterm and emits the submitting \r, which cancelled the newline (the
+          // bug behind "Shift+Enter still doesn't work"). ESC+CR for agents, \\+CR for claude/shells.
+          if (e.type === "keydown" && hasTauri()) {
+            if (broadcast) { for (const pid of broadcastTargets()) invoke("send_input", { id: pid, data: newlineSeqFor(pid) }).catch(() => {}); }
+            else invoke("send_input", { id, data: newlineSeqFor(id) });
+          }
+          return false;
+        }
+        return true;
+      });
+    }
+  } catch (_) { /* Shift+Enter newline degrades gracefully; the pane still registers */ }
   term.onData((d) => {
     if (!hasTauri()) return;
     // broadcast mode: one keystroke → every pane in the active workspace
@@ -176,6 +486,7 @@ function ensureSession(id) {
   // webgl/webglBlocked = renderer policy state (syncRenderers owns them).
   const s = { term, fit, el, consumed: 0, pendingWrites: 0, polling: false, webgl: null, webglBlocked: false, lastRows: 0, lastCols: 0 };
   sessions[id] = s;
+  populateBranch(0); // sessions[id] now set → the liveness guard is valid for the read + retry
   return s;
 }
 
@@ -281,6 +592,44 @@ function loadGridFr() {
 let dragState = null;
 let broadcast = false; // type once → every pane in the active workspace
 
+// ── split-tree layout (#6 flexible panes) ───────────────────────────────────
+// Each workspace gets ws.layout = a binary split tree (layout-tree.js) — a VIEW over the
+// authoritative ws.paneIds. ws.zoom = a paneId maximized full-area (null = tile all). Both
+// live OFF persistWorkspaces' emitted def (mirroring gridFr) — the tree persists to its own
+// "at_layouts" key, keyed by pane INDEX so it survives the reopen id-rebuild (idxList).
+const LAYOUTS_KEY = "at_layouts";
+let layoutsCache = null;
+function loadLayouts() {
+  if (layoutsCache) return layoutsCache;
+  try { layoutsCache = JSON.parse(localStorage.getItem(LAYOUTS_KEY) || "{}") || {}; } catch (_) { layoutsCache = {}; }
+  return layoutsCache;
+}
+function persistLayout(ws) {
+  if (!ws || !ws.wsId) return;
+  const obj = loadLayouts();
+  if (ws.layout) obj[ws.wsId] = ltree.serializeTree(ws.layout, (pid) => paneIdx(pid));
+  else delete obj[ws.wsId];
+  try { localStorage.setItem(LAYOUTS_KEY, JSON.stringify(obj)); } catch (_) {}
+}
+function dropLayout(wsId) {
+  const obj = loadLayouts();
+  if (obj[wsId]) { delete obj[wsId]; try { localStorage.setItem(LAYOUTS_KEY, JSON.stringify(obj)); } catch (_) {} }
+}
+// Reconcile ws.layout against the live pane set (the single authority): first run materializes
+// the tree (saved → migrate from paneIds), then self-heals (prune dead leaves, append new live
+// panes). Idempotent — safe on every relayout. Also asserts the tree's leaves == live set.
+function ensureLayout(ws, activePanes) {
+  if (!ws) return null;
+  let tree = ws.layout;
+  if (!tree) {
+    const saved = loadLayouts()[ws.wsId];
+    tree = (saved && ltree.deserializeTree(saved, ws.wsId)) || ltree.buildDefaultTree(activePanes);
+  }
+  tree = ltree.reconcileTree(tree, activePanes, activeId).tree;
+  ws.layout = tree;
+  return tree;
+}
+
 // panes that receive broadcast input: the active workspace's live panes, MINUS any
 // known-dead corpse (D30) — typing into a dead PTY just errors, and its red dot
 // already signals death. A pane that dies mid-broadcast is caught by the send .catch
@@ -299,7 +648,7 @@ function setActivePane(id) {
   activeId = id;
   document.getElementById("active-label").textContent = `▸ ${id}`;
   for (const pid of Object.keys(sessions)) {
-    sessions[pid].el.classList.toggle("active", gridMode && pid === activeId);
+    sessions[pid].el.classList.toggle("active", pid === activeId);
   }
   const s = sessions[id];
   if (s) requestAnimationFrame(() => s.term.focus());
@@ -315,7 +664,8 @@ function setActive(id) {
     if (owner && owner !== activeWs) activeWs = owner;
   }
   activeId = id;
-  gridMode = false; // focusing a session leaves grid view
+  const aws = activeWs ? workspaces[activeWs] : null;
+  if (aws) aws.zoom = null; // a plain "go to this pane" shows the tiled view (maximize = maximizePane)
   updateGridBtn();
   document.getElementById("active-label").textContent = id ? `▸ ${id}` : "no session";
   if (id) ensureSession(id);
@@ -332,63 +682,298 @@ function setActive(id) {
 // Lay out the terminal host for the ACTIVE workspace only: grid (its panes
 // tiled) or focus (active pane). Panes of other workspaces are hidden but stay
 // alive (PTY + xterm) — within-session retention (D7).
+// BridgeMind launcher empty-state: shown only when NO panes exist (sessions is the
+// authoritative paneId map). Additive + display-only; legacy #placeholder is the graceful
+// fallback (hidden when the rich card shows, shown if #launcher is absent).
+function syncEmptyState() {
+  const empty = Object.keys(sessions).length === 0;
+  const lc = document.getElementById("launcher");
+  const ph = document.getElementById("placeholder");
+  if (lc) lc.classList.toggle("hidden", !empty);
+  if (ph) ph.classList.toggle("hidden", empty);
+}
+
 function relayout() {
   const ids = Object.keys(sessions);
-  const colsSelEl = document.getElementById("cols-sel");
+  syncEmptyState();
   const ws = activeWs ? workspaces[activeWs] : null;
   const activePanes = ws ? ws.paneIds.filter((id) => sessions[id]) : [];
   const inActive = new Set(activePanes);
-  if (gridMode && activePanes.length > 0) {
-    host.classList.add("grid");
-    const cols = gridCols > 0 ? gridCols : Math.min(5, Math.ceil(Math.sqrt(activePanes.length)));
-    // resizable columns: an fr-array the drag perturbs; reset to equal whenever the
-    // column count changes (cols-sel / pane add+remove / ws switch all re-enter here).
-    let colFr = gridFr[activeWs];
-    if (!colFr || colFr.length !== cols) { colFr = Array(cols).fill(1); gridFr[activeWs] = colFr; }
-    host.style.gridTemplateColumns = colFr.map((f) => `${f}fr`).join(" ");
-    // resizable rows: mirror colFr but keyed on rowCount (ceil(panes/cols)); reset to
-    // equal whenever the row count changes (same triggers as the column reset above).
-    // minmax(120px,…) floors each row track so a row can't collapse below a usable
-    // height — the grid term-pane min-height was dropped to 0 so the TRACK owns the floor.
-    const rowCount = Math.ceil(activePanes.length / cols);
-    let rowFr = gridRowFr[activeWs];
-    if (!rowFr || rowFr.length !== rowCount) { rowFr = Array(rowCount).fill(1); gridRowFr[activeWs] = rowFr; }
-    host.style.gridTemplateRows = rowFr.map((f) => `minmax(120px, ${f}fr)`).join(" ");
-    if (colsSelEl) colsSelEl.style.display = "";
-    for (const id of ids) {
-      const show = inActive.has(id);
-      sessions[id].el.style.display = show ? "flex" : "none";
-      sessions[id].el.classList.toggle("active", show && id === activeId);
-    }
-  } else {
+  // TILE MODE (#6): tiling is always on when ≥1 pane. 1 pane = a single leaf filling the host;
+  // N panes tile via ws.layout (split tree). ws.zoom maximizes one pane full-area. Replaces the
+  // old Grid/Columns/Rows. Panes are absolutely positioned (inline left/top/w/h) — NEVER
+  // reparented/recreated, so xterm + its WebGL context stay put.
+  if (activePanes.length > 0) {
+    host.classList.add("tile");
     host.classList.remove("grid");
     host.style.gridTemplateColumns = "";
     host.style.gridTemplateRows = "";
-    clearHandles();
-    if (colsSelEl) colsSelEl.style.display = "none";
+    if (!inActive.has(activeId)) activeId = activePanes[0];
+    if (ws.zoom && !inActive.has(ws.zoom)) ws.zoom = null;
+    const tree = ensureLayout(ws, activePanes); // migrate / self-heal the tree vs the live set
+    const rects = ws.zoom ? [{ pane: ws.zoom, ...hostBox() }] : layoutRects(tree, hostBox());
+    const rmap = new Map(rects.map((r) => [r.pane, r]));
     for (const id of ids) {
-      sessions[id].el.style.display = inActive.has(id) && id === activeId ? "flex" : "none";
-      sessions[id].el.classList.remove("active");
+      const r = rmap.get(id);
+      const el = sessions[id].el;
+      if (r) {
+        el.style.display = "flex";
+        el.style.left = r.x + "px"; el.style.top = r.y + "px";
+        el.style.width = r.w + "px"; el.style.height = r.h + "px";
+        el.style.order = "";
+        el.classList.toggle("active", id === activeId);
+        el.classList.toggle("zoomed", !!ws.zoom && id === ws.zoom);
+      } else {
+        el.style.display = "none";
+        el.style.left = el.style.top = el.style.width = el.style.height = "";
+        el.classList.remove("active", "zoomed");
+      }
+    }
+  } else {
+    host.classList.remove("tile", "grid");
+    host.style.gridTemplateColumns = "";
+    host.style.gridTemplateRows = "";
+    clearHandles();
+    for (const id of ids) {
+      sessions[id].el.style.display = "none";
+      sessions[id].el.classList.remove("active", "zoomed");
     }
   }
   requestAnimationFrame(() => {
-    const visible = gridMode ? activePanes : activeId && inActive.has(activeId) ? [activeId] : [];
+    const visible = activePanes.length > 0 ? (ws.zoom ? [ws.zoom] : activePanes) : [];
     for (const id of visible) {
       const s = sessions[id];
       if (s) fitSession(s, id);
     }
-    // renderer policy AFTER the fit pass (panes are sized + shown): visible panes get
-    // WebGL, newly-hidden ones drop their addon — keeps GPU contexts == visible set.
+    // renderer policy AFTER the fit pass: visible panes get WebGL, hidden ones drop it
+    // (GPU contexts == visible set). Unchanged from the grid era.
     syncRenderers(visible);
-    // build + place the resize handles AFTER the fit pass, so they measure the
-    // settled geometry (rebuilt every relayout → always matches the current grid).
-    if (gridMode && activePanes.length > 0) {
-      buildHandles(activePanes);
-      positionHandles();
-    } else {
-      clearHandles();
-    }
+    // dividers AFTER the fit pass; rebuilt every relayout so they always match the tree.
+    // (under zoom there are no seams.)
+    if (activePanes.length > 0 && !ws.zoom) buildDividers(ws);
+    else clearHandles();
   });
+}
+
+// ── split-tree tile renderer + dividers (#6) ─────────────────────────────────
+// Rects are computed by recursively slicing the host box per the split tree (absolute-rects
+// design). Panes get inline left/top/w/h; one .grid-handle divider per internal split node
+// (reuses the existing overlay CSS + the mutate-only-on-move / one-refit-on-up discipline).
+const TILE_GAP = 6; // gutter between tiles, == the old grid gap
+function hostBox() { return { x: 0, y: 0, w: host.clientWidth, h: host.clientHeight }; }
+// split `total` px along an axis at `ratio`, flooring each side at `min` when there's room.
+function splitAxis(total, ratio, min) {
+  const avail = total - TILE_GAP;
+  if (avail <= 0) return [0, 0];
+  let a = Math.round(avail * ratio);
+  if (avail >= 2 * min) a = Math.max(min, Math.min(avail - min, a));
+  else a = Math.max(0, Math.min(avail, a));
+  return [a, avail - a];
+}
+const MIN_V = 160, MIN_H = 90; // min pane width / height floors
+function layoutRects(node, box) {
+  if (!node) return [];
+  if (node.t === "leaf") return [{ pane: node.pane, x: box.x, y: box.y, w: box.w, h: box.h }];
+  if (node.dir === "v") {
+    const [aw, bw] = splitAxis(box.w, node.ratio, MIN_V);
+    return [
+      ...layoutRects(node.a, { x: box.x, y: box.y, w: aw, h: box.h }),
+      ...layoutRects(node.b, { x: box.x + aw + TILE_GAP, y: box.y, w: bw, h: box.h }),
+    ];
+  }
+  const [ah, bh] = splitAxis(box.h, node.ratio, MIN_H);
+  return [
+    ...layoutRects(node.a, { x: box.x, y: box.y, w: box.w, h: ah }),
+    ...layoutRects(node.b, { x: box.x, y: box.y + ah + TILE_GAP, w: box.w, h: bh }),
+  ];
+}
+// collect every internal split node WITH its resolved box (for divider placement + resize).
+function collectSplits(node, box, out) {
+  if (!node || node.t !== "split") return;
+  out.push({ node, dir: node.dir, box: { ...box } });
+  if (node.dir === "v") {
+    const [aw, bw] = splitAxis(box.w, node.ratio, MIN_V);
+    collectSplits(node.a, { x: box.x, y: box.y, w: aw, h: box.h }, out);
+    collectSplits(node.b, { x: box.x + aw + TILE_GAP, y: box.y, w: bw, h: box.h }, out);
+  } else {
+    const [ah, bh] = splitAxis(box.h, node.ratio, MIN_H);
+    collectSplits(node.a, { x: box.x, y: box.y, w: box.w, h: ah }, out);
+    collectSplits(node.b, { x: box.x, y: box.y + ah + TILE_GAP, w: box.w, h: bh }, out);
+  }
+}
+function seamOf(rec) {
+  const { node, box } = rec;
+  if (node.dir === "v") { const [aw] = splitAxis(box.w, node.ratio, MIN_V); return { left: box.x + aw + TILE_GAP / 2, top: box.y, height: box.h }; }
+  const [ah] = splitAxis(box.h, node.ratio, MIN_H); return { top: box.y + ah + TILE_GAP / 2, left: box.x, width: box.w };
+}
+// re-place pane rects ONLY (no divider rebuild) — used during a resize drag (zero IPC).
+function applyPaneRects(ws) {
+  if (!ws || !ws.layout) return;
+  const rects = ws.zoom ? [{ pane: ws.zoom, ...hostBox() }] : layoutRects(ws.layout, hostBox());
+  const rmap = new Map(rects.map((r) => [r.pane, r]));
+  for (const id of Object.keys(sessions)) {
+    const r = rmap.get(id); if (!r) continue;
+    const el = sessions[id].el;
+    el.style.left = r.x + "px"; el.style.top = r.y + "px"; el.style.width = r.w + "px"; el.style.height = r.h + "px";
+  }
+}
+function buildDividers(ws) {
+  clearHandles();
+  if (!ws || !ws.layout || ws.zoom) return;
+  const splits = []; collectSplits(ws.layout, hostBox(), splits);
+  for (const rec of splits) {
+    const h = document.createElement("div");
+    h.className = "grid-handle " + (rec.dir === "v" ? "col" : "row");
+    h._node = rec.node;
+    h.setAttribute("role", "separator");
+    h.setAttribute("aria-orientation", rec.dir === "v" ? "vertical" : "horizontal");
+    h.title = "Drag to resize · double-click to reset";
+    h.addEventListener("pointerdown", startSplitResize);
+    h.addEventListener("dblclick", resetSplit);
+    host.appendChild(h);
+  }
+  positionDividers(ws);
+}
+function positionDividers(ws) {
+  if (!ws || !ws.layout) return;
+  const splits = []; collectSplits(ws.layout, hostBox(), splits);
+  const handles = [...host.querySelectorAll(".grid-handle")];
+  for (const rec of splits) {
+    const h = handles.find((el) => el._node === rec.node); if (!h) continue;
+    const s = seamOf(rec);
+    if (rec.dir === "v") { h.style.left = s.left + "px"; h.style.top = s.top + "px"; h.style.height = s.height + "px"; h.style.width = ""; }
+    else { h.style.top = s.top + "px"; h.style.left = s.left + "px"; h.style.width = s.width + "px"; h.style.height = ""; }
+  }
+}
+function startSplitResize(e) {
+  e.preventDefault(); e.stopPropagation();
+  const node = e.currentTarget._node;
+  const ws = activeWs ? workspaces[activeWs] : null;
+  if (!node || !ws || !ws.layout) return;
+  const splits = []; collectSplits(ws.layout, hostBox(), splits);
+  const rec = splits.find((r) => r.node === node);
+  if (!rec) return;
+  const horiz = node.dir === "v";
+  dragState = {
+    node, ws, handle: e.currentTarget, horiz,
+    start: horiz ? rec.box.x : rec.box.y,
+    len: (horiz ? rec.box.w : rec.box.h) - TILE_GAP,
+    min: horiz ? MIN_V : MIN_H,
+  };
+  e.currentTarget.classList.add("dragging");
+  e.currentTarget.setPointerCapture(e.pointerId); // route move/up here even over an xterm
+  e.currentTarget.addEventListener("pointermove", onSplitResizeMove);
+  e.currentTarget.addEventListener("pointerup", onSplitResizeUp);
+  e.currentTarget.addEventListener("lostpointercapture", onSplitResizeUp);
+  document.body.classList.add("at-resizing");
+  if (!horiz) document.body.classList.add("row-resize");
+}
+function onSplitResizeMove(e) {
+  const d = dragState; if (!d) return;
+  const hr = host.getBoundingClientRect();
+  const pointer = d.horiz ? e.clientX - hr.left : e.clientY - hr.top;
+  if (d.len <= 0) return;
+  let r = (pointer - d.start) / d.len;
+  const minR = d.min / d.len;
+  r = Math.max(minR, Math.min(1 - minR, r));
+  if (!Number.isFinite(r)) return;
+  d.node.ratio = r;
+  applyPaneRects(d.ws);     // panes only — zero IPC, no SIGWINCH storm
+  positionDividers(d.ws);   // move existing handles, NEVER rebuild mid-drag (keeps pointer capture)
+}
+function onSplitResizeUp(e) {
+  const d = dragState; if (!d) return;
+  d.handle.removeEventListener("pointermove", onSplitResizeMove);
+  d.handle.removeEventListener("pointerup", onSplitResizeUp);
+  d.handle.removeEventListener("lostpointercapture", onSplitResizeUp);
+  try { d.handle.releasePointerCapture(e.pointerId); } catch (_) {}
+  d.handle.classList.remove("dragging");
+  document.body.classList.remove("at-resizing", "row-resize");
+  dragState = null;
+  refitVisible();      // exactly ONE refit → fitSession's lastRows/lastCols guard dedups
+  persistLayout(d.ws);
+}
+function resetSplit(e) {
+  const node = e.currentTarget._node;
+  const ws = activeWs ? workspaces[activeWs] : null;
+  if (!node || !ws) return;
+  node.ratio = 0.5;
+  applyPaneRects(ws); positionDividers(ws); refitVisible(); persistLayout(ws);
+}
+// Migrate a single pane to another workspace (live reorg). The pane keeps its id + running PTY;
+// only the owning ws.paneIds + split layout change. harness/model travel via paneMetaById (id-
+// keyed), so phMeta + the Shift+Enter newline stay correct after the move.
+function movePaneToWorkspace(paneId, targetWsId) {
+  const srcWs = workspaces[paneOwner(paneId)];
+  const tgt = workspaces[targetWsId];
+  if (!srcWs || !tgt || srcWs === tgt || tgt.dormant) return;
+  srcWs.paneIds = srcWs.paneIds.filter((p) => p !== paneId);
+  srcWs.layout = ltree.removeLeaf(srcWs.layout, paneId);
+  srcWs.count = srcWs.paneIds.length;
+  if (srcWs.zoom === paneId) srcWs.zoom = null;
+  tgt.paneIds.push(paneId);
+  tgt.count = tgt.paneIds.length;
+  tgt.layout = ltree.reconcileTree(tgt.layout, tgt.paneIds.filter((id) => sessions[id]), paneId).tree;
+  try { persistWorkspaces(); persistLayout(srcWs); persistLayout(tgt); } catch (_) {}
+  activeWs = targetWsId; activeId = paneId;
+  document.getElementById("active-label").textContent = `▸ ${paneId}`;
+  renderWorkspaces();
+  relayout();
+  try { showToast(`Moved ${paneLabel(paneId)} → ${tgt.name}`); } catch (_) {}
+}
+// Move ALL of a workspace's live panes into another, then drop the now-empty source. (Covers
+// the "multiple panes" migrate — merge one workspace into another.)
+function mergeWorkspaceInto(srcWsId, targetWsId) {
+  const srcWs = workspaces[srcWsId];
+  if (!srcWs || !workspaces[targetWsId] || srcWsId === targetWsId) return;
+  const panes = srcWs.paneIds.filter((id) => sessions[id]).slice();
+  if (!panes.length) { try { showToast("No live panes to move"); } catch (_) {} return; }
+  for (const pid of panes) movePaneToWorkspace(pid, targetWsId);
+  if (workspaces[srcWsId] && workspaces[srcWsId].paneIds.filter((id) => sessions[id]).length === 0) {
+    delete workspaces[srcWsId];
+    try { dropLayout(srcWsId); persistWorkspaces(); } catch (_) {}
+    renderWorkspaces();
+  }
+}
+
+// Auto-tile: re-balance ALL panes of the active workspace into an even (≈grid) split tree.
+function autoTile() {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  if (!ws) return;
+  const live = ws.paneIds.filter((id) => sessions[id]);
+  if (!live.length) return;
+  ws.zoom = null;
+  ws.layout = ltree.buildBalancedTree(live);
+  persistLayout(ws);
+  relayout();
+}
+
+// Split the focused pane, spawning a new one beside/below it (#6 add). dir "v"=right, "h"=down.
+async function splitPane(dir) {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  if (!ws || ws.dormant) { launchWizard(); return; } // no live workspace → new one
+  const live = ws.paneIds.filter((id) => sessions[id]);
+  const anchor = (activeId && sessions[activeId]) ? activeId : live[live.length - 1];
+  ws.zoom = null;
+  const newId = await spawnPane(activeWs, null, ws.harness, false, undefined, undefined, undefined);
+  if (!newId) return;
+  if (anchor && sessions[newId]) {
+    // explicit placement: drop any reconcile auto-placement, then split the anchor leaf.
+    ws.layout = ltree.removeLeaf(ws.layout, newId);
+    ws.layout = ltree.splitLeaf(ws.layout || ltree.leaf(anchor), anchor, dir, newId, "after");
+  } else if (anchor && pending[newId]) {
+    // over the concurrency cap → the pane is QUEUED (no session yet). Stash the intended
+    // placement on the pending record so admitPending splits the anchor when a slot frees,
+    // instead of reconcile auto-placing it with an alternating direction.
+    pending[newId].splitHint = { anchor, dir, where: "after" };
+    try { persistPending(); } catch (_) {} // survive a reload while queued
+    try { showToast("Split queued — the new pane lands beside this one when a slot frees"); } catch (_) {}
+  }
+  ws.count = ws.paneIds.length;
+  persistWorkspaces();
+  persistLayout(ws);
+  if (sessions[newId]) setActivePane(newId); // a queued pane has no session to focus yet
+  relayout();
 }
 
 // ── drag-to-resize for the tiled grid (column track edges) ───────────────────
@@ -612,21 +1197,90 @@ function resetRowPair(e) {
 }
 
 function refitVisible() {
-  for (const id of gridActivePanes()) {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  const vis = ws && ws.zoom ? (sessions[ws.zoom] ? [ws.zoom] : gridActivePanes()) : gridActivePanes();
+  for (const id of vis) {
     const s = sessions[id];
     if (s) fitSession(s, id);
   }
 }
 
+// The topbar "Focus" button + ⌘G: zoom the active pane to full-area (toggle).
 function updateGridBtn() {
   const b = document.getElementById("grid-btn");
-  if (b) b.textContent = gridMode ? "▢ Focus" : "⊞ Grid";
+  if (!b) return;
+  const ws = activeWs ? workspaces[activeWs] : null;
+  const zoomed = !!(ws && ws.zoom);
+  // icon is an SVG <use> (don't overwrite it) — convey state via aria-pressed + title only.
+  b.setAttribute("aria-pressed", zoomed ? "true" : "false");
+  b.title = zoomed ? "Restore — exit maximize (⌘G)" : "Focus — maximize the active pane (⌘G)";
 }
 
 function toggleGrid() {
-  gridMode = !gridMode;
+  const ws = activeWs ? workspaces[activeWs] : null;
+  if (!ws || !activeId || !sessions[activeId]) return;
+  ws.zoom = ws.zoom === activeId ? null : activeId;
   updateGridBtn();
   relayout();
+}
+
+// Maximize/unmaximize a specific pane (⤢ pane button + kebab) — full-area zoom toggle.
+function maximizePane(id) {
+  if (!sessions[id]) return;
+  const owner = paneOwner(id);
+  const ws = workspaces[owner];
+  if (!ws) return;
+  if (owner !== activeWs) activeWs = owner;
+  ws.zoom = ws.zoom === id ? null : id;
+  activeId = id;
+  document.getElementById("active-label").textContent = `▸ ${id}`;
+  updateGridBtn();
+  relayout();
+  renderWorkspaces();
+  const s = sessions[id];
+  if (s) requestAnimationFrame(() => s.term.focus());
+}
+
+// ── sidebar toggle: hide/show the left rail to widen the workspace area ──
+const RAIL_COLLAPSED_KEY = "at_rail_collapsed";
+function applyRailCollapsed(collapsed) {
+  const app = document.getElementById("app");
+  const btn = document.getElementById("rail-toggle");
+  if (app) app.classList.toggle("rail-collapsed", collapsed);
+  if (btn) btn.setAttribute("aria-pressed", collapsed ? "true" : "false");
+}
+function toggleRail() {
+  const app = document.getElementById("app");
+  if (!app) return;
+  const collapsed = !app.classList.contains("rail-collapsed");
+  applyRailCollapsed(collapsed);
+  try { localStorage.setItem(RAIL_COLLAPSED_KEY, collapsed ? "1" : "0"); } catch (_) {}
+  // #main (flex:1) just grew/shrank → refit the tiled panes to the new host width.
+  requestAnimationFrame(() => relayout());
+}
+
+// #1 tile arrangement: explicit Columns | Rows over the EXISTING grid. 'cols' = one row of
+// side-by-side panes (vertical splits); 'rows' = one stacked column (horizontal splits). Drives
+// the SAME gridCols → relayout() path as #cols-sel; never touches PTY/session lifecycle.
+function setArrangement(kind) {
+  const ws = activeWs ? workspaces[activeWs] : null;
+  const n = ws ? ws.paneIds.filter((id) => sessions[id]).length : 0;
+  if (n < 1) return;
+  gridCols = kind === "rows" ? 1 : Math.min(4, Math.max(1, n));
+  if (!gridMode) { gridMode = true; updateGridBtn(); }
+  const sel = document.getElementById("cols-sel");
+  if (sel) sel.value = String(gridCols);
+  relayout();
+  updateArrangeSeg();
+}
+function updateArrangeSeg() {
+  const colsBtn = document.getElementById("arr-cols-btn");
+  const rowsBtn = document.getElementById("arr-rows-btn");
+  const ws = activeWs ? workspaces[activeWs] : null;
+  const n = ws ? ws.paneIds.filter((id) => sessions[id]).length : 0;
+  const colsTarget = Math.min(4, Math.max(1, n));
+  if (colsBtn) colsBtn.setAttribute("aria-pressed", String(gridMode && n > 1 && gridCols === colsTarget));
+  if (rowsBtn) rowsBtn.setAttribute("aria-pressed", String(gridMode && n > 1 && gridCols === 1));
 }
 
 // Broadcast mode: keystrokes in the focused pane fan out to every pane in the
@@ -652,7 +1306,8 @@ function toggleBroadcast() {
 function visiblePaneIds() {
   const ws = activeWs ? workspaces[activeWs] : null;
   const panes = ws ? ws.paneIds.filter((id) => sessions[id]) : [];
-  return gridMode ? panes : (activeId && sessions[activeId] ? [activeId] : []);
+  // tile mode: all active panes are visible, unless one is zoomed full-area.
+  return ws && ws.zoom && sessions[ws.zoom] ? [ws.zoom] : panes;
 }
 
 // One pane, one delta read. `polling` is the per-pane in-flight latch: the scheduler
@@ -856,7 +1511,11 @@ function renderRail(queue, all) {
   const extra = (all || [])
     .filter((id) => !seen.has(id))
     .map((id) => ({ id, harness: "", state: "starting", reason: "-", needs_human: false }));
-  const rows = [...queue, ...extra]; // ranked queue ∪ synthetic "starting" — DON'T drop extras
+  // Drop ORPHAN rows — a backend pane that belongs to no workspace (paneOwner null). These are
+  // phantoms (e.g. a spawn that failed to register on the frontend); showing them in "WHO NEEDS
+  // YOU" is misleading + unactionable (there's no pane to open). A legit pane is always in its
+  // ws.paneIds before it reaches list_queue (createWorkspace registers the ws first; admit pushes).
+  const rows = [...queue, ...extra].filter((r) => workspaces[paneOwner(r.id)]);
   const reduced = railReduced();
 
   // EMPTY: exit every live row, then show the placeholder.
@@ -995,7 +1654,8 @@ function boardRows(queue, all) {
   const extra = (all || [])
     .filter((id) => !seen.has(id))
     .map((id) => ({ id, harness: "", state: "starting", reason: "-", needs_human: false }));
-  return [...(queue || []), ...extra];
+  // drop orphan rows (no owning workspace) — same phantom guard as renderRail.
+  return [...(queue || []), ...extra].filter((r) => workspaces[paneOwner(r.id)]);
 }
 
 // Bucket rows into columns, PRESERVING array order per bucket (⇒ in-column order ==
@@ -1039,6 +1699,30 @@ function boardReorder(colIds, sourceCol, targetCol, draggedId, beforeId) {
   return without;
 }
 // === BOARD PURE END ===
+
+// ---- BRIDGEBOARD user tasks (#2, 2026-06-18) — a USER-TASK layer ON TOP of the read-only
+// pane mirror. Plain {id,title,status,category} objects persisted per-workspace to
+// localStorage; render as a second card flavor in the same status columns, draggable
+// cross-column (drop updates status). Isolated from PTY/session + the machine ws…-pN id
+// (task ids live in their own "t…" namespace). ----
+const BOARD_TASKS_KEY = "at_board_tasks";
+let boardTasks = (() => { try { return JSON.parse(localStorage.getItem(BOARD_TASKS_KEY) || "{}") || {}; } catch (_) { return {}; } })();
+let taskSeq = 0;
+function saveBoardTasks() { try { localStorage.setItem(BOARD_TASKS_KEY, JSON.stringify(boardTasks)); } catch (_) {} }
+function taskScope() { return activeWs || "_"; }
+function tasksForScope() { const k = taskScope(); return Array.isArray(boardTasks[k]) ? boardTasks[k] : []; }
+function createBoardTask(status) {
+  const col = BOARD_COLS.indexOf(status) >= 0 ? status : BOARD_COLS[0];
+  const t = { id: "t" + (Date.now() % 1000000) + "x" + taskSeq++, title: "", status: col, category: "" };
+  const k = taskScope();
+  if (!Array.isArray(boardTasks[k])) boardTasks[k] = [];
+  boardTasks[k].push(t);
+  saveBoardTasks();
+  return t;
+}
+function findBoardTask(id) { return tasksForScope().find((t) => t && t.id === id) || null; }
+function updateBoardTask(id, patch) { const t = findBoardTask(id); if (!t) return; Object.assign(t, patch); saveBoardTasks(); }
+function deleteBoardTask(id) { const k = taskScope(); if (Array.isArray(boardTasks[k])) boardTasks[k] = boardTasks[k].filter((t) => t.id !== id); saveBoardTasks(); }
 
 let boardOpen = false;
 // Session-only intra-column reorder overrides: column → manually-ordered ids. NON-
@@ -1142,6 +1826,14 @@ function renderBoard(queue, all) {
     cc.className = "board-col-count";
     cc.textContent = String(ids.length);
     ch.append(cl, cc);
+    const addBtn = document.createElement("button");
+    addBtn.className = "board-add-task";
+    addBtn.type = "button";
+    addBtn.title = "Add a task to " + colName;
+    addBtn.setAttribute("aria-label", "Add task to " + colName);
+    addBtn.appendChild(svgIcon("i-plus"));
+    addBtn.onclick = (e) => { e.stopPropagation(); const t = createBoardTask(colName); renderBoard(_lastQueue, _lastAll); const el = document.querySelector('.board-card.task[data-id="' + t.id + '"]'); if (el) beginTaskTitleEdit(t.id, el); };
+    ch.appendChild(addBtn);
     col.appendChild(ch);
     const list = document.createElement("div");
     list.className = "board-card-list";
@@ -1155,6 +1847,9 @@ function renderBoard(queue, all) {
     });
     for (const id of ids) {
       list.appendChild(renderBoardCard(byId[id], colName));
+    }
+    for (const t of tasksForScope()) {
+      if (t && t.status === colName) list.appendChild(renderTaskCard(t));
     }
     col.appendChild(list);
     wrap.appendChild(col);
@@ -1191,6 +1886,62 @@ function renderBoardCard(row, colName) {
   return card;
 }
 
+// Render a USER task card (.board-card.task) — draggable cross-column; carries a "t…" id.
+function renderTaskCard(t) {
+  const card = document.createElement("div");
+  card.className = "board-card task";
+  card.draggable = true;
+  card.dataset.id = t.id;
+  card.dataset.col = t.status;
+  card.dataset.task = "1";
+  const dot = document.createElement("span");
+  dot.className = "board-card-dot task-dot";
+  const title = document.createElement("span");
+  title.className = "board-card-id task-title";
+  title.textContent = t.title || "Untitled task";
+  title.title = "Double-click to edit";
+  const meta = document.createElement("span");
+  meta.className = "board-card-meta";
+  if (t.category) { const chip = document.createElement("span"); chip.className = "task-cat"; chip.textContent = t.category; meta.appendChild(chip); }
+  const del = document.createElement("button");
+  del.className = "task-del"; del.type = "button"; del.title = "Delete task"; del.textContent = "×";
+  del.onclick = (e) => { e.stopPropagation(); deleteBoardTask(t.id); renderBoard(_lastQueue, _lastAll); };
+  card.append(dot, title, meta, del);
+  title.addEventListener("dblclick", (e) => { e.stopPropagation(); beginTaskTitleEdit(t.id, card); });
+  card.addEventListener("dragstart", (e) => {
+    card.classList.add("dragging");
+    try { e.dataTransfer.setData("text/at-id", t.id); e.dataTransfer.setData("text/at-col", t.status); e.dataTransfer.effectAllowed = "move"; } catch (_) {}
+  });
+  card.addEventListener("dragend", () => card.classList.remove("dragging"));
+  return card;
+}
+
+// Inline edit of a task title + category. Enter/blur commits, Esc cancels.
+function beginTaskTitleEdit(id, card) {
+  if (card.querySelector("input.task-edit")) return;
+  const t = findBoardTask(id); if (!t) return;
+  const titleEl = card.querySelector(".task-title");
+  const input = document.createElement("input");
+  input.className = "task-edit ph-rename"; input.value = t.title || ""; input.placeholder = "Task title"; input.spellcheck = false;
+  const cat = document.createElement("input");
+  cat.className = "task-edit task-edit-cat"; cat.value = t.category || ""; cat.placeholder = "category"; cat.spellcheck = false;
+  card.classList.add("editing");
+  if (titleEl) { titleEl.textContent = ""; titleEl.appendChild(input); titleEl.appendChild(cat); }
+  input.focus(); input.select();
+  let done = false;
+  const finish = (commit) => {
+    if (done) return; done = true;
+    card.classList.remove("editing");
+    if (commit) updateBoardTask(id, { title: input.value.trim(), category: cat.value.trim() });
+    renderBoard(_lastQueue, _lastAll);
+  };
+  const onKey = (e) => { e.stopPropagation(); if (e.key === "Enter") { e.preventDefault(); finish(true); } else if (e.key === "Escape") { e.preventDefault(); finish(false); } };
+  input.addEventListener("keydown", onKey); cat.addEventListener("keydown", onKey);
+  const onBlur = () => setTimeout(() => { const a = document.activeElement; if (a !== input && a !== cat) finish(true); }, 0);
+  input.addEventListener("blur", onBlur); cat.addEventListener("blur", onBlur);
+  [input, cat].forEach((el) => { el.addEventListener("click", (e) => e.stopPropagation()); el.addEventListener("mousedown", (e) => e.stopPropagation()); });
+}
+
 // Handle a drop on a column: cross-column = NO-OP (boardReorder returns null → no
 // backend call, no column change). Intra-column = recompute + persist the session-only
 // override, then re-render. The drop target id is the card the pointer is over.
@@ -1201,6 +1952,11 @@ function onBoardDrop(targetCol, e) {
     sourceCol = e.dataTransfer.getData("text/at-col");
   } catch (_) {}
   if (!draggedId) return;
+  // user task (id starts "t"): cross-column allowed → update status; same-column → no-op.
+  if (draggedId.charAt(0) === "t" && findBoardTask(draggedId)) {
+    if (sourceCol !== targetCol) { updateBoardTask(draggedId, { status: targetCol }); renderBoard(_lastQueue, _lastAll); }
+    return;
+  }
   const overCard = e.target && e.target.closest ? e.target.closest(".board-card") : null;
   const beforeId = overCard && overCard.dataset.id !== draggedId ? overCard.dataset.id : null;
   const current = applyOrder(bucketByColumn(boardRows(_lastQueue, _lastAll), BOARD_COLS)[targetCol], boardOrder[targetCol]);
@@ -1420,20 +2176,8 @@ function closeDiff() {
   if (o) o.classList.add("hidden");
 }
 
-(function mountDiffButton() {
-  const actions = document.querySelector("#topbar .topbar-actions");
-  if (!actions) return;
-  const btn = document.createElement("button");
-  btn.id = "diff-btn";
-  btn.title = "Diff — read-only git diff for the active agent's worktree";
-  const ic = svgIcon("i-external");
-  btn.append(ic, document.createTextNode(" Diff"));
-  btn.onclick = () => openDiff();
-  // place it before the Browser button so the primary actions stay leftmost.
-  const browser = document.getElementById("browser-btn");
-  if (browser) actions.insertBefore(btn, browser);
-  else actions.appendChild(btn);
-})();
+// Diff is a PANE-scoped inspector → it now lives in the pane kebab menu (openPaneMenu),
+// not the topbar (06-18 topbar dedupe). openDiff() is unchanged + still reachable.
 
 // ---- Scheduler (Plan 05-02, D33): proactive admission-cap surface ----
 // A SEPARATE rail section from "who needs you": queued spawns don't need the human,
@@ -1511,6 +2255,13 @@ function admitPending(id, harness) {
     ws.count = ws.paneIds.length;
     ws.dormant = false;
     if (rec.prompt) setTimeout(() => invoke("send_input", { id, data: rec.prompt + "\n" }), 900);
+    // honor a queued split's intended placement (splitPane stashed it): place this pane
+    // beside its anchor BEFORE relayout's reconcile runs, so reconcile keeps it there.
+    if (rec.splitHint && ws.layout && ltree.hasPane(ws.layout, rec.splitHint.anchor)) {
+      ws.layout = ltree.removeLeaf(ws.layout, id);
+      ws.layout = ltree.splitLeaf(ws.layout, rec.splitHint.anchor, rec.splitHint.dir, id, rec.splitHint.where);
+      persistLayout(ws);
+    }
     persistWorkspaces();
     renderWorkspaces();
     // if its workspace is active, fold the freshly-live pane into the layout
@@ -1600,6 +2351,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
   ws.models = ws.models || [];
   const model = (modelOverride !== undefined ? modelOverride : ws.models[idx]) || undefined;
   ws.models[idx] = model || null;
+  paneMetaById[id] = { harness, model: model || "" }; // id-keyed so phMeta/newline survive a migrate
   let sessionId = ws.sessionIds[idx];
   if (!resume || !sessionId) {
     // create (or reopen with no tracked id) → mint a fresh one and persist by index
@@ -1733,10 +2485,131 @@ function setActiveWs(wsId) {
   pollRevealNow();  // its panes were in the hidden ~750ms lane — read them NOW so reveal is instant
 }
 
+// ---- Workspace DISPLAY-name rename (2026-06-18) — mutates ws.name (a display field, NEVER
+// the machine wsId / git branch root) + re-persists. Mirrors beginPaneRename; isolated from
+// the PTY/session lifecycle so a rename can never wedge a workspace. ----
+// While a workspace row is being renamed, suppress the periodic list_queue re-render
+// (renderWorkspaces does ul.replaceChildren()) — otherwise a poll mid-edit destroys the
+// inline input. Set on rename start, cleared in finish() before its own re-render.
+let renamingWs = null;
+function beginWorkspaceRename(wsId, nameEl, row) {
+  const ws = workspaces[wsId];
+  if (!ws || row.querySelector("input.ws-rename")) return;
+  renamingWs = wsId;
+  const input = document.createElement("input");
+  input.className = "ws-rename";
+  input.value = ws.name || wsId;
+  input.spellcheck = false;
+  row.classList.add("renaming");
+  nameEl.textContent = "";
+  nameEl.appendChild(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = (commit) => {
+    if (done) return;
+    done = true;
+    row.classList.remove("renaming");
+    if (commit) {
+      const v = (input.value || "").trim();
+      if (v && v !== ws.name) { ws.name = v; try { persistWorkspaces(); } catch (_) {} }
+    }
+    renamingWs = null;
+    try { renderWorkspaces(); } catch (_) { nameEl.textContent = ws.name || wsId; }
+  };
+  input.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener("blur", () => finish(true));
+  input.addEventListener("click", (e) => e.stopPropagation());
+  input.addEventListener("mousedown", (e) => e.stopPropagation());
+  input.addEventListener("dblclick", (e) => e.stopPropagation());
+}
+
+// ── workspace right-click context menu (Rename / Change Color / Add / Close) ──
+// Matches the reference: the row stays clean (dot · name · badge · ✕); these actions live here.
+let wsMenuEl = null;
+function closeWorkspaceMenu() {
+  if (!wsMenuEl) return;
+  wsMenuEl.remove(); wsMenuEl = null;
+  document.removeEventListener("mousedown", onWsMenuOutside, true);
+  document.removeEventListener("keydown", onWsMenuKey, true);
+}
+function onWsMenuOutside(e) { if (wsMenuEl && !wsMenuEl.contains(e.target)) closeWorkspaceMenu(); }
+function onWsMenuKey(e) { if (e.key === "Escape") { e.preventDefault(); closeWorkspaceMenu(); } }
+function beginWorkspaceRenameById(wsId) {
+  const row = document.querySelector(`.wsrow[data-ws="${wsId}"]`);
+  const nameEl = row && row.querySelector(".ws-name");
+  if (row && nameEl) beginWorkspaceRename(wsId, nameEl, row);
+}
+function openWorkspaceMenu(wsId, x, y) {
+  closeWorkspaceMenu();
+  const ws = workspaces[wsId];
+  if (!ws) return;
+  const menu = document.createElement("div");
+  menu.className = "ph-menu";
+  menu.setAttribute("role", "menu");
+  const item = (label, glyph, hint, onClick, opts) => {
+    const it = document.createElement("button");
+    it.className = "ph-menu-item" + (opts && opts.danger ? " danger" : "");
+    it.setAttribute("role", "menuitem");
+    const g = document.createElement("span"); g.className = "ph-menu-ico"; g.textContent = glyph;
+    const t = document.createElement("span"); t.className = "ph-menu-label"; t.textContent = label;
+    it.append(g, t);
+    if (hint) { const k = document.createElement("span"); k.className = "ph-menu-kbd"; k.textContent = hint; it.appendChild(k); }
+    it.onclick = (e) => { e.stopPropagation(); closeWorkspaceMenu(); onClick(); };
+    menu.appendChild(it);
+  };
+  const sep = () => { const s = document.createElement("div"); s.className = "ph-menu-sep"; menu.appendChild(s); };
+  if (ws.dormant) {
+    item("Reopen", "↻", "", () => reopenWorkspace(wsId));
+    item("Rename", "✎", "F2", () => beginWorkspaceRenameById(wsId));
+    sep();
+    item("Forget workspace", "✕", "", () => closeWorkspaceGroup(wsId), { danger: true });
+  } else {
+    item("Rename", "✎", "F2", () => beginWorkspaceRenameById(wsId));
+    // Change Color — a swatch row (matches the reference's "Change Color" affordance).
+    const lab = document.createElement("div"); lab.className = "ph-menu-collabel"; lab.textContent = "Change color";
+    menu.appendChild(lab);
+    const colors = document.createElement("div"); colors.className = "ph-menu-colors";
+    for (const c of WS_PALETTE) {
+      const sw = document.createElement("button");
+      sw.className = "ph-color-sw" + (ws.color === c ? " active" : "");
+      sw.style.background = c; sw.title = c; sw.setAttribute("aria-label", "Set color " + c);
+      sw.onclick = (e) => { e.stopPropagation(); ws.color = c; try { persistWorkspaces(); } catch (_) {} renderWorkspaces(); closeWorkspaceMenu(); };
+      colors.appendChild(sw);
+    }
+    menu.appendChild(colors);
+    item("Add agent", "＋", "", () => addAgent(wsId));
+    // "Move all panes to" — merge every live pane of this workspace into another (#2 multiple).
+    const moveTargets = Object.keys(workspaces).filter((w) => w !== wsId && !workspaces[w].dormant);
+    if (moveTargets.length && ws.paneIds.filter((id) => sessions[id]).length) {
+      const ml = document.createElement("div"); ml.className = "ph-menu-collabel"; ml.textContent = "Move all panes to";
+      menu.appendChild(ml);
+      for (const w of moveTargets) item(workspaces[w].name, "⇄", "", () => mergeWorkspaceInto(wsId, w));
+    }
+    sep();
+    item("Close workspace", "✕", "⌘⇧W", () => closeWorkspaceGroup(wsId), { danger: true });
+  }
+  document.body.appendChild(menu);
+  wsMenuEl = menu;
+  const mw = menu.offsetWidth || 210, mh = menu.offsetHeight || 200;
+  let left = Math.min(x, window.innerWidth - mw - 8); if (left < 8) left = 8;
+  let top = Math.min(y, window.innerHeight - mh - 8); if (top < 8) top = 8;
+  menu.style.left = left + "px"; menu.style.top = top + "px";
+  document.addEventListener("mousedown", onWsMenuOutside, true);
+  document.addEventListener("keydown", onWsMenuKey, true);
+}
+
 // Render the WORKSPACES list. `queue` (latest poll) drives the amber dot.
 function renderWorkspaces(queue) {
   const ul = document.getElementById("workspaces");
   if (!ul) return;
+  // don't clobber an in-progress inline rename (background poll). If the flag is stale
+  // (no input actually present), clear it and proceed.
+  if (renamingWs) { if (ul.querySelector("input.ws-rename")) return; renamingWs = null; }
   const needIds = new Set((queue || []).filter((r) => r.needs_human).map((r) => r.id));
   const errIds = new Set((queue || []).filter((r) => r.state === "error").map((r) => r.id));
   ul.replaceChildren();
@@ -1758,22 +2631,22 @@ function renderWorkspaces(queue) {
     const name = document.createElement("span");
     name.className = "ws-name";
     name.textContent = ws.name;
-    name.title = ws.dormant ? `${ws.name} — click to reopen (${ws.repo})` : ws.repo;
+    name.title = (ws.dormant ? `${ws.name} — click to reopen (${ws.repo})` : ws.repo) + "  ·  right-click for actions · F2 to rename";
+    name.addEventListener("dblclick", (e) => { e.stopPropagation(); beginWorkspaceRename(wsId, name, li); });
     const badge = document.createElement("span");
     badge.className = "ws-badge";
     badge.textContent = String(ws.dormant ? ws.count : ws.paneIds.length);
-    const add = document.createElement("button");
-    add.className = "ws-add";
-    add.textContent = "+";
-    add.title = "Add an agent";
-    add.onclick = (e) => { e.stopPropagation(); addAgent(wsId); };
+    // Clean row (dot · name · badge · ✕) — Rename / Change Color / Add agent live in the
+    // right-click context menu (the inline ✎/+ overflowed the 5-col grid and wrapped the ✕).
     const close = document.createElement("button");
     close.className = "ws-close";
     close.textContent = "✕";
     close.title = ws.dormant ? "Forget workspace" : "Close workspace (kills agents)";
     close.onclick = (e) => { e.stopPropagation(); closeWorkspaceGroup(wsId); };
-    li.append(dot, name, badge, add, close);
+    li.dataset.ws = wsId;
+    li.append(dot, name, badge, close);
     li.onclick = () => (ws.dormant ? reopenWorkspace(wsId) : setActiveWs(wsId));
+    li.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openWorkspaceMenu(wsId, e.clientX, e.clientY); });
     ul.appendChild(li);
   }
 }
@@ -2069,7 +2942,9 @@ async function launchWizard() {
     recents: getRecents(),
   });
 }
-document.getElementById("new-btn").onclick = launchWizard;
+// #new-btn (the "WHO NEEDS YOU" header +New) was removed — the sole "+ New" now lives in the
+// WORKSPACES header (#ws-new-btn, wired below). Guarded so a future markup change can't crash init.
+document.getElementById("new-btn")?.addEventListener("click", launchWizard);
 document.getElementById("f-cancel").onclick = closeModal;
 
 document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
@@ -2154,6 +3029,9 @@ async function closeWorkspace(id) {
     const ws = workspaces[wsId];
     ws.paneIds = ws.paneIds.filter((p) => p !== id);
     ws.count = ws.paneIds.length;
+    ws.layout = ltree.removeLeaf(ws.layout, id); // sibling inherits the closed pane's box
+    if (ws.zoom === id) ws.zoom = null;
+    if (ws.paneIds.length === 0) dropLayout(wsId); else persistLayout(ws);
   }
   if (activeId === id) {
     const ws = activeWs ? workspaces[activeWs] : null;
@@ -2758,7 +3636,7 @@ async function bcSubmit() {
   const text = (inp?.value || "").trim();
   if (!text) return;
   if (classifyInput(text, FW_HARNESSES) === "spawn") {
-    bcEmit({ type: "info", text: "Team spawning from the dock lands in the next slice — for now use the Bridge modal's spawn (no panes + Ship mode) or ⌘⇧N." });
+    bcEmit({ type: "info", text: "Team spawning from the dock lands in the next slice — for now use the Orchestrate modal's spawn (no panes + Ship mode) or ⌘⇧N." });
     return;
   }
   if (bridgePhase === "planning" || bridgePhase === "running" || bridgePhase === "collecting") {
@@ -4097,7 +4975,7 @@ if (bridgeBtnEl) bridgeBtnEl.onclick = (e) => {
   if (e.shiftKey) {
     bridgeChatDock = !bridgeChatDock;
     try { localStorage.setItem("at_bridge_chat_dock", bridgeChatDock ? "1" : "0"); } catch (_) {}
-    showToast(bridgeChatDock ? "Bridge dock ON — click Bridge to open the chat pane." : "Bridge dock OFF — Bridge opens the modal.");
+    showToast(bridgeChatDock ? "Orchestrate dock ON — click Orchestrate to open the chat pane." : "Orchestrate dock OFF — Orchestrate opens the modal.");
     if (!bridgeChatDock) closeBridgeDock();
     return;
   }
@@ -4752,35 +5630,60 @@ async function mcpHttpRegen() {
 // no gear icon (and `<use>` on a missing symbol renders blank), so this is a text label,
 // styled inline to match the other topbar buttons (#browser-btn et al. are ID-selectored,
 // so a bare button wouldn't inherit their look).
-(function mountSettingsTrigger() {
-  const bar = document.querySelector(".topbar-actions");
-  if (!bar) return;
-  const btn = document.createElement("button");
-  btn.id = "settings-btn";
-  btn.type = "button";
-  btn.title = "Settings — MCP loopback HTTP (advanced)";
-  btn.textContent = "Settings";
-  btn.style.cssText =
-    "background:var(--panel);color:var(--fg);border:1px solid var(--line);" +
-    "border-radius:var(--r-2);padding:var(--s-2) var(--s-3);font-size:12px;" +
-    "font-weight:var(--fw-medium);cursor:pointer;display:inline-flex;align-items:center;gap:6px;";
-  btn.addEventListener("mouseenter", () => { btn.style.borderColor = "var(--accent)"; });
-  btn.addEventListener("mouseleave", () => { btn.style.borderColor = "var(--line)"; });
-  btn.addEventListener("click", openSettings);
-  bar.appendChild(btn);
-})();
+// Settings now lives in the topbar "⋯ More" overflow menu (06-18 topbar dedupe).
+// openSettings() is unchanged + wired from the More menu item below.
 
 // ---- hotkeys ----
+// #4 workspace keyboard nav (Alt+↑/↓): ordered LIVE (non-dormant) workspace ids + a typing
+// guard so a focused xterm/input keeps its keystrokes. Additive; never touches PTY lifecycle.
+function _liveWsIds() { return Object.keys(workspaces).filter((w) => !workspaces[w].dormant); }
+function _isTypingTarget(e) {
+  const t = e.target;
+  if (!t) return false;
+  if (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable) return true;
+  return !!(t.closest && t.closest(".xterm"));
+}
+function cycleActiveWs(dir) {
+  const ids = _liveWsIds();
+  if (ids.length < 2) { if (ids.length === 1) setActiveWs(ids[0]); return; }
+  let i = ids.indexOf(activeWs);
+  if (i === -1) i = dir > 0 ? -1 : 0;
+  setActiveWs(ids[(i + dir + ids.length) % ids.length]);
+}
 document.addEventListener("keydown", (e) => {
   if (e.metaKey && e.shiftKey && (e.key === "J" || e.key === "j")) {
     e.preventDefault();
     focusTop();
+  } else if (e.altKey && !e.metaKey && !e.ctrlKey && e.key === "ArrowDown" && !_isTypingTarget(e)) {
+    e.preventDefault();
+    cycleActiveWs(1);
+  } else if (e.altKey && !e.metaKey && !e.ctrlKey && e.key === "ArrowUp" && !_isTypingTarget(e)) {
+    e.preventDefault();
+    cycleActiveWs(-1);
   } else if (e.metaKey && (e.key === "n" || e.key === "N")) {
     e.preventDefault();
     launchWizard();
-  } else if (e.metaKey && (e.key === "g" || e.key === "G")) {
+  } else if (e.metaKey && e.key === "\\") {
+    e.preventDefault();
+    toggleRail(); // ⌘\ — hide/show the sidebar
+  } else if (e.key === "F2" && activeWs && !_isTypingTarget(e)) {
+    e.preventDefault();
+    beginWorkspaceRenameById(activeWs); // F2 — rename the active workspace
+  } else if (e.metaKey && e.shiftKey && (e.key === "W" || e.key === "w")) {
+    e.preventDefault();
+    if (activeWs) closeWorkspaceGroup(activeWs); // ⌘⇧W — close the active workspace
+  } else if (e.metaKey && e.altKey && e.code === "KeyG") {
+    e.preventDefault();
+    autoTile(); // ⌘⌥G — auto-tile / re-balance the layout
+  } else if (e.metaKey && !e.altKey && (e.key === "g" || e.key === "G")) {
     e.preventDefault();
     toggleGrid();
+  } else if (e.metaKey && e.shiftKey && (e.key === "D" || e.key === "d")) {
+    e.preventDefault();
+    splitPane("h"); // ⌘⇧D — split the focused pane DOWN (horizontal divider)
+  } else if (e.metaKey && !e.shiftKey && (e.key === "d" || e.key === "D")) {
+    e.preventDefault();
+    splitPane("v"); // ⌘D — split the focused pane RIGHT (vertical divider)
   } else if (e.metaKey && (e.key === "b" || e.key === "B")) {
     e.preventDefault();
     toggleBrowser();
@@ -5669,19 +6572,17 @@ let resizeTimer;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
-    const ws = activeWs ? workspaces[activeWs] : null;
-    const activePanes = ws ? ws.paneIds.filter((id) => sessions[id]) : [];
-    const ids = gridMode ? activePanes : activeId ? [activeId] : [];
-    for (const id of ids) {
-      const s = sessions[id];
-      if (s) fitSession(s, id);
-    }
-    // reposition resize handles onto their seams (px recompute only — the fr
-    // arrays are unit-relative so custom widths survive a window resize unchanged).
-    positionHandles();
+    // tile rects are computed from host.clientWidth/Height, so a window resize MUST recompute
+    // them (not just refit) — relayout() re-places panes, refits the visible set, and rebuilds
+    // dividers from the new geometry.
+    relayout();
   }, 120);
 });
 
+// sidebar toggle: wire + restore the persisted collapsed state on startup.
+const railToggleEl = document.getElementById("rail-toggle");
+if (railToggleEl) railToggleEl.onclick = () => toggleRail();
+applyRailCollapsed((() => { try { return localStorage.getItem(RAIL_COLLAPSED_KEY) === "1"; } catch (_) { return false; } })());
 const gridBtnEl = document.getElementById("grid-btn");
 if (gridBtnEl) gridBtnEl.onclick = () => toggleGrid();
 const broadcastBtnEl = document.getElementById("broadcast-btn");
@@ -5694,6 +6595,73 @@ const wsQuickBtnEl = document.getElementById("ws-quick-btn");
 if (wsQuickBtnEl) wsQuickBtnEl.onclick = () => quickCreate();
 const wsNewBtnEl = document.getElementById("ws-new-btn");
 if (wsNewBtnEl) wsNewBtnEl.onclick = launchWizard;
+// BridgeMind launcher mode cards → existing actions (delegated; all targets exist).
+document.getElementById("launcher")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-lc]");
+  if (!btn) return;
+  e.preventDefault();
+  const mode = btn.dataset.lc;
+  if (mode === "workspace") launchWizard();
+  else if (mode === "swarm") openBridge();
+  else if (mode === "board") openBoard();
+  else if (mode === "memory") openDelegations();
+});
+// auto-tile: re-balance all panes into an even layout.
+const autoTileBtnEl = document.getElementById("auto-tile-btn");
+if (autoTileBtnEl) autoTileBtnEl.onclick = () => autoTile();
+// #6 split-tree: Split-right (v) / Split-down (h) spawn a new pane splitting the focused one.
+const splitVBtnEl = document.getElementById("split-v-btn");
+if (splitVBtnEl) splitVBtnEl.onclick = () => splitPane("v");
+const splitHBtnEl = document.getElementById("split-h-btn");
+if (splitHBtnEl) splitHBtnEl.onclick = () => splitPane("h");
+
+// 06-18 topbar dedupe: "Runs" → the persistent run-history panel (Delegate + Flywheel runs,
+// workspace-scoped — the merged successor to the old Delegations/History split). The live
+// streaming-worker view stays reachable via "⋯ More → Live workers".
+const runsBtnEl = document.getElementById("runs-btn");
+if (runsBtnEl) runsBtnEl.onclick = () => openHistory();
+// "⋯ More" overflow menu: secondary/utility actions, all routed to their existing functions.
+const moreBtnEl = document.getElementById("topbar-more-btn");
+const moreMenuEl = document.getElementById("topbar-more-menu");
+function closeTopbarMore() {
+  if (!moreMenuEl) return;
+  moreMenuEl.classList.add("hidden");
+  document.removeEventListener("mousedown", onTopbarMoreOutside, true);
+  document.removeEventListener("keydown", onTopbarMoreKey, true);
+}
+function onTopbarMoreOutside(e) { if (moreMenuEl && !moreMenuEl.contains(e.target) && e.target !== moreBtnEl) closeTopbarMore(); }
+function onTopbarMoreKey(e) { if (e.key === "Escape") closeTopbarMore(); }
+if (moreBtnEl && moreMenuEl) {
+  moreBtnEl.onclick = (e) => {
+    e.stopPropagation();
+    if (!moreMenuEl.classList.contains("hidden")) { closeTopbarMore(); return; }
+    // #topbar has backdrop-filter, which makes it the containing block for position:fixed
+    // descendants — so the menu's viewport-computed left/top would resolve against #topbar's
+    // box and render off-screen. Reparent to <body> (idempotent) so fixed === viewport, exactly
+    // like the pane kebab (openPaneMenu appends to body for the same reason).
+    if (moreMenuEl.parentElement !== document.body) document.body.appendChild(moreMenuEl);
+    moreMenuEl.classList.remove("hidden");
+    const r = moreBtnEl.getBoundingClientRect();
+    const mw = moreMenuEl.offsetWidth || 230;
+    let left = Math.min(r.right - mw, window.innerWidth - mw - 8);
+    if (left < 8) left = 8;
+    moreMenuEl.style.left = left + "px";
+    moreMenuEl.style.top = (r.bottom + 6) + "px";
+    document.addEventListener("mousedown", onTopbarMoreOutside, true);
+    document.addEventListener("keydown", onTopbarMoreKey, true);
+  };
+  moreMenuEl.addEventListener("click", (e) => {
+    const item = e.target.closest("[data-more]");
+    if (!item) return;
+    e.stopPropagation();
+    closeTopbarMore();
+    const a = item.dataset.more;
+    if (a === "speak") openSpeak();
+    else if (a === "live") openDelegations();
+    else if (a === "browser") toggleBrowser();
+    else if (a === "settings") openSettings();
+  });
+}
 const wsCollapseEl = document.getElementById("ws-collapse");
 if (wsCollapseEl) wsCollapseEl.onclick = () => {
   const list = document.getElementById("workspaces");
