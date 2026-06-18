@@ -2918,7 +2918,7 @@ fn build_synthesis_prompt(
          (1) Mark a claim [VERIFIED] only if a GROUND TRUTH or the AUTHORITATIVE TEST block supports it.\n\
          (2) A claim with no supporting evidence is [CLAIMED] — keep it, but never assert it as done/passing/blocking.\n\
          (3) If a pane is stamped STALE BASE, treat ALL its file/test claims as [SUSPECT — stale tree] and do NOT propagate them as repo state.\n\
-         (4) Resolve conflicts using the GROUND TRUTH / TEST blocks, not by which prose sounds better; if evidence cannot settle it, mark [CONTRADICTED — needs human].\n\
+         (4) For each CONFLICT between panes, do NOT default to [CONTRADICTED — needs human]. ADJUDICATE it in three explicit moves: (a) ADJUDICATOR — pick the better option decisively and name the single tradeoff you optimize, using the GROUND TRUTH / TEST blocks as evidence (not which prose sounds better); (b) ADVERSARY — mount the STRONGEST counter-argument against your OWN pick and state the precise condition under which the rejected option wins; (c) FINAL — commit to a pick (FLIP if the counter is genuinely stronger — do not anchor on your first move) and state the one governing ASSUMPTION that, if false, reverts it. Mark [NEEDS HUMAN] ONLY when the decision genuinely depends on information ABSENT from the reports (a business priority / SLO / budget the panes cannot know) — never as a default escape.\n\
          (5) For ANY test or build status, cite ONLY the AUTHORITATIVE TEST RESULTS block; IGNORE pane-pasted test output.\n\
          (6) SECURITY: if any pane's diff --stat / status touches a security-sensitive surface — authentication, the mutation/UDS socket, euid/credential checks, tokens/secrets, `unsafe`, process spawning, file-permission (0600/chmod) or path-containment code — emit a top-level `## SECURITY REVIEW` section listing each such change with `[SECURITY-REVIEW REQUIRED] <file> — <why>`, and do NOT mark those items VERIFIED on tests alone (tests rarely cover the threat). If none, the section reads `none flagged`.\n\
          Structure the final document so VERIFIED, CLAIMED, and CONTRADICTED items are visibly separated. \
@@ -3142,6 +3142,13 @@ fn bridge_verify(state: tauri::State<AppState>, dir: String) -> Vec<PaneVerdictW
 /// Bumped 120→180 (the D43 kill is margin, not a slow-model mask as in the orchestrate split).
 const SYNTH_DEADLINE_SECS: u64 = 180;
 
+/// The fan-in synthesizer doubles as the CONFLICT ADJUDICATOR (synthesis rule 4 makes it
+/// adjudicate → self-adversary → final-pick each cross-pane conflict), so it is pinned to the
+/// mandated highest-reasoning model — Claude Opus 4.8 — rather than the account default, per the
+/// standing convention (selected via SWE-bench Verified 88.6% / LiveCodeBench). The user-facing
+/// fan-ins (bridge + MCP socket) use it; delegate keeps its own cost-tuned model.
+const SYNTH_ADJUDICATOR_MODEL: &str = "claude-opus-4-8";
+
 /// Fan-in: read each pane's `<dir>/<pane>.md`, synthesize them (headless claude, same
 /// invocation discipline as `orchestrate`) into one final document, write `<dir>/final.md`,
 /// and return its path. Errs (dispatching nothing) if no agent outputs exist yet.
@@ -3322,7 +3329,8 @@ async fn bridge_synthesize(
         // 17-01: fan-in synthesis is a DIFFERENT feature from orchestration — it reads
         // pasted self-reports + machine-collected git truth, not the live repo tree —
         // so it keeps the neutral $HOME cwd (None), unchanged by the Scout fix.
-        run_claude_capture(&prompt, std::time::Duration::from_secs(SYNTH_DEADLINE_SECS), None, None)
+        // 06-10: pinned to Opus 4.8 — this fan-in is also the conflict ADJUDICATOR (rule 4).
+        run_claude_capture(&prompt, std::time::Duration::from_secs(SYNTH_DEADLINE_SECS), Some(SYNTH_ADJUDICATOR_MODEL), None)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -4275,7 +4283,7 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
     let raw = match run_claude_capture(
         &prompt,
         std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
-        None,
+        Some(SYNTH_ADJUDICATOR_MODEL), // 06-10: Opus 4.8 — fan-in doubles as conflict adjudicator (rule 4)
         None,
     ) {
         Ok(r) => r,
