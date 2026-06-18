@@ -340,16 +340,20 @@ pub enum SocketRequest {
 ///
 /// **Why per-op (the 06-02 security-review gap).** Fast ops (`SendInput`/`Focus`/
 /// `Broadcast`/`Handoff`) are a single lock+write and must stay snappy (5s) so a
-/// wedged peer can't tie up the serial listener. But `Orchestrate` WRAPS the
-/// in-app synthesizer, which runs headless `claude` up to the D43 120s
-/// kill-timeout — a 5s window would abort it ~24× too early. Only the synthesis ops
-/// (`Orchestrate`, `Synthesize`) get the long window ([`ORCHESTRATE_TIMEOUT`], 120s +
-/// margin); everything else stays bounded at [`FAST_OP_TIMEOUT`].
+/// wedged peer can't tie up the serial listener. But the synthesis ops WRAP the
+/// in-app synthesizer, which runs headless `claude` up to the app's 180s kill-timeout
+/// — a 5s window would abort it far too early. `Orchestrate` is one pass → the 1-pass
+/// window ([`ORCHESTRATE_TIMEOUT`]); `Synthesize` can chain up to three serial passes
+/// (06-18 #1 independent two-pass conflict adversary) → the wider [`SYNTHESIZE_TIMEOUT`].
+/// Everything else stays bounded at [`FAST_OP_TIMEOUT`].
 pub fn op_timeout(req: &SocketRequest) -> std::time::Duration {
     match req {
-        // Both wrap the in-app headless-claude synthesizer (D43 120s budget): Orchestrate
-        // synthesizes per-pane tasks, Synthesize fans the pane reports into final.md.
-        SocketRequest::Orchestrate { .. } | SocketRequest::Synthesize { .. } => ORCHESTRATE_TIMEOUT,
+        // Orchestrate is a SINGLE headless-claude pass (synthesize per-pane tasks) → the 1-pass
+        // window. Synthesize fans the pane reports into final.md AND (06-18 #1) escalates any
+        // cross-pane conflict through an INDEPENDENT two-pass adversary — up to THREE serial
+        // headless-claude passes (synthesis → adversary → decide), so it gets the wider window.
+        SocketRequest::Orchestrate { .. } => ORCHESTRATE_TIMEOUT,
+        SocketRequest::Synthesize { .. } => SYNTHESIZE_TIMEOUT,
         _ => FAST_OP_TIMEOUT,
     }
 }
@@ -358,11 +362,20 @@ pub fn op_timeout(req: &SocketRequest) -> std::time::Duration {
 /// peer on one of these can stall the serial listener for at most this long.
 pub const FAST_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Read/write window for `Orchestrate` — the D43 headless-claude kill-timeout
-/// (120s) plus margin for the surrounding I/O, so the synthesis op is never aborted
-/// by the SOCKET timeout before the app's OWN D43 kill-timeout can fire (the app
-/// stays the authority on when synthesis is "too long").
+/// Read/write window for `Orchestrate` — ONE headless-claude pass (the app's D43
+/// kill-timeout is 180s) plus margin for the surrounding I/O, so the synthesis op is
+/// never aborted by the SOCKET timeout before the app's OWN kill-timeout can fire (the
+/// app stays the authority on when a single pass is "too long").
 pub const ORCHESTRATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Read/write window for `Synthesize` — the fan-in can chain up to THREE serial
+/// headless-claude passes when a run has cross-pane conflicts (06-18 #1: synthesis →
+/// independent adversary → final decide), each bounded by the app's 180s kill-timeout.
+/// Sized to cover all three plus I/O margin (3×180 + 60) so the socket read-wait never
+/// aborts a conflict-bearing synthesis — which would orphan a completed final.md AND
+/// the Opus tokens already spent on the escalation. A no-conflict run still returns far
+/// inside this window (it makes only the single synthesis pass).
+pub const SYNTHESIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 // ───────────────────── delegate fairness + depth policy (MVP) ───────────────────
 //
@@ -1192,11 +1205,14 @@ mod tests {
         // bounded so a wedged peer on a fast op can't tie up the listener unbounded.
         let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true });
         assert_eq!(long, ORCHESTRATE_TIMEOUT);
-        assert!(long.as_secs() > 120, "orchestrate must outlast the D43 120s kill-timeout");
-        // 06-05: Synthesize ALSO wraps headless claude (the fan-in) → the long window too,
-        // else the socket read-wait aborts the synthesis ~24× early.
+        assert!(long.as_secs() > 120, "orchestrate must outlast the 180s kill-timeout");
+        // 06-05 / 06-18 #1: Synthesize wraps headless claude AND can chain up to three serial
+        // passes (synthesis → independent adversary → decide) when a run has conflicts, so it
+        // gets the WIDER window — else the socket read-wait aborts a conflict-bearing synthesis
+        // and orphans both the finished final.md and the Opus tokens spent escalating.
         let synth = op_timeout(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() });
-        assert_eq!(synth, ORCHESTRATE_TIMEOUT, "synthesize fan-in needs the long window");
+        assert_eq!(synth, SYNTHESIZE_TIMEOUT, "synthesize fan-in needs the 3-pass window");
+        assert!(synth.as_secs() >= 3 * 180, "covers up to three serial 180s synthesis passes");
         for fast in [
             SocketRequest::SendInput { id: "w".into(), text: "y".into() },
             SocketRequest::Focus { id: "w".into() },
