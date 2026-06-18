@@ -24,12 +24,20 @@
       <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
       <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
       <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2 15 22 11 13 2 9 22 2Z"/></symbol>
+      <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" x2="9" y1="4" y2="20"/></symbol>
+      <symbol id="i-maximize" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+      <symbol id="i-split-v" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" x2="12" y1="4" y2="20"/></symbol>
+      <symbol id="i-split-h" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" x2="21" y1="12" y2="12"/></symbol>
+      <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
     </svg>
     <div id="app">
       <aside id="rail">
+        <div class="rail-brand">
+          <svg class="brand-logo" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z" opacity=".92"/><path d="M12 7.5 7 10v4l5 2.5 5-2.5v-4z" fill="#0a0d12" opacity=".55"/></svg>
+          <span class="brand-mark">Agent Teams</span>
+        </div>
         <div id="rail-head">
           <span>WHO NEEDS YOU</span>
-          <button id="new-btn" title="New workspace (⌘N)">+ New</button>
         </div>
         <ul id="queue"></ul>
         <div id="sched-head">
@@ -54,41 +62,85 @@
       </aside>
       <main id="main">
         <div id="topbar">
+          <button id="rail-toggle" class="rail-toggle" title="Hide / show the sidebar (⌘\)" aria-label="Toggle sidebar" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
           <span id="active-label">no session</span>
           <span class="topbar-actions">
-            <select id="cols-sel" class="topbar-sel" title="Grid columns" style="display:none">
-              <option value="0">Auto</option>
-              <option value="1">1 col</option>
-              <option value="2">2 col</option>
-              <option value="3">3 col</option>
-              <option value="4">4 col</option>
-            </select>
-            <button id="close-btn" title="Close active session" aria-label="Close active session"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
-            <button id="grid-btn" title="Grid / focus view (⌘G)">⊞ Grid</button>
-            <button id="broadcast-btn" title="Broadcast typing to all panes (⌘⇧I)"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Broadcast</button>
-            <button id="speak-btn" title="Speak &amp; Send — reply to the agent at the top of who-needs-you (⌘⇧R)"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg> Speak</button>
-            <button id="bridge-btn" title="Bridge — one goal → a tailored task per pane (⌘⇧O)"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg> Bridge</button>
-            <button id="delegate-btn" title="Delegate — spawn throwaway workers for a goal; one merged result returns"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg> Delegate</button>
-            <button id="delegations-btn" title="Delegations — watch delegate workers live"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Delegations<span id="dg-badge" class="dg-badge hidden"></span></button>
-            <button id="history-btn" title="History — your past flywheel/delegate runs, scoped to the workspace"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> History</button>
-            <button id="flywheel-btn" title="Flywheel — one goal → audit → fix → verify → PR, one press per cycle"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Flywheel</button>
-            <button id="browser-btn" title="Browser (⌘B)"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg> Browser</button>
+            <!-- LAYOUT — flexible split-tree tiling (#6): maximize the active pane, or split it -->
+            <span id="arrange-seg" class="arrange-seg" role="group" aria-label="Layout">
+              <button id="grid-btn" class="arr-btn" title="Focus — maximize the active pane (⌘G)" aria-label="Focus / maximize"><svg class="icon" aria-hidden="true"><use href="#i-maximize"/></svg></button>
+              <button id="auto-tile-btn" class="arr-btn" title="Auto-tile — evenly arrange all panes (⌘⌥G)" aria-label="Auto-tile"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg></button>
+              <button id="split-v-btn" class="arr-btn" title="Split right — new pane beside this one (⌘D)" aria-label="Split right"><svg class="icon" aria-hidden="true"><use href="#i-split-v"/></svg></button>
+              <button id="split-h-btn" class="arr-btn" title="Split down — new pane below this one (⌘⇧D)" aria-label="Split down"><svg class="icon" aria-hidden="true"><use href="#i-split-h"/></svg></button>
+            </span>
+            <span class="tb-sep" aria-hidden="true"></span>
+            <!-- ORCHESTRATE — one goal → agents work -->
+            <button id="bridge-btn" class="tbtn tbtn-primary" title="Orchestrate — one goal → a tailored task per open pane (⌘⇧O)"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg> Orchestrate</button>
+            <button id="delegate-btn" class="tbtn" title="Delegate — spawn throwaway workers for a goal; one merged result returns"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg> Delegate</button>
+            <button id="flywheel-btn" class="tbtn" title="Flywheel — one goal → audit → fix → verify → PR, one press per cycle"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Flywheel</button>
+            <span class="tb-sep" aria-hidden="true"></span>
+            <!-- LIVE OPS + RUN HISTORY -->
+            <button id="broadcast-btn" class="tbtn" title="Broadcast typing to all panes (⌘⇧I)"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Broadcast</button>
+            <button id="runs-btn" class="tbtn" title="Runs — your past Delegate / Flywheel runs for this workspace"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> Runs<span id="dg-badge" class="dg-badge hidden"></span></button>
+            <span class="tb-sep" aria-hidden="true"></span>
+            <!-- OVERFLOW -->
+            <button id="topbar-more-btn" class="tbtn" title="More" aria-haspopup="true">⋯ More</button>
+            <div id="topbar-more-menu" class="ph-menu hidden" role="menu">
+              <button class="ph-menu-item" data-more="speak" role="menuitem"><span class="ph-menu-ico"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg></span><span class="ph-menu-label">Speak — reply to top of queue</span></button>
+              <button class="ph-menu-item" data-more="live" role="menuitem"><span class="ph-menu-ico"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg></span><span class="ph-menu-label">Live workers</span></button>
+              <button class="ph-menu-item" data-more="browser" role="menuitem"><span class="ph-menu-ico"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg></span><span class="ph-menu-label">Browser (⌘B)</span></button>
+              <div class="ph-menu-sep"></div>
+              <button class="ph-menu-item" data-more="settings" role="menuitem"><span class="ph-menu-ico">⚙</span><span class="ph-menu-label">Settings</span></button>
+            </div>
           </span>
         </div>
         <div id="terminal">
           <div id="placeholder">Click “+ New” (⌘N) to start an agent · ⌘⇧J jumps to who needs you</div>
+          <div id="launcher" class="hidden" role="region" aria-label="Get started">
+            <div class="lc-card">
+              <div class="lc-brand">
+                <svg class="lc-logo" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z" opacity=".92"/><path d="M12 7.5 7 10v4l5 2.5 5-2.5v-4z" fill="#0a0d12" opacity=".55"/></svg>
+                <span class="lc-wordmark">Agent Teams</span>
+              </div>
+              <h1 class="lc-headline">Build the future.</h1>
+              <p class="lc-sub">Choose how you want to work.</p>
+              <div class="lc-modes">
+                <button type="button" class="lc-mode lc-mode-primary" data-lc="workspace">
+                  <span class="lc-mode-icon"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg></span>
+                  <span class="lc-mode-body">
+                    <span class="lc-mode-row"><span class="lc-mode-name">New Workspace</span><kbd class="lc-kbd">⌘N</kbd></span>
+                    <span class="lc-mode-tag">A folder, split panes, and an agent in every shell</span>
+                    <span class="lc-mode-desc">Open a repo with one or more terminals — pick a harness per pane.</span>
+                    <span class="lc-mode-open">OPEN →</span>
+                  </span>
+                </button>
+                <button type="button" class="lc-mode" data-lc="swarm">
+                  <span class="lc-mode-icon"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg></span>
+                  <span class="lc-mode-body"><span class="lc-mode-row"><span class="lc-mode-name">Orchestrate</span><kbd class="lc-kbd">⌘⇧O</kbd></span></span>
+                </button>
+                <button type="button" class="lc-mode" data-lc="board">
+                  <span class="lc-mode-icon"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg></span>
+                  <span class="lc-mode-body"><span class="lc-mode-row"><span class="lc-mode-name">Board</span><kbd class="lc-kbd">Board</kbd></span></span>
+                </button>
+                <button type="button" class="lc-mode" data-lc="memory">
+                  <span class="lc-mode-icon"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg></span>
+                  <span class="lc-mode-body"><span class="lc-mode-row"><span class="lc-mode-name">Delegations</span><kbd class="lc-kbd">Delegations</kbd></span></span>
+                </button>
+              </div>
+              <div class="lc-hints"><span><kbd class="lc-kbd">⌘N</kbd> NEW TERMINAL</span><span><kbd class="lc-kbd">⌘G</kbd> SPLIT / GRID</span><span><kbd class="lc-kbd">⌘⇧J</kbd> WHO NEEDS YOU</span></div>
+            </div>
+          </div>
         </div>
       </main>
       <aside id="bridge-dock" class="hidden">
         <div id="bc-head">
-          <span class="bc-title"><span class="bc-dot"></span> Bridge</span>
+          <span class="bc-title"><span class="bc-dot"></span> Orchestrate</span>
           <button id="bc-close" class="ph-btn" title="Hide dock (the run keeps going)">✕</button>
         </div>
         <div id="bc-thread"></div>
         <div id="bc-composer">
           <button id="bc-action" class="primary hidden"></button>
           <form id="bc-form" autocomplete="off">
-            <textarea id="bc-input" rows="2" placeholder="Tell the Bridge what to build…"></textarea>
+            <textarea id="bc-input" rows="2" placeholder="Tell Orchestrate what to build…"></textarea>
             <button type="submit" id="bc-send" class="primary" aria-label="Send"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg></button>
           </form>
           <label class="modal-sub bc-toggles"><input type="checkbox" id="bc-unify" /> Ship mode — PRD → Flywheel → one PR</label>
@@ -165,8 +217,8 @@
 
     <div id="bridge" class="hidden">
       <div class="modal-card">
-        <h2>⌖ Bridge — orchestrate the team</h2>
-        <p class="modal-sub">One goal → a tailored task per pane. Broadcast sends the same keystrokes; the Bridge splits the work.</p>
+        <h2>⌖ Orchestrate the team</h2>
+        <p class="modal-sub">One goal → a tailored task per open pane. Broadcast sends the same keystrokes; Orchestrate splits the work.</p>
         <label>Goal<textarea id="br-goal" rows="3" placeholder="e.g. add a /health endpoint returning {status:ok}, wire it up, and test it"></textarea></label>
         <div class="br-section-label">Panes (give each a focus — optional)</div>
         <div id="br-panes"></div>
@@ -202,7 +254,7 @@
     <div id="delegate" class="hidden" role="dialog" aria-modal="true" aria-labelledby="dl-title">
       <div class="modal-card">
         <h2 id="dl-title"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg> Delegate — spawn throwaway workers</h2>
-        <p class="modal-sub">Your agent's move, fired by you: one goal is split across <em>new ephemeral workers</em> in isolated git worktrees. They never appear in the rail; one merged result returns. <strong>Not Bridge</strong> — Bridge tasks the panes you already opened.</p>
+        <p class="modal-sub">Your agent's move, fired by you: one goal is split across <em>new ephemeral workers</em> in isolated git worktrees. They never appear in the rail; one merged result returns. <strong>Not Orchestrate</strong> — Orchestrate tasks the panes you already opened.</p>
         <label>Goal<textarea id="dl-goal" rows="3" placeholder="e.g. spike LRU vs TTL vs write-through caching, each in its own worktree; report which compiles + passes tests + tradeoffs"></textarea></label>
         <label>Workers</label>
         <div id="dl-count" class="chip-row">

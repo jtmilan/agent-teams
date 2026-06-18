@@ -17,11 +17,27 @@
   --muted:        #828ea3;
   --disabled:     #5a6473;
 
-  /* ---- Accent ramp ---- */
-  --accent:        #5b9bff;
-  --accent-hover:  #74acff;
-  --accent-strong: #3d7bf0;
-  --on-accent:     #06101f;
+  /* ---- Accent ramp (BridgeMind brand — magenta-pink; was blue #5b9bff) ----
+     The single brand knob: rail active bar, focus ring, grid-active outline, Bridge
+     button, .primary fills all key off this. Semantic lanes (--need/--success/--danger/
+     --info) are DELIBERATELY left on their own hues so state never reads as brand. */
+  --accent:        #ff5d9e;
+  --accent-hover:  #ff7cb0;
+  --accent-strong: #e23e86;
+  --on-accent:     #1b0510;
+
+  /* ---- Brand gradient (pink → violet, from the BridgeMind launcher/CTAs) ----
+     Used on marquee CTAs (.primary, Launch, Create), the active-pane glow, the rail
+     brand mark, and selected/active emphasis. --grad-brand-soft is the low-alpha wash
+     for hover/selected surfaces; --glow-accent is the focus/active bloom. */
+  --brand-1:        #ff5d9e;
+  --brand-2:        #a855f7;
+  --brand-3:        #6d8bff;
+  --grad-brand:      linear-gradient(135deg, var(--brand-1) 0%, var(--brand-2) 100%);
+  --grad-brand-tri:  linear-gradient(120deg, var(--brand-1) 0%, var(--brand-2) 55%, var(--brand-3) 100%);
+  --grad-brand-soft: linear-gradient(135deg, color-mix(in srgb, var(--brand-1) 16%, transparent), color-mix(in srgb, var(--brand-2) 16%, transparent));
+  --on-brand:        #ffffff;
+  --glow-accent:     0 0 0 1px color-mix(in srgb, var(--brand-1) 38%, transparent), 0 6px 22px -6px color-mix(in srgb, var(--brand-2) 55%, transparent);
 
   /* ---- Semantic ---- */
   --need:         #ffb340;
@@ -106,11 +122,11 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   border-bottom: 1px solid var(--line);
 }
 #new-btn, #ws-new-btn {
-  background: var(--accent); color: var(--on-accent); border: 0; border-radius: var(--r-2);
-  padding: var(--s-1) var(--s-3); font-size: 12px; font-weight: var(--fw-medium); cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-standard);
+  background: var(--grad-brand); color: var(--on-brand); border: 0; border-radius: var(--r-2);
+  padding: var(--s-1) var(--s-3); font-size: 12px; font-weight: var(--fw-semibold); cursor: pointer;
+  transition: filter var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
 }
-#new-btn:hover, #ws-new-btn:hover { background: var(--accent-hover); }
+#new-btn:hover, #ws-new-btn:hover { filter: brightness(1.07) saturate(1.05); box-shadow: var(--glow-accent); }
 /* queue gets height priority over workspaces — attention-first */
 /* position:relative (10-01) so a .qrow.closing exit (position:absolute) pins against
    the rail, not the viewport — the only structural add for the queue-motion upgrade. */
@@ -138,7 +154,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 #workspaces.collapsed { display: none; }
 .wsrow {
   position: relative;
-  display: grid; grid-template-columns: 12px 1fr auto auto auto; align-items: center; gap: var(--s-2);
+  display: grid; grid-template-columns: 12px 1fr auto auto; align-items: center; gap: var(--s-2);
   padding: var(--s-2) var(--s-3); border-radius: var(--r-3); cursor: pointer; margin-bottom: 2px;
   transition: background var(--dur-fast) var(--ease-standard);
 }
@@ -146,19 +162,23 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 .wsrow.active { background: var(--selected); box-shadow: inset 2px 0 0 var(--accent); }
 .wsrow.dormant { opacity: 0.55; }
 .ws-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
-.ws-name { font-size: 13px; line-height: 1.4; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* user-select:none — a dblclick on selectable text triggers the macOS "Look Up"/lookup
+   menu (WKWebView) instead of entering rename; disabling selection lets the dblclick
+   handler (beginWorkspaceRename) run cleanly. The .ws-rename input re-enables selection. */
+.ws-name { font-size: 13px; line-height: 1.4; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: none; -webkit-user-select: none; }
 .ws-badge {
   font-size: 11px; line-height: 1.45; color: var(--muted); background: var(--bg); border: 1px solid var(--line);
   border-radius: var(--r-pill); padding: 2px var(--s-2); min-width: 20px; text-align: center;
 }
-.ws-add, .ws-close {
+.ws-add, .ws-close, .ws-rename-btn {
   background: transparent; border: 0; color: var(--muted); cursor: pointer;
   font-size: 13px; padding: 2px 6px; border-radius: var(--r-1);
   opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
-.wsrow:hover .ws-add, .wsrow:hover .ws-close { opacity: 1; }
+.wsrow:hover .ws-add, .wsrow:hover .ws-close, .wsrow:hover .ws-rename-btn { opacity: 1; }
 .ws-add:hover { color: var(--accent); }
 .ws-close:hover { color: var(--danger); }
+.ws-rename-btn:hover { color: var(--accent); }
 .qrow {
   position: relative;
   display: grid; grid-template-columns: 16px 1fr; gap: var(--s-1) var(--s-2);
@@ -335,8 +355,8 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
   transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
 }
 .modal-actions button:hover { border-color: var(--line-strong); }
-.modal-actions .primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.modal-actions .primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.modal-actions .primary { background: var(--grad-brand); border-color: transparent; color: var(--on-brand); font-weight: var(--fw-semibold); transition: filter var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
+.modal-actions .primary:hover { filter: brightness(1.06) saturate(1.05); border-color: transparent; box-shadow: var(--glow-accent); }
 #f-error { color: var(--danger); font-size: 12px; line-height: 1.45; min-height: 16px; margin: var(--s-2) 0 0; }
 .modal-sub { color: var(--muted); font-size: 12px; line-height: 1.45; margin: -6px 0 var(--s-4); }
 
@@ -1310,11 +1330,596 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
    .primary skin was scoped to .modal-actions, so these rendered as UA-default chips
    (the operator couldn't find the "Spawn team" submit). */
 #br-spawn-go, #bc-action, #bc-send {
-  background: var(--accent); border: 1px solid var(--accent); color: var(--on-accent);
+  background: var(--grad-brand); border: 1px solid transparent; color: var(--on-brand);
   border-radius: var(--r-2); padding: var(--s-2) var(--s-4); font-size: 13px;
-  font-weight: var(--fw-medium); cursor: pointer; line-height: 1.4;
-  transition: filter var(--dur-fast) var(--ease-standard);
+  font-weight: var(--fw-semibold); cursor: pointer; line-height: 1.4;
+  transition: filter var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
 }
 #br-spawn-go { width: 100%; margin-top: var(--s-2); }
-#br-spawn-go:hover, #bc-action:hover, #bc-send:hover { filter: brightness(1.1); }
+#br-spawn-go:hover, #bc-action:hover, #bc-send:hover { filter: brightness(1.07) saturate(1.05); box-shadow: var(--glow-accent); }
+
+/* ════════════════════════════════════════════════════════════════════════════
+   BridgeMind retheme — appended override layer (2026-06-18, 10-agent design pass)
+   Source-order-last so these win at equal specificity. Token-driven only; the
+   semantic lanes (--need / --success / --danger / --info) are NEVER recolored to
+   brand here. Grouped by surface. Revert = delete this whole block.
+   ════════════════════════════════════════════════════════════════════════════ */
+
+/* ---- rail shell: glassy panel + brand header ---- */
+#rail {
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--elevated) 55%, var(--panel)) 0%, var(--panel) 160px),
+    var(--panel);
+  box-shadow: inset 0 1px 0 var(--hairline-hi);
+}
+.rail-brand {
+  display: flex; align-items: center; gap: var(--s-2);
+  padding: var(--s-4) var(--s-4) var(--s-3);
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--brand-2) 7%, var(--panel)) 0%, var(--panel) 100%);
+}
+.brand-logo { width: 22px; height: 22px; flex: 0 0 auto; color: var(--brand-1);
+  filter: drop-shadow(0 1px 5px color-mix(in srgb, var(--brand-2) 45%, transparent)); }
+.brand-mark {
+  font-size: 16px; font-weight: var(--fw-semibold); line-height: 1.1; letter-spacing: -0.01em; white-space: nowrap;
+  background: var(--grad-brand-tri); -webkit-background-clip: text; background-clip: text;
+  -webkit-text-fill-color: transparent; color: transparent;
+}
+@media (forced-colors: active) { .brand-mark { -webkit-text-fill-color: CanvasText; color: CanvasText; } }
+#rail-head {
+  background:
+    linear-gradient(180deg, var(--grad-brand-soft), transparent),
+    color-mix(in srgb, var(--elevated) 70%, var(--panel));
+  text-transform: uppercase; box-shadow: inset 0 1px 0 var(--hairline-hi);
+}
+#ws-head, #sched-head {
+  background: color-mix(in srgb, var(--elevated) 60%, var(--panel));
+  letter-spacing: 0.1em; text-transform: uppercase; box-shadow: inset 0 1px 0 var(--hairline-hi);
+}
+#hint { box-shadow: inset 0 1px 0 var(--hairline-hi); }
+#update-pill {
+  background: var(--grad-brand-soft);
+  border: 1px solid color-mix(in srgb, var(--brand-2) 45%, transparent);
+  color: var(--accent-hover);
+  transition: box-shadow var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard);
+}
+#update-pill:hover {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--brand-1) 26%, transparent), color-mix(in srgb, var(--brand-2) 26%, transparent));
+  box-shadow: var(--glow-accent);
+}
+
+/* ---- queue rows: quiet glass cards; brand active wash; amber needs preserved ---- */
+.qrow {
+  margin-bottom: var(--s-1); background: transparent; border: 1px solid transparent;
+  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
+}
+.qrow:hover { background: var(--bg-hover); border-color: var(--hairline-hi); box-shadow: inset 0 1px 0 0 color-mix(in srgb, #fff 5%, transparent); }
+.qrow.active {
+  background: var(--grad-brand-soft);
+  border-color: color-mix(in srgb, var(--brand-1) 30%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent), inset 0 1px 0 0 color-mix(in srgb, #fff 7%, transparent), 0 4px 18px -8px color-mix(in srgb, var(--brand-2) 50%, transparent);
+}
+.qrow.needs {
+  background: var(--attention-bg);
+  border-color: color-mix(in srgb, var(--need) 26%, transparent);
+  box-shadow: inset 2px 0 0 var(--need), inset 0 1px 0 0 color-mix(in srgb, #fff 5%, transparent);
+}
+.qrow.needs:hover { background: var(--attention-bg-hover); border-color: color-mix(in srgb, var(--need) 40%, transparent); }
+.qid { font-weight: var(--fw-medium); letter-spacing: -0.01em; }
+.qmeta { color: var(--fg-secondary); line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-empty { margin: var(--s-2); border: 1px dashed var(--line); border-radius: var(--r-3); background: color-mix(in srgb, var(--panel) 60%, transparent); }
+
+/* ---- workspaces + scheduler: brand active, ringed pip, refined badge ---- */
+.wsrow { overflow: hidden; transition: background var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
+.wsrow:hover { background: linear-gradient(var(--bg-hover), var(--bg-hover)), var(--grad-brand-soft); }
+.wsrow.active {
+  background: linear-gradient(var(--selected), var(--selected)), var(--grad-brand-soft);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--brand-1) 22%, transparent), 0 6px 18px -10px color-mix(in srgb, var(--brand-2) 45%, transparent);
+}
+.wsrow.active::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--grad-brand); border-radius: var(--r-pill); pointer-events: none; }
+.ws-dot { box-shadow: 0 0 0 2px var(--panel), 0 0 0 3px color-mix(in srgb, var(--line-strong) 70%, transparent); }
+.wsrow.active .ws-dot { box-shadow: 0 0 0 2px var(--selected), 0 0 0 3px color-mix(in srgb, var(--brand-1) 45%, transparent), 0 0 7px -1px color-mix(in srgb, var(--brand-1) 55%, transparent); }
+.ws-badge { color: var(--fg-secondary); background: var(--elevated); border: 1px solid var(--line); border-top-color: var(--hairline-hi); }
+.wsrow.active .ws-badge { color: var(--fg); background: linear-gradient(var(--elevated), var(--elevated)), var(--grad-brand-soft); border-color: color-mix(in srgb, var(--brand-1) 30%, var(--line)); }
+.schedrow { transition: background var(--dur-fast) var(--ease-standard); border-radius: var(--r-3); }
+.schedrow:hover { background: linear-gradient(var(--bg-hover), var(--bg-hover)), var(--grad-brand-soft); }
+
+/* ---- topbar + cohesive ghost-button system (per-feature lane tint preserved) ---- */
+#topbar {
+  min-height: 48px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--elevated) 70%, transparent), color-mix(in srgb, var(--panel) 80%, transparent)), var(--bg);
+  box-shadow: inset 0 1px 0 var(--hairline-hi);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+#grid-btn, #close-btn, #browser-btn, #broadcast-btn, #bridge-btn, #delegate-btn, #speak-btn,
+#delegations-btn, #history-btn, #flywheel-btn, #diff-btn {
+  --tb-tint: var(--accent);
+  min-height: 30px; border-radius: var(--r-3);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--elevated) 65%, transparent), color-mix(in srgb, var(--panel) 90%, transparent)), var(--panel);
+  box-shadow: inset 0 1px 0 var(--hairline-hi);
+  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
+}
+#delegate-btn { --tb-tint: var(--info); }
+#broadcast-btn { --tb-tint: var(--need); }
+#flywheel-btn { --tb-tint: var(--success); }
+#close-btn { --tb-tint: var(--danger); }
+#grid-btn:hover, #close-btn:hover, #browser-btn:hover, #broadcast-btn:hover, #bridge-btn:hover, #delegate-btn:hover, #speak-btn:hover,
+#delegations-btn:hover, #history-btn:hover, #flywheel-btn:hover, #diff-btn:hover {
+  border-color: color-mix(in srgb, var(--tb-tint) 55%, var(--line-strong));
+  color: color-mix(in srgb, var(--fg) 70%, var(--tb-tint));
+  box-shadow: inset 0 1px 0 var(--hairline-hi), 0 0 0 1px color-mix(in srgb, var(--tb-tint) 22%, transparent), 0 4px 16px -8px color-mix(in srgb, var(--tb-tint) 60%, transparent);
+}
+#grid-btn.active { background: var(--grad-brand); border-color: color-mix(in srgb, var(--brand-1) 60%, transparent); color: var(--on-brand); box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 25%, transparent), var(--glow-accent); }
+#grid-btn.active:hover { color: var(--on-brand); filter: brightness(1.04); }
+#browser-btn.active, #delegations-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 22%, transparent), var(--glow-accent); }
+#broadcast-btn.active { background: var(--need); border-color: var(--need); color: var(--on-attention); box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 22%, transparent), 0 0 0 1px color-mix(in srgb, var(--need) 38%, transparent), 0 6px 22px -6px color-mix(in srgb, var(--need) 55%, transparent); }
+#delegate-btn.active { background: var(--info); border-color: var(--info); color: var(--on-accent); box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 22%, transparent), 0 0 0 1px color-mix(in srgb, var(--info) 38%, transparent), 0 6px 22px -6px color-mix(in srgb, var(--info) 55%, transparent); }
+#flywheel-btn.active { background: var(--success); border-color: var(--success); color: var(--on-attention); box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 22%, transparent), 0 0 0 1px color-mix(in srgb, var(--success) 38%, transparent), 0 6px 22px -6px color-mix(in srgb, var(--success) 55%, transparent); }
+.topbar-sel {
+  min-height: 30px; border-radius: var(--r-3);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--elevated) 65%, transparent), color-mix(in srgb, var(--panel) 90%, transparent)), var(--panel);
+  box-shadow: inset 0 1px 0 var(--hairline-hi);
+  transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
+}
+.topbar-sel:hover { border-color: color-mix(in srgb, var(--accent) 50%, var(--line-strong)); }
+
+/* ---- terminal grid + pane header: glass title bar, brand active ring, chips ---- */
+#terminal.grid { gap: var(--s-2); padding: var(--s-2); }
+#terminal.grid .term-pane { border-radius: var(--r-4); background: var(--panel); transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
+#terminal.grid .term-pane:hover { border-color: var(--line-strong); }
+#terminal.grid .pane-head {
+  background: linear-gradient(180deg, var(--elevated), color-mix(in srgb, var(--elevated) 88%, var(--bg)));
+  color: var(--fg-secondary); box-shadow: inset 0 1px 0 var(--hairline-hi);
+}
+#terminal.grid .term-pane.active { outline: none; border-color: color-mix(in srgb, var(--brand-1) 55%, transparent); box-shadow: var(--glow-accent); }
+#terminal.grid .term-pane.active .pane-head { background: var(--grad-brand-soft), linear-gradient(180deg, var(--elevated), color-mix(in srgb, var(--elevated) 88%, var(--bg))); border-bottom-color: color-mix(in srgb, var(--brand-2) 30%, var(--line)); }
+#terminal.grid .term-pane.active .ph-id { color: var(--fg); }
+.term-pane.drop-target { outline: none; box-shadow: 0 0 0 2px var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--bg)); }
+.ph-id { flex: 1; min-width: 0; font-weight: var(--fw-medium); color: var(--fg-secondary); }
+.ph-meta { background: color-mix(in srgb, var(--fg) 5%, transparent); border: 1px solid var(--line); border-radius: var(--r-pill); padding: 1px var(--s-2); flex: 0 0 auto; }
+.ph-branch {
+  font-family: var(--font-mono); font-size: 10px; color: var(--muted);
+  background: color-mix(in srgb, var(--info) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--info) 22%, var(--line));
+  border-radius: var(--r-pill); padding: 1px var(--s-2); flex: 0 0 auto;
+  max-width: 38%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 4px;
+}
+.ph-btn { display: inline-flex; align-items: center; justify-content: center; transition: color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard); }
+.ph-btn:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 8%, transparent); }
+.pane-head.renaming { cursor: text; }
+.pane-head.renaming .ph-id, .ph-id input.ph-rename {
+  font-family: var(--font-mono); font-size: 11px; color: var(--fg);
+  background: var(--bg); border: 1px solid var(--accent); border-radius: var(--r-2);
+  padding: 1px var(--s-2); outline: none; width: 100%; min-width: 0; box-shadow: var(--glow-accent);
+}
+
+/* ---- modals + forms: elevated glass card, brand focus glow, gradient active tile ---- */
+.modal-card {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--elevated) 92%, var(--overlay)) 0%, var(--overlay) 100%);
+  border-top-color: var(--hairline-hi);
+  box-shadow: var(--shadow-modal), inset 0 1px 0 color-mix(in srgb, #fff 7%, transparent);
+  backdrop-filter: blur(10px) saturate(1.05); -webkit-backdrop-filter: blur(10px) saturate(1.05);
+}
+.modal-card input, .modal-card select, .modal-card textarea { transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
+.modal-card input:focus, .modal-card select:focus, .modal-card textarea:focus { border-color: var(--accent); box-shadow: var(--glow-accent); outline: none; }
+.count-tile { background: var(--panel); transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard); }
+.count-tile.active { background: var(--grad-brand); border-color: transparent; color: var(--on-brand); box-shadow: var(--glow-accent); }
+.recent-chip { color: var(--fg-secondary); background: var(--panel); }
+.recent-chip:hover { background: var(--grad-brand-soft); border-color: var(--accent); color: var(--fg); }
+.sp-target { background: var(--elevated); border-top-color: var(--hairline-hi); box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 5%, transparent); }
+
+/* ---- wizard: BridgeSwarm gradient stepper / segments / presets ---- */
+#wizard .modal-card.wiz-card {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--brand-1) 5%, transparent), transparent 38%), linear-gradient(180deg, var(--elevated), var(--panel));
+  border: 1px solid var(--line-strong); border-radius: var(--r-4);
+  box-shadow: inset 0 1px 0 var(--hairline-hi), 0 24px 64px -28px color-mix(in srgb, var(--brand-2) 30%, #000);
+}
+.wiz-step-dot.active::before { background: var(--grad-brand); border-color: transparent; color: var(--on-brand); box-shadow: var(--glow-accent); }
+#wiz-grid-preview { background: linear-gradient(180deg, color-mix(in srgb, var(--brand-1) 6%, transparent), transparent), var(--bg); box-shadow: inset 0 1px 0 var(--hairline-hi); }
+#wiz-grid-preview > *, .wiz-grid-dot { background: var(--grad-brand-soft); border: 1px solid color-mix(in srgb, var(--brand-2) 50%, transparent); }
+.wiz-preset {
+  background: linear-gradient(180deg, var(--elevated), var(--panel)); box-shadow: inset 0 1px 0 var(--hairline-hi);
+  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.wiz-preset:hover { border-color: color-mix(in srgb, var(--accent) 60%, var(--line-strong)); box-shadow: inset 0 1px 0 var(--hairline-hi), 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
+.wiz-preset.active { background: var(--grad-brand); border-color: transparent; color: var(--on-brand); box-shadow: var(--glow-accent); }
+.wiz-harness-opt.active, .wiz-role-opt.active { background: var(--grad-brand); color: var(--on-brand); box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 18%, transparent); }
+
+/* ---- board: glass columns + lifting cards; amber need lanes preserved ---- */
+.view-seg.active { background: var(--grad-brand-soft); color: var(--fg); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--on-brand) 6%, transparent); }
+#board-overlay { background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(--brand-2) 5%, transparent), transparent 70%), var(--bg); }
+.board-head { box-shadow: inset 0 1px 0 var(--hairline-hi); }
+.board-col { background: linear-gradient(180deg, var(--elevated) 0%, var(--panel) 60%); border-radius: var(--r-4); box-shadow: inset 0 1px 0 var(--hairline-hi), 0 1px 3px -1px rgba(0,0,0,0.35); }
+.board-col.drag-over { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); box-shadow: var(--glow-accent), inset 0 1px 0 var(--hairline-hi); }
+.board-col-head { border-radius: var(--r-4) var(--r-4) 0 0; background: linear-gradient(180deg, color-mix(in srgb, var(--overlay) 70%, transparent), transparent); font-size: 10px; font-weight: var(--fw-semibold); letter-spacing: 0.08em; }
+.board-col-count { color: var(--fg-secondary); background: color-mix(in srgb, var(--bg) 70%, transparent); border: 1px solid var(--line); }
+.board-card {
+  background: linear-gradient(180deg, var(--elevated) 0%, color-mix(in srgb, var(--elevated) 88%, var(--bg)) 100%);
+  border-radius: var(--r-3); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--hairline-hi) 60%, transparent);
+  transition: border-color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard);
+}
+.board-card:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line-strong)); background: linear-gradient(180deg, var(--overlay) 0%, var(--elevated) 100%); box-shadow: inset 0 1px 0 var(--hairline-hi), 0 6px 16px -8px rgba(0,0,0,0.55); transform: translateY(-1px); }
+.board-card.active { border-color: var(--accent); box-shadow: var(--glow-accent), inset 0 1px 0 var(--hairline-hi); }
+.board-card.need { border-left: 2px solid var(--need); }
+.board-card-dot { width: 7px; height: 7px; box-shadow: 0 0 0 2px color-mix(in srgb, var(--bg) 55%, transparent); }
+
+/* ---- side / overlay panels: glass family; brand "you" bubble; lanes preserved ---- */
+#bridge-dock { background: linear-gradient(180deg, var(--elevated) 0%, var(--panel) 120px); border-top: 1px solid var(--hairline-hi); }
+.bc-turn.you { background: var(--grad-brand); color: var(--on-brand); border: 1px solid color-mix(in srgb, var(--brand-2) 40%, transparent); box-shadow: 0 2px 10px -4px color-mix(in srgb, var(--brand-2) 55%, transparent); }
+.bc-turn.bridge { background: var(--elevated); border: 1px solid var(--line); border-top-color: var(--hairline-hi); border-radius: var(--r-3); }
+.bc-dot { background: var(--grad-brand); box-shadow: 0 0 0 1px color-mix(in srgb, var(--brand-1) 45%, transparent); }
+#bridge-dock.receiving .bc-dot { box-shadow: var(--glow-accent); }
+.bc-card { background: var(--elevated); border-top-color: var(--hairline-hi); border-radius: var(--r-3); }
+#browser { background: linear-gradient(180deg, var(--elevated) 0%, var(--panel) 120px); border-top: 1px solid var(--hairline-hi); }
+.b-tab.active { box-shadow: inset 0 -2px 0 0 var(--accent), 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent); }
+.hist-bench-table { border-top-color: var(--hairline-hi); border-radius: var(--r-3); }
+#diff-overlay { background: linear-gradient(180deg, var(--panel) 0%, var(--bg) 160px); border-top: 1px solid var(--hairline-hi); }
+.diff-file-chip.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--overlay)); }
+
+/* ---- motion + focus polish ---- */
+@keyframes card-in { from { opacity: 0; transform: translateY(10px) scale(0.984); } to { opacity: 1; transform: none; } }
+@keyframes pane-in { from { opacity: 0; transform: translateX(16px); } to { opacity: 1; transform: none; } }
+.modal-card, #browser { will-change: transform, opacity; }
+:where(button, select, input, textarea, [tabindex], [role="button"]):focus-visible {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--brand-1) 22%, transparent);
+}
+#new-btn:focus-visible, #ws-new-btn:focus-visible, .modal-actions .primary:focus-visible { box-shadow: none; outline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) { .board-card:hover { transform: none; } }
+
+/* ──────── refinement pass (5-agent critique: dial back saturation, fix lane bleed,
+   contrast, button-grammar cohesion). Appended last so it wins. ──────── */
+/* gradient START nudged slightly deeper so white-on-gradient clears AA-large 3:1
+   (was 2.87:1 on #ff5d9e); imperceptible hue shift, brighter --accent kept for fills. */
+:root { --brand-1: #f24f93; }
+
+/* REGRESSION FIX: .diff-hunk was hard-wired to var(--accent); recoloring blue→magenta
+   made the diff @@ header render in BRAND inside a state-carrying diff block. Pin to --info. */
+.diff-hunk { color: var(--info); background: color-mix(in srgb, var(--info) 7%, var(--panel)); }
+.br-pane-state.ok, .bc-pane-state.ok { color: var(--success); } /* drop undefined --ok drift */
+.dg-verdict.advisory { color: var(--on-attention); }            /* unify verdict on-fill ink */
+
+/* brand identity — wordmark near-white w/ a gradient tint (reference is white, not full gradient) */
+.brand-mark {
+  background: linear-gradient(120deg, color-mix(in srgb, var(--brand-1) 55%, var(--fg)) 0%, var(--fg) 60%);
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: transparent;
+}
+.brand-logo { filter: drop-shadow(0 1px 3px color-mix(in srgb, var(--brand-2) 28%, transparent)); }
+#rail-head { background: linear-gradient(180deg, color-mix(in srgb, var(--brand-2) 4%, transparent), transparent), color-mix(in srgb, var(--elevated) 70%, var(--panel)); }
+
+/* dial back over-saturated glows → thin hairline ring + diffuse bloom (not a solid hoop) */
+#terminal.grid .term-pane.active {
+  outline: none; border-color: color-mix(in srgb, var(--brand-1) 26%, transparent);
+  box-shadow: inset 0 1px 0 var(--hairline-hi), 0 0 0 1px color-mix(in srgb, var(--brand-1) 22%, transparent), 0 10px 34px -14px color-mix(in srgb, var(--brand-2) 42%, transparent);
+}
+#terminal.grid .term-pane.active .ph-meta { color: var(--fg); background: color-mix(in srgb, var(--bg) 62%, transparent); border-color: color-mix(in srgb, var(--brand-2) 22%, var(--line)); }
+.qrow.active {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--brand-1) 9%, transparent), color-mix(in srgb, var(--brand-2) 9%, transparent)), var(--selected);
+  border-color: color-mix(in srgb, var(--brand-1) 22%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent), inset 0 1px 0 0 color-mix(in srgb, #fff 6%, transparent);
+}
+.board-card.active { border-color: color-mix(in srgb, var(--brand-1) 30%, transparent); box-shadow: inset 0 1px 0 var(--hairline-hi), 0 0 0 1px color-mix(in srgb, var(--brand-1) 22%, transparent), 0 8px 24px -12px color-mix(in srgb, var(--brand-2) 40%, transparent); }
+.bc-turn.you { background: var(--grad-brand); color: var(--on-brand); border: 1px solid color-mix(in srgb, var(--brand-2) 34%, transparent); box-shadow: none; }
+#update-pill { background: linear-gradient(180deg, color-mix(in srgb, var(--brand-2) 10%, var(--elevated)), var(--panel)); border: 1px solid color-mix(in srgb, var(--brand-2) 30%, var(--line)); color: var(--accent-hover); box-shadow: inset 0 1px 0 var(--hairline-hi); }
+
+/* button-grammar cohesion: all BRAND toggles share one gradient + softened ring; +New / modal
+   actions match the 30px / --r-3 topbar geometry; segmented + chip hovers unified. */
+#new-btn, #ws-new-btn { min-height: 30px; border-radius: var(--r-3); display: inline-flex; align-items: center; gap: 6px; }
+#grid-btn.active, #browser-btn.active, #delegations-btn.active {
+  background: var(--grad-brand); border-color: color-mix(in srgb, var(--brand-1) 50%, transparent); color: var(--on-brand);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 18%, transparent), 0 0 0 1px color-mix(in srgb, var(--brand-1) 28%, transparent), 0 6px 18px -10px color-mix(in srgb, var(--brand-2) 40%, transparent);
+}
+#grid-btn.active:hover { color: var(--on-brand); filter: brightness(1.04); }
+.modal-actions button { border-radius: var(--r-3); min-height: 32px; }
+.view-seg.active { background: var(--grad-brand); color: var(--on-brand); box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 18%, transparent); }
+.board-col-count { background: var(--elevated); border: 1px solid var(--line); border-top-color: var(--hairline-hi); color: var(--fg-secondary); }
+.ph-meta { background: var(--elevated); border-top-color: var(--hairline-hi); }
+.wiz-step-dot.done::before { border-color: color-mix(in srgb, var(--brand-2) 35%, var(--line)); color: color-mix(in srgb, var(--brand-1) 70%, var(--fg-secondary)); }
+.recent-chip:hover { background: var(--panel); border-color: color-mix(in srgb, var(--accent) 60%, var(--line-strong)); color: var(--fg); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
+.count-tile:hover { border-color: color-mix(in srgb, var(--accent) 60%, var(--line-strong)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
+
+/* focus: tight ring (not the active-state bloom) + a solid 1px core for ≥3:1 on any backdrop */
+.modal-card input:focus, .modal-card select:focus, .modal-card textarea:focus, .ph-id input.ph-rename {
+  border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand-1) 18%, transparent); outline: none;
+}
+#bc-input::placeholder, .modal-card input::placeholder, .modal-card textarea::placeholder { color: var(--muted); opacity: 1; }
+:where(button, select, input, textarea, [tabindex], [role="button"]):focus-visible {
+  box-shadow: 0 0 0 1px var(--accent), 0 0 0 4px color-mix(in srgb, var(--brand-1) 30%, transparent);
+}
+#new-btn:focus-visible, #ws-new-btn:focus-visible, .modal-actions .primary:focus-visible { box-shadow: 0 0 0 1px var(--accent); outline-offset: 3px; }
+
+/* ──────── global premium touches: scrollbars · selection · empty state ──────── */
+/* thin, glassy scrollbars (WKWebView) — default chrome looks out of place on dark glass.
+   Track transparent, thumb a muted glass pill that warms to brand on hover. */
+* { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--line-strong) 85%, transparent);
+  border: 2px solid transparent; background-clip: padding-box; border-radius: var(--r-pill);
+}
+::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--brand-1) 45%, var(--line-strong)); background-clip: padding-box; }
+::-webkit-scrollbar-corner { background: transparent; }
+/* brand text selection */
+::selection { background: color-mix(in srgb, var(--brand-1) 38%, transparent); color: var(--fg); }
+/* inviting empty terminal state: a soft brand-tinted prompt, not bare muted text */
+#placeholder {
+  color: var(--fg-secondary);
+  background: radial-gradient(60% 50% at 50% 42%, color-mix(in srgb, var(--brand-2) 6%, transparent), transparent 70%);
+}
+#placeholder::before {
+  content: "✦"; display: block; font-size: 26px; line-height: 1; margin: 0 auto var(--s-3);
+  background: var(--grad-brand-tri); -webkit-background-clip: text; background-clip: text;
+  -webkit-text-fill-color: transparent; color: transparent;
+}
+/* end BridgeMind retheme override layer */
 #br-spawn-go:disabled, #bc-action:disabled, #bc-send:disabled { opacity: .55; cursor: default; filter: none; }
+
+/* ──────── features (#3 pane kebab + #4 workspace rename/nav) ──────── */
+.wsrow.renaming { cursor: text; }
+.wsrow.renaming .ws-name { overflow: visible; }
+.ws-name input.ws-rename {
+  font: inherit; font-size: 13px; line-height: 1.4; color: var(--fg);
+  background: var(--bg); border: 1px solid var(--accent); border-radius: var(--r-2);
+  padding: 1px var(--s-2); outline: none; width: 100%; min-width: 0; box-shadow: var(--glow-accent);
+}
+.wsrow:focus-visible { outline: none; box-shadow: 0 0 0 1px color-mix(in srgb, var(--brand-1) 45%, transparent), var(--glow-accent); }
+.wsrow:focus-visible:not(.active) { background: linear-gradient(var(--bg-hover), var(--bg-hover)), var(--grad-brand-soft); }
+.ph-kebab { font-size: 14px; line-height: 1; }
+.ph-menu {
+  position: fixed; z-index: 80; min-width: 184px; padding: var(--s-1);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--elevated) 94%, var(--overlay)), var(--overlay));
+  border: 1px solid var(--line-strong); border-top-color: var(--hairline-hi);
+  border-radius: var(--r-3); box-shadow: var(--shadow-modal), inset 0 1px 0 color-mix(in srgb, #fff 6%, transparent);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  animation: card-in var(--dur-fast) var(--ease-emphasis);
+}
+.ph-menu-item {
+  display: flex; align-items: center; gap: var(--s-2); width: 100%;
+  padding: var(--s-2); border: 0; border-radius: var(--r-2);
+  background: transparent; color: var(--fg); font: inherit; font-size: 12px; line-height: 1.4;
+  text-align: left; cursor: pointer; transition: background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.ph-menu-item:hover { background: var(--grad-brand-soft); }
+.ph-menu-item.danger:hover { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+.ph-menu-item.disabled { color: var(--disabled); cursor: default; }
+.ph-menu-item.disabled:hover { background: transparent; }
+.ph-menu-ico { width: 1.1em; text-align: center; flex: 0 0 auto; color: var(--muted); }
+.ph-menu-item:hover .ph-menu-ico { color: inherit; }
+.ph-menu-label { flex: 1; }
+.ph-menu-sep { height: 1px; margin: var(--s-1) 0; background: var(--line); }
+
+/* ── BridgeMind launcher (rich empty-state, #4 + identity) ── */
+#launcher {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  padding: var(--s-6); overflow: auto;
+  background: radial-gradient(60% 50% at 50% 38%, color-mix(in srgb, var(--brand-2) 7%, transparent), transparent 70%);
+}
+.lc-card {
+  width: 100%; max-width: 440px; display: flex; flex-direction: column; align-items: center;
+  gap: var(--s-3); text-align: center;
+  border: 1px solid var(--line-strong); border-radius: var(--r-4);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--brand-2) 5%, var(--panel)), var(--panel));
+  box-shadow: var(--shadow-modal), inset 0 1px 0 var(--hairline-hi);
+  padding: var(--s-8) var(--s-6) var(--s-6);
+}
+.lc-brand { display: flex; align-items: center; gap: var(--s-2); }
+.lc-logo { width: 30px; height: 30px; color: var(--brand-1); filter: drop-shadow(0 1px 6px color-mix(in srgb, var(--brand-2) 45%, transparent)); }
+.lc-wordmark { font-size: 22px; font-weight: var(--fw-semibold); letter-spacing: -0.01em;
+  background: var(--grad-brand-tri); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: transparent; }
+.lc-headline { margin: var(--s-2) 0 0; font-size: 30px; line-height: 1.05; font-weight: var(--fw-semibold); letter-spacing: -0.02em; color: var(--fg); }
+.lc-sub { margin: 0 0 var(--s-3); font-size: 12px; color: var(--muted); }
+.lc-modes { width: 100%; display: flex; flex-direction: column; gap: var(--s-2); }
+.lc-mode {
+  display: flex; align-items: center; gap: var(--s-3); width: 100%; text-align: left;
+  padding: var(--s-3); border: 1px solid var(--line); border-radius: var(--r-3);
+  background: var(--elevated); color: var(--fg-secondary); cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard);
+}
+.lc-mode:hover { border-color: color-mix(in srgb, var(--brand-2) 45%, var(--line)); background: var(--overlay); }
+.lc-mode:focus-visible { outline: none; box-shadow: var(--glow-accent); border-color: transparent; }
+.lc-mode-primary { align-items: flex-start; background: var(--grad-brand-soft), var(--elevated); border-color: color-mix(in srgb, var(--brand-1) 40%, var(--line)); box-shadow: var(--glow-accent); }
+.lc-mode-primary:hover { filter: brightness(1.04); }
+.lc-mode-icon { flex: 0 0 auto; width: 30px; height: 30px; display: flex; align-items: center; justify-content: center;
+  border-radius: var(--r-2); background: var(--grad-brand-soft); color: var(--brand-1); border: 1px solid color-mix(in srgb, var(--brand-2) 30%, transparent); }
+.lc-mode-icon .icon { width: 15px; height: 15px; }
+.lc-mode-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.lc-mode-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); }
+.lc-mode-name { font-size: 13px; font-weight: var(--fw-semibold); color: var(--fg); }
+.lc-mode-tag { font-size: 11px; font-weight: var(--fw-semibold);
+  background: var(--grad-brand); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: transparent; }
+.lc-mode-desc { font-size: 11px; color: var(--muted); }
+.lc-mode-open { margin-top: 2px; font-size: 10px; letter-spacing: 0.08em; color: var(--brand-1); }
+.lc-kbd, .lc-hints kbd { font: inherit; font-size: 10px; padding: 1px 6px; border-radius: var(--r-2); border: 1px solid var(--line-strong); background: var(--panel); color: var(--muted); }
+.lc-hints { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--s-3); margin-top: var(--s-3); font-size: 10px; letter-spacing: 0.06em; color: var(--muted); }
+.lc-hints span { display: inline-flex; align-items: center; gap: var(--s-1); }
+
+/* ---- #1 tile arrangement segmented control: Columns | Rows ---- */
+.arrange-seg { display: inline-flex; align-items: stretch; border-radius: var(--r-3); overflow: hidden; }
+.arr-btn {
+  min-height: 30px; padding: 0 var(--s-3); font-size: 12px; font-weight: var(--fw-medium);
+  display: inline-flex; align-items: center; gap: var(--s-1);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--elevated) 65%, transparent), color-mix(in srgb, var(--panel) 90%, transparent)), var(--panel);
+  color: var(--fg-secondary); border: 1px solid var(--line); cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+}
+.arr-btn + .arr-btn { border-left: none; }
+.arrange-seg .arr-btn:first-child { border-radius: var(--r-3) 0 0 var(--r-3); }
+.arrange-seg .arr-btn:last-child { border-radius: 0 var(--r-3) var(--r-3) 0; }
+.arr-btn:hover { border-color: color-mix(in srgb, var(--accent) 50%, var(--line-strong)); color: var(--fg); }
+.arr-btn[aria-pressed="true"] {
+  background: var(--grad-brand); border-color: color-mix(in srgb, var(--brand-1) 60%, transparent); color: var(--on-brand);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 25%, transparent), var(--glow-accent);
+}
+.arr-btn[aria-pressed="true"]:hover { color: var(--on-brand); filter: brightness(1.04); }
+
+/* ──────── BRIDGEBOARD user tasks (#2) ──────── */
+.board-add-task {
+  background: transparent; border: 0; color: var(--muted); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; padding: 0; border-radius: var(--r-1); margin-left: var(--s-1);
+  transition: color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard);
+}
+.board-add-task:hover { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.board-add-task .icon { width: 13px; height: 13px; }
+.board-col-head { gap: var(--s-1); }
+.board-col-head .board-col-count { margin-left: auto; }
+.board-card.task {
+  display: flex; align-items: center; gap: var(--s-2);
+  border-left: 2px solid color-mix(in srgb, var(--brand-1) 55%, transparent);
+}
+.board-card.task .task-dot { background: var(--grad-brand); width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }
+.board-card.task .task-title { flex: 1 1 auto; min-width: 0; font-family: var(--font-ui); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.board-card.task .board-card-meta { flex: 0 0 auto; display: inline-flex; align-items: center; gap: var(--s-1); }
+.task-cat {
+  font-family: var(--font-ui); font-size: 9px; line-height: 1.5; letter-spacing: 0.02em;
+  text-transform: uppercase; padding: 1px var(--s-1); border-radius: var(--r-pill);
+  color: var(--info); background: color-mix(in srgb, var(--info) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--info) 32%, var(--line));
+}
+.task-del {
+  flex: 0 0 auto; background: transparent; border: 0; color: var(--muted); cursor: pointer;
+  font-size: 13px; line-height: 1; padding: 0 2px; opacity: 0; border-radius: var(--r-1);
+  transition: color var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard);
+}
+.board-card.task:hover .task-del { opacity: 1; }
+.task-del:hover { color: var(--danger); }
+.board-card.task.editing .task-title { display: flex; gap: var(--s-1); }
+input.task-edit {
+  font-family: var(--font-ui); font-size: 12px; color: var(--fg);
+  background: var(--bg); border: 1px solid color-mix(in srgb, var(--accent) 50%, var(--line));
+  border-radius: var(--r-1); padding: 1px var(--s-1); min-width: 0; width: 100%;
+}
+input.task-edit:focus { outline: none; border-color: var(--accent); }
+input.task-edit-cat { flex: 0 0 84px; }
+
+/* ════════ topbar dedupe / IA (06-18) — one labeled .tbtn system + groups + overflow ════════ */
+.topbar-actions { gap: var(--s-1); align-items: center; }
+.topbar-actions .tbtn {
+  --tb-tint: var(--accent);
+  min-height: 30px; border-radius: var(--r-3);
+  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  padding: var(--s-2) var(--s-3); font-size: 12px; font-weight: var(--fw-medium);
+  color: var(--fg); border: 1px solid var(--line);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--elevated) 65%, transparent), color-mix(in srgb, var(--panel) 90%, transparent)), var(--panel);
+  box-shadow: inset 0 1px 0 var(--hairline-hi); cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
+}
+.topbar-actions .tbtn .icon { width: 14px; height: 14px; }
+.topbar-actions .tbtn:hover {
+  border-color: color-mix(in srgb, var(--tb-tint) 55%, var(--line-strong));
+  color: color-mix(in srgb, var(--fg) 72%, var(--tb-tint));
+  box-shadow: inset 0 1px 0 var(--hairline-hi), 0 0 0 1px color-mix(in srgb, var(--tb-tint) 22%, transparent), 0 4px 16px -8px color-mix(in srgb, var(--tb-tint) 60%, transparent);
+}
+.tbtn-primary { font-weight: var(--fw-semibold); }
+/* per-feature lane tints (semantic lanes preserved) */
+#bridge-btn { --tb-tint: var(--accent); }
+#delegate-btn { --tb-tint: var(--info); }
+#flywheel-btn { --tb-tint: var(--success); }
+#broadcast-btn { --tb-tint: var(--need); }
+#runs-btn, #topbar-more-btn { --tb-tint: var(--accent); }
+/* Bridge active = brand gradient (was missing) */
+#bridge-btn.active { background: var(--grad-brand); border-color: transparent; color: var(--on-brand); box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 22%, transparent), var(--glow-accent); }
+/* group divider */
+.tb-sep { width: 1px; align-self: center; height: 20px; margin: 0 2px; background: var(--line); flex: 0 0 auto; }
+/* Grid joins the arrangement segment (override the old #grid-btn id base; id+class wins) */
+.arrange-seg #grid-btn {
+  min-height: 30px; border: 1px solid var(--line); border-right: none; color: var(--fg-secondary);
+  border-radius: var(--r-3) 0 0 var(--r-3);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--elevated) 65%, transparent), color-mix(in srgb, var(--panel) 90%, transparent)), var(--panel);
+  box-shadow: inset 0 1px 0 var(--hairline-hi);
+}
+.arrange-seg #grid-btn:hover { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 50%, var(--line-strong)); }
+.arrange-seg #grid-btn.active { background: var(--grad-brand); border-color: color-mix(in srgb, var(--brand-1) 60%, transparent); color: var(--on-brand); box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 22%, transparent); }
+.arrange-seg .arr-btn:first-child { border-radius: var(--r-3) 0 0 var(--r-3); }
+/* the More overflow menu reuses .ph-menu (glass popover) — already styled. */
+
+/* ──────── sidebar toggle — hide/show the left rail to widen the workspace ──────── */
+.rail-toggle {
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+  width: 28px; height: 28px; margin-right: var(--s-2);
+  background: transparent; border: 1px solid transparent; border-radius: var(--r-2);
+  color: var(--muted); cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard);
+}
+.rail-toggle .icon { width: 16px; height: 16px; }
+.rail-toggle:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 8%, transparent); }
+.rail-toggle[aria-pressed="true"] { color: var(--brand-1); border-color: color-mix(in srgb, var(--brand-1) 35%, var(--line)); background: var(--grad-brand-soft); }
+#topbar #active-label { margin-right: auto; } /* keep toggle+label left, actions right */
+#app.rail-collapsed #rail { display: none; }
+
+/* ──────── split-tree tiling (#6) ──────── */
+/* Panes are absolutely positioned (inline left/top/w/h from the rect walk). inset:auto so the
+   base .term-pane `inset:0` doesn't fight the inline geometry. 1 pane fills the host. */
+#terminal.tile { display: block; padding: 0; overflow: hidden; }
+#terminal.tile .term-pane {
+  inset: auto; border: 1px solid var(--line); border-radius: var(--r-4);
+  background: var(--panel); overflow: hidden;
+  transition: border-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
+}
+#terminal.tile .term-pane:hover { border-color: var(--line-strong); }
+#terminal.tile .pane-head {
+  display: flex; align-items: center; gap: 6px; padding: 4px var(--s-3);
+  font-size: 11px; line-height: 1.4; color: var(--fg-secondary);
+  background: linear-gradient(180deg, var(--elevated), color-mix(in srgb, var(--elevated) 88%, var(--bg)));
+  border-bottom: 1px solid var(--line); box-shadow: inset 0 1px 0 var(--hairline-hi);
+  cursor: grab; flex: 0 0 auto;
+}
+#terminal.tile .term-pane.active { border-color: color-mix(in srgb, var(--brand-1) 55%, transparent); box-shadow: var(--glow-accent); }
+#terminal.tile .term-pane.active .pane-head { background: var(--grad-brand-soft), linear-gradient(180deg, var(--elevated), color-mix(in srgb, var(--elevated) 88%, var(--bg))); border-bottom-color: color-mix(in srgb, var(--brand-2) 30%, var(--line)); }
+#terminal.tile .term-pane.active .ph-id { color: var(--fg); }
+#terminal.tile .term-pane.zoomed { z-index: 4; }
+#terminal.tile.broadcast .term-pane { border-color: var(--need); }
+/* drop-zone overlay shown while dragging a pane onto another pane's edge (accent, lane-neutral) */
+.drop-zone {
+  position: absolute; z-index: 7; pointer-events: none;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  outline: 2px dashed var(--accent); outline-offset: -2px; border-radius: var(--r-2);
+}
+
+/* ──────── pane drag-to-reorder (#6) ──────── */
+/* the header is the grab handle; buttons + the rename input keep their own cursor */
+.pane-head { cursor: grab; }
+.pane-head button, .pane-head input { cursor: auto; }
+.ph-btn { cursor: pointer; }
+body.pane-dragging, body.pane-dragging * { cursor: grabbing !important; }
+/* during a drag, let elementFromPoint hit the tile (not the xterm canvas) + kill text-select */
+body.pane-dragging .pane-term { pointer-events: none; }
+body.pane-dragging { user-select: none; -webkit-user-select: none; }
+.term-pane.pane-drag-src { opacity: .5; }
+/* .term-pane.drop-target (accent ring) already styled — reused as the drop highlight */
+
+/* ──────── pane-head toolbar polish (imitate the reference: id · meta · ⎇ pill · icons) ──────── */
+/* the topbar arrange-seg is icon-only now — SEPARATED rounded buttons with real gaps + roomy
+   padding (was a cramped joined strip with the icons touching the seams). Each button is its
+   own pill so there's clear space per the reference. */
+.arrange-seg { gap: var(--s-1); border-radius: 0; overflow: visible; }
+.arrange-seg .arr-btn, .arrange-seg #grid-btn {
+  min-width: 42px; justify-content: center; padding: 0 13px;
+  border: 1px solid var(--line); border-radius: var(--r-3);
+}
+.arrange-seg .arr-btn + .arr-btn { border-left: 1px solid var(--line); }
+.arrange-seg .arr-btn:first-child, .arrange-seg .arr-btn:last-child { border-radius: var(--r-3); }
+.arrange-seg .arr-btn .icon { width: 16px; height: 16px; }
+.arrange-seg .arr-btn[aria-pressed="true"] .icon { color: var(--on-brand); }
+/* pane head: id takes the slack + ellipsizes; meta + branch shrink; icon cluster stays fixed —
+   so NOTHING overlaps in a narrow pane (the old long branch chip + icons collision). */
+.pane-head { gap: 6px; }
+#terminal.tile .ph-id { flex: 1 1 auto; min-width: 1.5em; }
+.ph-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 32%; }
+.ph-branch {
+  flex: 0 1 auto; min-width: 0; max-width: 30%;
+  /* neutral grey pill matching the reference "⎇ main" (was cyan --info) */
+  color: var(--muted);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  border: 1px solid var(--line);
+}
+.ph-btn { flex: 0 0 auto; }
+
+/* ──────── workspace context-menu extras (keyboard hint · color swatches) ──────── */
+.ph-menu-kbd { margin-left: auto; padding-left: var(--s-3); color: var(--muted); font-size: 11px; font-family: var(--font-mono); flex: 0 0 auto; }
+.ph-menu-collabel { padding: var(--s-1) var(--s-2) 2px; font-size: 10px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.ph-menu-colors { display: flex; gap: 6px; padding: 2px var(--s-2) var(--s-2); }
+.ph-color-sw { width: 16px; height: 16px; border-radius: 50%; border: 1px solid color-mix(in srgb, #fff 18%, transparent); cursor: pointer; padding: 0; transition: transform var(--dur-fast) var(--ease-standard); }
+.ph-color-sw:hover { transform: scale(1.18); }
+.ph-color-sw.active { box-shadow: 0 0 0 2px var(--overlay), 0 0 0 3px var(--fg); }
