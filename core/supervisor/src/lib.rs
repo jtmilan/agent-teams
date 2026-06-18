@@ -306,18 +306,32 @@ fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec
 /// sidecar (Plan 16-01, item 1 — D56). Pure + total so it is unit-tested without
 /// spawning, exactly like [`session_args`].
 ///
-/// - **Claude** with a resolved config path → `--mcp-config <abs file>`. This is
-///   **ADDITIVE** — we do NOT pass `--strict-mcp-config`, so the operator's other
-///   MCP servers (context7, playwright, …) survive in the pane (D56). With no
-///   config (resolution/inject failed) → `[]`, so a missing sidecar degrades to
-///   "no MCP in the pane", NEVER a broken flag (AC-6).
+/// - **Claude** with a resolved config path → `--mcp-config <abs file> --strict-mcp-config`.
+///   STRICT (06-06, reversing D56's additive choice): claude loads ONLY the agent-teams
+///   sidecar and ignores the operator's user-scoped servers. Those fail setup in the
+///   fresh-worktree pane → claude's "N setup issues: MCP" startup banner that EATS the
+///   first dispatched input (the claude-pane hang). An agent pane needs the agent-teams
+///   surface, not the operator's ancillary servers. With no config (resolution/inject
+///   failed) → `[]`, so a missing sidecar degrades to "no MCP in the pane", NEVER a
+///   broken flag (AC-6).
 /// - **Cursor** → `--approve-mcps` (auto-approve all MCP servers; cursor discovers
 ///   the in-worktree `.cursor/mcp.json` by path).
 /// - **Bash** → `[]` (the test harness gets nothing — it never injects).
 fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
     match harness {
         Harness::Claude => match claude_cfg {
-            Some(p) => vec!["--mcp-config".into(), p.to_string_lossy().into_owned()],
+            Some(p) => vec![
+                "--mcp-config".into(),
+                p.to_string_lossy().into_owned(),
+                // 06-06: STRICT so claude loads ONLY the agent-teams sidecar and IGNORES the
+                // operator's user-scoped servers (bridgemind/google-docs/railway). Those fail
+                // setup in the fresh-worktree pane env → claude's "N setup issues: MCP" startup
+                // banner, which INTERCEPTS Enter and eats the first dispatched task (the claude
+                // pane hang, observed claude Code v2.1.181). A spawned agent pane needs the
+                // agent-teams coordination surface, not the operator's ancillary servers — so we
+                // trade them for a hands-free dispatch submit.
+                "--strict-mcp-config".into(),
+            ],
             None => vec![],
         },
         Harness::Cursor => vec!["--approve-mcps".into()],
@@ -1855,17 +1869,20 @@ mod tests {
     }
 
     // 16-01 / D56: mcp_args mirrors session_args (pure, per-harness). Claude with a
-    // resolved config → additive --mcp-config (NOT --strict); cursor → --approve-mcps;
-    // bash → none; claude with None (resolution/inject failed) → none (degrade, AC-6).
+    // resolved config → --mcp-config + --strict (06-06: only agent-teams, suppress the
+    // setup-issues banner that hangs the pane); cursor → --approve-mcps; bash → none;
+    // claude with None (resolution/inject failed) → none (degrade, AC-6).
     #[test]
-    fn mcp_args_claude_additive_mcp_config() {
+    fn mcp_args_claude_strict_mcp_config() {
         let p = PathBuf::from("/staged/ws1-claude-mcp.json");
         assert_eq!(
             mcp_args(Harness::Claude, Some(&p)),
-            vec!["--mcp-config", "/staged/ws1-claude-mcp.json"]
+            vec!["--mcp-config", "/staged/ws1-claude-mcp.json", "--strict-mcp-config"]
         );
-        // never --strict (would strip the operator's other MCP servers, D56)
-        assert!(!mcp_args(Harness::Claude, Some(&p))
+        // 06-06: strict IS present — claude loads only the agent-teams sidecar, so the
+        // operator's user-scoped servers can't raise the "N setup issues: MCP" banner that
+        // eats the first dispatched input.
+        assert!(mcp_args(Harness::Claude, Some(&p))
             .iter()
             .any(|a| a == "--strict-mcp-config"));
     }

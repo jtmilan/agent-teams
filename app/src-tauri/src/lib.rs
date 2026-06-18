@@ -38,6 +38,12 @@ struct AppState {
     // id -> Some((git_root, worktree_root)) for cleanup on close; None = ran in
     // the folder directly (not a git repo → no worktree to remove).
     meta: Mutex<HashMap<String, Option<(PathBuf, PathBuf)>>>,
+    // 06-06: claude pane ids that have been "Esc-primed" — claude Code v2.1.181 shows a
+    // "N setup issues: MCP" startup banner that intercepts Enter, so the FIRST dispatched
+    // input never submits. write_to_pane sends ONE Esc to dismiss it before the first write
+    // (Esc on EVERY write would interrupt claude mid-generation — Esc is its interrupt key).
+    // Cleared on (re)spawn so a fresh pane at the same id re-primes.
+    claude_primed: Mutex<std::collections::HashSet<String>>,
     hooks_dir: PathBuf,
     // resolved absolute path to the bundled read-only `agent-teams-mcp` stdio
     // sidecar (16-01 / D56). Resolved ONCE at setup (mirrors hooks_dir) and threaded
@@ -824,6 +830,9 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
         old.kill();
     }
     state.meta.lock().unwrap().insert(ps.id.clone(), wt_meta);
+    // 06-06: a fresh pane at this id must re-prime (the new claude process shows its own
+    // startup banner) — drop any stale primed flag from a prior pane that held this id.
+    state.claude_primed.lock().unwrap().remove(&ps.id);
 
     // Durable run-log record (best-effort; never fail the spawn on log I/O).
     let now = now_millis();
@@ -1144,6 +1153,32 @@ fn reveal_path(path: String) -> Result<(), String> {
 /// check, no second write path. Errors: `"no such workspace"` (unknown id) /
 /// `"workspace is no longer alive"` (dead PTY) / the underlying write error.
 fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> {
+    // 06-06 claude banner prime: claude Code v2.1.181 shows a "N setup issues: MCP" startup
+    // banner that INTERCEPTS Enter, so the first dispatched line buffers but never submits
+    // (observed: re-sends just glue more text onto the unsent line). An Esc dismisses it
+    // (operator-confirmed). Send ONE Esc before the FIRST write to a claude pane, then settle
+    // so claude repaints the (now active) prompt. ONCE per pane — Esc is claude's interrupt
+    // key, so sending it on every write would abort claude mid-generation. Best-effort: a
+    // pane with no banner just gets an Esc on an empty input box (no-op). cursor/codex/etc.
+    // are unaffected (their submit quirks are handled by the split-write below).
+    let needs_prime = {
+        let is_claude = {
+            let m = state.sups.lock().unwrap();
+            matches!(m.get(id).map(|s| s.harness), Some(Harness::Claude))
+        };
+        is_claude && state.claude_primed.lock().unwrap().insert(id.to_string())
+    };
+    if needs_prime {
+        {
+            let mut m = state.sups.lock().unwrap();
+            if let Some(sup) = m.get_mut(id) {
+                if sup.is_alive() {
+                    let _ = sup.write(b"\x1b"); // Esc — dismiss the startup banner (best-effort)
+                }
+            }
+        } // lock dropped before the settle sleep
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     // Phase 1 (under lock): the D30 alive gate + the body write. Paste-burst-coalescing
     // TUIs (codex's paste detection, commandcode's Ink `isNewlineShortcutKey`) fold a
     // trailing \r that's GLUED to the text into a newline-insert and never submit — the
@@ -1190,12 +1225,22 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
 /// newline-insert instead of submit — codex (paste-burst detection folds the CR into
 /// the composer) and the Ink-based TUIs commandcode + cursor (`isNewlineShortcutKey`
 /// only treats `\r` as `key.return` when it arrives as its OWN keypress). For these the
-/// submit `\r` must be a SEPARATE PTY write (see [`write_to_pane`]); claude/opencode/
-/// bash submit fine on the single concat write. codex+commandcode proven via headless
-/// PTY probe; cursor confirmed live (trust-modal cleared, text then stuck unsent on a
-/// single-write `\r`, submits once the `\r` is split off — same Ink stdin batching).
+/// submit `\r` must be a SEPARATE PTY write (see [`write_to_pane`]). opencode/bash submit
+/// fine on the single concat write. **Claude JOINED this set at claude Code v2.1.181**
+/// (06-06): the upgrade made it coalesce a glued `\r` too — once the v2.1.181 startup
+/// banner was cleared (via the Esc-prime), the task text still sat unsent until the `\r`
+/// was split off (operator-confirmed on flywheel-verify). v2.1.168 submitted on the single
+/// write. codex+commandcode proven via headless PTY probe; cursor + claude confirmed live.
 fn harness_needs_split_submit(h: Harness) -> bool {
-    matches!(h, Harness::Codex | Harness::CommandCode | Harness::Cursor)
+    // 06-06: Claude JOINED this set at claude Code v2.1.181 — it now coalesces a trailing
+    // `\r` GLUED to the text into a newline-insert (same as the Ink TUIs) instead of
+    // submitting, so the buffered task sat unsent even after the startup banner was cleared.
+    // v2.1.168 submitted on the single concat write; the upgrade changed it. Split the `\r`
+    // off as its own PTY event. opencode/bash still submit on the single write.
+    matches!(
+        h,
+        Harness::Claude | Harness::Codex | Harness::CommandCode | Harness::Cursor
+    )
 }
 
 /// Send input bytes to a session's PTY (what the user types). Thin wrapper over the
@@ -7065,6 +7110,7 @@ pub fn run() {
             app.manage(AppState {
                 sups: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
+                claude_primed: Mutex::new(std::collections::HashSet::new()),
                 hooks_dir,
                 sidecar_bin,
                 state_root,
@@ -9469,7 +9515,7 @@ mod socket_seam_tests {
         assert!(harness_needs_split_submit(Harness::Codex));
         assert!(harness_needs_split_submit(Harness::CommandCode));
         assert!(harness_needs_split_submit(Harness::Cursor));
-        assert!(!harness_needs_split_submit(Harness::Claude));
+        assert!(harness_needs_split_submit(Harness::Claude)); // 06-06: v2.1.181 coalesces glued \r
         assert!(!harness_needs_split_submit(Harness::OpenCode));
         assert!(!harness_needs_split_submit(Harness::Bash));
     }
