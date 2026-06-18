@@ -440,6 +440,13 @@ pub enum SocketData {
     /// `Delegate` accepted: the controller is running detached. `run_id` is the bridge
     /// run dir name; `workers` is the admitted worker count after the fairness clamp.
     Delegate { run_id: String, workers: u32 },
+    /// `Orchestrate{dispatch:true}` with fan-in (06-07): tasks were dispatched AND a run dir
+    /// was stamped — its `manifest.json` holds the dispatched ids and each pane was told to
+    /// write `<run_dir>/<id>.md` (ending `## BOUNDARIES`). Pass `run_dir` straight to
+    /// `team_synthesize` to fan the reports into one final.md — the full orchestrate→synthesize
+    /// loop with no GUI. `sent`/`skipped` partition the dispatched ids (dead / un-normalizable
+    /// panes skipped, never silently dropped).
+    Dispatched { run_dir: String, sent: Vec<String>, skipped: Vec<String> },
     /// `Synthesize` fan-in result (06-05): the written consolidated report + the per-pane
     /// verdicts. `report_path` is the absolute `final.md`; `run_id` is the run dir name;
     /// `verdicts` is the `verify_dispatched` engine's answer to "did every dispatched

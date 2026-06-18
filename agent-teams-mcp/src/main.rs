@@ -340,11 +340,14 @@ impl TeamServer {
         description = "Context Router: synthesize the goal into one task per LIVE pane \
             via the in-app orchestrator, then PREVIEW or DISPATCH. dispatch=false \
             (DEFAULT) returns the {id,task} mapping and dispatches NOTHING (inspect \
-            first); dispatch=true sends each task to its pane through the gate and \
-            returns {sent,skipped}. Requires the app running AND allow_mutations=true. \
-            Uses the same single in-app synthesizer as the Bridge (no second copy); \
-            a synthesis failure dispatches nothing. NEVER auto-approves a pane's \
-            pending prompt."
+            first); dispatch=true sends each task to its pane AND stamps a fan-in run \
+            dir — it writes a manifest and appends a report-path instruction to each \
+            task (each pane writes <run_dir>/<id>.md ending '## BOUNDARIES'), returning \
+            {run_dir, sent, skipped}. Pass that run_dir to team_synthesize to fan the \
+            reports into one final.md — the full orchestrate->synthesize loop, no GUI. \
+            Requires the app running AND allow_mutations=true. Uses the same single \
+            in-app synthesizer as the Bridge (no second copy); a synthesis failure \
+            dispatches nothing. NEVER auto-approves a pane's pending prompt."
     )]
     async fn team_orchestrate(
         &self,

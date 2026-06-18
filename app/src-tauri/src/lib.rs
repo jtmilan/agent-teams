@@ -4054,6 +4054,18 @@ fn send_to_panes(
 /// the `{id,task}` mapping, write NOTHING — D23) or DISPATCHES (`dispatch:true` ⇒
 /// loop the mapping through the gate, each one line + `\n`, dead panes skipped). A
 /// synthesis Err ⇒ a structured failure and ZERO writes (D23 fail-safe).
+/// Run dir for an MCP orchestrate-dispatch fan-in (06-07): a SIBLING of `state_root`
+/// (state_root is wiped at startup; an orchestrate run completes within a session, but a
+/// sibling keeps the runs out of the wiped tree and tidy). `run-<millis>` is unique per
+/// dispatch. The panes write `<run_dir>/<id>.md` here; `team_synthesize` reads them.
+fn orchestrate_run_dir(state_root: &Path) -> PathBuf {
+    state_root
+        .parent()
+        .map(|p| p.join("agent-teams-orchestrate"))
+        .unwrap_or_else(|| state_root.join("orchestrate"))
+        .join(format!("run-{}", now_millis()))
+}
+
 fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> SocketResponse {
     let st = app.state::<AppState>();
     let panes = live_pane_ctxs(&st);
@@ -4085,19 +4097,48 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
         return SocketResponse::ok("preview — mapping returned, nothing dispatched")
             .with_data(SocketData::Mapping { tasks });
     }
-    // DISPATCH: one line + trailing \n per pane, through the gate. A task that fails
-    // normalize (e.g. interior newline) must be REPORTED in `skipped`, not silently
-    // dropped (send_to_panes' contract) — partition, then fold the drops into skipped
-    // so every dispatched id is accounted for in sent ∪ skipped.
-    let (targets, dropped) = partition_normalizable(to_write);
-    let result = match send_to_panes(&st, targets) {
-        SocketData::Broadcast { sent, mut skipped } => {
-            skipped.extend(dropped);
-            SocketData::Broadcast { sent, skipped }
-        }
-        other => other,
+    // DISPATCH + FAN-IN SETUP (06-07): stamp a run dir, append the report-path convention to
+    // each task (panes write `<run_dir>/<id>.md` ending "## BOUNDARIES" — the SAME convention
+    // the GUI Bridge uses, main.js:3588), and write the manifest. The caller then calls
+    // `team_synthesize{dir:run_dir}` to fan the reports into one final.md — the full
+    // orchestrate→synthesize loop with no GUI.
+    let run_dir = orchestrate_run_dir(&st.state_root);
+    if let Err(e) = std::fs::create_dir_all(&run_dir) {
+        return SocketResponse::err(response_code::BAD_REQUEST, format!("create run dir: {e}"));
+    }
+    let run_dir_str = run_dir.to_string_lossy().to_string();
+    // Append the report-path instruction to each task. Kept SINGLE-LINE so `normalize_input`
+    // accepts it (a multi-line base task would already be dropped by partition_normalizable).
+    let with_report: Vec<Dispatch> = to_write
+        .iter()
+        .map(|d| Dispatch {
+            id: d.id.clone(),
+            task: format!(
+                "{} — When finished, write your COMPLETE report as Markdown to this EXACT absolute \
+                 path: {}/{}.md (create parent dirs; overwrite if it exists). The LAST line of the \
+                 file MUST be exactly \"## BOUNDARIES\".",
+                d.task, run_dir_str, d.id
+            ),
+            ..Default::default()
+        })
+        .collect();
+    let dispatched_ids: Vec<String> = with_report.iter().map(|d| d.id.clone()).collect();
+    // Manifest = the authoritative dispatched-id set `team_synthesize` fans in (atomic write).
+    let _ = bridge_write_manifest(run_dir_str.clone(), dispatched_ids);
+    // A task that fails normalize (interior newline / control char) is folded into `skipped`,
+    // never silently dropped (send_to_panes' contract).
+    let (targets, dropped) = partition_normalizable(&with_report);
+    let (sent, mut skipped) = match send_to_panes(&st, targets) {
+        SocketData::Broadcast { sent, skipped } => (sent, skipped),
+        _ => (Vec::new(), Vec::new()),
     };
-    SocketResponse::ok("dispatched").with_data(result)
+    skipped.extend(dropped);
+    SocketResponse::ok(format!(
+        "dispatched {} task(s) — fan in with team_synthesize{{dir:\"{}\"}}",
+        sent.len(),
+        run_dir_str
+    ))
+    .with_data(SocketData::Dispatched { run_dir: run_dir_str, sent, skipped })
 }
 
 /// `Broadcast` handler (06-03). Sends `text` to EVERY live pane through the same gate
