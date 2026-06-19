@@ -383,8 +383,10 @@ pub const SYNTHESIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 // sub-budget + hard cap + depth guard live HERE so the app controller and the
 // prototype simulator agree on the exact admission policy.
 
-/// Hard ceiling on workers per delegation (PRD §5: max_workers ≤ 3).
-pub const DELEGATE_MAX_WORKERS: u32 = 3;
+/// Hard ceiling on workers per delegation. Raised 3→10 (operator request) — note the FAIRNESS
+/// budget (`max_concurrent - 1`) still bites first, so the effective count is
+/// `min(requested, cap-1, 10)`; reaching 10 needs a concurrency cap ≥ 11 (see `clamp_default_cap`).
+pub const DELEGATE_MAX_WORKERS: u32 = 10;
 
 /// FR-7 fairness sub-budget: workers may use at most `max_concurrent - 1` slots so at
 /// least one slot is always reserved for a human-driven pane. Never returns 0.
@@ -616,6 +618,15 @@ pub struct McpConfig {
     /// loop at the next boundary → terminal HELD.
     #[serde(default)]
     pub flywheel_remediate: bool,
+    /// Flywheel EXPECTED-REPO PIN enforcement: when `true`, EVERY autonomous delegate/flywheel run
+    /// MUST declare its intended repo with a leading `@repo:<name>` directive in the goal, and the
+    /// run is HARD-REFUSED unless that name matches the resolved workspace repo. Prevents "fired the
+    /// goal on the wrong repo" accidents (live-fired: a combine() goal meant for one repo ran on
+    /// another). Default `false` — the `@repo:` pin is then OPT-IN (a pin, when present, is still
+    /// enforced; absence is allowed). Flip this ON to forbid an unpinned autonomous run entirely.
+    /// File-only, not LLM-settable.
+    #[serde(default)]
+    pub flywheel_require_repo_pin: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -627,7 +638,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false }
     }
 }
 
@@ -1776,8 +1787,10 @@ mod tests {
         // Clamped to the fairness budget (cap-1).
         assert_eq!(delegate_admit(99, 3), 2);
         assert_eq!(delegate_admit(1, 3), 1);
-        // Hard cap DELEGATE_MAX_WORKERS bites before a large concurrency budget.
+        // Requested count passes through when under both bounds.
         assert_eq!(delegate_admit(3, 5), 3);
+        // Hard cap DELEGATE_MAX_WORKERS (=10) bites before a large concurrency budget.
+        assert_eq!(delegate_admit(99, 20), 10);
         // Floored at 1 even when 0 requested.
         assert_eq!(delegate_admit(0, 3), 1);
     }
@@ -1829,5 +1842,19 @@ mod tests {
         // Only an explicit true enables — and round-trips.
         fs::write(&p, r#"{"flywheel_remediate":true}"#).unwrap();
         assert!(read_mcp_config(s.path()).flywheel_remediate);
+    }
+
+    #[test]
+    fn mcp_config_require_repo_pin_defaults_off_and_round_trips() {
+        assert!(!McpConfig::default().flywheel_require_repo_pin);
+        let s = Scratch::new("mcp-config-repopin");
+        let p = mcp_config_path(s.path()).unwrap();
+        // absent ⇒ off; armed-stack-without-the-field ⇒ still off (fail safe).
+        assert!(!read_mcp_config(s.path()).flywheel_require_repo_pin);
+        fs::write(&p, r#"{"flywheel_apply":true,"flywheel_ship":true,"flywheel_remediate":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).flywheel_require_repo_pin);
+        // explicit true enables.
+        fs::write(&p, r#"{"flywheel_require_repo_pin":true}"#).unwrap();
+        assert!(read_mcp_config(s.path()).flywheel_require_repo_pin);
     }
 }

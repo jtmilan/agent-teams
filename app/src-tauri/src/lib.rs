@@ -2606,6 +2606,49 @@ fn gate_tampered(trusted: Option<&str>, folded: Option<&str>) -> bool {
     }
 }
 
+// ───────────────────── EXPECTED-REPO PIN (hard target confirmation) ─────────────────────
+//
+// A goal may PIN its intended repo with a leading `@repo:<name>` directive. The controller then
+// HARD-REFUSES (before spawning any worker) unless `<name>` matches the resolved workspace repo —
+// turning "I fired a goal written for repo X on workspace Y" (the live-fired #209/combine() accident)
+// from a printed warning into a refusal. With `flywheel_require_repo_pin` armed, a run with NO pin
+// is also refused. Both fns are PURE → unit-tested in the default build.
+
+/// Split an optional leading `@repo:<name>` pin off a goal. The directive must be at the very start
+/// (after optional whitespace); `<name>` runs up to the first whitespace. Returns
+/// `(Some(name), goal_without_the_directive)` or `(None, goal)`. e.g.
+/// `"@repo:flywheel-verify Fix the bug"` → `(Some("flywheel-verify"), "Fix the bug")`.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn parse_repo_pin(goal: &str) -> (Option<String>, String) {
+    if let Some(rest) = goal.trim_start().strip_prefix("@repo:") {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let token = parts.next().unwrap_or("").trim().to_string();
+        let body = parts.next().unwrap_or("").trim_start().to_string();
+        if !token.is_empty() {
+            return (Some(token), body);
+        }
+    }
+    (None, goal.to_string())
+}
+
+/// True iff the pin `expected` matches `repo_path`: an exact full-path match, or a case-insensitive
+/// BASENAME match (so `@repo:flywheel-verify` matches `/Users/.../flywheel-verify`). An empty pin
+/// never matches (fail closed).
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn repo_pin_matches(expected: &str, repo_path: &Path) -> bool {
+    let exp = expected.trim();
+    if exp.is_empty() {
+        return false;
+    }
+    if repo_path.to_string_lossy() == exp {
+        return true;
+    }
+    repo_path
+        .file_name()
+        .map(|b| b.to_string_lossy().eq_ignore_ascii_case(exp))
+        .unwrap_or(false)
+}
+
 /// One authoritative test suite. `Cargo` = `cargo test --manifest-path` (today's path).
 /// `Pytest` = AUTO-detected Python suite with a nuanced exit map (pytest exit 1 = real test
 /// failures → Fail; exit 5 = "no tests collected" and 2/3/4 = infra/usage errors → Unverified,
@@ -5915,11 +5958,13 @@ fn bridge_open_pr(state: tauri::State<AppState>, dir: String) -> Result<String, 
 
 /// Default concurrency cap, scaled from the host core count. Leaves one core for the UI/
 /// system, FLOORS at 3 (the historical default — never regress below it), and HARD-CAPS at
-/// 8 so even a 32-core box never auto-arms an unbounded pane fleet. The cap is the autonomy
-/// safety bound; the operator can still raise/lower it at runtime via `set_max_concurrent`.
-/// Pure (core count in → cap out) so the clamp is unit-tested without touching the host.
+/// 16 (raised 8→16 alongside DELEGATE_MAX_WORKERS=10 so the fairness budget `cap-1` can admit
+/// up to 10 delegate workers + 1 reserved human slot) so even a huge box never auto-arms an
+/// unbounded pane fleet. The cap is the autonomy safety bound; the operator can still raise/
+/// lower it at runtime via `set_max_concurrent`. Pure (core count in → cap out) so the clamp
+/// is unit-tested without touching the host.
 fn clamp_default_cap(cores: usize) -> usize {
-    cores.saturating_sub(1).clamp(3, 8)
+    cores.saturating_sub(1).clamp(3, 16)
 }
 
 fn default_max_concurrent() -> usize {
@@ -6251,15 +6296,64 @@ fn delegate_controller(
             return;
         }
     }
-    // §9.3 minimal-PR-diff prereq: the auto-PR bases on main, so warn (not refuse — a branch
-    // workflow is legitimate) when HEAD isn't main, since the diff may then carry unrelated commits.
-    if let Some(branch) = git_capture(Path::new(&repo), &["rev-parse", "--abbrev-ref", "HEAD"]) {
-        if !branch.is_empty() && branch != "main" {
-            say_back(&format!(
-                "[delegate] note: HEAD is '{branch}', not main — the auto-PR bases on main, so its diff may include unrelated commits."
-            ));
+    // §9.3 BRANCH-BASE posture: the auto-PR always bases on `main`, so the workspace's relationship
+    // to main decides whether an outward PR would be CORRECT. Resolve it up front, surface the target
+    // transparently (repo @ branch · posture), and feed the AHEAD flag into the ship gate below.
+    //   • AHEAD of main (a feature branch) → an auto-PR to main would re-propose the WHOLE branch
+    //     delta as a "fix" (live-fired: a feature-branch flywheel opened a no-op PR duplicating the
+    //     branch). BLOCK ship/remediate (report-only locally) — done at the ship gate below.
+    //   • BEHIND main (stale) → the §6-v2 remediation rebases onto fresh origin/main (if armed).
+    //   • Equal / at main's tip → the clean flywheel base; ship as normal.
+    let head_branch = git_capture(Path::new(&repo), &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "?".into());
+    let head_ahead_of_main = git_capture(Path::new(&repo), &["rev-list", "--count", "main..HEAD"])
+        .and_then(|c| c.trim().parse::<u32>().ok())
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    let head_behind_main = git_capture(Path::new(&repo), &["rev-list", "--count", "HEAD..main"])
+        .and_then(|c| c.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let posture = if head_ahead_of_main {
+        "AHEAD of main — auto-PR will be BLOCKED (checkout main to ship)".to_string()
+    } else if head_behind_main > 0 {
+        format!("{head_behind_main} behind main — remediation will rebase if armed")
+    } else {
+        "on main's tip — clean ship base".to_string()
+    };
+    say_back(&format!("[flywheel] target: {repo} @ {head_branch} · {posture}"));
+
+    // EXPECTED-REPO PIN: a goal may pin its intended repo with a leading `@repo:<name>`. If present
+    // and it does NOT match the resolved workspace repo → HARD REFUSE (the goal was written for a
+    // different repo than the one fired on). With `flywheel_require_repo_pin` armed, an UNPINNED run
+    // is refused too. The pin directive is stripped from the goal used downstream (orchestrate/synth).
+    let require_repo_pin = {
+        let st = app.state::<AppState>();
+        read_mcp_config(&st.state_root).flywheel_require_repo_pin
+    };
+    let (repo_pin, goal_body) = parse_repo_pin(goal);
+    match &repo_pin {
+        Some(expected) => {
+            if !repo_pin_matches(expected, Path::new(&repo)) {
+                say_back(&format!(
+                    "[delegate] REFUSED — the goal pinned '@repo:{expected}' but this workspace is '{repo}'. Fire from the '{expected}' workspace, or correct the @repo: pin. No worker spawned."
+                ));
+                return;
+            }
+            say_back(&format!("[delegate] repo pin OK — '@repo:{expected}' matches the workspace ({repo})"));
+        }
+        None => {
+            if require_repo_pin {
+                say_back(&format!(
+                    "[delegate] REFUSED — flywheel_require_repo_pin is ON: prefix the goal with '@repo:<name>' to confirm the target ('{repo}'). No pin given → refused. No worker spawned."
+                ));
+                return;
+            }
         }
     }
+    // Downstream (orchestrate, synthesis, audit) uses the pin-stripped goal.
+    let goal = goal_body.as_str();
+
     let dir = match bridge_new_run(Some(repo.clone()), run_id.to_string()) {
         Ok(d) => d,
         Err(e) => {
@@ -6342,6 +6436,19 @@ fn delegate_controller(
         eff
     };
     let ship_mode = ship_mode && write_mode;
+    // BRANCH-BASE GATE: the auto-PR always targets `main`. If the workspace HEAD is AHEAD of main
+    // (a feature branch), folding + PR'ing to main would re-propose the whole branch delta as a
+    // "fix" (live-fired: PR #209 duplicated a feature branch + an empty worker commit). BLOCK the
+    // outward ship (and the remediation that feeds it) in that case — workers still fix/fold/test
+    // locally (swept on return), but nothing pushes. The operator checks out main to ship.
+    let ship_mode = if ship_mode && head_ahead_of_main {
+        say_back(&format!(
+            "[flywheel] auto-PR BLOCKED — workspace HEAD '{head_branch}' is AHEAD of main; a PR to main would re-propose the whole branch delta as a fix. Checkout `main` (or fire from a main-based workspace) to ship. Running report-only (local fold/test, no push/PR)."
+        ));
+        false
+    } else {
+        ship_mode
+    };
     let remediate_mode = remediate_mode && ship_mode; // moot without the ship gate
     let mut dispatched_ids: Vec<String> = Vec::new();
     for d in &mapping.tasks {
@@ -6909,6 +7016,20 @@ fn flywheel_tail(
             // boundaries do. A cancel between synthesis and here skips the outward push.
             if write_mode && ship_mode && res.wire == "pass" && integ_clean && all_committed && !cancelled() {
                 if let Some(integ_wt) = read_integration_target(&dirp) {
+                    // NO-OP GUARD: refuse to open a PR when the integration tree has NO net diff vs
+                    // main — a goal with no matching artifact (live-fired: the agent-teams combine()
+                    // run made an empty commit → a no-op PASS). `git diff --quiet main HEAD` exits 0
+                    // when there is NO difference; only PR when there IS a real change to ship.
+                    let has_changes = std::process::Command::new("git")
+                        .arg("-C").arg(&integ_wt)
+                        .args(["diff", "--quiet", "main", "HEAD"])
+                        .env("PATH", supervisor::harness_path())
+                        .status()
+                        .map(|s| !s.success()) // non-zero exit ⇒ a diff exists ⇒ real change
+                        .unwrap_or(true); // can't tell → fail OPEN to the existing behavior (then push may no-op)
+                    if !has_changes {
+                        say_back("[flywheel] no net change vs main (the fix produced an empty diff) — nothing to ship, no PR opened.");
+                    } else {
                     let branch = format!("agent-teams/bridge-integ-{}", sanitize_run_label(run_id));
                     let title = format!("flywheel: automated fix — review required ({run_id})");
                     match flywheel_push_and_pr(Path::new(&repo), &integ_wt, &branch, &res.path, &title) {
@@ -6922,6 +7043,7 @@ fn flywheel_tail(
                         Err(e) => say_back(&format!(
                             "[flywheel] auto-PR skipped ({e}). Open it manually: git push -u origin {branch} && gh pr create --base main --head {branch}"
                         )),
+                    }
                     }
                 }
             }
@@ -10418,6 +10540,33 @@ mod synth_timeout_tests {
         assert!(gate_tampered(Some("{\"manifests\":[\"a\"]}"), None));
     }
 
+    // EXPECTED-REPO PIN: parse the `@repo:<name>` directive + match it against the workspace repo.
+    #[test]
+    fn repo_pin_parse_and_match() {
+        // parse: directive at the start → (Some(name), stripped body).
+        let (pin, body) = parse_repo_pin("@repo:flywheel-verify Fix the combine() bug");
+        assert_eq!(pin.as_deref(), Some("flywheel-verify"));
+        assert_eq!(body, "Fix the combine() bug");
+        // leading whitespace tolerated.
+        let (pin, body) = parse_repo_pin("   @repo:my-repo do the thing");
+        assert_eq!(pin.as_deref(), Some("my-repo"));
+        assert_eq!(body, "do the thing");
+        // no directive → no pin, goal unchanged.
+        let (pin, body) = parse_repo_pin("Fix the bug in src/lib.rs");
+        assert_eq!(pin, None);
+        assert_eq!(body, "Fix the bug in src/lib.rs");
+        // empty token (`@repo:` with nothing) → not a pin.
+        assert_eq!(parse_repo_pin("@repo: x").0, None);
+
+        // match: basename (case-insensitive) OR exact full path; empty never matches.
+        assert!(repo_pin_matches("flywheel-verify", Path::new("/Users/jeffrymilan/flywheel-verify")));
+        assert!(repo_pin_matches("Flywheel-Verify", Path::new("/Users/jeffrymilan/flywheel-verify")));
+        assert!(repo_pin_matches("/Users/jeffrymilan/flywheel-verify", Path::new("/Users/jeffrymilan/flywheel-verify")));
+        // the live accident: a flywheel-verify pin must NOT match the agent-teams workspace.
+        assert!(!repo_pin_matches("flywheel-verify", Path::new("/Users/jeffrymilan/Personal/agent-teams")));
+        assert!(!repo_pin_matches("", Path::new("/Users/jeffrymilan/flywheel-verify")));
+    }
+
     // The report-only predicate: TRUE only when every worktree was found AND left clean (no
     // porcelain status, no diff). This is what lets `delegate_synthesize` skip the authoritative
     // test gate on an audit that shipped no code (else a clean audit reads as a confusing HOLD).
@@ -11144,13 +11293,15 @@ mod socket_seam_tests {
     // P2 cap fix: the auto-default scales with cores but FLOORS at the old default (3) and
     // HARD-CAPS at 8 — the autonomy bound never silently widens past the ceiling.
     #[test]
-    fn clamp_default_cap_floors_at_three_and_ceils_at_eight() {
+    fn clamp_default_cap_floors_at_three_and_ceils_at_sixteen() {
         assert_eq!(clamp_default_cap(0), 3, "0 cores → floor 3 (never below the old default)");
         assert_eq!(clamp_default_cap(1), 3, "1 core → sub-one underflows → floor 3");
         assert_eq!(clamp_default_cap(4), 3, "4 cores → 3 (leave one for the UI)");
         assert_eq!(clamp_default_cap(5), 4, "5 cores → 4");
-        assert_eq!(clamp_default_cap(9), 8, "9 cores → 8 (hits the ceiling)");
-        assert_eq!(clamp_default_cap(33), 8, "32+ cores → still 8 (hard ceiling)");
+        assert_eq!(clamp_default_cap(9), 8, "9 cores → 8 (one less than cores)");
+        assert_eq!(clamp_default_cap(12), 11, "12 cores → 11 → budget cap-1=10 → 10 delegate workers reachable");
+        assert_eq!(clamp_default_cap(17), 16, "17 cores → 16 (hits the ceiling)");
+        assert_eq!(clamp_default_cap(33), 16, "32+ cores → still 16 (hard ceiling, raised 8→16)");
     }
 
     // P2 cap fix: occupancy frees a slot ONLY for a settled idle/done pane; everything else
