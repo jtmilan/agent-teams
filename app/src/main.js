@@ -6608,11 +6608,17 @@ async function openHistory() {
   if (!historyEl) return;
   dgShowAllHistory = false;        // reset the render cap on each open
   await loadDelegateHistory();     // pull the persisted (human-only) runs into dgRuns
-  // Default scope = the ACTIVE workspace if it has runs, else "All" (never opens empty-broken).
+  // Default scope = the ACTIVE workspace, but ONLY when it owns the NEWEST run — otherwise "All".
+  // Rationale: a ship-mode flywheel run launched from an Orchestrate team is attributed to that
+  // EPHEMERAL team's workspace id (not the active workspace), so scoping to the active workspace
+  // hid a just-finished run behind a filter the user would never think to flip. Defaulting to
+  // "All" whenever the newest run lives elsewhere guarantees a fresh run is visible on open.
   // `activeWs` is the app's active-workspace global; fall back to the active pane's owner.
   const scope = activeWs || paneOwner(delegateParentId()) || "";
-  const hasRuns = scope && [...dgRuns.values()].some((r) => (r.workspace_id || "") === scope);
-  histWsFilter = hasRuns ? scope : "__all__";
+  const newest = [...dgRuns.entries()].sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]))[0];
+  const newestWs = newest ? (newest[1].workspace_id || "") : "";
+  const scopeOwnsNewest = !!scope && newestWs === scope;
+  histWsFilter = scopeOwnsNewest ? scope : "__all__";
   dgExpandedId = dgNewestInScope(); // default-expand the newest run in this scope (accordion)
   historyEl.classList.remove("hidden");
   document.getElementById("history-btn")?.classList.add("active");
