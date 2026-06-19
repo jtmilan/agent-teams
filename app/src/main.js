@@ -1448,6 +1448,14 @@ async function pollQueue() {
       // Scheduler is the ONE time-varying surface (elapsedLabel ticks while queued) —
       // keep it repainting while anything is pending; otherwise only on real change.
       if (changed || Object.keys(pending).length) renderScheduler(queue);
+      // While the board overlay is open, keep its MCP task lane fresh — agents/operators
+      // may transition tasks out-of-band. Change-gated (`_mcpSig`) so an unchanged poll
+      // does NOT rebuild the board (respects the renderBoard-on-change convention).
+      if (boardOpen) {
+        await refreshMcpTasks();
+        const sig = _mcpTasks.map((t) => t.id + ":" + t.lifecycle).join(",");
+        if (sig !== _mcpSig) { _mcpSig = sig; renderBoard(_lastQueue, _lastAll); }
+      }
     } catch (_) {}
   }
   setTimeout(pollQueue, 1000);
@@ -1653,7 +1661,10 @@ async function focusTop() {
 //
 // === BOARD PURE (testable; no module globals — sliced + evaled by the JS test harness) START ===
 // Left→right by attention: blocked first, then live, scheduled, idle, terminal, unknown.
-const BOARD_COLS = ["Needs you", "Working", "Scheduled", "Idle", "Done", "Error", "Starting"];
+// "Backlog" is the home for MCP task-model cards (lifecycle `created`) — workspace
+// state rows never map here (columnFor returns only the state cols), so it's a
+// tasks-only lane on the left. bucketByColumn's unknown-fallback stays the LAST col.
+const BOARD_COLS = ["Backlog", "Needs you", "Working", "Scheduled", "Idle", "Done", "Error", "Starting"];
 
 // Total mapping QueueRow → column. needs_human is checked BEFORE state; rate_limit is
 // "Scheduled" (scheduler-owned, NOT "Needs you" — D33); anything else (incl. the
@@ -1749,6 +1760,28 @@ function findBoardTask(id) { return tasksForScope().find((t) => t && t.id === id
 function updateBoardTask(id, patch) { const t = findBoardTask(id); if (!t) return; Object.assign(t, patch); saveBoardTasks(); }
 function deleteBoardTask(id) { const k = taskScope(); if (Array.isArray(boardTasks[k])) boardTasks[k] = boardTasks[k].filter((t) => t.id !== id); saveBoardTasks(); }
 
+// ---- MCP task-model projection (Phase-14 durable log/store) — read-only board cards ----
+// Distinct from the localStorage `boardTasks` above: these come from the backend
+// `list_mcp_tasks` (folds the append-only `agent-teams-tasks-log.jsonl`), are GLOBAL
+// (no workspace scope — shown in every workspace), and are READ-ONLY here (the log is
+// agent/operator-owned; lifecycle advances via the MCP `task_transition`, not the GUI).
+let _mcpTasks = [];
+let _mcpSig = ""; // change-gate so an unchanged poll doesn't rebuild the board
+// lifecycle (created|assigned|doing|review|done) → board column.
+function mcpTaskCol(lifecycle) {
+  switch (lifecycle) {
+    case "assigned":
+    case "doing": return "Working";
+    case "review": return "Needs you";
+    case "done": return "Done";
+    default: return "Backlog"; // created + any unknown stage
+  }
+}
+async function refreshMcpTasks() {
+  if (!hasTauri()) return;
+  try { _mcpTasks = (await invoke("list_mcp_tasks")) || []; } catch (_) { _mcpTasks = []; }
+}
+
 let boardOpen = false;
 // Session-only intra-column reorder overrides: column → manually-ordered ids. NON-
 // DURABLE (lives only in memory; durable order would need the persisted Task model —
@@ -1816,6 +1849,9 @@ function openBoard() {
   boardOpen = true;
   syncBoardToggle();
   renderBoard(_lastQueue, _lastAll);
+  // pull the MCP task log NOW so the Backlog lane is populated on first paint, not
+  // ~1s later when the next pollQueue tick refreshes it.
+  refreshMcpTasks().then(() => { _mcpSig = ""; renderBoard(_lastQueue, _lastAll); });
 }
 function closeBoard() {
   const o = document.getElementById("board-overlay");
@@ -1900,6 +1936,8 @@ function renderBoard(queue, all) {
     const ordered = [];
     for (const id of ids) ordered.push({ id, type: "row" });
     for (const t of tasks) { if (t && t.status === colName) ordered.push({ id: t.id, type: "task", t }); }
+    // MCP task-model cards (global, read-only) folded into their lifecycle's column.
+    for (const t of _mcpTasks) { if (t && mcpTaskCol(t.lifecycle) === colName) ordered.push({ id: t.id, type: "mcp", t }); }
     for (const item of ordered) {
       want.add(item.id);
       let rec = boardCardNodes.get(item.id);
@@ -1908,11 +1946,15 @@ function renderBoard(queue, all) {
       if (rec && rec.el.classList.contains("editing")) continue;
       if (!rec || rec.type !== item.type) {
         if (rec) rec.el.remove();
-        const el = item.type === "row" ? renderBoardCard(byId[item.id], colName) : renderTaskCard(item.t);
+        const el = item.type === "row" ? renderBoardCard(byId[item.id], colName)
+          : item.type === "mcp" ? renderMcpTaskCard(item.t)
+          : renderTaskCard(item.t);
         rec = { el, type: item.type };
         boardCardNodes.set(item.id, rec);
       } else if (item.type === "row") {
         updateBoardCard(rec.el, byId[item.id], colName);
+      } else if (item.type === "mcp") {
+        updateMcpTaskCard(rec.el, item.t);
       } else {
         updateTaskCard(rec.el, item.t);
       }
@@ -2018,6 +2060,39 @@ function updateTaskCard(el, t) {
       if (want) { const c = document.createElement("span"); c.className = "task-cat"; c.textContent = want; meta.appendChild(c); }
     }
   }
+}
+
+// Render an MCP task-model card (.board-card.task.mcp) — READ-ONLY: the durable log is
+// agent/operator-owned, so no inline edit / delete / drag here (lifecycle advances via the
+// MCP `task_transition`). Carries the server-minted `task_…` id + a lifecycle chip.
+function renderMcpTaskCard(t) {
+  const card = document.createElement("div");
+  card.className = "board-card task mcp";
+  card.dataset.id = t.id;
+  card.dataset.task = "1";
+  card.dataset.mcp = "1";
+  const dot = document.createElement("span");
+  dot.className = "board-card-dot task-dot";
+  const title = document.createElement("span");
+  title.className = "board-card-id task-title";
+  title.textContent = t.title || "Untitled task";
+  title.title = t.title || "";
+  const meta = document.createElement("span");
+  meta.className = "board-card-meta";
+  const chip = document.createElement("span");
+  chip.className = "task-cat";
+  chip.textContent = t.lifecycle || "created";
+  meta.appendChild(chip);
+  card.append(dot, title, meta);
+  return card;
+}
+
+// Mutate an MCP task card IN PLACE (reconcile path). Title + lifecycle chip vary.
+function updateMcpTaskCard(el, t) {
+  const title = el.querySelector(".task-title");
+  if (title) { const txt = t.title || "Untitled task"; if (title.textContent !== txt) { title.textContent = txt; title.title = t.title || ""; } }
+  const chip = el.querySelector(".task-cat");
+  if (chip) { const lc = t.lifecycle || "created"; if (chip.textContent !== lc) chip.textContent = lc; }
 }
 
 // Inline edit of a task title + category. Enter/blur commits, Esc cancels.
