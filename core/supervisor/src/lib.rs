@@ -976,6 +976,11 @@ pub struct Supervisor {
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
     output: Arc<Mutex<PaneBuffer>>,
+    /// The background PTY reader thread (the `pump_reader` spawn below). Owned (not
+    /// detached) so [`Supervisor::drop`] can JOIN it — without an owned handle a dropped
+    /// pane leaks the thread (it blocks forever in `read()` while the child lives).
+    /// `Option` so `drop` can `take()` the handle to join it by value.
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Write a synthetic `SessionStart` event for a STATE-BLIND harness (codex /
@@ -1429,7 +1434,11 @@ impl Supervisor {
 
         let output = Arc::new(Mutex::new(PaneBuffer::new(RETAIN_CAP)));
         let sink = output.clone();
-        thread::spawn(move || pump_reader(reader, sink));
+        // Owned (not detached): the handle is stored so `drop` can join it. `pump_reader`
+        // consumes `reader` (the Read object); capture the JoinHandle under a DIFFERENT
+        // name so we don't shadow it. The loop exits on EOF/Err, which `drop` forces by
+        // killing the child first → a bounded join.
+        let reader_handle = thread::spawn(move || pump_reader(reader, sink));
 
         Ok(Supervisor {
             id: spec.id.clone(),
@@ -1444,6 +1453,7 @@ impl Supervisor {
             child,
             writer,
             output,
+            reader: Some(reader_handle),
         })
     }
 
@@ -1487,8 +1497,45 @@ impl Supervisor {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// OS process id of the harness child, if the platform exposes it. For diagnostics
+    /// and external liveness checks; the RAII drop reaps the child, so a returned pid is
+    /// only meaningfully live BEFORE drop.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
+    }
+}
+
+/// RAII cleanup — runs on EVERY drop path (explicit `close_workspace`, kill-on-replace,
+/// whole-`HashMap` teardown at app exit, AND panic-unwind), so a pane can never leak its
+/// three OS resources. Without this, dropping a `Supervisor` whose child still lives
+/// orphaned all three:
+///   1. the child harness process — `Box<dyn Child>::drop` neither kills NOR reaps it
+///      (it becomes a zombie holding its PID until the parent exits);
+///   2. the background reader thread — it blocks forever in `read()` on a master that
+///      never hits EOF while the child holds the slave open;
+///   3. the PTY master fd held by that live thread.
+/// The fragile mitigation today is "remember to call `kill()` at each drop site" (and
+/// `kill()` itself still skips the reap + join). RAII makes the guarantee structural.
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        // 1. Kill → the child releases the PTY slave → the master read() returns
+        //    Ok(0)/Err, so the reader loop breaks. This is what BOUNDS the join below
+        //    (an unkilled child would block the read, hence the thread, hence drop).
+        //    Idempotent: a no-op Err if the child was already killed/exited.
+        let _ = self.child.kill();
+        // 2. Reap the zombie. `Box<dyn Child>::drop` does not wait(), so without this the
+        //    PID lingers. Bounded: the child is dead (or dying) from the kill above.
+        let _ = self.child.wait();
+        // 3. Join the reader thread (now unblocked) so its PTY-master fd is released
+        //    before we return. `take()` leaves `None` so the field's own drop is a no-op.
+        //    A join() Err means the reader panicked; swallow it — Drop must never panic.
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
     }
 }
 

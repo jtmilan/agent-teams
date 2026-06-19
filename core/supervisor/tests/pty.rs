@@ -242,3 +242,77 @@ fn add_worktree_rejects_a_plain_dir_squatting_the_path() {
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+/// `kill -0 <pid>` — exits 0 iff a process with that pid still exists in the table.
+/// Returns true for a live process AND for an un-reaped zombie; returns false only once
+/// the pid is fully gone (ESRCH), i.e. after the parent has `wait()`ed it.
+fn proc_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+// RAII regression (tier-1 resource management): dropping a LIVE `Supervisor` must kill +
+// reap the child (no orphaned process, no lingering zombie) AND join the reader thread
+// within a bounded time (kill → master EOF → the read() unblocks → the thread breaks →
+// join returns). Pre-fix there was no `Drop`, so a dropped pane orphaned its harness
+// process and leaked the reader thread + PTY master fd; cleanup relied on every caller
+// remembering `kill()` (which itself never reaped or joined).
+#[test]
+fn drop_reaps_child_and_joins_reader_no_orphan() {
+    let dir = std::env::temp_dir().join(format!("at-sup-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let spec = WorkspaceSpec {
+        id: "wsdrop".into(),
+        harness: Harness::Bash,
+        worktree: dir.clone(),
+        session_id: None,
+        resume: false,
+        role: None,
+        is_worker: false,
+        extra_dirs: vec![],
+        model: None,
+    };
+    let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
+    let state = std::env::temp_dir().join("at-sup-state");
+    // Bash skips injection entirely, so the sidecar path is never read (16-01).
+    let sidecar = PathBuf::from("/unused/agent-teams-mcp");
+
+    let pid = {
+        let mut sup = Supervisor::spawn(&spec, &hooks, &state, &sidecar).unwrap();
+        // Interactive bash on a PTY stays alive (blocked on its tty stdin) until killed —
+        // so the child is genuinely LIVE at drop time, exercising the kill+reap+join path.
+        assert!(sup.is_alive(), "child alive after spawn");
+        let pid = sup.pid().expect("portable-pty exposes the child pid on unix");
+        assert!(proc_alive(pid), "child {pid} must be running before drop");
+
+        let t0 = Instant::now();
+        drop(sup); // RAII: kill → reap → join
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "drop must be bounded — killing the child unblocks the reader so join cannot hang"
+        );
+        pid
+    };
+
+    // No orphan + no zombie: the pid must be FULLY gone (reaped), not merely signalled.
+    let mut gone = false;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        if !proc_alive(pid) {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        gone,
+        "child {pid} must be dead + reaped after drop (no orphaned harness process / zombie)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

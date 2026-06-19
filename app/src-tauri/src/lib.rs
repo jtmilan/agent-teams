@@ -429,23 +429,62 @@ fn codex_cache_models() -> Option<Vec<String>> {
 /// spawn-error / non-zero exit / timeout / empty-parse → None → the caller returns "fallback" and
 /// the UI uses its curated tiles. Never blocks beyond the timeout; never burns credits.
 fn run_model_list(program: &str, args: &[&str], parse: fn(&str) -> Vec<String>) -> Option<Vec<String>> {
+    use std::io::Read;
     use std::sync::mpsc;
-    let (tx, rx) = mpsc::channel();
+    use std::sync::{Arc, Mutex};
+    // Share the spawned child with the caller so the timeout path can kill it (the old
+    // `Command::output()` left an un-killed child to leak on recv_timeout expiry).
+    let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+    let (tx, rx) = mpsc::channel::<Option<(std::process::ExitStatus, String)>>();
     let prog = program.to_string();
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let thread_slot = Arc::clone(&child_slot);
     std::thread::spawn(move || {
-        let out = std::process::Command::new(&prog)
+        let spawned = std::process::Command::new(&prog)
             .args(&argv)
             .env("PATH", supervisor::harness_path()) // trusted harness PATH, like flywheel_push_and_pr
-            .output();
-        let _ = tx.send(out);
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = tx.send(None);
+                return;
+            }
+        };
+        // Take stdout BEFORE handing the Child to the shared slot so the reader owns the
+        // pipe while the caller's timeout path retains the kill handle.
+        let mut stdout = child.stdout.take();
+        *thread_slot.lock().unwrap() = Some(child);
+        let mut buf = String::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = out.read_to_string(&mut buf);
+        }
+        // Reap via the shared slot (the kill path may have already taken it).
+        let status = thread_slot
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|c| c.wait().ok());
+        let _ = tx.send(status.map(|st| (st, buf)));
     });
     match rx.recv_timeout(std::time::Duration::from_secs(8)) {
-        Ok(Ok(o)) if o.status.success() => {
-            let parsed = parse(&String::from_utf8_lossy(&o.stdout));
+        Ok(Some((status, stdout))) if status.success() => {
+            let parsed = parse(&stdout);
             (!parsed.is_empty()).then_some(parsed)
         }
-        _ => None,
+        // Timeout (RecvTimeoutError) or spawn/wait failure / non-zero exit → no models.
+        // On timeout the reader thread is still blocked on stdout; kill the child so it
+        // (and the thread) can finish instead of leaking.
+        _ => {
+            if let Some(mut child) = child_slot.lock().unwrap().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            None
+        }
     }
 }
 
@@ -2617,6 +2656,8 @@ fn run_authoritative_tests(target: &std::path::Path) -> TestOutcome {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
                 Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
                     all_success = false;
                     any_unverified = true;
                     body.push_str(&format!("tests error for {} ({e}) — UNVERIFIED\n", suite.display()));
@@ -2758,6 +2799,8 @@ fn run_capture_cmd(
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 cleanup();
                 return Err(format!("synthesis error: {e}"));
             }
@@ -5797,7 +5840,12 @@ fn spawn_coordinator_worker(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
-            Err(e) => return Err(format!("coordinator worker wait error: {e}")),
+            Err(e) => {
+                let _ = std::process::Command::new("/bin/kill").args(["-9", &format!("-{pgid}")]).output();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("coordinator worker wait error: {e}"));
+            }
         }
     }
 }
@@ -6748,11 +6796,16 @@ fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) 
 
     std::thread::spawn(move || {
         for conn in listener.incoming() {
-            match conn {
+            // Contain a panic in ANY request handler to THIS connection — a panic must
+            // never unwind out and kill the listener thread (reads would silently die).
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match conn {
                 Ok(stream) => serve_socket_conn(&app, stream),
                 Err(e) => {
                     eprintln!("[agent-teams] mcp socket: accept error: {e} (continuing)");
                 }
+            }));
+            if r.is_err() {
+                eprintln!("[agent-teams] mcp socket: handler panicked (continuing)");
             }
         }
     });
@@ -7026,10 +7079,17 @@ fn spawn_http_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
 
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
-            let resp = serve_http_request(&app, &mut req, &state_root, bound_port);
-            // Contain a respond() error to THIS request — never kill the listener.
-            if let Err(e) = req.respond(resp) {
-                eprintln!("[agent-teams] mcp http: respond error: {e} (continuing)");
+            // Contain a panic in the request handler to THIS request — a panic must never
+            // unwind out and kill the listener thread (the HTTP transport would go dark).
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let resp = serve_http_request(&app, &mut req, &state_root, bound_port);
+                // Contain a respond() error to THIS request — never kill the listener.
+                if let Err(e) = req.respond(resp) {
+                    eprintln!("[agent-teams] mcp http: respond error: {e} (continuing)");
+                }
+            }));
+            if r.is_err() {
+                eprintln!("[agent-teams] mcp http: handler panicked (continuing)");
             }
         }
     });
