@@ -73,19 +73,39 @@ print(json.dumps(sys.stdin.read()[:500]))' 2>/dev/null
   fi
 }
 
-# --- policy: decide allow vs defer for cursor interceptions ---
+# --- extract the shell command for tool-use events (claude PreToolUse + cursor pre-exec) ---
 decision="na"
+CMD=""
 case "$HARNESS:$EVENT" in
-  cursor:beforeShellExecution|cursor:preToolUse)
-    CMD="$(extract_cmd "$PAYLOAD")"
-    # allowlist: read-only / inspection commands auto-allow; all else defers to you
-    if printf '%s' "$CMD" | grep -Eq '^[[:space:]]*(ls|cat|pwd|echo|grep|rg|find|head|tail|wc|which|stat|file|git (status|diff|log|show|branch))([[:space:]]|$)'; then
-      decision="allow"
-    else
-      decision="defer"
-    fi
-    ;;
+  claude:PreToolUse|cursor:beforeShellExecution|cursor:preToolUse)
+    CMD="$(extract_cmd "$PAYLOAD")" ;;
 esac
+
+# --- HARD DENY (the human-boundary RED LINE): an agent must NEVER merge a PR or enable auto-merge.
+# Workers already can't push (worker_git_deny_env strips git creds), but a hook-capable ORCHESTRATOR/
+# MONITOR pane (the one that opened the PR) runs under the operator's gh keyring auth and could
+# `gh pr merge` its own work — which is exactly the red line ("agents never auto-merge; the PR is the
+# human boundary"). This closes that gap for every hook-capable harness (claude via a PreToolUse
+# deny, cursor via a permission deny). State-blind harnesses (codex/commandcode/opencode/bash) have
+# no hook surface to gate here — keep mutating delegate work on claude/cursor. The deny is logged
+# (decision=deny-merge) for the audit trail.
+if [ -n "$CMD" ] && printf '%s' "$CMD" | grep -Eiq 'gh[[:space:]]+pr[[:space:]]+merge([[:space:]]|$)|enable-auto-merge|gh[[:space:]]+api[^|;&]*pulls/[0-9]+/merge'; then
+  decision="deny-merge"
+fi
+
+# --- cursor allow/defer policy (only when NOT already a merge-deny) ---
+if [ "$decision" != "deny-merge" ]; then
+  case "$HARNESS:$EVENT" in
+    cursor:beforeShellExecution|cursor:preToolUse)
+      # allowlist: read-only / inspection commands auto-allow; all else defers to you
+      if printf '%s' "$CMD" | grep -Eq '^[[:space:]]*(ls|cat|pwd|echo|grep|rg|find|head|tail|wc|which|stat|file|git (status|diff|log|show|branch))([[:space:]]|$)'; then
+        decision="allow"
+      else
+        decision="defer"
+      fi
+      ;;
+  esac
+fi
 
 # --- append the tagged event (payload = bounded <=500-char JSON string; see compact_json) ---
 PJSON="$(compact_json "$PAYLOAD")"
@@ -95,7 +115,17 @@ printf '{"ts":%s,"harness":"%s","event":"%s","workspace_id":"%s","decision":"%s"
   "$TS" "$HARNESS" "$EVENT" "$WSID" "$decision" "$PJSON" >> "$LOG" 2>/dev/null
 
 # --- respond to the harness ---
-if [ "$HARNESS" = "cursor" ] && { [ "$EVENT" = "beforeShellExecution" ] || [ "$EVENT" = "preToolUse" ]; }; then
+REASON="Agent Teams policy: agents never merge PRs or enable auto-merge. The PR is the human review/merge boundary — open it for review and merge it yourself in GitHub."
+if [ "$decision" = "deny-merge" ]; then
+  case "$HARNESS" in
+    # claude: a PreToolUse permissionDecision=deny HARD-blocks the tool, even under
+    # acceptEdits / --dangerously-skip-permissions (hooks gate above the permission mode).
+    claude) printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$REASON" ;;
+    # cursor: permission=deny blocks the shell exec; agentMessage tells the agent why.
+    cursor) printf '{"permission":"deny","agentMessage":"%s"}\n' "$REASON" ;;
+    *)      echo '{}' ;;
+  esac
+elif [ "$HARNESS" = "cursor" ] && { [ "$EVENT" = "beforeShellExecution" ] || [ "$EVENT" = "preToolUse" ]; }; then
   if [ "$decision" = "allow" ]; then
     echo '{"permission":"allow"}'
   else
