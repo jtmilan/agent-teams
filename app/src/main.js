@@ -13,7 +13,18 @@ import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench
 import { allLivePanes } from "./bridge-panes.js";
 import { initialChat, chatReduce, classifyInput, formatRoleBadge } from "./bridge-chat-core.js";
 import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
-import { createPollLoop, clampConcurrent, QUEUE_POLL_MS, BRIDGE_POLL_MS } from "./loop-core.js";
+import { createPollLoop, clampConcurrent, QUEUE_POLL_MS, BRIDGE_POLL_MS,
+         CancellationToken, createShutdownRegistry } from "./loop-core.js";
+
+// App-level shutdown scaffold: appToken.cancel() tears down every cancellation-aware
+// poll loop; appShutdown.shutdown() unwinds registered disposes as a backup. Both fire
+// on pagehide (correct lifecycle event for a webview — beforeunload is unreliable there).
+const appShutdown = createShutdownRegistry();
+const appToken = new CancellationToken();
+function shutdownAppLoops() { appToken.cancel(); appShutdown.shutdown(); }
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", shutdownAppLoops, { once: true });
+}
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -1347,6 +1358,8 @@ const _outputPollLoop = createPollLoop({
   name: "pollOutput",
   intervalMs: POLL_TICK_MS,
   maxInFlight: 1,
+  token: appToken,
+  registry: appShutdown,
   enabled: () => hasTauri(),
   handler: async () => {
     _pollTick++;
@@ -1397,6 +1410,8 @@ const _queuePollLoop = createPollLoop({
   name: "pollQueue",
   intervalMs: QUEUE_POLL_MS,
   maxInFlight: 1,
+  token: appToken,
+  registry: appShutdown,
   enabled: () => hasTauri(),
   handler: async () => {
     try {
@@ -4713,6 +4728,8 @@ const _bridgeReadyLoop = createPollLoop({
   name: "pollBridgeReady",
   intervalMs: BRIDGE_POLL_MS,
   maxInFlight: 1,
+  token: appToken,
+  registry: appShutdown,
   enabled: () => hasTauri() && !!bridgeRunDir && !bridgeSynthBusy && !bridgeAssembling && bridgePaneIds.length > 0,
   handler: async ({ wake }) => {
     try {

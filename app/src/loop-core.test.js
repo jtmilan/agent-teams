@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import {
   shouldSkipTick,
   clampConcurrent,
@@ -13,6 +13,12 @@ import {
   DEFAULT_MAX_CONCURRENT,
   QUEUE_POLL_MS,
   BRIDGE_POLL_MS,
+  CancellationToken,
+  ScopedCleanup,
+  createShutdownRegistry,
+  createScheduledLoop,
+  withTimeout,
+  defer,
 } from "./loop-core.js";
 
 describe("shouldSkipTick", () => {
@@ -170,5 +176,231 @@ describe("cadence constants", () => {
     expect(QUEUE_POLL_MS).toBe(1000);
     expect(BRIDGE_POLL_MS).toBe(2500);
     expect(DEFAULT_MAX_CONCURRENT).toBeGreaterThan(0);
+  });
+});
+
+// ── cancellation primitives (grafted from p16) ───────────────────────────────
+
+describe("CancellationToken", () => {
+  it("starts uncancelled; cancel is idempotent", () => {
+    const t = new CancellationToken();
+    expect(t.isCancelled).toBe(false);
+    t.cancel();
+    expect(t.isCancelled).toBe(true);
+    t.cancel();
+    expect(t.isCancelled).toBe(true);
+  });
+
+  it("parent cancel cascades to child", () => {
+    const p = new CancellationToken();
+    const c = p.child();
+    expect(c.isCancelled).toBe(false);
+    p.cancel();
+    expect(c.isCancelled).toBe(true);
+  });
+
+  it("onCancel fires immediately if already cancelled", () => {
+    const t = new CancellationToken();
+    t.cancel();
+    const fn = vi.fn();
+    t.onCancel(fn);
+    expect(fn).toHaveBeenCalledOnce();
+  });
+
+  it("onCancel fires on cancel and unregisters", () => {
+    const t = new CancellationToken();
+    const fn = vi.fn();
+    const off = t.onCancel(fn);
+    t.cancel();
+    expect(fn).toHaveBeenCalledOnce();
+    off();
+    fn.mockClear();
+    t.cancel();
+    expect(fn).not.toHaveBeenCalled();
+  });
+});
+
+describe("ScopedCleanup", () => {
+  it("runs cleanup once on dispose", () => {
+    const fn = vi.fn();
+    const g = new ScopedCleanup(fn);
+    g.dispose();
+    g.dispose();
+    expect(fn).toHaveBeenCalledOnce();
+  });
+});
+
+describe("createShutdownRegistry", () => {
+  it("unwinds LIFO on shutdown", () => {
+    const order = [];
+    const r = createShutdownRegistry();
+    r.register(() => order.push(1));
+    r.register(() => order.push(2));
+    r.shutdown();
+    expect(order).toEqual([2, 1]);
+    expect(r.isShutdown).toBe(true);
+  });
+
+  it("guard auto-unregisters on dispose without running", () => {
+    const fn = vi.fn();
+    const r = createShutdownRegistry();
+    const g = r.guard(fn);
+    g.dispose();
+    r.shutdown();
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("register after shutdown runs immediately", () => {
+    const fn = vi.fn();
+    const r = createShutdownRegistry();
+    r.shutdown();
+    r.register(fn);
+    expect(fn).toHaveBeenCalledOnce();
+  });
+});
+
+describe("createScheduledLoop", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("ticks on interval until stop()", async () => {
+    const tick = vi.fn();
+    const loop = createScheduledLoop({ tick, intervalMs: 100 });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(tick).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60);
+    expect(tick).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(tick).toHaveBeenCalledTimes(2);
+    loop.stop();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(tick).toHaveBeenCalledTimes(2);
+  });
+
+  it("token cancel stops further ticks", async () => {
+    const token = new CancellationToken();
+    const tick = vi.fn();
+    createScheduledLoop({ tick, intervalMs: 50, token });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(tick).toHaveBeenCalledOnce();
+    token.cancel();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(tick).toHaveBeenCalledOnce();
+  });
+
+  it("Symbol.dispose stops the loop", async () => {
+    const tick = vi.fn();
+    const loop = createScheduledLoop({ tick, intervalMs: 50 });
+    loop[Symbol.dispose]();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(tick).not.toHaveBeenCalled();
+  });
+});
+
+describe("withTimeout", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("resolves before timeout", async () => {
+    const p = withTimeout(Promise.resolve(42), 1000);
+    await expect(p).resolves.toBe(42);
+  });
+
+  it("rejects on timeout", async () => {
+    const p = withTimeout(new Promise(() => {}), 50);
+    const expectReject = expect(p).rejects.toMatchObject({ name: "TimeoutError" });
+    await vi.advanceTimersByTimeAsync(50);
+    await expectReject;
+  });
+
+  it("cancel rejects with AbortError", async () => {
+    const token = new CancellationToken();
+    const p = withTimeout(new Promise(() => {}), 5000, token);
+    token.cancel();
+    await expect(p).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
+
+describe("defer", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("resolves true after delay when not cancelled", async () => {
+    const p = defer(100);
+    const expectRes = expect(p).resolves.toBe(true);
+    await vi.advanceTimersByTimeAsync(100);
+    await expectRes;
+  });
+
+  it("resolves false when cancelled before fire", async () => {
+    const token = new CancellationToken();
+    const p = defer(200, token);
+    token.cancel();
+    await expect(p).resolves.toBe(false);
+  });
+});
+
+// ── composition: cancellation-aware createPollLoop (genuinely new behavior) ───
+
+describe("createPollLoop cancellation", () => {
+  it("token cancel stops the loop", async () => {
+    let calls = 0;
+    const handler = async () => { calls += 1; };
+    const token = new CancellationToken();
+    const loop = createPollLoop({
+      name: "tok",
+      intervalMs: 20,
+      handler,
+      token,
+      schedule: (fn, ms) => setTimeout(fn, ms),
+    });
+    loop.start();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(calls).toBeGreaterThanOrEqual(1);
+    token.cancel();
+    const after = calls;
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls).toBe(after);
+  });
+
+  it("registry shutdown disposes the loop", async () => {
+    let calls = 0;
+    const handler = async () => { calls += 1; };
+    const registry = createShutdownRegistry();
+    const loop = createPollLoop({
+      name: "reg",
+      intervalMs: 20,
+      handler,
+      registry,
+      schedule: (fn, ms) => setTimeout(fn, ms),
+    });
+    loop.start();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(calls).toBeGreaterThanOrEqual(1);
+    registry.shutdown();
+    const after = calls;
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls).toBe(after);
+  });
+
+  it("dispose is idempotent under token+registry", async () => {
+    let calls = 0;
+    const handler = async () => { calls += 1; };
+    const token = new CancellationToken();
+    const registry = createShutdownRegistry();
+    const loop = createPollLoop({
+      name: "both",
+      intervalMs: 20,
+      handler,
+      token,
+      registry,
+      schedule: (fn, ms) => setTimeout(fn, ms),
+    });
+    loop.start();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(() => { token.cancel(); registry.shutdown(); loop.dispose(); }).not.toThrow();
+    const after = calls;
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls).toBe(after);
   });
 });
