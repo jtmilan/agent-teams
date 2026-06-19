@@ -1321,6 +1321,69 @@ async fn read_output_delta(
     Ok(delta_payload(since, start, &bytes))
 }
 
+/// One pane's request in a batched delta read.
+#[derive(Deserialize)]
+struct DeltaReq {
+    id: String,
+    since: u64,
+}
+
+/// One pane's delta in a batch reply: the `DeltaOut` shape flattened so the frontend
+/// reads the same `{base,next,data,truncated}` it gets from `read_output_delta`, plus
+/// the `id` to route each entry back to its pane.
+#[derive(Serialize)]
+struct DeltaBatchOut {
+    id: String,
+    #[serde(flatten)]
+    delta: DeltaOut,
+}
+
+/// Batched delta read: ONE IPC round-trip for every due pane this tick, replacing one
+/// `read_output_delta` invoke per pane. At 8 visible panes / 120 ms that is ~66 invokes/s
+/// → ~8/s; on macOS each invoke is a main-thread JS eval, so this trims the residual the
+/// perf-2026-06-10 overhaul left untouched — it cut payload SIZE (bounded buffer + delta),
+/// not invoke COUNT.
+///
+/// Per-pane failure isolation is preserved WITHOUT the old fire-and-forget-per-pane shape:
+/// the registry lock is taken ONCE to snapshot handles then dropped (so typing via
+/// `send_input` on the same mutex never queues behind the fleet's output read), and each
+/// pane's buffer is `try_lock`ed — a buffer momentarily held by its reader thread is
+/// SKIPPED (omitted from the reply), never awaited, so one busy pane can't stall the whole
+/// batch. A skipped or absent pane simply keeps its cursor and is retried next tick (the
+/// delta read is idempotent on `since`).
+#[tauri::command(async)]
+async fn read_output_delta_batch(
+    state: tauri::State<'_, AppState>,
+    reqs: Vec<DeltaReq>,
+) -> Result<Vec<DeltaBatchOut>, String> {
+    // snapshot (id, since, handle) under ONE registry lock (O(1) lookups), then DROP it.
+    // compute the handle BEFORE moving r.id into the tuple (the borrow must outlive neither).
+    let work: Vec<_> = {
+        let m = state.sups.lock().unwrap();
+        reqs.into_iter()
+            .map(|r| {
+                let handle = m.get(&r.id).map(|s| s.output_handle());
+                (r.id, r.since, handle)
+            })
+            .collect()
+    }; // registry lock dropped — only individual pane buffers are touched below
+    let mut out = Vec::with_capacity(work.len());
+    for (id, since, handle) in work {
+        let Some(h) = handle else { continue }; // pane gone → omit; cursor held, retried
+        // try_lock, never block: a buffer contended by its reader thread is skipped this
+        // tick (NOT awaited), so a single busy pane never stalls the rest of the batch.
+        let delta = match h.try_lock() {
+            Ok(guard) => {
+                let (start, bytes) = guard.delta(since);
+                delta_payload(since, start, &bytes)
+            }
+            Err(_) => continue, // busy buffer → omit; frontend keeps cursor, retries next tick
+        };
+        out.push(DeltaBatchOut { id, delta });
+    }
+    Ok(out)
+}
+
 /// Pure payload assembly: the UTF-8 boundary policy + truncation flag (testable
 /// without Tauri). Never split a codepoint across deltas: if the tail bytes are an
 /// incomplete (so-far-valid) multibyte sequence, hold them back — `next` excludes
@@ -7788,6 +7851,7 @@ pub fn run() {
             send_input,
             resize_pty,
             read_output_delta,
+            read_output_delta_batch,
             list_workspaces,
             list_queue,
             dead_pane_ids,

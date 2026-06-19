@@ -1310,31 +1310,39 @@ function visiblePaneIds() {
   return ws && ws.zoom && sessions[ws.zoom] ? [ws.zoom] : panes;
 }
 
-// One pane, one delta read. `polling` is the per-pane in-flight latch: the scheduler
-// tick and the out-of-band reveal poll may overlap, and two concurrent reads at the
-// same cursor would double-write the same bytes. applyDelta (pure, poll-core.js)
-// decides; this glue applies: reset BEFORE write (truncation = bytes we never saw were
-// evicted, or the pane respawned under our id — either way the parser state is stale).
+// Apply one pane's delta reply to its terminal. Shared by the out-of-band reveal poll
+// (pollPane) and the batched scheduler poll (pollOutput), so the reset + backpressure
+// policy lives in exactly one place. applyDelta (pure, poll-core.js) decides; this glue
+// applies: reset BEFORE write (truncation = bytes we never saw were evicted, or the pane
+// respawned under our id — either way the parser state is stale).
+function applyPaneDelta(s, delta) {
+  const r = applyDelta(s.consumed, delta);
+  // reset rides the WRITE QUEUE as RIS (ESC c), not term.reset() (review F3): xterm
+  // writes are async-queued, so an immediate reset() would run BEFORE chunks still
+  // queued from prior ticks parse — they'd repaint stale bytes after the "clean"
+  // reset. Through the queue, reset and replay land in order.
+  const payload = r.reset ? "\x1bc" + (r.write || "") : r.write;
+  if (payload) {
+    // backpressure accounting: count unflushed term.write callbacks; paneDue skips
+    // this pane's reads while too many are outstanding (never queue unboundedly into
+    // xterm during an output storm — the backend ring retains, the gap protocol covers).
+    s.pendingWrites++;
+    s.term.write(payload, () => { s.pendingWrites = Math.max(0, s.pendingWrites - 1); });
+    s.lastOut = Date.now(); // pane liveness signal — the Bridge stall-detector keys on this
+  }
+  s.consumed = r.consumed;
+}
+
+// One pane, one delta read — the OUT-OF-BAND reveal path (workspace/pane switch). The
+// steady scheduler tick batches instead (pollOutput). `polling` is the per-pane in-flight
+// latch shared by both paths: a reveal and a batch must never read the same cursor twice
+// (that would double-write the same bytes).
 async function pollPane(id, s) {
   if (s.polling) return;
   s.polling = true;
   try {
     const delta = await invoke("read_output_delta", { id, since: s.consumed });
-    const r = applyDelta(s.consumed, delta);
-    // reset rides the WRITE QUEUE as RIS (ESC c), not term.reset() (review F3): xterm
-    // writes are async-queued, so an immediate reset() would run BEFORE chunks still
-    // queued from prior ticks parse — they'd repaint stale bytes after the "clean"
-    // reset. Through the queue, reset and replay land in order.
-    const payload = r.reset ? "\x1bc" + (r.write || "") : r.write;
-    if (payload) {
-      // backpressure accounting: count unflushed term.write callbacks; paneDue skips
-      // this pane's reads while too many are outstanding (never queue unboundedly into
-      // xterm during an output storm — the backend ring retains, the gap protocol covers).
-      s.pendingWrites++;
-      s.term.write(payload, () => { s.pendingWrites = Math.max(0, s.pendingWrites - 1); });
-      s.lastOut = Date.now(); // pane liveness signal — the Bridge stall-detector keys on this
-    }
-    s.consumed = r.consumed;
+    applyPaneDelta(s, delta);
   } finally {
     s.polling = false;
   }
@@ -1345,15 +1353,32 @@ function pollOutput() {
   if (hasTauri()) {
     _pollTick++;
     const vis = new Set(visiblePaneIds());
-    // FIRE-AND-FORGET per pane (review F5): the per-pane `polling` latch already makes
-    // overlap with the next tick harmless, so awaiting the fleet bought nothing and a
-    // single never-settling invoke (wedged backend) would have frozen output polling
-    // for EVERY pane, forever. One wedged pane now stays latched alone; the rest poll.
+    // BATCH every due, not-already-in-flight pane into ONE invoke (was one per pane —
+    // ~66/s at 8 visible panes; each invoke is a macOS main-thread JS eval). The per-pane
+    // `polling` latch is set here and cleared in finally, so a concurrent reveal poll never
+    // re-reads the same cursor. paneDue still gates PER pane (visible cadence + pendingWrites
+    // backpressure), so a back-pressured pane is simply left out of THIS tick's batch.
+    const batch = [];
     for (const id of Object.keys(sessions)) {
       const s = sessions[id];
-      if (!s) continue;
+      if (!s || s.polling) continue;
       if (!paneDue({ visible: vis.has(id), tick: _pollTick, pendingWrites: s.pendingWrites })) continue;
-      pollPane(id, s).catch(() => {});
+      s.polling = true;
+      batch.push({ id, since: s.consumed });
+    }
+    if (batch.length) {
+      // FIRE-AND-FORGET (review F5): don't await the fleet — pollOutput reschedules
+      // immediately. Per-pane failure isolation is preserved by the backend: it snapshots
+      // handles under one brief lock then try_locks each buffer, SKIPPING (omitting) any
+      // busy pane — so the batch does bounded, non-blocking work and always settles. A
+      // skipped pane is just absent from `entries`, keeps its cursor, and retries next tick.
+      // finally clears every latch even on an error reply (no pane can wedge latched-forever).
+      invoke("read_output_delta_batch", { reqs: batch })
+        .then((entries) => {
+          for (const e of entries || []) { const s = sessions[e.id]; if (s) applyPaneDelta(s, e); }
+        })
+        .catch(() => {})
+        .finally(() => { for (const r of batch) { const s = sessions[r.id]; if (s) s.polling = false; } });
     }
   }
   setTimeout(pollOutput, POLL_TICK_MS);
