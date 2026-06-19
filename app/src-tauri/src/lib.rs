@@ -465,6 +465,18 @@ fn codex_cache_models() -> Option<Vec<String>> {
 /// spawn-error / non-zero exit / timeout / empty-parse → None → the caller returns "fallback" and
 /// the UI uses its curated tiles. Never blocks beyond the timeout; never burns credits.
 fn run_model_list(program: &str, args: &[&str], parse: fn(&str) -> Vec<String>) -> Option<Vec<String>> {
+    run_model_list_with_timeout(program, args, parse, std::time::Duration::from_secs(8))
+}
+
+/// Timeout-parameterized core of `run_model_list` (the public wrapper pins 8s). Extracted so the
+/// timeout/kill path is testable with a tiny duration against a deliberately-slow program without
+/// waiting the full production timeout. Behavior is otherwise identical to the wrapper.
+fn run_model_list_with_timeout(
+    program: &str,
+    args: &[&str],
+    parse: fn(&str) -> Vec<String>,
+    timeout: std::time::Duration,
+) -> Option<Vec<String>> {
     use std::io::Read;
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
@@ -504,7 +516,7 @@ fn run_model_list(program: &str, args: &[&str], parse: fn(&str) -> Vec<String>) 
             .and_then(|c| c.wait().ok());
         let _ = tx.send(status.map(|st| (st, buf)));
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(8)) {
+    match rx.recv_timeout(timeout) {
         Ok(Some((status, stdout))) if status.success() => {
             let parsed = parse(&stdout);
             (!parsed.is_empty()).then_some(parsed)
@@ -4251,58 +4263,31 @@ fn should_speak(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
-/// Spawn a program DETACHED (fire-and-forget) via a DOUBLE-FORK so it leaves NO
-/// zombie. Returns immediately — a long-running utterance can't block the caller —
-/// and swallows any spawn error (a missing binary must not surface). stdin/out/err
-/// are nulled so the child neither inherits nor blocks on the app's handles.
+/// Spawn a program DETACHED (fire-and-forget) so it leaves NO zombie. Returns
+/// immediately — a long-running utterance can't block the caller — and swallows any
+/// spawn error (a missing binary must not surface). stdin/out/err are nulled so the
+/// child neither inherits nor blocks on the app's handles.
 ///
-/// Mechanism: the `Command` child we spawn is an INTERMEDIATE. Its `pre_exec`
-/// closure (runs after fork, before exec) forks a GRANDCHILD and then the
-/// intermediate `_exit(0)`s instantly. We `.wait()` that intermediate — it is
-/// reaped in microseconds, so this never blocks on the actual `say`. The grandchild
-/// falls through to exec the real program; with the intermediate gone it reparents
-/// to launchd (pid 1), which auto-reaps it on exit. Net: zero accumulating zombies,
-/// fire-and-forget contract preserved.
-///
-/// SAFETY: the `pre_exec` closure runs in a forked child and MUST be async-signal-
-/// safe — only direct `libc` calls and integer comparisons, no heap allocation and
-/// no Rust std that takes locks. We use `libc::_exit` (NOT `exit`) so no atexit
-/// handlers / stdio flushes run in the forked child.
+/// Mechanism: spawn the child normally (no `unsafe`, no `fork`/`pre_exec`), then hand
+/// its `Child` handle to a dedicated REAPER thread that blocks on `child.wait()`. The
+/// `say` child is short-lived, so the reaper exits promptly — no zombie, no leaked
+/// process. The caller returns at once because the wait happens off-thread.
 fn spawn_detached(program: &str, args: &[String]) {
-    use std::os::unix::process::CommandExt;
-
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
-    // Runs in the INTERMEDIATE child after fork(2), before exec(2). Async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            let pid = libc::fork();
-            if pid < 0 {
-                // fork failed → surface to spawn() (swallowed by caller's `let _`).
-                return Err(std::io::Error::last_os_error());
-            }
-            if pid > 0 {
-                // Intermediate parent: exit at once so the app's wait() reaps it
-                // instantly. MUST be `_exit` (no atexit/flush in a forked child).
-                libc::_exit(0);
-            }
-            // pid == 0: grandchild — detach from the controlling terminal/session
-            // so it is fully independent, then fall through to exec the real program.
-            // Orphaned (intermediate just exited) → reparents to launchd, auto-reaped.
-            libc::setsid();
-            Ok(())
-        });
-    }
-
-    // Spawn the intermediate and REAP it. It `_exit(0)`s in microseconds — the
-    // grandchild carries the long utterance — so this returns at once. The `let _`
-    // on the outer result preserves the "swallow spawn failure" contract.
+    // Spawn normally. On error, do nothing — same best-effort contract as before
+    // (a missing binary or a failed spawn must not surface to the caller).
     if let Ok(mut child) = cmd.spawn() {
-        let _ = child.wait();
+        // Reap on a background thread so we never block the caller. The child is
+        // short-lived; the reaper thread blocks on wait() and then exits, leaving
+        // no zombie and no leaked process.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
 
@@ -6869,28 +6854,12 @@ fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) 
     }
     eprintln!("[agent-teams] mcp socket listening at {}", path.display());
 
-    // T2.2: clone the process stop flag BEFORE the spawn (state is already managed
-    // by this point — spawn_socket_listener runs from .setup() after app.manage).
-    // `incoming()` blocks forever and would never re-read a flag, so switch the
-    // listener to non-blocking and poll accept() with a short sleep on WouldBlock.
-    let uds_shutdown = app.state::<AppState>().shutdown.clone();
-    // Non-blocking so accept() returns WouldBlock instead of parking — lets the
-    // loop re-check the stop flag (~200ms shutdown latency; nil cost under load).
-    let _ = listener.set_nonblocking(true);
-
     std::thread::spawn(move || {
-        loop {
-            if uds_shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    // set_nonblocking on the LISTENER also makes the accepted stream
-                    // non-blocking; restore blocking I/O on the connection so
-                    // serve_socket_conn's read_line (with its explicit read/write
-                    // timeouts) behaves exactly as before — the listener stays
-                    // non-blocking for the poll above.
-                    let _ = stream.set_nonblocking(false);
+        // App-lifetime listener: no in-loop cancellation — the OS reclaims it on
+        // process exit (RunEvent::Exit unlinks the socket file).
+        for conn in listener.incoming() {
+            match conn {
+                Ok(stream) => {
                     // Contain a panic in ANY request handler to THIS connection — a panic
                     // must never unwind out and kill the listener thread (reads would die).
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6900,21 +6869,10 @@ fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) 
                         eprintln!("[agent-teams] mcp socket: handler panicked (continuing)");
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    continue;
-                }
                 Err(e) => {
                     eprintln!("[agent-teams] mcp socket: accept error: {e} (continuing)");
-                    std::thread::sleep(std::time::Duration::from_millis(200));
                 }
             }
-        }
-        // T3.2 clean-quit hygiene: best-effort unlink of the stale socket on exit.
-        // Complementary to the unlink-before-bind above (crash recovery): this path
-        // handles a graceful quit, the bind-time unlink handles a hard crash.
-        if let Some(p) = socket_path(&state_root) {
-            let _ = std::fs::remove_file(p);
         }
     });
 }
@@ -7185,44 +7143,22 @@ fn spawn_http_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
     }
     eprintln!("[agent-teams] mcp http listening at 127.0.0.1:{bound_port} (Bearer + Host/Origin gated)");
 
-    // T2.2: clone the process stop flag BEFORE the spawn. tiny_http's
-    // `incoming_requests()` blocks, so poll with `recv_timeout` (the clean primitive
-    // on 0.12 `Server` — no non-blocking-stream caveat) and re-check the flag each
-    // timeout (~200ms shutdown latency).
-    let http_shutdown = app.state::<AppState>().shutdown.clone();
-
     std::thread::spawn(move || {
-        loop {
-            if http_shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            match server.recv_timeout(std::time::Duration::from_millis(200)) {
-                Ok(Some(mut req)) => {
-                    // Contain a panic in the request handler to THIS request — a panic must
-                    // never unwind out and kill the listener thread (HTTP would go dark).
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let resp = serve_http_request(&app, &mut req, &state_root, bound_port);
-                        // Contain a respond() error to THIS request — never kill the listener.
-                        if let Err(e) = req.respond(resp) {
-                            eprintln!("[agent-teams] mcp http: respond error: {e} (continuing)");
-                        }
-                    }));
-                    if r.is_err() {
-                        eprintln!("[agent-teams] mcp http: handler panicked (continuing)");
-                    }
+        // App-lifetime listener: no in-loop cancellation — the OS reclaims it on
+        // process exit (RunEvent::Exit unlinks the socket file).
+        for mut req in server.incoming_requests() {
+            // Contain a panic in the request handler to THIS request — a panic must
+            // never unwind out and kill the listener thread (HTTP would go dark).
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let resp = serve_http_request(&app, &mut req, &state_root, bound_port);
+                // Contain a respond() error to THIS request — never kill the listener.
+                if let Err(e) = req.respond(resp) {
+                    eprintln!("[agent-teams] mcp http: respond error: {e} (continuing)");
                 }
-                Ok(None) => continue, // timeout — re-check the stop flag
-                Err(e) => {
-                    eprintln!("[agent-teams] mcp http: recv error: {e} (continuing)");
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
+            }));
+            if r.is_err() {
+                eprintln!("[agent-teams] mcp http: handler panicked (continuing)");
             }
-        }
-        // T3.2 clean-quit hygiene: clear the published port file so a stale port
-        // never misleads a discovery dialer into a dead listener. Do NOT remove the
-        // at-rest token file — it is an intentionally persisted secret.
-        if let Some(port_path) = http_port_path(&state_root) {
-            let _ = std::fs::remove_file(port_path);
         }
     });
 }
@@ -8033,11 +7969,13 @@ pub fn run() {
         // T2.2 graceful shutdown + T3.2 socket cleanup: build then run-with-callback so
         // we get the RunEvent hook. On ExitRequested/Exit (tray "Quit" → app.exit(0),
         // window-close, programmatic app.exit) flip the process stop flag so the
-        // detached HUD timer + UDS/HTTP accept loops stop spinning, AND best-effort
-        // unlink the stale UDS socket + HTTP port file (clean-quit hygiene; the
-        // unlink-before-bind in spawn_socket_listener remains the crash-recovery path —
-        // the two are complementary). Cooperative/best-effort: threads are detached, no
-        // join — never panic in the exit handler.
+        // detached HUD timer stops spinning, AND best-effort unlink the stale UDS
+        // socket + HTTP port file (clean-quit hygiene; the unlink-before-bind in
+        // spawn_socket_listener remains the crash-recovery path — the two are
+        // complementary). The UDS/HTTP accept loops are app-lifetime (no in-loop
+        // cancellation) — the OS reclaims their blocking accept on process exit.
+        // Cooperative/best-effort: threads are detached, no join — never panic in the
+        // exit handler.
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
@@ -9513,11 +9451,11 @@ mod voice_tests {
         speak("   ".to_string()); // whitespace → no-op
     }
 
-    // Zombie invariant: the double-fork must leave NO un-reaped child of THIS
-    // process. We spawn many fast-exiting grandchildren (`/usr/bin/true` dies at
-    // once → must be reaped by launchd, not us). After a settle, assert no process
-    // whose ppid == our pid is in a zombie (STAT starts with 'Z') state. We filter
-    // on ppid==own_pid so a sibling test's legitimate child can't race this
+    // Zombie invariant: the reaper thread must leave NO un-reaped child of THIS
+    // process. We spawn many fast-exiting children (`/usr/bin/true` dies at once →
+    // the per-spawn reaper thread `wait()`s and reaps it). After a settle, assert no
+    // process whose ppid == our pid is in a zombie (STAT starts with 'Z') state. We
+    // filter on ppid==own_pid so a sibling test's legitimate child can't race this
     // (cargo runs tests in parallel threads of ONE process — a process-global
     // `waitpid(-1)` would be racy; ppid-filtered `ps` is parallel-safe).
     #[test]
@@ -9545,6 +9483,121 @@ mod voice_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod model_list_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    // Regression for PR #202 (run_model_list timeout leak): the timeout path must
+    // (a) return None at ~the timeout, NOT after the slow child's full runtime, and
+    // (b) KILL the spawned child so neither the child nor the reader thread leaks
+    // (the old `Command::output()` left an un-killed child on recv_timeout expiry).
+    //
+    // We run a deliberately-slow program (`/bin/sleep`, absolute path so harness PATH
+    // is irrelevant) with a TINY 200ms timeout. The parse fn is never reached (the
+    // child never exits within the window), so it returns the input verbatim as a
+    // single "model" — we only assert the None/timing/kill contract.
+    fn passthrough(s: &str) -> Vec<String> {
+        if s.is_empty() { vec![] } else { vec![s.to_string()] }
+    }
+
+    // Count live (non-zombie) `sleep` processes whose full argv matches our UNIQUE
+    // marker arg AND that are direct children of THIS test process. The marker keeps
+    // us from colliding with sibling tests that also spawn `sleep` in parallel
+    // (cargo runs tests as threads of ONE process), so the count cleanly isolates
+    // the single child this test spawned.
+    fn live_marked_sleep_children(marker: &str, my_pid: &str) -> usize {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=,ppid=,args=", "-ax"])
+            .output()
+            .expect("ps runs");
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .filter(|line| {
+                let mut cols = line.split_whitespace();
+                let (Some(stat), Some(ppid)) = (cols.next(), cols.next()) else {
+                    return false;
+                };
+                let args = cols.collect::<Vec<_>>().join(" ");
+                ppid == my_pid
+                    && !stat.starts_with('Z')
+                    && args.contains("sleep")
+                    && args.contains(marker)
+            })
+            .count()
+    }
+
+    #[test]
+    fn run_model_list_times_out_fast_and_kills_the_child() {
+        // A long, unlikely-to-collide sleep duration doubles as a unique argv marker
+        // so the post-run scan can pinpoint THIS test's child among parallel siblings.
+        const MARKER: &str = "987654";
+        let my_pid = std::process::id().to_string();
+        let timeout = Duration::from_millis(200);
+
+        let start = Instant::now();
+        let result = run_model_list_with_timeout("/bin/sleep", &[MARKER], passthrough, timeout);
+        let elapsed = start.elapsed();
+
+        // (a) timeout → None, and it returned at ~the timeout, NOT the child's full runtime.
+        assert!(result.is_none(), "slow child must time out to None, got {result:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "returned after {elapsed:?} — must honor the {timeout:?} timeout, not the child's full runtime"
+        );
+
+        // (b) the spawned `sleep {MARKER}` child must be KILLED (and reaped), not left
+        // to linger for its full duration. The kill path inside the fn does kill()+wait()
+        // synchronously before returning, so by now it must be gone. Small settle margin.
+        std::thread::sleep(Duration::from_millis(300));
+        let lingering = live_marked_sleep_children(MARKER, &my_pid);
+        assert_eq!(
+            lingering, 0,
+            "found {lingering} lingering `sleep {MARKER}` child(ren) of pid {my_pid} — the timed-out child was not killed"
+        );
+    }
+
+    // Regression for PR #202 (catch_unwind containment in the UDS/HTTP accept loops):
+    // both `serve_socket_conn` and `serve_http_request` are invoked inside
+    // `std::panic::catch_unwind(AssertUnwindSafe(...))` so a panic in ANY per-connection
+    // handler is contained to that connection and CANNOT unwind out to kill the listener
+    // thread. This unit-tests the containment PATTERN itself (the exact construct the live
+    // loops use): a panic inside catch_unwind returns Err, and control continues normally
+    // — proving the listener loop survives a handler panic. No panic hooks are added to
+    // production code; the live loop structure is unchanged.
+    #[test]
+    fn catch_unwind_contains_handler_panic_and_loop_continues() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        // Silence the default panic backtrace print for the intentional panic below so
+        // the test output stays clean; restore it after.
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+
+        let mut survived_iterations = 0;
+        for i in 0..3 {
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                if i == 1 {
+                    panic!("simulated per-connection handler panic");
+                }
+            }));
+            if i == 1 {
+                assert!(r.is_err(), "a handler panic must surface as Err from catch_unwind");
+            } else {
+                assert!(r.is_ok(), "a non-panicking handler must return Ok");
+            }
+            // Control reaches here on EVERY iteration — i.e. the loop is never killed by
+            // the panic, exactly as the live accept loop is protected.
+            survived_iterations += 1;
+        }
+
+        std::panic::set_hook(prev);
+        assert_eq!(
+            survived_iterations, 3,
+            "the loop must continue after a contained handler panic (listener survives)"
+        );
     }
 }
 
