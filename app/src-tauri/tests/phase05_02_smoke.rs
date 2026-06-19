@@ -48,6 +48,17 @@ fn ac2_dispatched_run_survives_bridge_modal_close() {
     );
 }
 
+fn admit_pending_body(js: &str) -> Option<&str> {
+    let start = js.find("function admitPending")?;
+    let rest = &js[start..];
+    // Next top-level `function ` after the opening — crude but stable for this smoke file.
+    let end = rest[1..]
+        .find("\nfunction ")
+        .map(|i| start + 1 + i)
+        .unwrap_or(js.len());
+    Some(&js[start..end])
+}
+
 #[test]
 fn p4_scheduler_admit_event_does_not_silently_drop_missing_pending_record() {
     let js = app_source("../src/main.js");
@@ -56,9 +67,9 @@ fn p4_scheduler_admit_event_does_not_silently_drop_missing_pending_record() {
     // while the backend still holds pending work, `workspace-admitted` can arrive
     // after the transient frontend `pending` map is empty. Once that UI exists,
     // this guard requires a recovery path instead of a bare early return.
-    if !js.contains("function admitPending") {
+    let Some(body) = admit_pending_body(&js) else {
         return;
-    }
+    };
 
     assert!(
         js.contains(r#"tauriEvent.listen("workspace-admitted""#)
@@ -66,11 +77,11 @@ fn p4_scheduler_admit_event_does_not_silently_drop_missing_pending_record() {
         "scheduler UI must listen for backend admission events"
     );
     assert!(
-        !js.contains("if (!rec) return;"),
+        !body.contains("if (!rec) return;"),
         "admitPending must recover or refresh when pending[id] is missing, not silently drop the admitted live pane"
     );
     assert!(
-        js.contains("ensureSession(id)") || js.contains("list_workspaces") || js.contains("restore"),
+        body.contains("ensureSession(id)") || body.contains("list_workspaces") || body.contains("restore"),
         "missing pending[id] should still attach or refresh the now-live workspace"
     );
 }
