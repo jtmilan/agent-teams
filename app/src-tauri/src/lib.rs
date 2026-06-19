@@ -7504,11 +7504,14 @@ struct DelegateResult {
     unverified_transient: bool,
 }
 
-/// The fan-in synthesizer only SUMMARIZES the workers' structured reports into one document — it
-/// needs no frontier model. Pin it to haiku (like the orchestrator) so the once-per-run synthesis
-/// cost is small regardless of the (possibly pricier) worker model the operator picked.
+/// The flywheel fan-in doubles as the PRD synthesizer AND the cross-pane conflict ADJUDICATOR, so
+/// (06-19, operator intent "PRD phase = Opus xhigh") it is pinned to the mandated highest-reasoning
+/// model — Claude Opus 4.8 at `--effort xhigh` (threaded in `run_synthesis_capture`) — matching the
+/// GUI Bridge fan-in. The once-per-run synthesis cost is higher than the prior haiku pin, but the
+/// flywheel's PRD is the run's authoritative deliverable; the orchestrate SPLIT stays on haiku for
+/// latency. Was `claude-haiku-4-5`.
 #[cfg(feature = "delegate-live")]
-const SYNTH_MODEL: &str = "claude-haiku-4-5";
+const SYNTH_MODEL: &str = "claude-opus-4-8";
 
 /// A synthesizer reply that is NOT a synthesis document — e.g. the model answering the
 /// template with a clarifying QUESTION ("Missing: what work you want synthesized. Which?")
@@ -7553,7 +7556,7 @@ fn run_synthesis_capture(prompt: &str) -> Result<(String, ClaudeUsage), String> 
             std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
             Some(SYNTH_MODEL),
             None,
-            None, // delegate fan-in stays on fast Haiku at default effort
+            Some(SYNTH_ADJUDICATOR_EFFORT), // 06-19: flywheel fan-in is now Opus@xhigh (operator intent)
         )?;
         let v: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("bad envelope: {e}"))?;
@@ -7702,13 +7705,26 @@ fn delegate_synthesize(
         }
         BridgeVerdict::Pass => String::new(),
     };
-    let prompt = build_synthesis_prompt(goal, &docs, &truth, &test_outcome.body, verdict, &[], false);
+    // emit_conflict_manifest=true (06-19): the flywheel fan-in now runs the SAME two-Opus@xhigh
+    // adjudicator the GUI Bridge does — emit the machine conflict manifest so it can be stripped +
+    // (on PASS) re-adjudicated below.
+    let prompt = build_synthesis_prompt(goal, &docs, &truth, &test_outcome.body, verdict, &[], true);
     let (result, synth_usage) = match run_synthesis_capture(&prompt) {
         Ok(r) => r,
         Err(e) if e.contains("non-document") => {
             (raw_reports_fallback_doc(&e, &docs), ClaudeUsage::default())
         }
         Err(e) => return Err(e),
+    };
+    // Mirror the GUI fan-in (07-06/#1): ALWAYS strip pass-1's machine conflict manifest so it can't
+    // leak into the doc; on a PASS run fold in the independent two-pass Opus@xhigh adversary →
+    // final-decide (spends the extra Opus calls only when conflicts are present AND the run is
+    // shippable). A Hold/Reject strips but skips the adversary — non-shippable, don't pay to
+    // re-adjudicate. A raw-reports fallback doc carries no manifest, so both branches no-op on it.
+    let result = if verdict == BridgeVerdict::Pass {
+        apply_conflict_escalation(&result, goal, &test_outcome.body).0
+    } else {
+        extract_conflict_manifest(&result).0
     };
     let (write_path, body) = route_synthesis(verdict, &result, &held_reason, dirp);
     if verdict != BridgeVerdict::Pass {
