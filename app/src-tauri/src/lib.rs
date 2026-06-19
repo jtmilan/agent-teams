@@ -7812,6 +7812,8 @@ pub fn run() {
             diff_unified,
             pane_branch,
             diff_read_file,
+            // Phase 14: read-only projection of the MCP task log onto the alt-view board.
+            list_mcp_tasks,
             // 06-02 Phase-B HTTP transport (DRAFT — security review). cfg(unix) like
             // the listener; the frontend settings surface consumes these.
             #[cfg(unix)]
@@ -7825,6 +7827,65 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// One Phase-14 task projected for the alt-view board.
+#[derive(serde::Serialize)]
+struct McpTaskRow {
+    id: String,
+    title: String,
+    /// folded wire stage: created | assigned | doing | review | done
+    lifecycle: String,
+    created_at: u64,
+}
+
+/// Read-only projection of the Phase-14 task model (MCP task log/store) for the
+/// board. Folds the append-only transition log ONCE — operator-store tasks (with
+/// their folded lifecycle) ∪ log-only agent-created tasks, the store winning on id
+/// overlap — mirroring `agent-teams-mcp::list_views`. Never mutates.
+///
+/// PERF: this is the full-log read flagged by the filed task "core/task read_*: no
+/// tail-cache". Acceptable here — the log is cap-bounded and the frontend only polls
+/// this while the board overlay is open; a tail-cache is the follow-up, not this slice.
+#[tauri::command]
+fn list_mcp_tasks(state: tauri::State<AppState>) -> Vec<McpTaskRow> {
+    use agent_teams_task::{
+        current_lifecycle, genesis_title, log_task_ids, read_tasks, read_transitions,
+        tasks_log_path, tasks_path,
+    };
+    let root = state.state_root.as_path();
+    let log = tasks_log_path(root)
+        .map(|p| read_transitions(&p))
+        .unwrap_or_default();
+    let store = tasks_path(root).map(|p| read_tasks(&p)).unwrap_or_default();
+    let store_ids: std::collections::BTreeSet<&str> = store.iter().map(|t| t.id.as_str()).collect();
+    let mut out: Vec<McpTaskRow> = store
+        .iter()
+        .map(|t| McpTaskRow {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            lifecycle: current_lifecycle(&log, &t.id).to_string(),
+            created_at: t.created_at,
+        })
+        .collect();
+    // log-only (agent-created) tasks in genesis (append) order, skipping store ids.
+    for id in log_task_ids(&log) {
+        if store_ids.contains(id.as_str()) {
+            continue;
+        }
+        let at = log
+            .iter()
+            .find(|t| t.task_id == id && t.from.is_none())
+            .map(|t| t.at)
+            .unwrap_or(0);
+        out.push(McpTaskRow {
+            title: genesis_title(&log, &id).unwrap_or_default(),
+            lifecycle: current_lifecycle(&log, &id).to_string(),
+            created_at: at,
+            id,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
