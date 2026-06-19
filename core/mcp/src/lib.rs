@@ -370,12 +370,13 @@ pub const ORCHESTRATE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 
 /// Read/write window for `Synthesize` — the fan-in can chain up to THREE serial
 /// headless-claude passes when a run has cross-pane conflicts (06-18 #1: synthesis →
-/// independent adversary → final decide), each bounded by the app's 180s kill-timeout.
-/// Sized to cover all three plus I/O margin (3×180 + 60) so the socket read-wait never
-/// aborts a conflict-bearing synthesis — which would orphan a completed final.md AND
-/// the Opus tokens already spent on the escalation. A no-conflict run still returns far
-/// inside this window (it makes only the single synthesis pass).
-pub const SYNTHESIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// independent adversary → final decide), each bounded by the app's per-pass kill-timeout
+/// (`SYNTH_DEADLINE_SECS`, raised 180→240 on 06-19 when the Opus adjudicator went to
+/// `--effort xhigh`). Sized to cover all three plus I/O margin (3×240 + 60) so the socket
+/// read-wait never aborts a conflict-bearing synthesis — which would orphan a completed
+/// final.md AND the Opus tokens already spent on the escalation. A no-conflict run still
+/// returns far inside this window (it makes only the single synthesis pass).
+pub const SYNTHESIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(780);
 
 // ───────────────────── delegate fairness + depth policy (MVP) ───────────────────
 //
@@ -627,6 +628,18 @@ pub struct McpConfig {
     /// File-only, not LLM-settable.
     #[serde(default)]
     pub flywheel_require_repo_pin: bool,
+    /// PRD-FAST timing knob — NOT a capability gate (grants no new power, only shortens a wait).
+    /// When `true`, a delegate/flywheel run uses a much shorter per-worker settle deadline
+    /// (`DELEGATE_PRD_DEADLINE_SECS`/`DELEGATE_PRD_HARD_CAP_SECS`, ~90s/180s) instead of the
+    /// default ~15/45-min budget, so a PRD-build pass of deliberately small, single-file tasks
+    /// returns in 1-2 min rather than waiting on the long backstop. Progress-aware extension still
+    /// applies — a worker actively streaming at the deadline is NOT killed mid-fix — so this only
+    /// tightens the floor for fast tasks; it never truncates a worker that is still producing.
+    /// Carries NO security weight (timing only); it lives in this struct solely because
+    /// mcp-config.json is the live, operator-editable surface the running app re-reads. Default
+    /// `false`.
+    #[serde(default)]
+    pub flywheel_prd_fast: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -638,7 +651,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false }
     }
 }
 
@@ -1856,5 +1869,20 @@ mod tests {
         // explicit true enables.
         fs::write(&p, r#"{"flywheel_require_repo_pin":true}"#).unwrap();
         assert!(read_mcp_config(s.path()).flywheel_require_repo_pin);
+    }
+
+    #[test]
+    fn mcp_config_prd_fast_defaults_off_and_round_trips() {
+        assert!(!McpConfig::default().flywheel_prd_fast);
+        let s = Scratch::new("mcp-config-prdfast");
+        let p = mcp_config_path(s.path()).unwrap();
+        // absent ⇒ off; an armed gate-stack without the field ⇒ still off (the timing knob is opt-in).
+        assert!(!read_mcp_config(s.path()).flywheel_prd_fast);
+        fs::write(&p, r#"{"flywheel_apply":true,"flywheel_ship":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).flywheel_prd_fast);
+        // explicit true enables — and does not disturb the security gates.
+        fs::write(&p, r#"{"flywheel_prd_fast":true}"#).unwrap();
+        assert!(read_mcp_config(s.path()).flywheel_prd_fast);
+        assert!(!read_mcp_config(s.path()).allow_mutations);
     }
 }
