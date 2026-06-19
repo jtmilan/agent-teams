@@ -1802,18 +1802,23 @@ function closeBoard() {
 // Render the columns + cards. Called every 1s poll tick (no-op while closed): on a real
 // state change the card auto-moves to its new column within ≤2s (AC-3). Drag wiring is
 // intra-column reorder only; cross-column drops are dropped by boardReorder (no-op).
-function renderBoard(queue, all) {
-  const overlay = document.getElementById("board-overlay");
-  if (!overlay || !boardOpen) return;
-  const rows = boardRows(queue || _lastQueue, all || _lastAll);
-  reconcileBoardOverrides(rows);
-  const buckets = bucketByColumn(rows, BOARD_COLS);
-  const byId = {};
-  for (const r of rows) byId[r.id] = r;
-  const wrap = overlay.querySelector(".board-cols");
+// ---- board keyed reconcile (perf) ----
+// The board re-renders on every queue-signature change (~1Hz) while open. The old
+// wrap.replaceChildren() rebuilt every column + card + re-bound every DnD listener each
+// tick — and, worse, silently DESTROYED an in-progress inline task-title edit whenever any
+// agent changed state mid-edit. The overlay (and thus .board-cols) is built once, so we
+// build column shells once and reuse them; cards live in a Map keyed by id and mutate in
+// place. A card mid-edit is left ENTIRELY untouched (no mutate, no reparent) so its focused
+// input + typed text survive a background poll; finish() re-renders cleanly afterwards.
+const boardColShells = new Map(); // colName -> { list, count }
+const boardCardNodes = new Map(); // id -> { el, type: 'row' | 'task' }
+
+function ensureBoardShells(wrap) {
+  if (boardColShells.size === BOARD_COLS.length && wrap.querySelector(".board-col")) return;
+  boardColShells.clear();
+  boardCardNodes.clear();
   wrap.replaceChildren();
   for (const colName of BOARD_COLS) {
-    const ids = applyOrder(buckets[colName], boardOrder[colName]);
     const col = document.createElement("div");
     col.className = "board-col" + (colName === "Needs you" ? " board-col-need" : "");
     col.dataset.col = colName;
@@ -1824,7 +1829,6 @@ function renderBoard(queue, all) {
     cl.textContent = colName;
     const cc = document.createElement("span");
     cc.className = "board-col-count";
-    cc.textContent = String(ids.length);
     ch.append(cl, cc);
     const addBtn = document.createElement("button");
     addBtn.className = "board-add-task";
@@ -1845,14 +1849,54 @@ function renderBoard(queue, all) {
       col.classList.remove("drag-over");
       onBoardDrop(colName, e);
     });
-    for (const id of ids) {
-      list.appendChild(renderBoardCard(byId[id], colName));
-    }
-    for (const t of tasksForScope()) {
-      if (t && t.status === colName) list.appendChild(renderTaskCard(t));
-    }
     col.appendChild(list);
     wrap.appendChild(col);
+    boardColShells.set(colName, { list, count: cc });
+  }
+}
+
+function renderBoard(queue, all) {
+  const overlay = document.getElementById("board-overlay");
+  if (!overlay || !boardOpen) return;
+  const rows = boardRows(queue || _lastQueue, all || _lastAll);
+  reconcileBoardOverrides(rows);
+  const buckets = bucketByColumn(rows, BOARD_COLS);
+  const byId = {};
+  for (const r of rows) byId[r.id] = r;
+  const wrap = overlay.querySelector(".board-cols");
+  if (!wrap) return;
+  ensureBoardShells(wrap);
+  const tasks = tasksForScope();
+  const want = new Set();
+  for (const colName of BOARD_COLS) {
+    const shell = boardColShells.get(colName);
+    const ids = applyOrder(buckets[colName], boardOrder[colName]);
+    shell.count.textContent = String(ids.length); // count = queue rows only (tasks excluded, as before)
+    const ordered = [];
+    for (const id of ids) ordered.push({ id, type: "row" });
+    for (const t of tasks) { if (t && t.status === colName) ordered.push({ id: t.id, type: "task", t }); }
+    for (const item of ordered) {
+      want.add(item.id);
+      let rec = boardCardNodes.get(item.id);
+      // mid-edit card: leave it exactly as-is — touching it (mutate OR appendChild move)
+      // would blur the input. Order may drift for a few seconds; finish() corrects it.
+      if (rec && rec.el.classList.contains("editing")) continue;
+      if (!rec || rec.type !== item.type) {
+        if (rec) rec.el.remove();
+        const el = item.type === "row" ? renderBoardCard(byId[item.id], colName) : renderTaskCard(item.t);
+        rec = { el, type: item.type };
+        boardCardNodes.set(item.id, rec);
+      } else if (item.type === "row") {
+        updateBoardCard(rec.el, byId[item.id], colName);
+      } else {
+        updateTaskCard(rec.el, item.t);
+      }
+      shell.list.appendChild(rec.el); // moves the existing node into place / new column
+    }
+  }
+  // EXIT — drop cards that left the board (never yank one mid-edit; finish() cleans up).
+  for (const [id, rec] of [...boardCardNodes]) {
+    if (!want.has(id) && !rec.el.classList.contains("editing")) { rec.el.remove(); boardCardNodes.delete(id); }
   }
 }
 
@@ -1873,17 +1917,32 @@ function renderBoardCard(row, colName) {
   const m = `${row.harness || ""} ${row.state || ""}`.trim() + (row.reason && row.reason !== "-" ? ` · ${row.reason}` : "");
   meta.textContent = m;
   card.append(dot, id, meta);
-  card.onclick = () => setActive(row.id);
+  card.onclick = () => setActive(card.dataset.id);
+  // read id/col LIVE from the dataset — the node persists across reconcile ticks and can
+  // move columns (state change), so a captured colName would go stale for the drag source.
   card.addEventListener("dragstart", (e) => {
     card.classList.add("dragging");
     try {
-      e.dataTransfer.setData("text/at-id", row.id);
-      e.dataTransfer.setData("text/at-col", colName);
+      e.dataTransfer.setData("text/at-id", card.dataset.id);
+      e.dataTransfer.setData("text/at-col", card.dataset.col);
       e.dataTransfer.effectAllowed = "move";
     } catch (_) {}
   });
   card.addEventListener("dragend", () => card.classList.remove("dragging"));
   return card;
+}
+
+// Mutate a queue-row card IN PLACE (reconcile path). Only the active/need class, column,
+// and meta line vary per tick; the dot color + id are id-stable (set once at build).
+function updateBoardCard(el, row, colName) {
+  const dragging = el.classList.contains("dragging");
+  el.className = "board-card" + (row.id === activeId ? " active" : "") + (colName === "Needs you" ? " need" : "") + (dragging ? " dragging" : "");
+  el.dataset.col = colName;
+  const meta = el.querySelector(".board-card-meta");
+  if (meta) {
+    const m = `${row.harness || ""} ${row.state || ""}`.trim() + (row.reason && row.reason !== "-" ? ` · ${row.reason}` : "");
+    if (meta.textContent !== m) meta.textContent = m;
+  }
 }
 
 // Render a USER task card (.board-card.task) — draggable cross-column; carries a "t…" id.
@@ -1908,12 +1967,32 @@ function renderTaskCard(t) {
   del.onclick = (e) => { e.stopPropagation(); deleteBoardTask(t.id); renderBoard(_lastQueue, _lastAll); };
   card.append(dot, title, meta, del);
   title.addEventListener("dblclick", (e) => { e.stopPropagation(); beginTaskTitleEdit(t.id, card); });
+  // read id/col LIVE from the dataset — the persistent node moves columns on status change.
   card.addEventListener("dragstart", (e) => {
     card.classList.add("dragging");
-    try { e.dataTransfer.setData("text/at-id", t.id); e.dataTransfer.setData("text/at-col", t.status); e.dataTransfer.effectAllowed = "move"; } catch (_) {}
+    try { e.dataTransfer.setData("text/at-id", card.dataset.id); e.dataTransfer.setData("text/at-col", card.dataset.col); e.dataTransfer.effectAllowed = "move"; } catch (_) {}
   });
   card.addEventListener("dragend", () => card.classList.remove("dragging"));
   return card;
+}
+
+// Mutate a user-task card IN PLACE (reconcile path). Title + category + column vary; never
+// called while the card is mid-edit (renderBoard skips editing cards before reaching here).
+function updateTaskCard(el, t) {
+  const dragging = el.classList.contains("dragging");
+  el.className = "board-card task" + (dragging ? " dragging" : "");
+  el.dataset.col = t.status;
+  const title = el.querySelector(".task-title");
+  if (title) { const txt = t.title || "Untitled task"; if (title.textContent !== txt) title.textContent = txt; }
+  const meta = el.querySelector(".board-card-meta");
+  if (meta) {
+    const want = t.category || "";
+    const chip = meta.querySelector(".task-cat");
+    if (want !== (chip ? chip.textContent : "")) {
+      meta.replaceChildren();
+      if (want) { const c = document.createElement("span"); c.className = "task-cat"; c.textContent = want; meta.appendChild(c); }
+    }
+  }
 }
 
 // Inline edit of a task title + category. Enter/blur commits, Esc cancels.
