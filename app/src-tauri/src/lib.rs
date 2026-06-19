@@ -8199,6 +8199,11 @@ fn prewarm_whisper(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // A Bash ("Shell") pane should render the user's REAL shell + prompt (zsh/starship, aliases,
+    // rc-env) like Terminal.app — so tell the supervisor to launch the login shell (`$SHELL -l`).
+    // Gated by this env so direct-`Harness::Bash` integration tests stay on a deterministic bare
+    // bash; the packaged app always wants the rich prompt. Safe to set unconditionally here.
+    std::env::set_var("AGENT_TEAMS_SHELL_LOGIN", "1");
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())

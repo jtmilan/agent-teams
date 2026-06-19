@@ -1162,6 +1162,37 @@ fn install_opencode_plugin(hooks_dir: &Path, dest_dir: &Path) -> std::io::Result
     Ok(())
 }
 
+/// Whether a Bash pane should launch the user's LOGIN shell (rich prompt + rc) vs a bare,
+/// deterministic `bash`. ON when `AGENT_TEAMS_SHELL_LOGIN` is set to anything but `"0"`/empty
+/// (the Tauri app sets `"1"` at startup); OFF by default so the integration tests keep the bare
+/// shell their assertions expect (a login shell re-derives PATH via zsh `path_helper`, which would
+/// defeat `spawn_injects_dev_path`).
+fn shell_login_enabled() -> bool {
+    std::env::var("AGENT_TEAMS_SHELL_LOGIN")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+}
+
+/// The user's interactive login shell for a Bash ("Shell") pane. A GUI-launched app inherits a
+/// minimal env, and a hardcoded non-login `bash` never sources `~/.zshrc`/starship → a bare
+/// `bash-5.2$` prompt. Resolving `$SHELL` (then launching it `-l`) renders the user's real shell +
+/// prompt instead. Resolution: `$SHELL` if set + present; else first existing of `/bin/zsh` →
+/// `/bin/bash` → `/bin/sh`; else bare `"bash"` (PATH-resolved). The injected `harness_path` is still
+/// set as the child PATH at spawn, so brew/.local binaries resolve even if a profile doesn't.
+fn login_shell() -> String {
+    if let Ok(sh) = std::env::var("SHELL") {
+        if !sh.is_empty() && Path::new(&sh).exists() {
+            return sh;
+        }
+    }
+    for cand in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+        if Path::new(cand).exists() {
+            return cand.to_string();
+        }
+    }
+    "bash".to_string()
+}
+
 impl Supervisor {
     /// Inject hooks (unless Bash test harness), open a PTY, spawn the harness in
     /// the worktree with `AGENT_TEAMS_STATE_DIR` set, and start draining output.
@@ -1317,7 +1348,20 @@ impl Supervisor {
             })
             .map_err(io_err)?;
 
-        let mut cmd = spec.harness.command();
+        // A Bash pane is the user's interactive SHELL, not an agent CLI — so launch their login
+        // shell (`$SHELL -l`), like Terminal.app/iTerm2, so the profile + rc render the user's REAL
+        // prompt (starship/powerline), aliases, and rc-env. The old bare `bash` (non-login) sourced
+        // none of that → the unconfigured `bash-5.2$`. Gated on `AGENT_TEAMS_SHELL_LOGIN` (the app
+        // sets it at startup) so direct-`Harness::Bash` integration tests keep a deterministic bare
+        // bash (a login zsh re-derives PATH via path_helper, defeating `spawn_injects_dev_path`).
+        // Every other harness keeps its exact descriptor command (an agent binary, never a shell).
+        let mut cmd = if matches!(spec.harness, Harness::Bash) && shell_login_enabled() {
+            let mut c = CommandBuilder::new(login_shell());
+            c.arg("-l"); // login → profile + rc (the PTY tty already makes it interactive)
+            c
+        } else {
+            spec.harness.command()
+        };
         // create dictates a session id; reopen resumes it (Plan 04-02)
         for arg in session_args(spec.harness, spec.session_id.as_deref(), spec.resume) {
             cmd.arg(arg);
