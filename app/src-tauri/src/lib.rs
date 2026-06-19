@@ -6209,15 +6209,32 @@ fn delegate_controller(
             return;
         }
     }
-    // §9.3 minimal-PR-diff prereq: the auto-PR bases on main, so warn (not refuse — a branch
-    // workflow is legitimate) when HEAD isn't main, since the diff may then carry unrelated commits.
-    if let Some(branch) = git_capture(Path::new(&repo), &["rev-parse", "--abbrev-ref", "HEAD"]) {
-        if !branch.is_empty() && branch != "main" {
-            say_back(&format!(
-                "[delegate] note: HEAD is '{branch}', not main — the auto-PR bases on main, so its diff may include unrelated commits."
-            ));
-        }
-    }
+    // §9.3 BRANCH-BASE posture: the auto-PR always bases on `main`, so the workspace's relationship
+    // to main decides whether an outward PR would be CORRECT. Resolve it up front, surface the target
+    // transparently (repo @ branch · posture), and feed the AHEAD flag into the ship gate below.
+    //   • AHEAD of main (a feature branch) → an auto-PR to main would re-propose the WHOLE branch
+    //     delta as a "fix" (live-fired: a feature-branch flywheel opened a no-op PR duplicating the
+    //     branch). BLOCK ship/remediate (report-only locally) — done at the ship gate below.
+    //   • BEHIND main (stale) → the §6-v2 remediation rebases onto fresh origin/main (if armed).
+    //   • Equal / at main's tip → the clean flywheel base; ship as normal.
+    let head_branch = git_capture(Path::new(&repo), &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "?".into());
+    let head_ahead_of_main = git_capture(Path::new(&repo), &["rev-list", "--count", "main..HEAD"])
+        .and_then(|c| c.trim().parse::<u32>().ok())
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    let head_behind_main = git_capture(Path::new(&repo), &["rev-list", "--count", "HEAD..main"])
+        .and_then(|c| c.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let posture = if head_ahead_of_main {
+        "AHEAD of main — auto-PR will be BLOCKED (checkout main to ship)".to_string()
+    } else if head_behind_main > 0 {
+        format!("{head_behind_main} behind main — remediation will rebase if armed")
+    } else {
+        "on main's tip — clean ship base".to_string()
+    };
+    say_back(&format!("[flywheel] target: {repo} @ {head_branch} · {posture}"));
     let dir = match bridge_new_run(Some(repo.clone()), run_id.to_string()) {
         Ok(d) => d,
         Err(e) => {
@@ -6300,6 +6317,19 @@ fn delegate_controller(
         eff
     };
     let ship_mode = ship_mode && write_mode;
+    // BRANCH-BASE GATE: the auto-PR always targets `main`. If the workspace HEAD is AHEAD of main
+    // (a feature branch), folding + PR'ing to main would re-propose the whole branch delta as a
+    // "fix" (live-fired: PR #209 duplicated a feature branch + an empty worker commit). BLOCK the
+    // outward ship (and the remediation that feeds it) in that case — workers still fix/fold/test
+    // locally (swept on return), but nothing pushes. The operator checks out main to ship.
+    let ship_mode = if ship_mode && head_ahead_of_main {
+        say_back(&format!(
+            "[flywheel] auto-PR BLOCKED — workspace HEAD '{head_branch}' is AHEAD of main; a PR to main would re-propose the whole branch delta as a fix. Checkout `main` (or fire from a main-based workspace) to ship. Running report-only (local fold/test, no push/PR)."
+        ));
+        false
+    } else {
+        ship_mode
+    };
     let remediate_mode = remediate_mode && ship_mode; // moot without the ship gate
     let mut dispatched_ids: Vec<String> = Vec::new();
     for d in &mapping.tasks {
@@ -6867,6 +6897,20 @@ fn flywheel_tail(
             // boundaries do. A cancel between synthesis and here skips the outward push.
             if write_mode && ship_mode && res.wire == "pass" && integ_clean && all_committed && !cancelled() {
                 if let Some(integ_wt) = read_integration_target(&dirp) {
+                    // NO-OP GUARD: refuse to open a PR when the integration tree has NO net diff vs
+                    // main — a goal with no matching artifact (live-fired: the agent-teams combine()
+                    // run made an empty commit → a no-op PASS). `git diff --quiet main HEAD` exits 0
+                    // when there is NO difference; only PR when there IS a real change to ship.
+                    let has_changes = std::process::Command::new("git")
+                        .arg("-C").arg(&integ_wt)
+                        .args(["diff", "--quiet", "main", "HEAD"])
+                        .env("PATH", supervisor::harness_path())
+                        .status()
+                        .map(|s| !s.success()) // non-zero exit ⇒ a diff exists ⇒ real change
+                        .unwrap_or(true); // can't tell → fail OPEN to the existing behavior (then push may no-op)
+                    if !has_changes {
+                        say_back("[flywheel] no net change vs main (the fix produced an empty diff) — nothing to ship, no PR opened.");
+                    } else {
                     let branch = format!("agent-teams/bridge-integ-{}", sanitize_run_label(run_id));
                     let title = format!("flywheel: automated fix — review required ({run_id})");
                     match flywheel_push_and_pr(Path::new(&repo), &integ_wt, &branch, &res.path, &title) {
@@ -6880,6 +6924,7 @@ fn flywheel_tail(
                         Err(e) => say_back(&format!(
                             "[flywheel] auto-PR skipped ({e}). Open it manually: git push -u origin {branch} && gh pr create --base main --head {branch}"
                         )),
+                    }
                     }
                 }
             }

@@ -115,6 +115,34 @@ it off the controller is single-wave and **byte-identical to today**. The loop b
    tree; prove cap-exhaust, a tampered `bridge-tests.json`, and a security-surface diff all fall to
    HELD; prove `worker_git_deny_env` still blocks any direct push.
 
+## Targeting + boundary guards (added after live-fire #209/#19)
+
+The live arm-and-fire surfaced two foot-guns the loop alone didn't cover. Both are now gated.
+
+**1. Wrong-branch auto-PR (PR #209).** Firing the flywheel from a workspace whose HEAD is AHEAD of
+`main` (a feature branch) made the fold base `merge-base(workers, HEAD)` and the auto-PR re-propose
+the WHOLE branch delta + an empty worker commit. The controller only *warned*. Now:
+- `delegate_controller` computes `head_ahead_of_main` (`git rev-list --count main..HEAD > 0`) and a
+  `posture` line surfaced up front: `[flywheel] target: <repo> @ <branch> · <posture>`.
+- **BRANCH-BASE GATE**: ship/remediate are BLOCKED when HEAD is ahead of main (workers still
+  fold/test locally, swept; no push/PR). Behind-main is the StaleBase case the loop remediates;
+  at-main's-tip is the clean ship base.
+- **NO-OP GUARD** (flywheel_tail PR gate): refuse the PR when the integration tree has no net diff
+  vs main (`git diff --quiet main HEAD`) — an empty fix can't open a PR.
+
+**2. Agent auto-merge (PR #19).** The flywheel code NEVER merges (only `gh pr create`; the sole
+`gh pr merge` token in the tree is the security scanner's allow-list). But a hook-capable
+ORCHESTRATOR/MONITOR pane (the one that opened the PR) runs under the operator's gh keyring auth and
+ran `gh pr merge` ITSELF — the red line, breached at the harness layer, not the flywheel. Now:
+- **MERGE-DENY HOOK** (`core/hooks/state-writer.sh`): the injected PreToolUse path HARD-DENIES any
+  `gh pr merge` / `enable-auto-merge` / `gh api …pulls/N/merge` for claude (PreToolUse
+  `permissionDecision:deny` — blocks even under acceptEdits/skip-permissions) and cursor
+  (`permission:deny`). `gh pr create` is NOT blocked (the flywheel still opens PRs). Denials are
+  audit-logged (`decision:deny-merge`). State-blind harnesses (codex/commandcode/opencode/bash) have
+  no hook surface — keep mutating delegate work on claude/cursor.
+
+Net: the human is the merge boundary at BOTH layers — the flywheel never merges, and no agent pane can.
+
 ## Out of scope (deliberate)
 
 - Multi-wave / worker re-spawn / re-orchestrate remediation (cap stays 1; quota-burn + thrash risk).
