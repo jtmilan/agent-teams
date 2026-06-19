@@ -13,6 +13,7 @@ import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench
 import { allLivePanes } from "./bridge-panes.js";
 import { initialChat, chatReduce, classifyInput, formatRoleBadge } from "./bridge-chat-core.js";
 import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
+import { createPollLoop, clampConcurrent, QUEUE_POLL_MS, BRIDGE_POLL_MS } from "./loop-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -1333,6 +1334,7 @@ async function pollPane(id, s) {
       s.pendingWrites++;
       s.term.write(payload, () => { s.pendingWrites = Math.max(0, s.pendingWrites - 1); });
       s.lastOut = Date.now(); // pane liveness signal — the Bridge stall-detector keys on this
+      if (bridgeRunDir && bridgePaneIds.includes(id)) wakeBridgeReadyPoll();
     }
     s.consumed = r.consumed;
   } finally {
@@ -1341,23 +1343,32 @@ async function pollPane(id, s) {
 }
 
 let _pollTick = 0; // monotonic scheduler tick; hidden panes ride every HIDDEN_EVERY-th
-function pollOutput() {
-  if (hasTauri()) {
+const _outputPollLoop = createPollLoop({
+  name: "pollOutput",
+  intervalMs: POLL_TICK_MS,
+  maxInFlight: 1,
+  enabled: () => hasTauri(),
+  handler: async () => {
     _pollTick++;
     const vis = new Set(visiblePaneIds());
+    const ids = Object.keys(sessions);
+    const budget = clampConcurrent(ids.length);
+    let started = 0;
     // FIRE-AND-FORGET per pane (review F5): the per-pane `polling` latch already makes
     // overlap with the next tick harmless, so awaiting the fleet bought nothing and a
     // single never-settling invoke (wedged backend) would have frozen output polling
     // for EVERY pane, forever. One wedged pane now stays latched alone; the rest poll.
-    for (const id of Object.keys(sessions)) {
+    for (const id of ids) {
+      if (started >= budget) break;
       const s = sessions[id];
       if (!s) continue;
       if (!paneDue({ visible: vis.has(id), tick: _pollTick, pendingWrites: s.pendingWrites })) continue;
+      started++;
       pollPane(id, s).catch(() => {});
     }
-  }
-  setTimeout(pollOutput, POLL_TICK_MS);
-}
+  },
+});
+function pollOutput() { _outputPollLoop.start(); }
 
 // Reveal hook (workspace switch / setActive): newly-visible panes must repaint NOW,
 // not up to ~720ms later when the hidden lane's tick comes around. Out-of-band read;
@@ -1370,6 +1381,7 @@ function pollRevealNow() {
       pollPane(id, s).catch(() => {});
     }
   }
+  _outputPollLoop.wake();
 }
 
 // ---- ranked "who needs you" rail ----
@@ -1381,8 +1393,12 @@ function pollRevealNow() {
 // even if some path forgot to repaint imperatively, the next tick renders.
 let _qSig = "";
 function resetQueueSig() { _qSig = ""; }
-async function pollQueue() {
-  if (hasTauri()) {
+const _queuePollLoop = createPollLoop({
+  name: "pollQueue",
+  intervalMs: QUEUE_POLL_MS,
+  maxInFlight: 1,
+  enabled: () => hasTauri(),
+  handler: async () => {
     try {
       const [queue, all, dead] = await Promise.all([
         invoke("list_queue"),
@@ -1424,9 +1440,10 @@ async function pollQueue() {
       // keep it repainting while anything is pending; otherwise only on real change.
       if (changed || Object.keys(pending).length) renderScheduler(queue);
     } catch (_) {}
-  }
-  setTimeout(pollQueue, 1000);
-}
+  },
+});
+function pollQueue() { _queuePollLoop.start(); }
+function wakeQueuePoll() { _queuePollLoop.wake(); }
 
 // ---- rail motion (10-01): keyed reconcile + WAAPI FLIP / enter / exit + amber pulse ----
 // The rail re-renders every ~1s (pollQueue). Instead of replaceChildren() snapping the
@@ -4560,6 +4577,7 @@ async function dispatchBridge() {
     note.classList.remove("hidden");
     setBridgePhase("running", `Working — 0/${n} reports…`);
     showBridgeAutoToggle(true);
+    wakeBridgeReadyPoll();
   } else {
     // no run dir (e.g. headless) — nothing to fan in; behave like the old one-shot
     closeBridge();
@@ -4691,9 +4709,13 @@ const BRIDGE_STUCK_MS = 300000; // 5 min → stop auto-waiting, manual only
 // CONTINUES without it (counted settled-failed, like a dead pane) instead of blocking.
 const BRIDGE_QUIET_MS = 120000;
 let bridgeNudged = {}; // id -> ts of the one-shot nudge this run (reset per dispatch)
-async function pollBridgeReady() {
-  try {
-    if (hasTauri() && bridgeRunDir && !bridgeSynthBusy && !bridgeAssembling && bridgePaneIds.length) {
+const _bridgeReadyLoop = createPollLoop({
+  name: "pollBridgeReady",
+  intervalMs: BRIDGE_POLL_MS,
+  maxInFlight: 1,
+  enabled: () => hasTauri() && !!bridgeRunDir && !bridgeSynthBusy && !bridgeAssembling && bridgePaneIds.length > 0,
+  handler: async ({ wake }) => {
+    try {
       const rows = await invoke("bridge_ready", { dir: bridgeRunDir });
       const total = rows.length || bridgePaneIds.length;
       let settledCount = 0;
@@ -4755,7 +4777,7 @@ async function pollBridgeReady() {
       // (the auto path drives the chain) so it can't fire while a manual run is paused.
       if (allSettled && anyOutput && bridgeVerifyPending.length && !bridgeVerifyDispatched && bridgeAuto && !autoGaveUp) {
         assembleAndDispatchVerify();
-        setTimeout(pollBridgeReady, 2500);
+        wake();
         return;
       }
       // phase-aware primary-button updates: only while the run owns the button (never
@@ -4798,10 +4820,11 @@ async function pollBridgeReady() {
           else setBridgePhase("running", `Working — ${settledCount}/${total} reports…`);
         }
       }
-    }
-  } catch (_) {}
-  setTimeout(pollBridgeReady, 2500);
-}
+    } catch (_) {}
+  },
+});
+function pollBridgeReady() { _bridgeReadyLoop.start(); }
+function wakeBridgeReadyPoll() { _bridgeReadyLoop.wake(); }
 
 // FAN-IN: read each agent's <runDir>/<pane>.md, synthesize one final document
 // (headless claude), save it, open it. `auto` = fired by the readiness poll (capped) vs a
@@ -6680,6 +6703,8 @@ if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("workspace-admitted", (e) => {
     const p = (e && e.payload) || {};
     if (p.id) admitPending(p.id, p.harness);
+    wakeQueuePoll();
+    _outputPollLoop.wake();
   });
 }
 
