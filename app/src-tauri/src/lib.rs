@@ -2564,6 +2564,49 @@ fn gate_tampered(trusted: Option<&str>, folded: Option<&str>) -> bool {
     }
 }
 
+// ───────────────────── EXPECTED-REPO PIN (hard target confirmation) ─────────────────────
+//
+// A goal may PIN its intended repo with a leading `@repo:<name>` directive. The controller then
+// HARD-REFUSES (before spawning any worker) unless `<name>` matches the resolved workspace repo —
+// turning "I fired a goal written for repo X on workspace Y" (the live-fired #209/combine() accident)
+// from a printed warning into a refusal. With `flywheel_require_repo_pin` armed, a run with NO pin
+// is also refused. Both fns are PURE → unit-tested in the default build.
+
+/// Split an optional leading `@repo:<name>` pin off a goal. The directive must be at the very start
+/// (after optional whitespace); `<name>` runs up to the first whitespace. Returns
+/// `(Some(name), goal_without_the_directive)` or `(None, goal)`. e.g.
+/// `"@repo:flywheel-verify Fix the bug"` → `(Some("flywheel-verify"), "Fix the bug")`.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn parse_repo_pin(goal: &str) -> (Option<String>, String) {
+    if let Some(rest) = goal.trim_start().strip_prefix("@repo:") {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let token = parts.next().unwrap_or("").trim().to_string();
+        let body = parts.next().unwrap_or("").trim_start().to_string();
+        if !token.is_empty() {
+            return (Some(token), body);
+        }
+    }
+    (None, goal.to_string())
+}
+
+/// True iff the pin `expected` matches `repo_path`: an exact full-path match, or a case-insensitive
+/// BASENAME match (so `@repo:flywheel-verify` matches `/Users/.../flywheel-verify`). An empty pin
+/// never matches (fail closed).
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn repo_pin_matches(expected: &str, repo_path: &Path) -> bool {
+    let exp = expected.trim();
+    if exp.is_empty() {
+        return false;
+    }
+    if repo_path.to_string_lossy() == exp {
+        return true;
+    }
+    repo_path
+        .file_name()
+        .map(|b| b.to_string_lossy().eq_ignore_ascii_case(exp))
+        .unwrap_or(false)
+}
+
 /// One authoritative test suite. `Cargo` = `cargo test --manifest-path` (today's path).
 /// `Pytest` = AUTO-detected Python suite with a nuanced exit map (pytest exit 1 = real test
 /// failures → Fail; exit 5 = "no tests collected" and 2/3/4 = infra/usage errors → Unverified,
@@ -6235,6 +6278,38 @@ fn delegate_controller(
         "on main's tip — clean ship base".to_string()
     };
     say_back(&format!("[flywheel] target: {repo} @ {head_branch} · {posture}"));
+
+    // EXPECTED-REPO PIN: a goal may pin its intended repo with a leading `@repo:<name>`. If present
+    // and it does NOT match the resolved workspace repo → HARD REFUSE (the goal was written for a
+    // different repo than the one fired on). With `flywheel_require_repo_pin` armed, an UNPINNED run
+    // is refused too. The pin directive is stripped from the goal used downstream (orchestrate/synth).
+    let require_repo_pin = {
+        let st = app.state::<AppState>();
+        read_mcp_config(&st.state_root).flywheel_require_repo_pin
+    };
+    let (repo_pin, goal_body) = parse_repo_pin(goal);
+    match &repo_pin {
+        Some(expected) => {
+            if !repo_pin_matches(expected, Path::new(&repo)) {
+                say_back(&format!(
+                    "[delegate] REFUSED — the goal pinned '@repo:{expected}' but this workspace is '{repo}'. Fire from the '{expected}' workspace, or correct the @repo: pin. No worker spawned."
+                ));
+                return;
+            }
+            say_back(&format!("[delegate] repo pin OK — '@repo:{expected}' matches the workspace ({repo})"));
+        }
+        None => {
+            if require_repo_pin {
+                say_back(&format!(
+                    "[delegate] REFUSED — flywheel_require_repo_pin is ON: prefix the goal with '@repo:<name>' to confirm the target ('{repo}'). No pin given → refused. No worker spawned."
+                ));
+                return;
+            }
+        }
+    }
+    // Downstream (orchestrate, synthesis, audit) uses the pin-stripped goal.
+    let goal = goal_body.as_str();
+
     let dir = match bridge_new_run(Some(repo.clone()), run_id.to_string()) {
         Ok(d) => d,
         Err(e) => {
@@ -10398,6 +10473,33 @@ mod synth_timeout_tests {
         assert!(gate_tampered(None, Some("{\"commands\":[[\"true\"]]}")));
         // a worker REMOVED the gate → tampered.
         assert!(gate_tampered(Some("{\"manifests\":[\"a\"]}"), None));
+    }
+
+    // EXPECTED-REPO PIN: parse the `@repo:<name>` directive + match it against the workspace repo.
+    #[test]
+    fn repo_pin_parse_and_match() {
+        // parse: directive at the start → (Some(name), stripped body).
+        let (pin, body) = parse_repo_pin("@repo:flywheel-verify Fix the combine() bug");
+        assert_eq!(pin.as_deref(), Some("flywheel-verify"));
+        assert_eq!(body, "Fix the combine() bug");
+        // leading whitespace tolerated.
+        let (pin, body) = parse_repo_pin("   @repo:my-repo do the thing");
+        assert_eq!(pin.as_deref(), Some("my-repo"));
+        assert_eq!(body, "do the thing");
+        // no directive → no pin, goal unchanged.
+        let (pin, body) = parse_repo_pin("Fix the bug in src/lib.rs");
+        assert_eq!(pin, None);
+        assert_eq!(body, "Fix the bug in src/lib.rs");
+        // empty token (`@repo:` with nothing) → not a pin.
+        assert_eq!(parse_repo_pin("@repo: x").0, None);
+
+        // match: basename (case-insensitive) OR exact full path; empty never matches.
+        assert!(repo_pin_matches("flywheel-verify", Path::new("/Users/jeffrymilan/flywheel-verify")));
+        assert!(repo_pin_matches("Flywheel-Verify", Path::new("/Users/jeffrymilan/flywheel-verify")));
+        assert!(repo_pin_matches("/Users/jeffrymilan/flywheel-verify", Path::new("/Users/jeffrymilan/flywheel-verify")));
+        // the live accident: a flywheel-verify pin must NOT match the agent-teams workspace.
+        assert!(!repo_pin_matches("flywheel-verify", Path::new("/Users/jeffrymilan/Personal/agent-teams")));
+        assert!(!repo_pin_matches("", Path::new("/Users/jeffrymilan/flywheel-verify")));
     }
 
     // The report-only predicate: TRUE only when every worktree was found AND left clean (no
