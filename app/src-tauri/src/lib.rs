@@ -5958,11 +5958,13 @@ fn bridge_open_pr(state: tauri::State<AppState>, dir: String) -> Result<String, 
 
 /// Default concurrency cap, scaled from the host core count. Leaves one core for the UI/
 /// system, FLOORS at 3 (the historical default — never regress below it), and HARD-CAPS at
-/// 8 so even a 32-core box never auto-arms an unbounded pane fleet. The cap is the autonomy
-/// safety bound; the operator can still raise/lower it at runtime via `set_max_concurrent`.
-/// Pure (core count in → cap out) so the clamp is unit-tested without touching the host.
+/// 16 (raised 8→16 alongside DELEGATE_MAX_WORKERS=10 so the fairness budget `cap-1` can admit
+/// up to 10 delegate workers + 1 reserved human slot) so even a huge box never auto-arms an
+/// unbounded pane fleet. The cap is the autonomy safety bound; the operator can still raise/
+/// lower it at runtime via `set_max_concurrent`. Pure (core count in → cap out) so the clamp
+/// is unit-tested without touching the host.
 fn clamp_default_cap(cores: usize) -> usize {
-    cores.saturating_sub(1).clamp(3, 8)
+    cores.saturating_sub(1).clamp(3, 16)
 }
 
 fn default_max_concurrent() -> usize {
@@ -11291,13 +11293,15 @@ mod socket_seam_tests {
     // P2 cap fix: the auto-default scales with cores but FLOORS at the old default (3) and
     // HARD-CAPS at 8 — the autonomy bound never silently widens past the ceiling.
     #[test]
-    fn clamp_default_cap_floors_at_three_and_ceils_at_eight() {
+    fn clamp_default_cap_floors_at_three_and_ceils_at_sixteen() {
         assert_eq!(clamp_default_cap(0), 3, "0 cores → floor 3 (never below the old default)");
         assert_eq!(clamp_default_cap(1), 3, "1 core → sub-one underflows → floor 3");
         assert_eq!(clamp_default_cap(4), 3, "4 cores → 3 (leave one for the UI)");
         assert_eq!(clamp_default_cap(5), 4, "5 cores → 4");
-        assert_eq!(clamp_default_cap(9), 8, "9 cores → 8 (hits the ceiling)");
-        assert_eq!(clamp_default_cap(33), 8, "32+ cores → still 8 (hard ceiling)");
+        assert_eq!(clamp_default_cap(9), 8, "9 cores → 8 (one less than cores)");
+        assert_eq!(clamp_default_cap(12), 11, "12 cores → 11 → budget cap-1=10 → 10 delegate workers reachable");
+        assert_eq!(clamp_default_cap(17), 16, "17 cores → 16 (hits the ceiling)");
+        assert_eq!(clamp_default_cap(33), 16, "32+ cores → still 16 (hard ceiling, raised 8→16)");
     }
 
     // P2 cap fix: occupancy frees a slot ONLY for a settled idle/done pane; everything else
