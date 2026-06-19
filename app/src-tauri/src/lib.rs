@@ -1971,7 +1971,7 @@ fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Resul
         if remaining < std::time::Duration::from_secs(15) {
             break;
         }
-        match run_claude_capture(&prompt, remaining, Some(ORCH_MODEL), repo) {
+        match run_claude_capture(&prompt, remaining, Some(ORCH_MODEL), repo, None) {
             Ok(raw) => match parse_orchestration(&raw, &known) {
                 Ok(mut orch) => {
                     // Carry the orchestrator's own token/cost so the flywheel run total includes
@@ -2798,10 +2798,260 @@ fn suite_disposition(
     }
 }
 
+/// Per-suite wall-clock kill budget (seconds) for `run_authoritative_tests`. DISTINCT from
+/// `SYNTH_DEADLINE_SECS` (the fan-in/adjudicator per-pass `claude` kill margin): THIS bounds a
+/// `cargo test` / `pytest` subprocess in a fresh worktree. The cold `uv run` env build is
+/// PRE-WARMED outside this budget (see `prewarm_suites`), so the deadline only has to cover the
+/// WARM run; a first-timeout retries ONCE before conceding Unverified. Overridable for slow CI
+/// via `AGENT_TEAMS_TEST_DEADLINE_SECS` (the crate's `AGENT_TEAMS_*` env convention).
+const BRIDGE_TEST_DEADLINE_SECS: u64 = 240;
+
+/// Resolve the per-suite test deadline: `AGENT_TEAMS_TEST_DEADLINE_SECS` if it parses to a
+/// positive `u64`, else `BRIDGE_TEST_DEADLINE_SECS`. Zero/garbage/unset all fall back so a
+/// fat-fingered override can never set a 0s (instant-timeout) budget.
+fn bridge_test_deadline_secs() -> u64 {
+    std::env::var("AGENT_TEAMS_TEST_DEADLINE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(BRIDGE_TEST_DEADLINE_SECS)
+}
+
+/// Pre-warm budget (seconds) — generous because it PAYS the one-time cold env build + first-
+/// import bytecode compile up front, OUTSIDE the authoritative deadline. Env-overridable; 600.
+fn bridge_test_prewarm_secs() -> u64 {
+    std::env::var("AGENT_TEAMS_TEST_PREWARM_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(600)
+}
+
+/// One spawn attempt's outcome, DECOUPLED from the live process so the verdict fold
+/// (`suite_run_disposition`) is PURE and unit-testable with no real subprocess. `timed_out` =
+/// the child was killed at the deadline (status was `None`); otherwise `success`/`code` are the
+/// real exit and `output` is the FULL captured stdout+stderr log (already read off disk; temp
+/// already removed inside `run_suite_once`). A cold-timeout RETRY just calls `run_suite_once`
+/// again with a fresh deadline.
+#[derive(Debug, Clone)]
+struct SuiteRun {
+    timed_out: bool,
+    success: bool,
+    code: Option<i32>,
+    output: String,
+}
+
+/// Run ONE suite to completion (or to `deadline`), capturing stdout+stderr into a single temp
+/// log. EXTRACTED from `run_authoritative_tests` so a cold-compile TIMED-OUT suite can be
+/// retried with a FRESH deadline without duplicating this plumbing. Side effects are confined:
+/// it creates + reads + removes its own temp file and returns the captured text by value.
+/// stdout and stderr are clones of ONE File (today's behavior; the body is a prompt blob, not a
+/// parsed JSON envelope, so interleaving is fine — unlike `run_capture_cmd`). The ONLY way to
+/// reach `timed_out == true` is the deadline kill (try_wait errors return Err), so the timeout
+/// signal is unambiguous (removes the original's deadline double-check race).
+fn run_suite_once(
+    suite: &TestSuite,
+    git_root: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Result<SuiteRun, String> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let log =
+        std::env::temp_dir().join(format!("at-bridge-test-{}-{nonce}.log", std::process::id()));
+    let f = match std::fs::File::create(&log) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("tests not run for {} ({e}) — UNVERIFIED", suite.display())),
+    };
+    let ferr = match f.try_clone() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&log);
+            return Err(format!("tests not run for {} ({e}) — UNVERIFIED", suite.display()));
+        }
+    };
+    let mut cmd = match suite {
+        TestSuite::Cargo(manifest) => {
+            let mut c = std::process::Command::new("cargo");
+            c.args(["test", "--manifest-path"]).arg(manifest).arg("--no-fail-fast");
+            c
+        }
+        TestSuite::Pytest(argv) | TestSuite::Command(argv) => {
+            let mut c = std::process::Command::new(&argv[0]);
+            c.args(&argv[1..]);
+            c
+        }
+    };
+    let mut child = match cmd
+        .env("PATH", supervisor::harness_path())
+        .current_dir(git_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(f))
+        .stderr(std::process::Stdio::from(ferr))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&log);
+            return Err(format!(
+                "tests not run for {} ({e}) — runner unavailable; pane test claims UNVERIFIED",
+                suite.display()
+            ));
+        }
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None; // timed out — distinguished below
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&log);
+                return Err(format!("tests error for {} ({e}) — UNVERIFIED", suite.display()));
+            }
+        }
+    };
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    match status {
+        None => Ok(SuiteRun { timed_out: true, success: false, code: None, output }),
+        Some(st) => Ok(SuiteRun {
+            timed_out: false,
+            success: st.success(),
+            code: st.code(),
+            output,
+        }),
+    }
+}
+
+/// PURE verdict fold over a suite's first attempt + an OPTIONAL warm retry, encoding the
+/// cold-timeout-then-one-retry rule (the false-HOLD fix). Mirrors `suite_disposition`'s
+/// (fail, unverified, verdict_line) contract and DELEGATES every non-timeout exit to it, so
+/// exit-code meaning lives in exactly one place. `secs` is passed in (NOT read from the env
+/// here) so the fold stays pure and the timeout line is deterministic in tests. Honesty:
+///   - first NOT timed out            -> suite_disposition(first)   (today's authoritative path)
+///   - first timed out, retry exit 0  -> Pass    (the fix)
+///   - first timed out, retry exit 1  -> real Fail (never laundered to Unverified)
+///   - first timed out, retry also timed out / infra / absent -> honest Unverified (never Pass)
+/// Branches on `retry.timed_out` FIRST so a double-timeout never reaches suite_disposition's
+/// Cargo/Command `_` arm (which would FALSELY mark a Cargo timeout as Fail).
+fn suite_run_disposition(
+    suite: &TestSuite,
+    first: &SuiteRun,
+    retry: Option<&SuiteRun>,
+    secs: u64,
+) -> (bool, bool, String) {
+    if !first.timed_out {
+        return suite_disposition(suite, first.success, first.code, &first.output);
+    }
+    match retry {
+        Some(r) if !r.timed_out => suite_disposition(suite, r.success, r.code, &r.output),
+        _ => (
+            false,
+            true,
+            format!(
+                "tests TIMED OUT (>{secs}s, likely a cold compile) for {} — UNVERIFIED; do NOT treat as pass or fail",
+                suite.display()
+            ),
+        ),
+    }
+}
+
+/// Pure: derive the PRE-WARM argv for a suite, or `None` if nothing to warm. Reuses the suite's
+/// OWN argv (already detected by `resolve_test_suites`) so detection is never duplicated.
+///   - `Pytest(uv …)` → the same argv + `--collect-only`: exercises the identical
+///     `uv run … pytest` entrypoint (builds the env from `uv.lock`, first-import bytecode compile,
+///     imports every collected module) but runs NO test body. `-o addopts=` already neutralizes
+///     repo addopts and flags after `-o KEY=VALUE` parse cleanly. This warms the DOMINANT cold
+///     cost — NOT the entire run (lazy in-test imports / fixture bodies / test-time C-ext builds
+///     stay cold), so the per-suite retry + budget headroom cover the residual.
+///   - `Command(uv …)` that invokes `pytest` → same `--collect-only` warm (matches the real
+///     entrypoint); any OTHER opaque uv command → `uv sync --all-extras --frozen` (env-only warm;
+///     `--frozen` forbids rewriting the disposable worktree's lock).
+///   - `Cargo(manifest)` → `cargo build --tests --manifest-path <m>`: compiles the test binaries
+///     (the cold cost) without running them so the timed `cargo test` hits a warm target dir —
+///     symmetric with the uv path, and the case that bites THIS repo's own cargo self-test.
+///   - non-`uv` Pytest/Command (e.g. `python3 -m pytest`, `make test`) → `None` (no env build).
+fn prewarm_command(suite: &TestSuite) -> Option<Vec<String>> {
+    match suite {
+        TestSuite::Pytest(argv) if argv.first().map(String::as_str) == Some("uv") => {
+            let mut warm = argv.clone();
+            warm.push("--collect-only".to_string());
+            Some(warm)
+        }
+        TestSuite::Command(argv) if argv.first().map(String::as_str) == Some("uv") => {
+            if argv.iter().any(|a| a == "pytest") {
+                // it's a uv-driven pytest gate → warm the SAME entrypoint, no test bodies.
+                let mut warm = argv.clone();
+                warm.push("--collect-only".to_string());
+                Some(warm)
+            } else {
+                // opaque uv command → can't splice a flag; materialize the env only.
+                Some(vec![
+                    "uv".to_string(),
+                    "sync".to_string(),
+                    "--all-extras".to_string(),
+                    "--frozen".to_string(),
+                ])
+            }
+        }
+        TestSuite::Cargo(manifest) => Some(vec![
+            "cargo".to_string(),
+            "build".to_string(),
+            "--tests".to_string(),
+            "--manifest-path".to_string(),
+            manifest.display().to_string(),
+        ]),
+        _ => None,
+    }
+}
+
+/// Pre-warm each suite (see `prewarm_command`) BEFORE the authoritative deadline is created, so
+/// the one-time cold cost (uv env build + first-import bytecode, or the cargo test-binary compile)
+/// is NOT charged against the test budget. Best-effort: a prewarm result is NEVER a verdict — on
+/// failure we log a token-safe note and let the timed run proceed cold. Dedup: each distinct warm
+/// argv runs at most once. Reuses `run_capture_cmd` (which takes a fully-configured Command by
+/// value). NOTE: if a repo's cold build exceeds `AGENT_TEAMS_TEST_PREWARM_SECS` (default 600s) the
+/// prewarm is killed and the false-HOLD can recur — raise the budget for such repos.
+fn prewarm_suites(suites: &[TestSuite], git_root: &std::path::Path, body: &mut String) {
+    let budget = std::time::Duration::from_secs(bridge_test_prewarm_secs());
+    let mut warmed: Vec<Vec<String>> = Vec::new();
+    for suite in suites {
+        let Some(argv) = prewarm_command(suite) else { continue };
+        if warmed.contains(&argv) {
+            continue;
+        }
+        warmed.push(argv.clone());
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .env("PATH", supervisor::harness_path())
+            .current_dir(git_root);
+        match run_capture_cmd(cmd, budget) {
+            Ok(_) => body.push_str(&format!("pre-warmed {}\n", argv.join(" "))),
+            // Do NOT embed run_capture_cmd's raw error: it can contain the substring "TIMED OUT",
+            // which the downstream `unverified_transient` body-scan keys on — a stray prewarm
+            // timeout token would misclassify a non-transient Unverified (e.g. "no tests
+            // collected") as auto-retryable. The authoritative timed run below carries real evidence.
+            Err(_) => body.push_str(&format!(
+                "pre-warm did not complete for {} — timed run proceeds cold\n",
+                argv.join(" ")
+            )),
+        }
+    }
+}
+
 /// Run the authoritative test(s) for `target`, returning the structured `TestOutcome`
 /// (07-06 / AC-1). The suite list is de-hardcoded via `resolve_test_suites` (cargo
-/// manifests, explicit command gates, or an auto-detected pytest suite); every suite
-/// runs under ONE shared 240s budget. Verdict precedence is never-false-pass: ANY
+/// manifests, explicit command gates, or an auto-detected pytest suite); each suite runs
+/// under a per-suite kill budget (`BRIDGE_TEST_DEADLINE_SECS`, overridable via
+/// `AGENT_TEAMS_TEST_DEADLINE_SECS`), with cold `uv` env builds PRE-WARMED outside that
+/// budget and a one-shot retry on a first timeout. Verdict precedence is never-false-pass: ANY
 /// failing suite → `Fail`; else any timeout/spawn-error/tool-missing/no-suite →
 /// `Unverified`; `Pass` ONLY if every resolved suite exited SUCCESS. The `body` keeps
 /// the same prompt-shaped form (cmd + tail + verdict line per suite).
@@ -2818,128 +3068,79 @@ fn run_authoritative_tests(target: &std::path::Path) -> TestOutcome {
         }
         return TestOutcome { verdict: TestVerdict::Unverified, body };
     }
-    // ONE shared whole-run deadline across all resolved manifests (NOT per-suite).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
     let mut body = String::new();
     for d in &dropped {
         body.push_str(&format!("{d}\n"));
     }
+    // Pre-warm suites OUTSIDE the timed window (Fix #1): pays the fresh-worktree cold cost (uv env
+    // build + first-import bytecode, or the cargo test-binary compile) so the budget measures the
+    // WARM run.
+    prewarm_suites(&manifests, git_root, &mut body);
+    // Per-suite kill budget (env-overridable). On a COLD first timeout a suite retries ONCE
+    // with a FRESH budget (env now warm) before conceding Unverified — the false-HOLD fix.
+    let secs = bridge_test_deadline_secs();
+    let budget = std::time::Duration::from_secs(secs);
     let mut any_fail = false;
     let mut any_unverified = false;
     let mut all_success = true;
     for suite in &manifests {
-        // unique per invocation (process id is constant for the one app process → not unique)
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let log =
-            std::env::temp_dir().join(format!("at-bridge-test-{}-{nonce}.log", std::process::id()));
-        let f = match std::fs::File::create(&log) {
-            Ok(f) => f,
-            Err(e) => {
+        // Each suite's FIRST run gets its OWN fresh budget (NOT one shared whole-run deadline):
+        // a shared deadline let an early suite starve later suites into a near-instant FALSE
+        // "cold-compile timeout" + a needless retry, and mislabel a <1s starvation as ">{secs}s
+        // likely a cold compile". An infra error (temp create / clone / spawn / wait) is NEVER a
+        // test result → Unverified, log, move on.
+        let first_deadline = std::time::Instant::now() + budget;
+        let first = match run_suite_once(suite, git_root, first_deadline) {
+            Ok(r) => r,
+            Err(reason) => {
                 all_success = false;
                 any_unverified = true;
-                body.push_str(&format!("tests not run for {} ({e}) — UNVERIFIED\n", suite.display()));
+                body.push_str(&format!("{reason}\n"));
                 continue;
             }
         };
-        let ferr = match f.try_clone() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = std::fs::remove_file(&log);
-                all_success = false;
-                any_unverified = true;
-                body.push_str(&format!("tests not run for {} ({e}) — UNVERIFIED\n", suite.display()));
-                continue;
-            }
+        // On a COLD timeout, retry ONCE with a FRESH budget (env now warm, bytecode cached).
+        // A retry infra error leaves `retry = None` → honest Unverified via the fold.
+        let retry = if first.timed_out {
+            let retry_deadline = std::time::Instant::now() + budget;
+            run_suite_once(suite, git_root, retry_deadline).ok()
+        } else {
+            None
         };
-        let mut cmd = match suite {
-            TestSuite::Cargo(manifest) => {
-                let mut c = std::process::Command::new("cargo");
-                c.args(["test", "--manifest-path"]).arg(manifest).arg("--no-fail-fast");
-                c
+        let (fail, unverified, verdict) =
+            suite_run_disposition(suite, &first, retry.as_ref(), secs);
+        if fail {
+            all_success = false;
+            any_fail = true;
+        }
+        if unverified {
+            all_success = false;
+            any_unverified = true;
+        }
+        // The authoritative run for the body/tail: the warm retry if it completed, else `first`.
+        let winner = retry.as_ref().filter(|r| !r.timed_out).unwrap_or(&first);
+        if winner.timed_out {
+            // No completed run to tail (cold + warm both timed out, or first timed out with no
+            // clean retry): the fold already produced the UNVERIFIED line; record it alone.
+            body.push_str(&format!("{verdict}\n"));
+        } else {
+            if first.timed_out {
+                // Honesty breadcrumb: this verdict is from the WARM retry after the first attempt
+                // exceeded its budget. Expected for a cold env/compile build; if it recurs, the
+                // first attempt may be an intermittent hang masked by the retry — worth a look.
+                // (Token-safe: no "TIMED OUT"/"UNVERIFIED"/"FAILURE" so it can't trip body scans.)
+                body.push_str(
+                    "note: first attempt exceeded its budget; verdict taken from the warm retry\n",
+                );
             }
-            TestSuite::Pytest(argv) | TestSuite::Command(argv) => {
-                let mut c = std::process::Command::new(&argv[0]);
-                c.args(&argv[1..]);
-                c
-            }
-        };
-        let mut child = match cmd
-            .env("PATH", supervisor::harness_path())
-            .current_dir(git_root)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::from(f))
-            .stderr(std::process::Stdio::from(ferr))
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = std::fs::remove_file(&log);
-                all_success = false;
-                any_unverified = true;
-                body.push_str(&format!(
-                    "tests not run for {} ({e}) — runner unavailable; pane test claims UNVERIFIED\n",
-                    suite.display()
-                ));
-                continue;
-            }
-        };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-                Err(e) => {
-                    all_success = false;
-                    any_unverified = true;
-                    body.push_str(&format!("tests error for {} ({e}) — UNVERIFIED\n", suite.display()));
-                    let _ = std::fs::remove_file(&log);
-                    break None;
-                }
-            }
-        };
-        let output = std::fs::read_to_string(&log).unwrap_or_default();
-        let _ = std::fs::remove_file(&log);
-        match status {
-            None if std::time::Instant::now() >= deadline => {
-                all_success = false;
-                any_unverified = true;
-                body.push_str(&format!(
-                    "tests TIMED OUT (>240s, likely a cold compile) for {} — UNVERIFIED; do NOT treat as pass or fail\n",
-                    suite.display()
-                ));
-            }
-            None => {
-                // spawn/wait error already recorded above.
-            }
-            Some(st) => {
-                let (fail, unverified, verdict) =
-                    suite_disposition(suite, st.success(), st.code(), &output);
-                if fail {
-                    all_success = false;
-                    any_fail = true;
-                }
-                if unverified {
-                    all_success = false;
-                    any_unverified = true;
-                }
-                // bound the prompt — the tail carries this suite's "test result:" lines.
-                let lines: Vec<&str> = output.lines().collect();
-                let start = lines.len().saturating_sub(120);
-                body.push_str(&format!(
-                    "cmd: {}\n{}\n{verdict}\n",
-                    suite.display(),
-                    lines[start..].join("\n")
-                ));
-            }
+            // bound the prompt — the tail carries this suite's "test result:" lines.
+            let lines: Vec<&str> = winner.output.lines().collect();
+            let start = lines.len().saturating_sub(120);
+            body.push_str(&format!(
+                "cmd: {}\n{}\n{verdict}\n",
+                suite.display(),
+                lines[start..].join("\n")
+            ));
         }
     }
     // never-false-pass precedence: Fail > Unverified > Pass.
@@ -3134,14 +3335,20 @@ impl ClaudeUsage {
 /// `model`: `Some("claude-haiku-4-5")` pins a fast model for the latency-sensitive
 /// orchestrate split; `None` keeps the account default (used by fan-in, which is
 /// output-bound and wants the stronger default model — see synth-timeout-fix-A §5).
+/// `effort`: `Some("xhigh")` requests extra-high reasoning on the Opus fan-in/adjudicator
+/// (the once-per-run PRD synthesis); the latency-sensitive Haiku paths (orchestrate split,
+/// delegate fan-in) pass `None`. Routed through the memoized capability probe
+/// [`claude_supports_effort`] so a CLI predating `--effort` degrades to default thinking
+/// instead of failing the whole invocation.
 /// NOTE: `prompt` MUST stay the last arg. Never insert a variadic flag (`--tools`,
-/// `--disallowedTools`) before it — it would swallow the prompt. `--model` takes one
-/// value and is safe to insert here (verified empirically, CLI v2.1.167).
+/// `--disallowedTools`) before it — it would swallow the prompt. `--model` and `--effort`
+/// each take ONE value and are safe to insert here (verified empirically, CLI v2.1.18x).
 fn run_claude_capture(
     prompt: &str,
     deadline: std::time::Duration,
     model: Option<&str>,
     repo: Option<&Path>,
+    effort: Option<&str>,
 ) -> Result<String, String> {
     let cwd = resolve_synth_cwd(repo);
     let mut cmd = std::process::Command::new("claude");
@@ -3149,10 +3356,38 @@ fn run_claude_capture(
     if let Some(m) = model {
         cmd.args(["--model", m]);
     }
+    // --effort is fixed-arity (one value) → safe before the trailing prompt, exactly like
+    // --model. Gated on a memoized `claude --help` probe: an older CLI that lacks the flag
+    // runs at the account-default thinking level rather than rejecting the call outright
+    // (PRD-phase review risk #1 — runtime CLI version skew).
+    if let Some(e) = effort {
+        if claude_supports_effort() {
+            cmd.args(["--effort", e]);
+        }
+    }
     cmd.arg(prompt) // keep LAST
         .env("PATH", supervisor::harness_path())
         .current_dir(&cwd);
     run_capture_cmd(cmd, deadline)
+}
+
+/// Whether the runtime `claude` CLI accepts `--effort <level>` (added ~v2.1.18x). Probed ONCE
+/// via `claude --help` and memoized for the process lifetime. Fail-soft: a probe that can't run,
+/// or a help text without the flag, yields `false` → [`run_claude_capture`] omits `--effort`.
+/// Deliberately conservative — synthesis still runs (at default thinking) on an old CLI rather
+/// than every call dying on an unknown-flag error.
+fn claude_supports_effort() -> bool {
+    static SUPPORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTS.get_or_init(|| {
+        std::process::Command::new("claude")
+            .arg("--help")
+            .env("PATH", supervisor::harness_path())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("--effort"))
+            .unwrap_or(false)
+    })
 }
 
 /// Pull the `.result` document out of a `claude -p --output-format json` envelope.
@@ -3466,7 +3701,7 @@ fn escalate_conflicts_blocking(
     let dl = std::time::Duration::from_secs(SYNTH_DEADLINE_SECS);
     // Pass 2 — independent adversary (fresh context).
     let adv_prompt = build_adversary_prompt(goal, conflicts, evidence);
-    let Some(adversary) = run_claude_capture(&adv_prompt, dl, Some(SYNTH_ADJUDICATOR_MODEL), None)
+    let Some(adversary) = run_claude_capture(&adv_prompt, dl, Some(SYNTH_ADJUDICATOR_MODEL), None, Some(SYNTH_ADJUDICATOR_EFFORT))
         .ok()
         .and_then(|raw| claude_result_text(&raw))
     else {
@@ -3474,7 +3709,7 @@ fn escalate_conflicts_blocking(
     };
     // Pass 3 — final decide, weighing the adversary (fresh context).
     let dec_prompt = build_decide_prompt(goal, conflicts, &adversary, evidence);
-    let Some(decision) = run_claude_capture(&dec_prompt, dl, Some(SYNTH_ADJUDICATOR_MODEL), None)
+    let Some(decision) = run_claude_capture(&dec_prompt, dl, Some(SYNTH_ADJUDICATOR_MODEL), None, Some(SYNTH_ADJUDICATOR_EFFORT))
         .ok()
         .and_then(|raw| claude_result_text(&raw))
     else {
@@ -3712,8 +3947,11 @@ fn bridge_verify(state: tauri::State<AppState>, dir: String) -> Vec<PaneVerdictW
 /// Fan-in is OUTPUT-bound (generates a long final.md from large, already-inlined pane
 /// reports) — a weak model degrades synthesis quality and longer generation needs more
 /// wall-clock, so it keeps the account-default (stronger) model and a generous margin.
-/// Bumped 120→180 (the D43 kill is margin, not a slow-model mask as in the orchestrate split).
-const SYNTH_DEADLINE_SECS: u64 = 180;
+/// Bumped 120→180, then 180→240 when the Opus adjudicator went to `--effort xhigh` (06-19):
+/// extra-high reasoning spends more wall-clock thinking, so the D43 kill margin grows with it.
+/// Three serial passes (synthesis → adversary → decide) must still fit the socket read window
+/// `SYNTHESIZE_TIMEOUT` — 3×240=720 < 780.
+const SYNTH_DEADLINE_SECS: u64 = 240;
 
 /// The fan-in synthesizer doubles as the CONFLICT ADJUDICATOR (synthesis rule 4 makes it
 /// adjudicate → self-adversary → final-pick each cross-pane conflict), so it is pinned to the
@@ -3721,6 +3959,14 @@ const SYNTH_DEADLINE_SECS: u64 = 180;
 /// standing convention (selected via SWE-bench Verified 88.6% / LiveCodeBench). The user-facing
 /// fan-ins (bridge + MCP socket) use it; delegate keeps its own cost-tuned model.
 const SYNTH_ADJUDICATOR_MODEL: &str = "claude-opus-4-8";
+
+/// The fan-in/adjudicator also runs at EXTRA-HIGH reasoning effort. The user-facing intent
+/// "ultracode" maps here: the `claude` CLI exposes `--effort low|medium|high|xhigh|max` with NO
+/// `ultracode` value, and `xhigh` is the ceiling that stays safely under the per-pass kill timeout
+/// (`SYNTH_DEADLINE_SECS`) where `max` would risk overrunning it. Threaded ONLY to the Opus
+/// adjudicator calls (bridge + MCP fan-in + the two escalation passes); the latency-pinned Haiku
+/// paths (orchestrate split, delegate fan-in) pass `None`.
+const SYNTH_ADJUDICATOR_EFFORT: &str = "xhigh";
 
 /// Fan-in: read each pane's `<dir>/<pane>.md`, synthesize them (headless claude, same
 /// invocation discipline as `orchestrate`) into one final document, write `<dir>/final.md`,
@@ -3911,7 +4157,7 @@ async fn bridge_synthesize(
         // pasted self-reports + machine-collected git truth, not the live repo tree —
         // so it keeps the neutral $HOME cwd (None), unchanged by the Scout fix.
         // 06-10: pinned to Opus 4.8 — this fan-in is also the conflict ADJUDICATOR (rule 4).
-        run_claude_capture(&prompt, std::time::Duration::from_secs(SYNTH_DEADLINE_SECS), Some(SYNTH_ADJUDICATOR_MODEL), None)
+        run_claude_capture(&prompt, std::time::Duration::from_secs(SYNTH_DEADLINE_SECS), Some(SYNTH_ADJUDICATOR_MODEL), None, Some(SYNTH_ADJUDICATOR_EFFORT))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -4909,6 +5155,7 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
         std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
         Some(SYNTH_ADJUDICATOR_MODEL), // 06-10: Opus 4.8 — fan-in doubles as conflict adjudicator (rule 4)
         None,
+        Some(SYNTH_ADJUDICATOR_EFFORT), // 06-19: xhigh reasoning on the PRD adjudicator
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -5456,6 +5703,16 @@ const DELEGATE_WORKER_HARD_CAP_SECS: u64 = 2700;
 #[cfg(feature = "delegate-live")]
 const DELEGATE_POLL_SECS: u64 = 3;
 
+/// PRD-FAST settle deadlines (mcp-config `flywheel_prd_fast`): a PRD-build pass of deliberately
+/// small, single-file tasks should return in 1-2 min, not wait on the 15/45-min backstop. Base
+/// 90s, hard cap 180s. Progress-aware extension (`DELEGATE_EXTEND_SECS`) still applies, so a
+/// worker actively streaming at 90s earns more time up to the cap — fast tasks settle fast, a
+/// productive worker is never killed mid-fix.
+#[cfg(feature = "delegate-live")]
+const DELEGATE_PRD_DEADLINE_SECS: u64 = 90;
+#[cfg(feature = "delegate-live")]
+const DELEGATE_PRD_HARD_CAP_SECS: u64 = 180;
+
 /// True when ANY dispatched worker's stream log (`<dir>/<id>.log`) was modified within
 /// `window` — i.e. at least one worker is still actively streaming output. Pure FS reads
 /// → unit-testable with backdated mtimes.
@@ -5915,6 +6172,56 @@ fn flywheel_push_and_pr(
         return Err(format!("gh pr create failed: {}", String::from_utf8_lossy(&create.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&create.stdout).trim().to_string())
+}
+
+/// Capture the run's consolidated CODE CHANGE as a durable, inspectable ARTIFACT beside the
+/// report (Goal 3): the merged integration tree's diff vs `main` (`consolidated.patch`) — exactly
+/// what the PR carries (`flywheel_push_and_pr` opens `--base main`) — plus an `artifact.json`
+/// manifest binding it to the base/head commit oids, the dispatched panes, and the verdict word.
+///
+/// PROVENANCE / TRUST BOUNDARY (Goal 4, the secure framing): this artifact is a BYPRODUCT and an
+/// evidence RECORD. It is written AFTER the in-process `bridge_verdict` (minted by real test
+/// execution in this same controller thread) has already decided the outcome, and the PR ships
+/// from THAT verdict — never from this file. Nothing ever re-reads the artifact to re-derive or
+/// re-flip a verdict; doing so would make a PASS forgeable (any worker could write a manifest
+/// claiming Pass). The artifact only lets a human/auditor see + reuse the consolidated diff.
+/// Best-effort: any git/IO failure is logged-and-skipped, never fails the run.
+#[cfg(feature = "delegate-live")]
+fn emit_consolidated_artifact(
+    durable_dir: &Path,
+    integ_wt: &Path,
+    run_id: &str,
+    repo: &str,
+    verdict_wire: &str,
+    report_name: &str,
+    dispatched_ids: &[String],
+) -> Option<PathBuf> {
+    // The shipped diff is the integ tree vs `main` (the PR `--base`), the SAME two-dot comparison
+    // the no-op ship guard uses. On any shippable run HEAD==main (the branch-base gate blocks a
+    // parent checkout ahead of main), so `main HEAD` is precisely the workers' consolidated fix.
+    let patch = git_capture(integ_wt, &["diff", "main", "HEAD"])?;
+    let base_sha = git_capture(integ_wt, &["rev-parse", "main"]).map(|s| s.trim().to_string()).unwrap_or_default();
+    let head_sha = git_capture(integ_wt, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_default();
+    let _ = std::fs::write(durable_dir.join("consolidated.patch"), &patch);
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "run_id": run_id,
+        "repo": repo,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "integ_worktree": integ_wt.to_string_lossy(),
+        "panes": dispatched_ids,
+        "test_verdict": verdict_wire,
+        "report": report_name,
+        "consolidated_patch": "consolidated.patch",
+        "diff_bytes": patch.len(),
+        // RECORDS the verdict; never SUBSTITUTES for live execution. The PR shipped (or HELD) from
+        // the in-process bridge_verdict, not from this file. See the doc-comment trust boundary.
+        "shipped_from": "in-process-verdict",
+    });
+    let bytes = serde_json::to_vec_pretty(&manifest).ok()?;
+    let _ = std::fs::write(durable_dir.join("artifact.json"), bytes);
+    Some(durable_dir.to_path_buf())
 }
 
 /// Bridge SHIP tail — the missing last link of "ideate → team codes → fold → test → PR":
@@ -6477,10 +6784,19 @@ fn delegate_controller(
     // exited OR the deadline elapses. Re-check the kill-switch each tick. PROGRESS-AWARE: at
     // the deadline, a worker still STREAMING (log grew within the window) earns an extension
     // up to the hard cap — a silent hang still dies at the base deadline.
+    // PRD-FAST (mcp-config `flywheel_prd_fast`): tighten the base + hard cap so a small-task PRD
+    // pass settles in 1-2 min instead of the 15/45-min default. Pure timing — the progress-aware
+    // extension below still protects a worker that is actively streaming at the deadline.
+    let (base_secs, cap_secs) =
+        if read_mcp_config(&app.state::<AppState>().state_root).flywheel_prd_fast {
+            (DELEGATE_PRD_DEADLINE_SECS, DELEGATE_PRD_HARD_CAP_SECS)
+        } else {
+            (DELEGATE_WORKER_DEADLINE_SECS, DELEGATE_WORKER_HARD_CAP_SECS)
+        };
     let mut deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(DELEGATE_WORKER_DEADLINE_SECS);
+        std::time::Instant::now() + std::time::Duration::from_secs(base_secs);
     let hard_cap =
-        std::time::Instant::now() + std::time::Duration::from_secs(DELEGATE_WORKER_HARD_CAP_SECS);
+        std::time::Instant::now() + std::time::Duration::from_secs(cap_secs);
     let mut said_extending = false;
     loop {
         if cancelled() {
@@ -6504,8 +6820,8 @@ fn delegate_controller(
                     said_extending = true;
                     say_back(&format!(
                         "[delegate] {}m deadline reached but worker(s) are still streaming — extending while progress continues (hard cap {}m)",
-                        DELEGATE_WORKER_DEADLINE_SECS / 60,
-                        DELEGATE_WORKER_HARD_CAP_SECS / 60
+                        base_secs / 60,
+                        cap_secs / 60
                     ));
                 }
             } else {
@@ -6989,6 +7305,25 @@ fn flywheel_tail(
                 let dest = dir.join(name);
                 if std::fs::copy(&res.path, &dest).is_ok() { dest } else { res.path.clone() }
             };
+            // Goal 3/4: capture the consolidated code change as a durable artifact BESIDE the
+            // report — a byproduct/evidence record, NOT a verdict the PR re-trusts (the ship below
+            // still fires from the same-process bridge_verdict). Emitted for HELD runs too (the fold
+            // happened; the diff is worth inspecting). Best-effort — never fails the run.
+            if write_mode {
+                if let Some(integ_wt) = read_integration_target(&dirp) {
+                    let durable = report_path
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| state_sibling(&app.state::<AppState>().state_root, "flywheel-reports").join(run_id));
+                    let report_name = res.path.file_name().and_then(|s| s.to_str()).unwrap_or("final.md");
+                    if let Some(art) = emit_consolidated_artifact(&durable, &integ_wt, run_id, repo, res.wire, report_name, dispatched_ids) {
+                        say_back(&format!(
+                            "[flywheel] consolidated artifact written → {}/consolidated.patch (+ artifact.json)",
+                            art.to_string_lossy()
+                        ));
+                    }
+                }
+            }
             // Human/agent-legible outcome WORD + run cost + the DURABLE report path (final.md on
             // Pass/advisory, final.HELD.md on Hold/Reject) — never the old byte-identical line.
             let digest = format!(
@@ -7196,6 +7531,7 @@ fn run_synthesis_capture(prompt: &str) -> Result<(String, ClaudeUsage), String> 
             std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
             Some(SYNTH_MODEL),
             None,
+            None, // delegate fan-in stays on fast Haiku at default effort
         )?;
         let v: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("bad envelope: {e}"))?;
@@ -9164,6 +9500,7 @@ mod orchestrate_tests {
                 std::time::Duration::from_secs(ORCH_DEADLINE_SECS),
                 Some(ORCH_MODEL),
                 None,
+                None,
             )
             .expect("claude capture failed (CLI/network/auth?)");
             parse_orchestration(&raw, &known).expect("parse failed")
@@ -10778,6 +11115,103 @@ mod synth_timeout_tests {
         let c = TestSuite::Command(vec!["true".into()]);
         let (f, u, _) = suite_disposition(&c, false, Some(5), "");
         assert!(f && !u, "non-zero command gate = Fail regardless of code");
+    }
+
+    // Cold-compile honesty (the false-HOLD fix): a pytest suite that TIMES OUT cold but exits 0
+    // on the warm retry MUST record Pass — never Unverified. PURE — hand-built SuiteRun values,
+    // no subprocess; the retry/verdict DECISION is isolated in `suite_run_disposition`.
+    #[test]
+    fn cold_timeout_then_warm_exit0_is_pass_not_unverified() {
+        let py = TestSuite::Pytest(vec![
+            "uv".into(), "run".into(), "--all-extras".into(),
+            "python".into(), "-m".into(), "pytest".into(),
+            "-q".into(), "--color=no".into(), "-o".into(), "addopts=".into(),
+        ]);
+        let cold = SuiteRun { timed_out: true, success: false, code: None, output: String::new() };
+
+        // cold timeout, warm retry exits 0 → Pass (NOT Unverified). The whole fix.
+        let warm_ok = SuiteRun { timed_out: false, success: true, code: Some(0), output: "1280 passed".into() };
+        let (fail, unverified, line) = suite_run_disposition(&py, &cold, Some(&warm_ok), 240);
+        assert!(!fail, "warm exit 0 is not a failure");
+        assert!(!unverified, "warm exit 0 after a cold timeout must NOT be Unverified (the false-HOLD bug)");
+        assert!(line.contains("SUCCESS"), "verdict line reflects the warm pass, got: {line}");
+
+        // and the loop's final fold lands on Pass.
+        let any_fail = fail;
+        let any_unverified = unverified;
+        let all_success = !fail && !unverified;
+        let verdict = if any_fail { TestVerdict::Fail }
+            else if any_unverified || !all_success { TestVerdict::Unverified }
+            else { TestVerdict::Pass };
+        assert_eq!(verdict, TestVerdict::Pass, "cold-timeout→warm-pass must be Pass");
+
+        // honesty floor: cold timeout with NO retry stays Unverified, naming the budget.
+        let (f2, u2, l2) = suite_run_disposition(&py, &cold, None, 240);
+        assert!(!f2 && u2, "cold timeout, no retry => Unverified (not pass, not fail)");
+        assert!(l2.contains("240") && l2.contains("UNVERIFIED"), "timeout line names the budget: {l2}");
+
+        // a WARM retry that exits 1 is a REAL Fail — never laundered to Unverified.
+        let warm_fail = SuiteRun { timed_out: false, success: false, code: Some(1), output: "1 failed, 5 passed".into() };
+        let (f3, u3, _) = suite_run_disposition(&py, &cold, Some(&warm_fail), 240);
+        assert!(f3 && !u3, "warm retry exit 1 = real Fail");
+
+        // double timeout (cold + warm both killed) = honest Unverified, never a false pass —
+        // and for Cargo the timeout-first branch must NOT fall through to the `_` Fail arm.
+        let cargo = TestSuite::Cargo(std::path::PathBuf::from("Cargo.toml"));
+        let (f4, u4, l4) = suite_run_disposition(&cargo, &cold, Some(&cold), 240);
+        assert!(!f4 && u4 && l4.contains("UNVERIFIED"), "double timeout = Unverified, never Fail/Pass");
+    }
+
+    // prewarm_command: the cold env/compile build is hoisted out of the timed window. A uv pytest
+    // suite reuses the SAME argv (no detection duplication) + `--collect-only`; a uv command gate
+    // that invokes pytest gets the same `--collect-only` warm, any other opaque uv command gets
+    // `uv sync --frozen`; a cargo suite warms its test-binary compile via `cargo build --tests`;
+    // plain `python3 -m pytest` / non-uv commands need no prewarm. PURE — no subprocess.
+    #[test]
+    fn prewarm_command_warms_uv_and_cargo_not_plain() {
+        let uv_py = TestSuite::Pytest(vec![
+            "uv".into(), "run".into(), "--all-extras".into(),
+            "python".into(), "-m".into(), "pytest".into(),
+            "-q".into(), "--color=no".into(), "-o".into(), "addopts=".into(),
+        ]);
+        let pw = prewarm_command(&uv_py).expect("uv pytest suite should prewarm");
+        assert_eq!(pw[0], "uv", "prewarm reuses the original uv argv head");
+        assert!(
+            pw.starts_with(&["uv".to_string(), "run".to_string(), "--all-extras".to_string()]),
+            "prewarm keeps the original argv prefix, got: {pw:?}"
+        );
+        assert_eq!(pw.last().map(String::as_str), Some("--collect-only"), "prewarm collects, runs nothing: {pw:?}");
+
+        // uv command gate that IS pytest → warm the same entrypoint with --collect-only.
+        let uv_pytest_cmd = TestSuite::Command(vec!["uv".into(), "run".into(), "pytest".into(), "-q".into()]);
+        assert_eq!(
+            prewarm_command(&uv_pytest_cmd),
+            Some(vec!["uv".into(), "run".into(), "pytest".into(), "-q".into(), "--collect-only".into()]),
+            "uv pytest command gate warms via the same entrypoint + --collect-only"
+        );
+
+        // opaque uv command (not pytest) → env-only warm via uv sync --frozen.
+        let uv_opaque = TestSuite::Command(vec!["uv".into(), "run".into(), "mypy".into()]);
+        assert_eq!(
+            prewarm_command(&uv_opaque),
+            Some(vec!["uv".into(), "sync".into(), "--all-extras".into(), "--frozen".into()]),
+            "opaque uv command gate prewarms via uv sync --frozen"
+        );
+
+        // cargo → warm the test-binary compile (the cold cost) without running tests.
+        assert_eq!(
+            prewarm_command(&TestSuite::Cargo(std::path::PathBuf::from("crate/Cargo.toml"))),
+            Some(vec![
+                "cargo".into(), "build".into(), "--tests".into(),
+                "--manifest-path".into(), "crate/Cargo.toml".into(),
+            ]),
+            "cargo suite warms its test-binary compile"
+        );
+
+        // non-uv python + non-uv command → no prewarm (interpreter present / opaque).
+        let plain = TestSuite::Pytest(vec!["python3".into(), "-m".into(), "pytest".into(), "-q".into()]);
+        assert_eq!(prewarm_command(&plain), None, "python3 suite needs no prewarm");
+        assert_eq!(prewarm_command(&TestSuite::Command(vec!["make".into(), "test".into()])), None);
     }
 
     // Progress-aware settle: a worker whose log was JUST written counts as streaming; a
