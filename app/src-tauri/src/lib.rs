@@ -2239,6 +2239,48 @@ fn contain_in_worktree(worktree_root: &std::path::Path, rel: &str) -> Result<Pat
     Ok(canon)
 }
 
+/// Paths readable by `read_text_file`: markdown/json artifacts under a Bridge run dir
+/// (`<repo>/bridge/<run>/…` or the App Support `agent-teams-bridge/` fallback). Pure →
+/// unit-testable on a tempdir.
+fn contain_in_bridge_readable(path: &std::path::Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("path not accessible: {e}"))?;
+    if !canon.is_file() {
+        return Err("path is not a regular file".into());
+    }
+    let name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !(name.ends_with(".md") || name == "integration.json") {
+        return Err("only .md and integration.json are readable".into());
+    }
+    if let Some(base) = default_state_root()
+        .parent()
+        .map(|p| p.join("agent-teams-bridge"))
+    {
+        if let Ok(b) = base.canonicalize() {
+            if canon.starts_with(&b) {
+                return Ok(canon);
+            }
+        }
+    }
+    let comps: Vec<_> = canon.components().collect();
+    for (i, c) in comps.iter().enumerate() {
+        if matches!(c, Component::Normal(os) if os.to_str() == Some("bridge")) {
+            if let Some(Component::Normal(run)) = comps.get(i + 1) {
+                let seg = run.to_string_lossy();
+                if !seg.is_empty() && seg == sanitize_run_label(&seg) {
+                    return Ok(canon);
+                }
+            }
+        }
+    }
+    Err("path not under an allowed bridge run directory".into())
+}
+
 /// READ-ONLY: the changed-file list for a pane's worktree (`git status --porcelain`).
 /// (async): git subprocess.
 #[tauri::command(async)]
@@ -2304,17 +2346,17 @@ fn diff_read_file(
     std::fs::read_to_string(&safe).map_err(|e| e.to_string())
 }
 
-/// READ-ONLY: an absolute file's text contents, for the Bridge→Flywheel seam — load a
-/// synthesized PRD (`<repo>/bridge/<run>/final.md`) into the Flywheel goal field. Same-user
-/// desktop trust model as `open_external` (which already opens an arbitrary path); capped so a
-/// pathological file can't blow the webview. No write path.
+/// READ-ONLY: text contents of a Bridge run artifact (`final.md`, pane reports,
+/// `integration.json`). Path must resolve under `<repo>/bridge/<run>/…` or the App
+/// Support bridge fallback — NOT an arbitrary absolute path. Capped at 4 MB.
 #[tauri::command]
 fn read_text_file(path: String) -> Result<String, String> {
-    let md = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    let safe = contain_in_bridge_readable(std::path::Path::new(&path))?;
+    let md = std::fs::metadata(&safe).map_err(|e| e.to_string())?;
     if md.len() > 4_000_000 {
         return Err("file too large to load".into());
     }
-    std::fs::read_to_string(&path).map_err(|e| e.to_string())
+    std::fs::read_to_string(&safe).map_err(|e| e.to_string())
 }
 
 /// Run the integration suite ONCE, time-boxed (Plan 07-01 / P0-A; retargeted in 07-04).
@@ -8021,6 +8063,27 @@ mod diff_viewer_tests {
         assert!(contain_in_worktree(&wt, "../escape.txt").is_err());
         assert!(contain_in_worktree(&wt, "/etc/hosts").is_err());
         assert!(contain_in_worktree(&wt, "../../etc/hosts").is_err());
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn read_text_file_stays_in_bridge_run_dirs() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("at-bridge-read-{}-{nonce}", std::process::id()));
+        let run = base.join("myrepo").join("bridge").join("run-2026");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("final.md"), "# ok").unwrap();
+        std::fs::write(run.join("integration.json"), "{}").unwrap();
+        std::fs::write(base.join("secret.md"), "nope").unwrap();
+
+        assert!(contain_in_bridge_readable(&run.join("final.md")).is_ok());
+        assert!(contain_in_bridge_readable(&run.join("integration.json")).is_ok());
+        assert!(contain_in_bridge_readable(&base.join("secret.md")).is_err());
+        assert!(contain_in_bridge_readable(std::path::Path::new("/etc/hosts")).is_err());
 
         std::fs::remove_dir_all(&base).ok();
     }
