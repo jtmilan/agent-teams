@@ -11,6 +11,9 @@ path = "src/lib.rs"
 # Task 2 (lib + normalize tests) is intentionally dependency-free so `cargo test`
 # runs offline. Task 4 (watcher + CLI) adds serde_json + notify for the bin target.
 [dependencies]
+# graceful-shutdown: SIGINT/SIGTERM handler for the standalone `adapter` watch loop.
+# Already in the workspace (app crate); std has no signal API.
+libc = "0.2"
 
 # Test-only: 16-01 inject_mcp_config tests parse the rendered config to assert the
 # command + AGENT_TEAMS_STATE_DIR env shape. The shipped lib stays std-only — this

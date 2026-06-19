@@ -33,6 +33,18 @@ use std::sync::Mutex;
 use supervisor::{add_worktree, freshen_worktree, remove_worktree, Harness, Supervisor, WorkspaceSpec};
 use tauri::{Emitter, Manager};
 
+/// Lock a `Mutex` recovering from poison instead of panicking. A panic in ANY thread
+/// while holding a mutex poisons it; a plain `.lock().unwrap()` then panics every
+/// subsequent locker — fatal for the detached HUD/admission timer (an infinite loop
+/// with no panic boundary), where it silently kills the thread (no restart): the tray
+/// badge freezes and pending panes stop being admitted. The data behind these mutexes
+/// (live-pane map, caps, pending queue) stays consistent across a poison, so recovering
+/// the guard is correct. Mirrors `pump_reader`'s p1 pattern in core/supervisor.
+#[inline]
+fn lock_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct AppState {
     sups: Mutex<HashMap<String, Supervisor>>,
     // id -> Some((git_root, worktree_root)) for cleanup on close; None = ran in
@@ -101,6 +113,12 @@ struct AppState {
     // kill command (or the ceiling→0 poll) can signal an in-flight run (FR-14).
     #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
     delegate_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // T2.2 graceful shutdown: ONE process-wide stop flag flipped from the Tauri
+    // RunEvent::Exit/ExitRequested hook. The HUD/admission timer + the UDS/HTTP
+    // accept loops poll it cooperatively so they stop spinning on app quit (best-
+    // effort, threads are detached — NOT a hard join barrier). Mirrors the
+    // delegate_cancel Arc<AtomicBool> precedent above. Relaxed ordering is fine.
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Phase-16: live HEADLESS delegate workers (`claude -p`), keyed by worker id. NOT in
     // `sups` (they aren't PTY Supervisors) → invisible to the rail/queue/orchestrate (so no
     // stale empty tab); the guard kills the child + sweeps the worktree on retire.
@@ -129,11 +147,29 @@ struct HeadlessWorker {
 struct Dictation {
     /// Set by `stop_dictation` to tell the capture thread to drop the stream + finalize.
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Joined by `stop_dictation` to wait for the WAV to be flushed/finalized.
-    handle: std::thread::JoinHandle<Result<(), String>>,
+    /// Joined to wait for the WAV to be flushed/finalized. `take()`n by whichever of
+    /// `stop_dictation` or `Drop` runs first; the other sees `None` and skips the join
+    /// (double-stop guard). `Option` is load-bearing: `Drop` only has `&mut self` and so
+    /// must `.take()` the handle to move it into `JoinHandle::join(self)`.
+    handle: Option<std::thread::JoinHandle<Result<(), String>>>,
     /// The raw-capture WAV (device-native rate/format) the thread writes; downsampled
     /// to whisper's 16 kHz mono s16le by `stop_dictation` via afconvert.
     raw_wav: PathBuf,
+}
+
+impl Drop for Dictation {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        // Signal the capture thread to drop the cpal stream + finalize the WAV.
+        // Idempotent: a prior `stop_dictation` may already have set this true.
+        self.stop.store(true, Ordering::Relaxed);
+        // Join only if the handle was not already taken (by `stop_dictation`).
+        // Drop MUST NOT panic: swallow both the join error (thread panic) and the
+        // inner WAV-finalize Result — there is no caller to surface them to.
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// One persisted worktree record (JSONL line in the registry file).
@@ -429,23 +465,72 @@ fn codex_cache_models() -> Option<Vec<String>> {
 /// spawn-error / non-zero exit / timeout / empty-parse → None → the caller returns "fallback" and
 /// the UI uses its curated tiles. Never blocks beyond the timeout; never burns credits.
 fn run_model_list(program: &str, args: &[&str], parse: fn(&str) -> Vec<String>) -> Option<Vec<String>> {
+    run_model_list_with_timeout(program, args, parse, std::time::Duration::from_secs(8))
+}
+
+/// Timeout-parameterized core of `run_model_list` (the public wrapper pins 8s). Extracted so the
+/// timeout/kill path is testable with a tiny duration against a deliberately-slow program without
+/// waiting the full production timeout. Behavior is otherwise identical to the wrapper.
+fn run_model_list_with_timeout(
+    program: &str,
+    args: &[&str],
+    parse: fn(&str) -> Vec<String>,
+    timeout: std::time::Duration,
+) -> Option<Vec<String>> {
+    use std::io::Read;
     use std::sync::mpsc;
-    let (tx, rx) = mpsc::channel();
+    use std::sync::{Arc, Mutex};
+    // Share the spawned child with the caller so the timeout path can kill it (the old
+    // `Command::output()` left an un-killed child to leak on recv_timeout expiry).
+    let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+    let (tx, rx) = mpsc::channel::<Option<(std::process::ExitStatus, String)>>();
     let prog = program.to_string();
     let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let thread_slot = Arc::clone(&child_slot);
     std::thread::spawn(move || {
-        let out = std::process::Command::new(&prog)
+        let spawned = std::process::Command::new(&prog)
             .args(&argv)
             .env("PATH", supervisor::harness_path()) // trusted harness PATH, like flywheel_push_and_pr
-            .output();
-        let _ = tx.send(out);
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = tx.send(None);
+                return;
+            }
+        };
+        // Take stdout BEFORE handing the Child to the shared slot so the reader owns the
+        // pipe while the caller's timeout path retains the kill handle.
+        let mut stdout = child.stdout.take();
+        *lock_recover(&thread_slot) = Some(child);
+        let mut buf = String::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = out.read_to_string(&mut buf);
+        }
+        // Reap via the shared slot (the kill path may have already taken it).
+        let status = lock_recover(&thread_slot)
+            .as_mut()
+            .and_then(|c| c.wait().ok());
+        let _ = tx.send(status.map(|st| (st, buf)));
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(8)) {
-        Ok(Ok(o)) if o.status.success() => {
-            let parsed = parse(&String::from_utf8_lossy(&o.stdout));
+    match rx.recv_timeout(timeout) {
+        Ok(Some((status, stdout))) if status.success() => {
+            let parsed = parse(&stdout);
             (!parsed.is_empty()).then_some(parsed)
         }
-        _ => None,
+        // Timeout (RecvTimeoutError) or spawn/wait failure / non-zero exit → no models.
+        // On timeout the reader thread is still blocked on stdout; kill the child so it
+        // (and the thread) can finish instead of leaking.
+        _ => {
+            if let Some(mut child) = lock_recover(&child_slot).take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            None
+        }
     }
 }
 
@@ -2617,6 +2702,8 @@ fn run_authoritative_tests(target: &std::path::Path) -> TestOutcome {
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
                 Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
                     all_success = false;
                     any_unverified = true;
                     body.push_str(&format!("tests error for {} ({e}) — UNVERIFIED\n", suite.display()));
@@ -2758,6 +2845,8 @@ fn run_capture_cmd(
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 cleanup();
                 return Err(format!("synthesis error: {e}"));
             }
@@ -4174,18 +4263,32 @@ fn should_speak(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
-/// Spawn a program DETACHED (fire-and-forget). Returns immediately — it NEVER
-/// `.wait()`s the child, so a long-running utterance can't block the caller — and
-/// swallows any spawn error (a missing binary must not surface). stdin/out/err are
-/// nulled so the child neither inherits nor blocks on the app's handles. The `Child`
-/// is dropped un-waited; the short-lived `say` process is reaped by the OS.
+/// Spawn a program DETACHED (fire-and-forget) so it leaves NO zombie. Returns
+/// immediately — a long-running utterance can't block the caller — and swallows any
+/// spawn error (a missing binary must not surface). stdin/out/err are nulled so the
+/// child neither inherits nor blocks on the app's handles.
+///
+/// Mechanism: spawn the child normally (no `unsafe`, no `fork`/`pre_exec`), then hand
+/// its `Child` handle to a dedicated REAPER thread that blocks on `child.wait()`. The
+/// `say` child is short-lived, so the reaper exits promptly — no zombie, no leaked
+/// process. The caller returns at once because the wait happens off-thread.
 fn spawn_detached(program: &str, args: &[String]) {
-    let _ = std::process::Command::new(program)
-        .args(args)
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+
+    // Spawn normally. On error, do nothing — same best-effort contract as before
+    // (a missing binary or a failed spawn must not surface to the caller).
+    if let Ok(mut child) = cmd.spawn() {
+        // Reap on a background thread so we never block the caller. The child is
+        // short-lived; the reaper thread blocks on wait() and then exits, leaving
+        // no zombie and no leaked process.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 /// Speak `text` aloud via macOS `/usr/bin/say`, NON-BLOCKING. Fire-and-forget:
@@ -5797,7 +5900,12 @@ fn spawn_coordinator_worker(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
-            Err(e) => return Err(format!("coordinator worker wait error: {e}")),
+            Err(e) => {
+                let _ = std::process::Command::new("/bin/kill").args(["-9", &format!("-{pgid}")]).output();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("coordinator worker wait error: {e}"));
+            }
         }
     }
 }
@@ -6747,9 +6855,20 @@ fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) 
     eprintln!("[agent-teams] mcp socket listening at {}", path.display());
 
     std::thread::spawn(move || {
+        // App-lifetime listener: no in-loop cancellation — the OS reclaims it on
+        // process exit (RunEvent::Exit unlinks the socket file).
         for conn in listener.incoming() {
             match conn {
-                Ok(stream) => serve_socket_conn(&app, stream),
+                Ok(stream) => {
+                    // Contain a panic in ANY request handler to THIS connection — a panic
+                    // must never unwind out and kill the listener thread (reads would die).
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        serve_socket_conn(&app, stream)
+                    }));
+                    if r.is_err() {
+                        eprintln!("[agent-teams] mcp socket: handler panicked (continuing)");
+                    }
+                }
                 Err(e) => {
                     eprintln!("[agent-teams] mcp socket: accept error: {e} (continuing)");
                 }
@@ -7025,11 +7144,20 @@ fn spawn_http_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
     eprintln!("[agent-teams] mcp http listening at 127.0.0.1:{bound_port} (Bearer + Host/Origin gated)");
 
     std::thread::spawn(move || {
+        // App-lifetime listener: no in-loop cancellation — the OS reclaims it on
+        // process exit (RunEvent::Exit unlinks the socket file).
         for mut req in server.incoming_requests() {
-            let resp = serve_http_request(&app, &mut req, &state_root, bound_port);
-            // Contain a respond() error to THIS request — never kill the listener.
-            if let Err(e) = req.respond(resp) {
-                eprintln!("[agent-teams] mcp http: respond error: {e} (continuing)");
+            // Contain a panic in the request handler to THIS request — a panic must
+            // never unwind out and kill the listener thread (HTTP would go dark).
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let resp = serve_http_request(&app, &mut req, &state_root, bound_port);
+                // Contain a respond() error to THIS request — never kill the listener.
+                if let Err(e) = req.respond(resp) {
+                    eprintln!("[agent-teams] mcp http: respond error: {e} (continuing)");
+                }
+            }));
+            if r.is_err() {
+                eprintln!("[agent-teams] mcp http: handler panicked (continuing)");
             }
         }
     });
@@ -7368,7 +7496,7 @@ fn start_dictation(state: tauri::State<AppState>) -> Result<(), String> {
     // generous timeout so a slow first-time TCC prompt doesn't false-fail.
     match ready_rx.recv_timeout(std::time::Duration::from_secs(15)) {
         Ok(Ok(())) => {
-            *state.dictation.lock().unwrap() = Some(Dictation { stop, handle, raw_wav });
+            *state.dictation.lock().unwrap() = Some(Dictation { stop, handle: Some(handle), raw_wav });
             Ok(())
         }
         Ok(Err(e)) => {
@@ -7392,16 +7520,17 @@ fn start_dictation(state: tauri::State<AppState>) -> Result<(), String> {
 #[tauri::command]
 fn stop_dictation(state: tauri::State<AppState>) -> Result<String, String> {
     use std::sync::atomic::Ordering;
-    let d = state
+    let mut d = state
         .dictation
         .lock()
         .unwrap()
         .take()
         .ok_or("no dictation in progress")?;
     d.stop.store(true, Ordering::Relaxed);
-    d.handle
-        .join()
-        .map_err(|_| "dictation capture thread panicked".to_string())??;
+    if let Some(h) = d.handle.take() {
+        h.join()
+            .map_err(|_| "dictation capture thread panicked".to_string())??;
+    }
     let out = dictation_wav_path();
     let _ = std::fs::remove_file(&out);
     let status = std::process::Command::new("/usr/bin/afconvert")
@@ -7556,6 +7685,9 @@ pub fn run() {
                 delegation_in_flight: Mutex::new(None),
                 worker_registry: Mutex::new(HashMap::new()),
                 delegate_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                // T2.2: process-wide stop flag, clear at launch. Flipped from the
+                // RunEvent::Exit/ExitRequested hook at the end of `run()`.
+                shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 headless_workers: Mutex::new(HashMap::new()),
             });
 
@@ -7655,6 +7787,12 @@ pub fn run() {
             // the window is focused. Edge-triggered via a prev-set; `prev` is updated
             // every tick (even when focused) so a persisting block won't fire later.
             let timer_handle = app.handle().clone();
+            // T2.2: clone the process stop flag so the timer can exit cooperatively on
+            // app quit (one-tick ~1s worst-case latency; the sleep already bounds spin).
+            let timer_shutdown = {
+                let st = app.state::<AppState>();
+                st.shutdown.clone()
+            };
             std::thread::spawn(move || {
                 use tauri_plugin_notification::NotificationExt;
                 let mut prev: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -7665,9 +7803,14 @@ pub fn run() {
                 let mut announced: Option<u64> = None;
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(1000));
+                    // T2.2: cooperative exit on app quit (checked first thing after the
+                    // tick sleep so a quit stops the timer within ~1s).
+                    if timer_shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     let live: std::collections::HashSet<String> = {
                         let st = timer_handle.state::<AppState>();
-                        let g = st.sups.lock().unwrap();
+                        let g = lock_recover(&st.sups);
                         g.keys().cloned().collect()
                     };
                     let rows = compute_queue(&state_root_timer, Some(&live));
@@ -7702,7 +7845,7 @@ pub fn run() {
                     // A spawn error drops that pending entry (logged), never blocks.
                     {
                         let st = timer_handle.state::<AppState>();
-                        let max = *st.max_concurrent.lock().unwrap();
+                        let max = *lock_recover(&st.max_concurrent);
                         // Derive the working count from the `rows` THIS tick already
                         // computed (perf-2026-06-10): `compute_queue(_, Some(&live))`
                         // is the same full state scan `working_count` would redo,
@@ -7714,7 +7857,7 @@ pub fn run() {
                         let _ = admit_pending(
                             wc,
                             max,
-                            || st.pending.lock().unwrap().pop_front(),
+                            || lock_recover(&st.pending).pop_front(),
                             |ps: &PendingSpawn| {
                                 let r = do_spawn(st.inner(), ps);
                                 match &r {
@@ -7823,8 +7966,40 @@ pub fn run() {
             #[cfg(unix)]
             mcp_http_reveal_token
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        // T2.2 graceful shutdown + T3.2 socket cleanup: build then run-with-callback so
+        // we get the RunEvent hook. On ExitRequested/Exit (tray "Quit" → app.exit(0),
+        // window-close, programmatic app.exit) flip the process stop flag so the
+        // detached HUD timer stops spinning, AND best-effort unlink the stale UDS
+        // socket + HTTP port file (clean-quit hygiene; the unlink-before-bind in
+        // spawn_socket_listener remains the crash-recovery path — the two are
+        // complementary). The UDS/HTTP accept loops are app-lifetime (no in-loop
+        // cancellation) — the OS reclaims their blocking accept on process exit.
+        // Cooperative/best-effort: threads are detached, no join — never panic in the
+        // exit handler.
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            // Match only Exit (post-commit): ExitRequested can be vetoed (e.g. future close-to-tray), which would wrongly kill the listeners while the app keeps running.
+            if matches!(event, tauri::RunEvent::Exit) {
+                app_handle
+                    .state::<AppState>()
+                    .shutdown
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                // Recompute the deterministic sibling paths from the same source the
+                // listeners bind against, and best-effort unlink. Do NOT remove the
+                // HTTP token file — it is an intentionally persisted at-rest secret.
+                #[cfg(unix)]
+                {
+                    let sr = default_state_root();
+                    if let Some(p) = socket_path(&sr) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    if let Some(pp) = http_port_path(&sr) {
+                        let _ = std::fs::remove_file(pp);
+                    }
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -9274,6 +9449,155 @@ mod voice_tests {
         spawn_detached("/nonexistent/definitely-not-a-real-binary", &["x".to_string()]); // must not panic
         speak(String::new()); // no-op, returns ()
         speak("   ".to_string()); // whitespace → no-op
+    }
+
+    // Zombie invariant: the reaper thread must leave NO un-reaped child of THIS
+    // process. We spawn many fast-exiting children (`/usr/bin/true` dies at once →
+    // the per-spawn reaper thread `wait()`s and reaps it). After a settle, assert no
+    // process whose ppid == our pid is in a zombie (STAT starts with 'Z') state. We
+    // filter on ppid==own_pid so a sibling test's legitimate child can't race this
+    // (cargo runs tests in parallel threads of ONE process — a process-global
+    // `waitpid(-1)` would be racy; ppid-filtered `ps` is parallel-safe).
+    #[test]
+    fn spawn_detached_leaves_no_zombie_after_many_calls() {
+        let my_pid = std::process::id();
+        for _ in 0..20 {
+            spawn_detached("/usr/bin/true", &[]);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=,ppid=", "-ax"])
+            .output()
+            .expect("ps runs");
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let mut cols = line.split_whitespace();
+            let (Some(stat), Some(ppid)) = (cols.next(), cols.next()) else {
+                continue;
+            };
+            if ppid == my_pid.to_string() {
+                assert!(
+                    !stat.starts_with('Z'),
+                    "found un-reaped zombie child of pid {my_pid}: stat={stat:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod model_list_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    // Regression for PR #202 (run_model_list timeout leak): the timeout path must
+    // (a) return None at ~the timeout, NOT after the slow child's full runtime, and
+    // (b) KILL the spawned child so neither the child nor the reader thread leaks
+    // (the old `Command::output()` left an un-killed child on recv_timeout expiry).
+    //
+    // We run a deliberately-slow program (`/bin/sleep`, absolute path so harness PATH
+    // is irrelevant) with a TINY 200ms timeout. The parse fn is never reached (the
+    // child never exits within the window), so it returns the input verbatim as a
+    // single "model" — we only assert the None/timing/kill contract.
+    fn passthrough(s: &str) -> Vec<String> {
+        if s.is_empty() { vec![] } else { vec![s.to_string()] }
+    }
+
+    // Count live (non-zombie) `sleep` processes whose full argv matches our UNIQUE
+    // marker arg AND that are direct children of THIS test process. The marker keeps
+    // us from colliding with sibling tests that also spawn `sleep` in parallel
+    // (cargo runs tests as threads of ONE process), so the count cleanly isolates
+    // the single child this test spawned.
+    fn live_marked_sleep_children(marker: &str, my_pid: &str) -> usize {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=,ppid=,args=", "-ax"])
+            .output()
+            .expect("ps runs");
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .filter(|line| {
+                let mut cols = line.split_whitespace();
+                let (Some(stat), Some(ppid)) = (cols.next(), cols.next()) else {
+                    return false;
+                };
+                let args = cols.collect::<Vec<_>>().join(" ");
+                ppid == my_pid
+                    && !stat.starts_with('Z')
+                    && args.contains("sleep")
+                    && args.contains(marker)
+            })
+            .count()
+    }
+
+    #[test]
+    fn run_model_list_times_out_fast_and_kills_the_child() {
+        // A long, unlikely-to-collide sleep duration doubles as a unique argv marker
+        // so the post-run scan can pinpoint THIS test's child among parallel siblings.
+        const MARKER: &str = "987654";
+        let my_pid = std::process::id().to_string();
+        let timeout = Duration::from_millis(200);
+
+        let start = Instant::now();
+        let result = run_model_list_with_timeout("/bin/sleep", &[MARKER], passthrough, timeout);
+        let elapsed = start.elapsed();
+
+        // (a) timeout → None, and it returned at ~the timeout, NOT the child's full runtime.
+        assert!(result.is_none(), "slow child must time out to None, got {result:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "returned after {elapsed:?} — must honor the {timeout:?} timeout, not the child's full runtime"
+        );
+
+        // (b) the spawned `sleep {MARKER}` child must be KILLED (and reaped), not left
+        // to linger for its full duration. The kill path inside the fn does kill()+wait()
+        // synchronously before returning, so by now it must be gone. Small settle margin.
+        std::thread::sleep(Duration::from_millis(300));
+        let lingering = live_marked_sleep_children(MARKER, &my_pid);
+        assert_eq!(
+            lingering, 0,
+            "found {lingering} lingering `sleep {MARKER}` child(ren) of pid {my_pid} — the timed-out child was not killed"
+        );
+    }
+
+    // Regression for PR #202 (catch_unwind containment in the UDS/HTTP accept loops):
+    // both `serve_socket_conn` and `serve_http_request` are invoked inside
+    // `std::panic::catch_unwind(AssertUnwindSafe(...))` so a panic in ANY per-connection
+    // handler is contained to that connection and CANNOT unwind out to kill the listener
+    // thread. This unit-tests the containment PATTERN itself (the exact construct the live
+    // loops use): a panic inside catch_unwind returns Err, and control continues normally
+    // — proving the listener loop survives a handler panic. No panic hooks are added to
+    // production code; the live loop structure is unchanged.
+    #[test]
+    fn catch_unwind_contains_handler_panic_and_loop_continues() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        // Silence the default panic backtrace print for the intentional panic below so
+        // the test output stays clean; restore it after.
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+
+        let mut survived_iterations = 0;
+        for i in 0..3 {
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                if i == 1 {
+                    panic!("simulated per-connection handler panic");
+                }
+            }));
+            if i == 1 {
+                assert!(r.is_err(), "a handler panic must surface as Err from catch_unwind");
+            } else {
+                assert!(r.is_ok(), "a non-panicking handler must return Ok");
+            }
+            // Control reaches here on EVERY iteration — i.e. the loop is never killed by
+            // the panic, exactly as the live accept loop is protected.
+            survived_iterations += 1;
+        }
+
+        std::panic::set_hook(prev);
+        assert_eq!(
+            survived_iterations, 3,
+            "the loop must continue after a contained handler panic (listener survives)"
+        );
     }
 }
 
@@ -10726,5 +11050,38 @@ mod notification_tests {
         assert!(next_focused.contains("a"), "prev advances even while focused");
         let (fire, _) = notifications_to_fire(&next_focused, &needs, false);
         assert!(fire.is_empty(), "unfocusing must not re-fire a block seen while focused");
+    }
+}
+
+#[cfg(test)]
+mod poison_recover_tests {
+    use super::lock_recover;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    // T2.4 success criterion: an injected poisoned mutex does not silently kill the
+    // detached HUD/admission timer. The timer body is inline in the setup closure, so
+    // the testable unit is the helper + lock pattern it uses.
+    #[test]
+    fn lock_recover_returns_usable_guard_after_poison() {
+        let m: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        m.lock().unwrap().insert("a".into(), 1);
+
+        // Poison the mutex by panicking inside a spawned thread that holds the guard.
+        let poison = Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let _g = poison.lock().unwrap();
+            panic!("boom");
+        })
+        .join();
+
+        // It is genuinely poisoned …
+        assert!(m.lock().is_err(), "mutex should be poisoned");
+
+        // … yet lock_recover yields a usable guard with the data intact.
+        let mut g = lock_recover(&m);
+        assert_eq!(g.get("a"), Some(&1), "data survives the poison");
+        g.insert("b".into(), 2);
+        assert_eq!(g.len(), 2, "guard is mutable after recovery");
     }
 }

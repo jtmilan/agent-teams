@@ -65,8 +65,20 @@ fn p4_scheduler_admit_event_does_not_silently_drop_missing_pending_record() {
             || js.contains(r#".listen("workspace-admitted""#),
         "scheduler UI must listen for backend admission events"
     );
+    // Scope the silent-drop check to the admitPending function body only — an unrelated
+    // `if (!rec) return;` guard elsewhere (e.g. the split-resize divider code) would
+    // otherwise false-positive against the whole-file `js`.
+    let admit_start = js
+        .find("function admitPending")
+        .expect("admitPending function must exist");
+    let admit_rest = &js[admit_start..];
+    // slice to the next top-level function boundary (or end of file)
+    let admit_body = match admit_rest[1..].find("\nfunction ") {
+        Some(off) => &admit_rest[..off + 1],
+        None => admit_rest,
+    };
     assert!(
-        !js.contains("if (!rec) return;"),
+        !admit_body.contains("if (!rec) return;"),
         "admitPending must recover or refresh when pending[id] is missing, not silently drop the admitted live pane"
     );
     assert!(

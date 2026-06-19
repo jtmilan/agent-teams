@@ -13,7 +13,7 @@ use state_adapter::inject::{
     inject, inject_commandcode_mcp, inject_cursor_role, inject_mcp_config, InjectConfig,
     InjectHarness,
 };
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -915,6 +915,44 @@ impl PaneBuffer {
     }
 }
 
+/// Drain a PTY reader into the shared pane buffer until the stream truly ends.
+/// Runs on the per-pane background reader thread (spawned in [`Supervisor::spawn`]).
+/// Extracted from that closure so the loop's message-passing invariants are
+/// unit-testable against a scripted reader (a real PTY can't reproduce EINTR or a
+/// poisoned buffer deterministically).
+///
+/// Invariants — message-passing correctness under concurrency/signals:
+/// * **EINTR is retried, never fatal.** A blocking PTY `read` interrupted by a
+///   signal (SIGWINCH from a [`Supervisor::resize`], SIGCHLD on child exit, …)
+///   returns [`ErrorKind::Interrupted`]. The old `Err(_) => break` treated that as
+///   stream-end and PERMANENTLY silenced a still-live pane (the reader thread is the
+///   sole producer for `output`; once it exits, no bytes ever reach the buffer
+///   again). Retry instead — only a real error ends the pump.
+/// * **A poisoned buffer self-heals.** [`PaneBuffer::push`] is infallible (Vec ops
+///   only), so a poisoned guard can only mean some *other* holder panicked while the
+///   bytes are still valid to append. The old `if let Ok(mut o) = sink.lock()`
+///   dropped EVERY subsequent read on poison — bricking the stream forever. Recover
+///   the guard (the same policy the state-adapter tail cache documents in
+///   `watch.rs`) so one transient panic can't silence the pane.
+/// * Only a clean EOF (`Ok(0)`) or a non-retryable error stops the pump.
+fn pump_reader(mut reader: impl Read, sink: Arc<Mutex<PaneBuffer>>) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break, // EOF: child exited / PTY slave closed — the clean stop.
+            Ok(n) => {
+                // Recover-on-poison: never drop the stream because another holder panicked.
+                let mut o = sink.lock().unwrap_or_else(|e| e.into_inner());
+                o.push(&buf[..n]);
+            }
+            // Retryable: a signal interrupted the blocking read, not a stream end.
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            // Terminal (EIO after the slave hangs up, bad fd, …) — stop the pump.
+            Err(_) => break,
+        }
+    }
+}
+
 /// A live PTY-backed agent session.
 pub struct Supervisor {
     pub id: String,
@@ -938,6 +976,11 @@ pub struct Supervisor {
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
     output: Arc<Mutex<PaneBuffer>>,
+    /// The background PTY reader thread (the `pump_reader` spawn below). Owned (not
+    /// detached) so [`Supervisor::drop`] can JOIN it — without an owned handle a dropped
+    /// pane leaks the thread (it blocks forever in `read()` while the child lives).
+    /// `Option` so `drop` can `take()` the handle to join it by value.
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Write a synthetic `SessionStart` event for a STATE-BLIND harness (codex /
@@ -1386,24 +1429,16 @@ impl Supervisor {
         let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
         drop(pair.slave); // let EOF propagate when the child exits
 
-        let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
+        let reader = pair.master.try_clone_reader().map_err(io_err)?;
         let writer = pair.master.take_writer().map_err(io_err)?;
 
         let output = Arc::new(Mutex::new(PaneBuffer::new(RETAIN_CAP)));
         let sink = output.clone();
-        thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Ok(mut o) = sink.lock() {
-                            o.push(&buf[..n]);
-                        }
-                    }
-                }
-            }
-        });
+        // Owned (not detached): the handle is stored so `drop` can join it. `pump_reader`
+        // consumes `reader` (the Read object); capture the JoinHandle under a DIFFERENT
+        // name so we don't shadow it. The loop exits on EOF/Err, which `drop` forces by
+        // killing the child first → a bounded join.
+        let reader_handle = thread::spawn(move || pump_reader(reader, sink));
 
         Ok(Supervisor {
             id: spec.id.clone(),
@@ -1418,6 +1453,7 @@ impl Supervisor {
             child,
             writer,
             output,
+            reader: Some(reader_handle),
         })
     }
 
@@ -1442,10 +1478,11 @@ impl Supervisor {
     /// older than the window is gone. Kept for this crate's own PTY tests and the
     /// probe example; the Tauri layer reads exact deltas via [`Self::output_handle`].
     pub fn snapshot(&self) -> String {
-        self.output
-            .lock()
-            .map(|o| String::from_utf8_lossy(o.retained()).to_string())
-            .unwrap_or_default()
+        // Recover-on-poison (mirrors `pump_reader`): a poisoned buffer means another
+        // holder panicked, NOT that the retained bytes are gone — so return them
+        // rather than `unwrap_or_default()`'s silent empty string.
+        let o = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(o.retained()).to_string()
     }
 
     /// Cheap clone of the pane's output buffer handle, so the app layer can read
@@ -1460,8 +1497,45 @@ impl Supervisor {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// OS process id of the harness child, if the platform exposes it. For diagnostics
+    /// and external liveness checks; the RAII drop reaps the child, so a returned pid is
+    /// only meaningfully live BEFORE drop.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
+    }
+}
+
+/// RAII cleanup — runs on EVERY drop path (explicit `close_workspace`, kill-on-replace,
+/// whole-`HashMap` teardown at app exit, AND panic-unwind), so a pane can never leak its
+/// three OS resources. Without this, dropping a `Supervisor` whose child still lives
+/// orphaned all three:
+///   1. the child harness process — `Box<dyn Child>::drop` neither kills NOR reaps it
+///      (it becomes a zombie holding its PID until the parent exits);
+///   2. the background reader thread — it blocks forever in `read()` on a master that
+///      never hits EOF while the child holds the slave open;
+///   3. the PTY master fd held by that live thread.
+/// The fragile mitigation today is "remember to call `kill()` at each drop site" (and
+/// `kill()` itself still skips the reap + join). RAII makes the guarantee structural.
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        // 1. Kill → the child releases the PTY slave → the master read() returns
+        //    Ok(0)/Err, so the reader loop breaks. This is what BOUNDS the join below
+        //    (an unkilled child would block the read, hence the thread, hence drop).
+        //    Idempotent: a no-op Err if the child was already killed/exited.
+        let _ = self.child.kill();
+        // 2. Reap the zombie. `Box<dyn Child>::drop` does not wait(), so without this the
+        //    PID lingers. Bounded: the child is dead (or dying) from the kill above.
+        let _ = self.child.wait();
+        // 3. Join the reader thread (now unblocked) so its PTY-master fd is released
+        //    before we return. `take()` leaves `None` so the field's own drop is a no-op.
+        //    A join() Err means the reader panicked; swallow it — Drop must never panic.
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -2366,5 +2440,94 @@ mod tests {
 
         let _ = remove_worktree(&repo, "freshen2", &wt.root);
         let _ = std::fs::remove_dir_all(&repo);
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    //! `pump_reader` message-passing invariants: a signal-interrupted (EINTR) read
+    //! must be retried (not silence a live pane), a poisoned buffer must self-heal,
+    //! and only a clean EOF or a terminal error ends the pump. Exercised against a
+    //! scripted reader because a real PTY can't reproduce EINTR/poison deterministically.
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io;
+
+    /// A `Read` scripted with one result per `read` call. Each `Ok(bytes)` copies up
+    /// to `buf.len()` bytes; an exhausted script yields `Ok(0)` (EOF), so every test
+    /// terminates even without an explicit trailing EOF step.
+    struct ScriptedReader {
+        steps: VecDeque<io::Result<Vec<u8>>>,
+    }
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                Some(Ok(bytes)) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(0), // script exhausted ⇒ EOF
+            }
+        }
+    }
+
+    fn script(steps: Vec<io::Result<Vec<u8>>>) -> ScriptedReader {
+        ScriptedReader { steps: steps.into_iter().collect() }
+    }
+
+    fn drained(sink: &Arc<Mutex<PaneBuffer>>) -> String {
+        let o = sink.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(o.retained()).to_string()
+    }
+
+    #[test]
+    fn pump_retries_on_eintr_and_keeps_all_bytes() {
+        // EINTR BETWEEN two real reads must be retried — the bytes on both sides land.
+        let reader = script(vec![
+            Ok(b"abc".to_vec()),
+            Err(io::Error::from(ErrorKind::Interrupted)),
+            Ok(b"def".to_vec()),
+        ]);
+        let sink = Arc::new(Mutex::new(PaneBuffer::new(RETAIN_CAP)));
+        pump_reader(reader, sink.clone());
+        assert_eq!(drained(&sink), "abcdef", "EINTR must be retried, not treated as EOF");
+    }
+
+    #[test]
+    fn pump_recovers_a_poisoned_buffer_instead_of_silencing() {
+        let sink: Arc<Mutex<PaneBuffer>> = Arc::new(Mutex::new(PaneBuffer::new(RETAIN_CAP)));
+        // Poison the buffer mutex: panic while holding the guard.
+        let s2 = sink.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = s2.lock().unwrap();
+            panic!("poison the pane buffer");
+        }));
+        assert!(sink.is_poisoned(), "precondition: buffer mutex is poisoned");
+        // The pump must still append (recover the poisoned guard), not drop the stream.
+        pump_reader(script(vec![Ok(b"live".to_vec())]), sink.clone());
+        assert_eq!(drained(&sink), "live", "a poisoned buffer must self-heal, not brick the pane");
+    }
+
+    #[test]
+    fn pump_stops_on_a_terminal_error() {
+        // A non-EINTR error ends the pump — bytes scripted after it are never read.
+        let reader = script(vec![
+            Ok(b"x".to_vec()),
+            Err(io::Error::from(ErrorKind::Other)),
+            Ok(b"unreached".to_vec()),
+        ]);
+        let sink = Arc::new(Mutex::new(PaneBuffer::new(RETAIN_CAP)));
+        pump_reader(reader, sink.clone());
+        assert_eq!(drained(&sink), "x", "a terminal error stops the pump");
+    }
+
+    #[test]
+    fn pump_stops_cleanly_on_eof() {
+        let reader = script(vec![Ok(b"hello".to_vec()), Ok(Vec::new())]);
+        let sink = Arc::new(Mutex::new(PaneBuffer::new(RETAIN_CAP)));
+        pump_reader(reader, sink.clone());
+        assert_eq!(drained(&sink), "hello", "Ok(0) is the clean stop after the payload");
     }
 }

@@ -10,6 +10,9 @@
   const DEFAULT_CAP = 3;
   const DEFAULT_WORKER_TIMEOUT_MS = 12_000;
   const DEFAULT_TICK_MS = 400;
+  /** Tier-2 loop limits — mirror app/src/loop-core.js */
+  const LOOP_MAX_IN_FLIGHT = 1;
+  const LOOP_MAX_CONCURRENT = 3;
   const AUTONOMY = { L0: 0, L1: 1, L2: 2, L3: 3 };
 
   /** @type {Set<string>} */
@@ -512,29 +515,74 @@
       this._emit('worker:complete', { id: worker.id, bytes: worker.bytes });
     }
 
-    async _pollUntilSettled(sim) {
+    async _pollUntilSettled(_sim) {
       const deadline = this._config.workerTimeoutMs;
       const start = Date.now();
-      while (true) {
+      const tickMs = this._config.tickMs;
+      const wakeEvents = ['worker:complete', 'worker:timeout', 'worker:killed', 'worker:bytes'];
+      let loopMetrics = { ticks: 0, wakes: 0, timedOut: false };
+
+      const readySnapshot = () => {
         const ready = this._bridgeReady();
         this._emit('bridge:ready', { panes: ready });
-        const allSettled = ready.every((p) => p.complete || p.dead || p.timedOut);
-        if (allSettled) return;
-        if (Date.now() - start > deadline) {
-          for (const p of ready) {
-            if (!p.complete && !p.dead) {
-              const w = this._run.workers.find((x) => x.id === p.id);
-              if (w) {
-                w.alive = false;
-                this._run.timedOut.push(p.id);
-                this._emit('worker:timeout', { id: p.id });
-              }
+        loopMetrics.ticks += 1;
+        return ready;
+      };
+
+      const allSettled = (ready) => ready.every((p) => p.complete || p.dead || p.timedOut);
+
+      const applyDeadlineTimeouts = (ready) => {
+        for (const p of ready) {
+          if (!p.complete && !p.dead) {
+            const w = this._run.workers.find((x) => x.id === p.id);
+            if (w) {
+              w.alive = false;
+              this._run.timedOut.push(p.id);
+              this._emit('worker:timeout', { id: p.id });
             }
           }
-          return;
         }
-        await sleep(this._config.tickMs);
-      }
+        loopMetrics.timedOut = true;
+        this._emit('loop:metrics', { phase: 'polling', ...loopMetrics });
+      };
+
+      return new Promise((resolve) => {
+        let timer = null;
+        let done = false;
+        const unsubs = wakeEvents.map((ev) => this.on(ev, () => {
+          loopMetrics.wakes += 1;
+          tick(true);
+        }));
+
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (timer) clearTimeout(timer);
+          unsubs.forEach((u) => u());
+          this._emit('loop:metrics', { phase: 'polling', ...loopMetrics });
+          resolve();
+        };
+
+        const tick = (fromEvent = false) => {
+          if (done) return;
+          const ready = readySnapshot();
+          if (allSettled(ready)) { finish(); return; }
+          if (Date.now() - start > deadline) {
+            applyDeadlineTimeouts(ready);
+            finish();
+            return;
+          }
+          if (fromEvent && timer) {
+            clearTimeout(timer);
+            timer = setTimeout(() => tick(false), tickMs);
+          }
+        };
+
+        timer = setTimeout(function poll() {
+          tick(false);
+          if (!done) timer = setTimeout(poll, tickMs);
+        }, 0);
+      });
     }
 
     _bridgeReady() {

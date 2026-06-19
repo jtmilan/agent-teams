@@ -103,7 +103,23 @@ fn now_ms() -> u64 {
 }
 
 /// Poll the state dir and redraw only when the ranked snapshot changes.
+///
+/// Graceful shutdown: SIGINT/SIGTERM set a static `AtomicBool` (async-signal-safe;
+/// the handler does no I/O) and the loop breaks within ≤250ms instead of being
+/// killed mid-frame.
 fn watch_loop(dir: &Path) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+    extern "C" fn on_signal(_: libc::c_int) {
+        STOP.store(true, Ordering::Relaxed);
+    }
+    let handler = on_signal as *const () as libc::sighandler_t;
+    unsafe {
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+
     let mut last = String::new();
     loop {
         let frame = render(dir);
@@ -112,6 +128,10 @@ fn watch_loop(dir: &Path) {
             last = frame;
         }
         std::thread::sleep(Duration::from_millis(250));
+        if STOP.load(Ordering::Relaxed) {
+            print!("\x1b[2J\x1b[H"); // reset terminal before returning
+            break;
+        }
     }
 }
 
