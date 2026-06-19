@@ -598,6 +598,24 @@ pub struct McpConfig {
     /// flags are ADDITIVE to the triple-gate, never a bypass; file-only, not LLM-settable.
     #[serde(default)]
     pub flywheel_ship: bool,
+    /// Flywheel AUTONOMOUS-REMEDIATION gate (§6 v2 outer re-coordinate): when `true` AND a
+    /// write+ship run lands a FIXABLE `Hold` (a stale base, or an UNVERIFIED suite from a
+    /// recoverable/transient cause), the controller runs ONE bounded remediation wave —
+    /// re-base the committed worker branches onto a freshly-fetched `origin/main`, re-fold,
+    /// re-run the SAME (trust-pinned) authoritative gate, and re-compute the deterministic
+    /// `bridge_verdict` — so a HOLD that was held PURELY on a recoverable input can flip to a
+    /// genuine PASS and open a PR WITHOUT a human between the HOLD and the PR. This is the
+    /// HIGHEST-consequence opt-in in the feature: it lets the orchestrator re-drive the
+    /// pipeline toward green on its own. It NEVER weakens the verdict — PASS is reachable ONLY
+    /// as the pure `bridge_verdict` return on genuinely re-executed inputs; a `Reject` (real
+    /// test failure) and any folded diff touching a security-sensitive surface are HARD-excluded
+    /// and can never flip; the PR remains the sole human review/merge boundary (never auto-merge).
+    /// Default `false`. ADDITIVE to the WHOLE stack (delegate-live build ∧ allow_mutations ∧
+    /// autonomy_ceiling>=1 ∧ flywheel_apply ∧ flywheel_ship), never a bypass; file-only, not
+    /// LLM-settable. Re-read each wave so flipping it off (or dialing autonomy→L0) terminates the
+    /// loop at the next boundary → terminal HELD.
+    #[serde(default)]
+    pub flywheel_remediate: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -609,7 +627,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false }
     }
 }
 
@@ -1788,5 +1806,28 @@ mod tests {
         // Explicit value parses through.
         fs::write(&p, r#"{"autonomy_ceiling":1}"#).unwrap();
         assert_eq!(read_mcp_config(s.path()).autonomy_ceiling, 1);
+    }
+
+    #[test]
+    fn mcp_config_flywheel_remediate_defaults_off_and_fails_safe() {
+        // The explicit Default fails closed on autonomous remediation (the highest-consequence opt-in).
+        assert!(!McpConfig::default().flywheel_remediate);
+        // It is INDEPENDENT of the other gates — a Default has every flywheel gate off.
+        let d = McpConfig::default();
+        assert!(!d.flywheel_apply && !d.flywheel_ship && !d.flywheel_remediate);
+
+        let s = Scratch::new("mcp-config-remediate");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent ⇒ SAFE default (remediation OFF).
+        assert!(!read_mcp_config(s.path()).flywheel_remediate);
+        // Malformed ⇒ STILL locked down.
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).flywheel_remediate);
+        // Missing field ⇒ serde default false (fail safe), even with the rest of the stack armed.
+        fs::write(&p, r#"{"allow_mutations":true,"autonomy_ceiling":1,"flywheel_apply":true,"flywheel_ship":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).flywheel_remediate);
+        // Only an explicit true enables — and round-trips.
+        fs::write(&p, r#"{"flywheel_remediate":true}"#).unwrap();
+        assert!(read_mcp_config(s.path()).flywheel_remediate);
     }
 }

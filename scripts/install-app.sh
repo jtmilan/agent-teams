@@ -10,7 +10,14 @@
 # Usage:
 #   bash scripts/install-app.sh            # install latest built bundle, relaunch
 #   bash scripts/install-app.sh --build    # `bun tauri build` first, then install
+#   bash scripts/install-app.sh --live     # build WITH the `delegate-live` feature (autonomous
+#                                          #   workers + flywheel + §6-v2 remediation), then install
 #   bash scripts/install-app.sh --no-open  # install only, don't relaunch
+#
+# ⚠️  --live compiles the autonomous-worker / flywheel controller INTO the binary. It is still inert
+#     until you ARM it in mcp-config.json (allow_mutations + autonomy_ceiling>=1 + flywheel_apply +
+#     flywheel_ship [+ flywheel_remediate for the autonomous HOLD→PASS→PR loop]). The default build
+#     ships those code paths as a refused stub; --live makes them runnable behind those gates.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,9 +27,11 @@ DEST="/Applications/$APP_NAME.app"
 
 DO_BUILD=0
 DO_OPEN=1
+LIVE=0
 for arg in "$@"; do
   case "$arg" in
     --build)   DO_BUILD=1 ;;
+    --live)    DO_BUILD=1; LIVE=1 ;;
     --no-open) DO_OPEN=0 ;;
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
@@ -34,8 +43,13 @@ if [[ "$DO_BUILD" == "1" ]]; then
   # Plan 05-04: fetch the ~74 MB ggml-tiny.en whisper model (gitignored, NOT committed).
   echo "==> fetching whisper model (build-time, not committed)…"
   bash "$REPO/scripts/fetch-whisper-model.sh"
-  echo "==> building (bun tauri build)…"
-  ( cd "$REPO/app" && bun tauri build )
+  if [[ "$LIVE" == "1" ]]; then
+    echo "==> building WITH delegate-live (bun tauri build -f delegate-live)…"
+    ( cd "$REPO/app" && bun tauri build -f delegate-live )
+  else
+    echo "==> building (bun tauri build)…"
+    ( cd "$REPO/app" && bun tauri build )
+  fi
 fi
 
 if [[ ! -d "$SRC" ]]; then

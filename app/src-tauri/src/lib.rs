@@ -2473,6 +2473,139 @@ fn bridge_verdict(test: TestVerdict, truth: &[PaneTruth]) -> BridgeVerdict {
     }
 }
 
+// ───────────────────── §6 v2: autonomous-remediation classification (PURE) ─────────────────────
+//
+// These pure helpers drive the OPTIONAL `flywheel_remediate` outer-loop (gated, default OFF). They
+// classify WHY a `Hold` happened and whether it is auto-fixable, and they gate the flip with two
+// deterministic, NON-LLM checks (a security-surface scan + a trusted-gate-integrity compare). The
+// verdict itself is STILL `bridge_verdict` on genuinely re-executed inputs — nothing here can
+// construct a `Pass`. Compiled in the default build (dead-code-allowed) so they unit-test without
+// the `delegate-live` feature, mirroring `delegate_report_only`.
+
+/// Why a run is being held — the granularity the remediation loop branches on. `Reject`
+/// (real authoritative test failure) and `WorktreeGone`/`BaseUnknown` are NON-fixable and can
+/// never enter the loop; only `StaleBase` and `UncollectedEvidence` are auto-remediable.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+enum HoldKind {
+    /// not held (a `Pass`) — no remediation.
+    None,
+    /// `Pass` test but EVERY contradicted pane is contradicted SOLELY via "STALE BASE" — the
+    /// single, deterministically-fixable class (fetch origin/main → rebase → re-verify). The
+    /// exact incident class.
+    StaleBase,
+    /// a contradicted pane's base could not be resolved — conceptually fixable but excluded
+    /// from the loop (left to a human) to keep the fixable set minimal + provably safe.
+    BaseUnknown,
+    /// `Unverified` authoritative suite (missing/timed-out/transient) — fixable ONLY by
+    /// provisioning the env the TRUSTED gate already declares + re-running the SAME gate;
+    /// NEVER by widening/authoring the gate (the false-PASS trap).
+    UncollectedEvidence,
+    /// a worktree vanished — no recoverable input to re-audit; human-only.
+    WorktreeGone,
+    /// authoritative tests FAILED — the never-false-pass red line; HARD-excluded, terminal.
+    Reject,
+}
+
+/// Classify a `(test, truth)` outcome into a `HoldKind`. PURE → unit-tested. `StaleBase` is
+/// returned IFF the verdict would be `Hold` on a `Pass` test AND every contradicted pane is
+/// contradicted SOLELY by a stale base (worktree present, base resolved, just behind main) — so
+/// a vanished worktree or an unresolved base (the non-fixable contradictions) dominate and are
+/// NOT mislabeled stale. Mirrors `bridge_verdict`'s arms so the two cannot drift.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn classify_hold(test: TestVerdict, truth: &[PaneTruth]) -> HoldKind {
+    match test {
+        TestVerdict::Fail => HoldKind::Reject,
+        TestVerdict::Unverified => HoldKind::UncollectedEvidence,
+        TestVerdict::Pass => {
+            let contradicted: Vec<&PaneTruth> =
+                truth.iter().filter(|t| pane_truth_contradicted(t)).collect();
+            if contradicted.is_empty() {
+                HoldKind::None // a clean Pass
+            } else if contradicted.iter().any(|t| !t.worktree_found) {
+                HoldKind::WorktreeGone
+            } else if contradicted.iter().any(|t| t.base_vs_main.starts_with("base UNKNOWN")) {
+                HoldKind::BaseUnknown
+            } else {
+                // every contradicted pane is worktree-present + base-resolved + behind main
+                HoldKind::StaleBase
+            }
+        }
+    }
+}
+
+/// Deterministic, NON-LLM security-surface scan over a unified `git diff` (trusted-base ..
+/// integration tree). Returns `true` (→ force HELD, refuse autonomous remediation) when the
+/// folded diff touches an auth / MCP-socket / euid / token-secret / `unsafe` / process-spawn /
+/// file-perms / signing / Tauri-capability surface. FAIL-CLOSED: a binary-file hunk (which we
+/// cannot inspect) and an unparseable diff are treated as security-touching. This REPLACES the
+/// LLM-emitted "[SECURITY-REVIEW REQUIRED]" prose marker (attacker-influenceable) with a check
+/// computed from git ground truth. PURE → unit-tested. Conservative BY DESIGN: it will HELD some
+/// legitimately-clean security-adjacent changes for a human — the safe direction.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn diff_touches_security_surface(diff: &str) -> bool {
+    // Binary hunks are uninspectable → refuse (fail-closed).
+    if diff.contains("Binary files ") {
+        return true;
+    }
+    // Path surfaces (matched on the diff/+++/--- header lines): the security-critical crates +
+    // the signing / capability / hook-template / config files.
+    const PATH_MARKERS: &[&str] = &[
+        "core/supervisor/",                 // PTY spawn + worker_git_deny_env push-deny
+        "core/mcp/",                        // euid UDS socket, bearer/HTTP transport, mutation gate
+        "core/state-adapter/src/inject",    // sidecar templating (shell/JSON injection surface)
+        "core/hooks/",                      // hook templates that shell the sidecar
+        "tauri.conf.json",                  // CSP / withGlobalTauri / capability surface
+        ".entitlements",
+        "capabilities/",
+        "scripts/ensure-dev-cert",
+        "scripts/gen-signing-cert",
+        "scripts/install-app",
+    ];
+    // Content surfaces (matched on +/- hunk lines only): high-signal security tokens.
+    const CONTENT_TOKENS: &[&str] = &[
+        "unsafe ", "unsafe{",
+        "std::process::Command", "process::Command", "Command::new", "process::Stdio",
+        "libc::", "geteuid", "getpeereid",
+        "std::env::set_var", "env::set_var",
+        "0o600", ".mode(", "set_permissions", "PermissionsExt",
+        "GITHUB_TOKEN", "GIT_ASKPASS", "askpass", "credential", "Keychain", "keychain",
+        "git push", "--force", "gh pr merge", "--admin", "enable-auto-merge",
+        "transmute", "from_raw_",
+        "withGlobalTauri", "\"csp\"",
+    ];
+    for line in diff.lines() {
+        if line.starts_with("diff --git") || line.starts_with("+++ ") || line.starts_with("--- ") {
+            if PATH_MARKERS.iter().any(|p| line.contains(p)) {
+                return true;
+            }
+            continue;
+        }
+        // only ADDED/REMOVED content (skip the +++/--- file headers handled above + context lines)
+        let is_added = line.starts_with('+') && !line.starts_with("+++");
+        let is_removed = line.starts_with('-') && !line.starts_with("---");
+        if (is_added || is_removed) && CONTENT_TOKENS.iter().any(|t| line.contains(t)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// PURE trusted-gate-integrity compare. The authoritative test suite (`bridge-tests.json`) MUST
+/// be byte-identical between the TRUSTED base (`git show <origin/main-sha>:bridge-tests.json`)
+/// and the re-folded integration tree — else a worker added/removed/weakened the gate across the
+/// wave (e.g. a `"commands": [["true"]]` that exits 0 → a fake Pass). `trusted`/`folded` are the
+/// file CONTENTS (None = absent). Tampered IFF they differ, OR one side adds/removes the file.
+/// Neither side defining a gate is fine (both fall back to the default cargo manifest). → unit-tested.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn gate_tampered(trusted: Option<&str>, folded: Option<&str>) -> bool {
+    match (trusted, folded) {
+        (None, None) => false,
+        (Some(a), Some(b)) => a.trim() != b.trim(),
+        _ => true,
+    }
+}
+
 /// One authoritative test suite. `Cargo` = `cargo test --manifest-path` (today's path).
 /// `Pytest` = AUTO-detected Python suite with a nuanced exit map (pytest exit 1 = real test
 /// failures → Fail; exit 5 = "no tests collected" and 2/3/4 = infra/usage errors → Unverified,
@@ -4044,6 +4177,21 @@ fn panes_with_commits(git_root: &Path, ids: &[String]) -> Vec<String> {
 }
 
 fn assemble_integration_blocking(git_root: &Path, integ_id: &str, panes: &[String]) -> IntegrationResult {
+    assemble_integration_blocking_with_base(git_root, integ_id, panes, None)
+}
+
+/// As `assemble_integration_blocking`, but with an OPTIONAL explicit fold `base_override`. The
+/// §6-v2 remediation re-fold passes `Some(<origin/main-sha>)`: after the worker branches were
+/// REBASED onto that SHA they share it as their new common ancestor, so the default
+/// `merge-base(branches, HEAD)` would drag a stale repo-HEAD fork-point into the merge — pinning
+/// the base to the rebase target yields a clean "fresh-main + the fixes" tree. `None` reproduces
+/// the wave-0 behavior byte-for-byte (the sole caller passing `None` is the wrapper above).
+fn assemble_integration_blocking_with_base(
+    git_root: &Path,
+    integ_id: &str,
+    panes: &[String],
+    base_override: Option<&str>,
+) -> IntegrationResult {
     // version gate (AC-6): merge-tree --write-tree needs git ≥2.38.
     if !git_supports_merge_tree(git_root) {
         return IntegrationResult {
@@ -4062,7 +4210,10 @@ fn assemble_integration_blocking(git_root: &Path, integ_id: &str, panes: &[Strin
     // HEAD)` == `main` when HEAD==main (behavior unchanged there), == the real fork-point otherwise.
     // Latent-bug fix that ALSO corrects the shipped Bridge two-wave fold. Falls back to `main` if
     // merge-base can't resolve. Resolved to a SHA so a concurrent ref move can't shift it mid-fold.
-    let base = {
+    let base = if let Some(ov) = base_override {
+        // remediation re-fold: the branches were rebased onto this SHA → it IS their shared base.
+        git_capture(git_root, &["rev-parse", "--verify", ov]).filter(|s| !s.is_empty())
+    } else {
         let mut args: Vec<&str> = vec!["merge-base"];
         for fp in &fold_panes {
             args.push(&fp.branch);
@@ -4990,6 +5141,14 @@ struct DelegateRunRecord {
     /// alongside the harness for cost/quality comparison.
     #[serde(default)]
     model: String,
+    /// §6-v2: true iff an autonomous remediation wave ran for this result (a HOLD→PASS flip is fully
+    /// reconstructable from the audit trail). Default false (old records + the common single-wave run).
+    #[serde(default)]
+    remediated: bool,
+    /// How many remediation waves ran (0 = none; ≤ FLYWHEEL_REMEDIATE_CAP). Lets a post-hoc audit
+    /// detect a thrash pattern. Default 0.
+    #[serde(default)]
+    remediation_wave: u32,
 }
 
 /// serde default for `DelegateRunRecord::initiator` — a missing field (old record) reads as human.
@@ -6163,10 +6322,12 @@ fn delegate_controller(
     // (flywheel_ship) = ALSO push the integration branch + open a PR on a clean Pass (Phase 3).
     // Both ADDITIVE to the triple-gate already passed; ship is a SEPARATE opt-in so the contained
     // write half can be live-verified before the outward push is ever enabled.
-    let (write_mode, ship_mode) = {
+    // remediate_mode (flywheel_remediate) = the §6-v2 autonomous outer-loop; ADDITIVE on top of
+    // apply+ship, default OFF. Moot without ship (the loop only runs when a clean Pass would PR).
+    let (write_mode, ship_mode, remediate_mode) = {
         let st = app.state::<AppState>();
         let c = read_mcp_config(&st.state_root);
-        (c.flywheel_apply, c.flywheel_ship)
+        (c.flywheel_apply, c.flywheel_ship, c.flywheel_remediate)
     };
     // opencode is GATED to report-only: it escaped the worktree sandbox (committed onto the parent
     // repo's `main`, polluting it + collapsing the PR-gate diff → no PR), and the `--dir` isolation
@@ -6181,6 +6342,7 @@ fn delegate_controller(
         eff
     };
     let ship_mode = ship_mode && write_mode;
+    let remediate_mode = remediate_mode && ship_mode; // moot without the ship gate
     let mut dispatched_ids: Vec<String> = Vec::new();
     for d in &mapping.tasks {
         if d.task.trim().is_empty() || !planned.contains(&d.id) {
@@ -6265,6 +6427,7 @@ fn delegate_controller(
         &harness_wire,
         write_mode,
         ship_mode,
+        remediate_mode,
         workspace_id,
         initiator,
         mapping.usage,
@@ -6272,6 +6435,230 @@ fn delegate_controller(
         &say_back,
     );
     // `_guard` drops here → kills+sweeps the workers + releases the in-flight slot.
+}
+
+// ───────────────────── §6 v2: the OUTER re-coordinate (autonomous remediation) ─────────────────────
+//
+// The deferred §6-v2 loop. When `flywheel_remediate` is armed (atop the WHOLE stack), a FIXABLE
+// `Hold` triggers ONE bounded wave that refreshes the gate's INPUTS (a stale base → rebase onto a
+// fetched origin/main; an Unverified-but-recoverable suite → provision the declared env / re-run)
+// then re-runs the UNCHANGED `bridge_verdict`. A flip to `Pass` is ALWAYS by genuine re-execution,
+// never by fiat. `Reject` (real failure) + any security-surface diff are HARD-excluded; the PR
+// stays the sole human boundary. cap = 1 wave; every failure path falls CLOSED to terminal HELD.
+
+/// One bounded remediation wave only (a single re-coordinate). cap=1 cannot oscillate, burns zero
+/// new agent quota (the committed work is reused — only the base/env is refreshed), and covers the
+/// exact incident class. A heavier multi-wave / re-orchestrate policy is a separate gated slice.
+#[cfg(feature = "delegate-live")]
+const FLYWHEEL_REMEDIATE_CAP: u32 = 1;
+
+/// Whether the re-coordinate loop continues for another wave or stops with the current result.
+#[cfg(feature = "delegate-live")]
+enum LoopAction {
+    Stop,
+    Continue,
+}
+
+/// The outcome of attempting ONE remediation wave (drives the loop's next step).
+#[cfg(feature = "delegate-live")]
+enum Remediation {
+    /// could not remediate safely → break to terminal HELD (never a forced PASS).
+    Failed,
+    /// stale-base rebase succeeded; re-FOLD on this fresh base SHA, then re-synth.
+    Rebased(String),
+    /// env provisioned / transient re-run warranted; KEEP the existing integration tree (re-folding
+    /// would mint a fresh worktree and discard the provisioned untracked files) → re-synth only.
+    Provisioned,
+}
+
+/// Resolve the SAFE target for a remediation wave: fetch `origin main`, resolve `origin/main` to a
+/// concrete SHA, and require LOCAL `main` to be an ANCESTOR of it (a clean fast-forward relation).
+/// `Some(sha)` only when all hold — else `None` (→ caller fails closed to HELD). NEVER moves a ref
+/// (`git fetch` only updates `refs/remotes`). Targeting origin/main (not the lagging local `main`)
+/// is load-bearing: `gather_pane_truth` measures freshness as `HEAD..main` against LOCAL `main`, and
+/// a worker rebased onto origin/main (⊇ local main, given the ancestor check) is non-behind → the
+/// STALE-BASE stamp clears on the genuine re-truth.
+#[cfg(feature = "delegate-live")]
+fn resolve_remediation_target(repo: &Path) -> Option<String> {
+    git_capture(repo, &["remote", "get-url", "origin"]).filter(|s| !s.is_empty())?;
+    let _ = std::process::Command::new("git")
+        .arg("-C").arg(repo)
+        .args(["fetch", "origin", "main"])
+        .env("PATH", supervisor::harness_path())
+        .output();
+    let target = git_capture(repo, &["rev-parse", "--verify", "origin/main"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let anc = std::process::Command::new("git")
+        .arg("-C").arg(repo)
+        .args(["merge-base", "--is-ancestor", "main", &target])
+        .env("PATH", supervisor::harness_path())
+        .output()
+        .ok()?;
+    anc.status.success().then_some(target)
+}
+
+/// Rebase ONE worktree's checked-out branch onto `target` — KEEP the commit (NEVER
+/// `freshen_worktree`, which is `reset --hard` + `clean -fd` → would DISCARD the worker's fix).
+/// Abort-on-conflict: a conflicting rebase is restored (`git rebase --abort`) so a half-applied
+/// rebase can never be folded/shipped. Returns true iff the rebase applied cleanly. Compiled in the
+/// default build (dead-code-allowed) so the end-to-end remediation test exercises the REAL primitive.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn rebase_worktree_onto(wt: &Path, target: &str) -> bool {
+    let ok = std::process::Command::new("git")
+        .arg("-C").arg(wt)
+        .args(["rebase", target])
+        .env("PATH", supervisor::harness_path())
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = std::process::Command::new("git")
+            .arg("-C").arg(wt)
+            .args(["rebase", "--abort"])
+            .env("PATH", supervisor::harness_path())
+            .output();
+    }
+    ok
+}
+
+/// Rebase each dispatched worker's committed branch onto `target` IN ITS OWN WORKTREE (via
+/// `rebase_worktree_onto` — keep-the-commit, abort-on-conflict). Returns true iff EVERY worktree
+/// rebased cleanly; any conflict/missing-worktree → HELD. Workers run under `worker_git_deny_env`
+/// and cannot push; this only moves LOCAL branch tips the DelegateGuard sweeps anyway.
+#[cfg(feature = "delegate-live")]
+fn remediate_stale_base(
+    state: &AppState,
+    dispatched_ids: &[String],
+    target: &str,
+    say_back: &dyn Fn(&str),
+) -> bool {
+    let worktrees: Vec<(String, Option<PathBuf>)> = {
+        let hw = state.headless_workers.lock().unwrap();
+        dispatched_ids
+            .iter()
+            .map(|id| (id.clone(), hw.get(id).map(|w| w.worktree.clone())))
+            .collect()
+    };
+    for (id, wt) in &worktrees {
+        let Some(wt) = wt else {
+            say_back(&format!("[flywheel] remediation: worker '{id}' has no live worktree — cannot rebase; HELD"));
+            return false;
+        };
+        if !rebase_worktree_onto(wt, target) {
+            say_back(&format!("[flywheel] remediation: rebasing '{id}' onto fresh main hit a CONFLICT — aborted; HELD for human merge"));
+            return false;
+        }
+    }
+    say_back(&format!("[flywheel] remediation: rebased {} worker branch(es) onto fresh origin/main", worktrees.len()));
+    true
+}
+
+/// Allowlisted, bounded env-provisioning for an UNVERIFIED gate — provision ONLY what the TRUSTED
+/// gate already DECLARES to run (then the caller re-runs the SAME gate); NEVER author/widen the gate
+/// (the false-PASS trap). Returns true iff it provisioned something (progress). Covers (a) a declared
+/// JS-runner command suite with no `node_modules` → the repo's lockfile install; (b) a declared
+/// app-crate cargo manifest needing the gitignored whisper model → `scripts/fetch-whisper-model.sh`.
+#[cfg(feature = "delegate-live")]
+fn provision_uncollected_evidence(integ_wt: &Path, say_back: &dyn Fn(&str)) -> bool {
+    let (suites, _dropped) = resolve_test_suites(integ_wt);
+    let run_bounded = |argv: &[&str]| -> bool {
+        let mut c = std::process::Command::new(argv[0]);
+        c.args(&argv[1..]).current_dir(integ_wt).env("PATH", supervisor::harness_path());
+        run_capture_cmd(c, std::time::Duration::from_secs(300)).is_ok()
+    };
+    let mut did = false;
+    let needs_node = suites.iter().any(|s| matches!(s, TestSuite::Command(argv)
+        if argv.first().map(|a| ["npm", "pnpm", "bun", "yarn", "npx", "vitest"].contains(&a.as_str())).unwrap_or(false)));
+    if needs_node && !integ_wt.join("node_modules").is_dir() {
+        let argv: &[&str] = if integ_wt.join("pnpm-lock.yaml").is_file() {
+            &["pnpm", "install", "--frozen-lockfile"]
+        } else if integ_wt.join("bun.lockb").is_file() {
+            &["bun", "install"]
+        } else {
+            &["npm", "ci"]
+        };
+        say_back(&format!("[flywheel] remediation: provisioning JS deps ({})", argv.join(" ")));
+        did = run_bounded(argv) || did;
+    }
+    let needs_model = suites.iter().any(|s| matches!(s, TestSuite::Cargo(p) if p.ends_with("app/src-tauri/Cargo.toml")));
+    if needs_model
+        && integ_wt.join("scripts/fetch-whisper-model.sh").is_file()
+        && !integ_wt.join("app/src-tauri/models/ggml-tiny.en.bin").is_file()
+    {
+        say_back("[flywheel] remediation: fetching the whisper test model (scripts/fetch-whisper-model.sh)");
+        did = run_bounded(&["bash", "scripts/fetch-whisper-model.sh"]) || did;
+    }
+    did
+}
+
+/// Run ONE remediation wave: resolve the trusted target, run the two DETERMINISTIC fail-closed
+/// safety gates (gate-integrity + security-surface) against the CURRENT folded tree, then dispatch
+/// by `HoldKind`. Returns `Remediation` for the loop. Any gate trip / resolve failure / rebase
+/// conflict / nothing-to-do → `Failed` (→ terminal HELD). The rebase preserves patch content +
+/// aborts on conflict, so the security/gate scan of the current folded tree is representative of
+/// the tree that would ship.
+#[cfg(feature = "delegate-live")]
+fn flywheel_remediate_wave(
+    app: &tauri::AppHandle,
+    repo: &Path,
+    dirp: &Path,
+    dispatched_ids: &[String],
+    res: &DelegateResult,
+    say_back: &dyn Fn(&str),
+) -> Remediation {
+    let target = match resolve_remediation_target(repo) {
+        Some(t) => t,
+        None => {
+            say_back("[flywheel] remediation: could not fetch/resolve origin/main (or local main diverged) — HELD");
+            return Remediation::Failed;
+        }
+    };
+    // The folded integration tree is what we re-verify + (on Pass) ship. Absent → cannot scan → HELD.
+    let integ_wt = match read_integration_target(dirp) {
+        Some(p) => p,
+        None => {
+            say_back("[flywheel] remediation: integration fold degraded — nothing safe to remediate; HELD");
+            return Remediation::Failed;
+        }
+    };
+    // GATE-INTEGRITY: the authoritative gate (bridge-tests.json) must be byte-identical between the
+    // TRUSTED base and the folded tree — a worker that touched it could have weakened the gate.
+    let trusted_gate = git_capture(repo, &["show", &format!("{target}:bridge-tests.json")]);
+    let folded_gate = std::fs::read_to_string(integ_wt.join("bridge-tests.json")).ok();
+    if gate_tampered(trusted_gate.as_deref(), folded_gate.as_deref()) {
+        say_back("[flywheel] remediation REFUSED: the authoritative test gate (bridge-tests.json) differs from origin/main — possible gate tampering; HELD");
+        return Remediation::Failed;
+    }
+    // SECURITY-SURFACE: deterministic git-diff scan (NOT the LLM prose marker). Any auth/socket/euid/
+    // secret/unsafe/spawn/perms/signing touch → HELD for human review (conservative by design).
+    let sec_diff = git_capture(&integ_wt, &["diff", &target, "HEAD"]).unwrap_or_default();
+    if diff_touches_security_surface(&sec_diff) {
+        say_back("[flywheel] remediation REFUSED: the folded change touches a security-sensitive surface — HELD for human review");
+        return Remediation::Failed;
+    }
+    match res.held_kind {
+        HoldKind::StaleBase => {
+            if remediate_stale_base(app.state::<AppState>().inner(), dispatched_ids, &target, say_back) {
+                Remediation::Rebased(target)
+            } else {
+                Remediation::Failed
+            }
+        }
+        HoldKind::UncollectedEvidence => {
+            let provisioned = provision_uncollected_evidence(&integ_wt, say_back);
+            if provisioned || res.unverified_transient {
+                if !provisioned {
+                    say_back("[flywheel] remediation: re-running the authoritative gate (prior run was a transient timeout/IO error)");
+                }
+                Remediation::Provisioned
+            } else {
+                say_back("[flywheel] remediation: UNVERIFIED gate has no declared env to provision + was not transient — HELD");
+                Remediation::Failed
+            }
+        }
+        _ => Remediation::Failed, // non-fixable kinds never reach here (caller gate), defensive.
+    }
 }
 
 /// The security-critical FLYWHEEL TAIL, factored out of `delegate_controller` (SYNTHESIS §4).
@@ -6295,6 +6682,7 @@ fn flywheel_tail(
     harness_wire: &str,
     write_mode: bool,
     ship_mode: bool,
+    remediate_mode: bool,
     workspace_id: &str,
     initiator: &str,
     orchestrator_usage: ClaudeUsage,
@@ -6351,57 +6739,127 @@ fn flywheel_tail(
     // integ_clean = the fold produced a CLEAN merged tree (ok AND no conflicts). The Phase-3 PR
     // gate keys on THIS, not just verdict==Pass: a DEGRADED fold tests `main`, so a Pass verdict on
     // a degraded run does NOT mean the fix is in the tested tree → it must NEVER open a PR.
+    // §6-v2 OUTER RE-COORDINATE LOOP. Wave 0 is byte-identical to the pre-loop tail when
+    // `remediate_mode` is OFF (a non-pass simply `break`s the loop without remediating). With it
+    // armed, ONE bounded wave (`FLYWHEEL_REMEDIATE_CAP`) refreshes a FIXABLE hold's INPUTS — a stale
+    // base → rebase the committed worker branches onto a fetched origin/main + re-FOLD on that fresh
+    // base; a recoverable Unverified → provision the declared env / re-run — then re-runs the
+    // UNCHANGED `bridge_verdict`. A flip to Pass is ALWAYS by genuine re-execution. Every failure
+    // path falls CLOSED to terminal HELD; the PR (after the loop) fires at most once, on the FINAL
+    // verdict, exactly as before.
     let mut integ_clean = false;
-    if write_mode && !cancelled() {
-        let integ_id = format!("bridge-integ-{}", sanitize_run_label(run_id));
-        let res = assemble_integration_blocking(Path::new(&repo), &integ_id, &dispatched_ids);
-        match &res.worktree {
-            Some(wt) => {
-                integ_clean = res.pass; // res.pass == ok && conflicts.is_empty() (git fast-path)
-                let body = serde_json::json!({ "worktree": wt }).to_string();
-                let _ = std::fs::write(integration_marker_path(&dirp), body);
-                if res.conflicts.is_empty() {
-                    say_back(&format!("[flywheel] folded {} fix(es) into an integration tree", dispatched_ids.len()));
-                } else {
-                    // P2 COORDINATE (SYNTHESIS §6): the git fast-path SKIPPED conflicting branches.
-                    // Run the LLM reconciler over them IN the integ tree (claude, push-denied,
-                    // ground-truthed); integ_clean is RECOMPUTED from the coordinator's cargo gate,
-                    // never asserted. A failure HOLDS the auto-PR (integ_clean stays false).
-                    let pending = conflicting_branches(&res.skipped);
-                    say_back(&format!(
-                        "[flywheel] {} file(s) conflicted across {} branch(es) — coordinating an intelligent merge…",
-                        res.conflicts.len(),
-                        pending.len()
-                    ));
-                    integ_clean = coordinate_merge(
-                        Path::new(wt),
-                        &pending,
-                        goal,
-                        model,
-                        DELEGATE_COORD_ITER_CAP,
-                        cancelled,
-                        say_back,
-                    );
-                    say_back(if integ_clean {
-                        "[flywheel] coordinator reconciled every conflict — integration tree is coherent + tests green"
-                    } else {
-                        "[flywheel] coordinator could not fully reconcile (or the merged tree failed tests) — auto-PR HELD; see the report"
-                    });
+    let mut remediation_wave: u32 = 0;
+    let mut remediated = false;
+    let mut fold_base: Option<String> = None; // Some(target) after a stale-base rebase → clean re-fold
+    let mut skip_fold = false; // an UncollectedEvidence provision keeps the existing integ tree (a
+                               // re-fold would mint a fresh worktree and DISCARD the provisioned files)
+    let synth_result = loop {
+        // ── Phase 2 FOLD ── (skipped on an UncollectedEvidence re-wave — the existing tree stands)
+        if !skip_fold {
+            integ_clean = false;
+            if write_mode && !cancelled() {
+                let integ_id = format!("bridge-integ-{}", sanitize_run_label(run_id));
+                let asm = assemble_integration_blocking_with_base(
+                    Path::new(&repo),
+                    &integ_id,
+                    &dispatched_ids,
+                    fold_base.as_deref(),
+                );
+                match &asm.worktree {
+                    Some(wt) => {
+                        integ_clean = asm.pass; // asm.pass == ok && conflicts.is_empty() (git fast-path)
+                        let body = serde_json::json!({ "worktree": wt }).to_string();
+                        let _ = std::fs::write(integration_marker_path(&dirp), body);
+                        if asm.conflicts.is_empty() {
+                            say_back(&format!("[flywheel] folded {} fix(es) into an integration tree", dispatched_ids.len()));
+                        } else {
+                            // P2 COORDINATE (SYNTHESIS §6): the git fast-path SKIPPED conflicting branches.
+                            // Run the LLM reconciler over them IN the integ tree (claude, push-denied,
+                            // ground-truthed); integ_clean is RECOMPUTED from the coordinator's cargo gate,
+                            // never asserted. A failure HOLDS the auto-PR (integ_clean stays false).
+                            let pending = conflicting_branches(&asm.skipped);
+                            say_back(&format!(
+                                "[flywheel] {} file(s) conflicted across {} branch(es) — coordinating an intelligent merge…",
+                                asm.conflicts.len(),
+                                pending.len()
+                            ));
+                            integ_clean = coordinate_merge(
+                                Path::new(wt),
+                                &pending,
+                                goal,
+                                model,
+                                DELEGATE_COORD_ITER_CAP,
+                                cancelled,
+                                say_back,
+                            );
+                            say_back(if integ_clean {
+                                "[flywheel] coordinator reconciled every conflict — integration tree is coherent + tests green"
+                            } else {
+                                "[flywheel] coordinator could not fully reconcile (or the merged tree failed tests) — auto-PR HELD; see the report"
+                            });
+                        }
+                    }
+                    None => say_back(&format!("[flywheel] integration fold degraded ({}) — testing against main", asm.note)),
                 }
             }
-            None => say_back(&format!("[flywheel] integration fold degraded ({}) — testing against main", res.note)),
         }
-    }
+        skip_fold = false;
 
-    // COORDINATE slot (P2, gated) — inert pass-through in P0; no coordinator runs here.
-    // SYNTHESIS §3 ⑩/§6 reserve this seam (between the FOLD above and the VERDICT below) for the
-    // future cross-slice coordinator gate. In P0 it is a deliberate no-op: it must NOT call any
-    // coordinator, MUST NOT touch the fold result or `integ_clean`. The conflict-path reconcile
-    // inside the FOLD block above is the existing WIP behavior and is left byte-for-byte unchanged.
+        // COORDINATE slot (P2, gated) — inert pass-through in P0; no coordinator runs here.
+        // SYNTHESIS §3 ⑩/§6 reserve this seam for the future cross-slice coordinator gate.
 
-    // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the controller
-    // thread is already blocking, so no async/spawn_blocking re-entry).
-    match delegate_synthesize(app.state::<AppState>().inner(), &dirp, goal) {
+        // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the controller
+        // thread is already blocking, so no async/spawn_blocking re-entry).
+        let r = delegate_synthesize(app.state::<AppState>().inner(), &dirp, goal);
+        // Decide WITHOUT holding a borrow of `r` across a `break r` (move): the immutable borrow
+        // ends when this `action` expression completes; only then may we move `r` out of the loop.
+        let action = match r.as_ref() {
+            Err(_) => LoopAction::Stop, // synthesis error → exit; the tail match logs it
+            Ok(res) => {
+                let fixable = matches!(res.held_kind, HoldKind::StaleBase | HoldKind::UncollectedEvidence);
+                // PASS/advisory → done. Otherwise remediate ONLY when the WHOLE gate stack permits,
+                // the hold is a fixable class, we're under the wave cap, and not cancelled.
+                if res.wire == "pass"
+                    || res.wire == "advisory"
+                    || !(remediate_mode
+                        && write_mode
+                        && ship_mode
+                        && fixable
+                        && remediation_wave < FLYWHEEL_REMEDIATE_CAP
+                        && !cancelled())
+                {
+                    LoopAction::Stop
+                } else {
+                    remediation_wave += 1;
+                    say_back(&format!(
+                        "[flywheel] HOLD ({:?}) is fixable — running remediation wave {}/{}…",
+                        res.held_kind, remediation_wave, FLYWHEEL_REMEDIATE_CAP
+                    ));
+                    match flywheel_remediate_wave(app, Path::new(&repo), &dirp, &dispatched_ids, res, say_back) {
+                        Remediation::Rebased(t) => {
+                            fold_base = Some(t);
+                            remediated = true;
+                            LoopAction::Continue
+                        }
+                        Remediation::Provisioned => {
+                            skip_fold = true;
+                            remediated = true;
+                            LoopAction::Continue
+                        }
+                        Remediation::Failed => LoopAction::Stop, // fail closed → terminal HELD
+                    }
+                }
+            }
+        };
+        match action {
+            LoopAction::Stop => break r,
+            LoopAction::Continue => continue, // re-fold (or skip) + re-synth
+        }
+    };
+
+    // The PR/audit/emit tail is UNCHANGED — it consumes the loop's FINAL synthesis result exactly as
+    // it consumed the single inline call before (PASS/advisory → maybe-PR; HELD → card + audit only).
+    match synth_result {
         Ok(res) => {
             // Token/cost meter: orchestrator (mapping.usage) + EVERY worker (its stream-json log's
             // result event) + the synthesizer (res.usage), summed into ONE run total for the card.
@@ -6490,6 +6948,8 @@ fn flywheel_tail(
                 initiator: initiator.to_string(),       // "human" | "agent" — History shows human only
                 harness: harness_wire.to_string(),       // which worker harness ran (History comparison)
                 model: model.map(|s| s.to_string()).unwrap_or_default(), // pinned model ("" = harness default)
+                remediated,            // §6-v2: an autonomous remediation wave ran
+                remediation_wave,      // how many waves (≤ cap)
             };
             append_delegate_run_record(&app.state::<AppState>().state_root, &record);
             // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
@@ -6514,6 +6974,9 @@ fn flywheel_tail(
                     // Harness/model used — History shows it for cross-run comparison.
                     "harness": harness_wire,
                     "model": model.map(|s| s.to_string()).unwrap_or_default(),
+                    // §6-v2 autonomous remediation provenance.
+                    "remediated": remediated,
+                    "remediation_wave": remediation_wave,
                 }),
             );
             say_back(&digest);
@@ -6550,6 +7013,16 @@ struct DelegateResult {
     path: PathBuf,
     /// the synthesizer's `claude` token/cost (the controller adds orchestrator + worker usage).
     usage: ClaudeUsage,
+    /// WHY this run held (`classify_hold` on the same `(test, truth)` that produced `wire`) — the
+    /// §6-v2 remediation loop branches on it. `None` for a Pass/advisory; `Reject`/`WorktreeGone`/
+    /// `BaseUnknown` are non-fixable (never remediated); only `StaleBase`/`UncollectedEvidence` are.
+    held_kind: HoldKind,
+    /// True iff this is an `UncollectedEvidence` hold whose cause looks TRANSIENT (a >240s cold-compile
+    /// timeout, or a spawn/IO error) — i.e. simply RE-RUNNING the SAME gate (warm cargo cache) may
+    /// clear it. Lets the remediation loop re-run an Unverified suite even when there is no declared
+    /// env to provision. Never set for a "no suite resolved" / "no tests collected" Unverified (those
+    /// are not transient — re-running changes nothing → stays HELD).
+    unverified_transient: bool,
 }
 
 /// The fan-in synthesizer only SUMMARIZES the workers' structured reports into one document — it
@@ -6719,12 +7192,20 @@ fn delegate_synthesize(
         let write_path = dirp.join("final.md");
         let _ = std::fs::remove_file(dirp.join("final.HELD.md")); // stale prior-run HELD doc
         std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
-        return Ok(DelegateResult { wire: "advisory", label: "REPORT READY", path: write_path, usage: synth_usage });
+        return Ok(DelegateResult { wire: "advisory", label: "REPORT READY", path: write_path, usage: synth_usage, held_kind: HoldKind::None, unverified_transient: false });
     }
 
     let test_target = integ_target.as_deref().unwrap_or(&gr);
     let test_outcome = run_authoritative_tests(test_target);
     let verdict = bridge_verdict(test_outcome.verdict, &truth);
+    // Classify WHY (for the §6-v2 remediation loop) on the SAME (test, truth) — cannot drift from verdict.
+    let held_kind = classify_hold(test_outcome.verdict, &truth);
+    // A re-runnable (transient) Unverified: a cold-compile timeout or a spawn/IO blip — re-running the
+    // SAME gate (warm cache) may clear it. A "no suite"/"no tests collected" Unverified is NOT transient.
+    let unverified_transient = matches!(test_outcome.verdict, TestVerdict::Unverified)
+        && (test_outcome.body.contains("TIMED OUT")
+            || test_outcome.body.contains("runner unavailable")
+            || test_outcome.body.contains("tests error"));
     let held_reason = match verdict {
         BridgeVerdict::Reject => "authoritative tests FAILED — this run is not shippable".to_string(),
         BridgeVerdict::Hold => {
@@ -6759,7 +7240,7 @@ fn delegate_synthesize(
         BridgeVerdict::Hold => ("hold", "HOLD"),
         BridgeVerdict::Reject => ("reject", "REJECT"),
     };
-    Ok(DelegateResult { wire, label, path: write_path, usage: synth_usage })
+    Ok(DelegateResult { wire, label, path: write_path, usage: synth_usage, held_kind, unverified_transient })
 }
 
 /// Serve one accepted connection: check the peer euid, read ONE request line, route
@@ -8975,6 +9456,56 @@ mod integration_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // §6-v2 END-TO-END: a worker committed its fix on an OLD main, then main advanced → the worker
+    // is STALE → the verdict HOLDs. The autonomous remediation primitive (`rebase_worktree_onto`)
+    // refreshes the base KEEPING the commit, the genuine re-truth clears the stamp, and the UNCHANGED
+    // `bridge_verdict` flips HOLD→PASS. The fix is the EXACT mechanic of the incident
+    // (delegate-1781854615163), proven on real git plumbing — no arming, no network PR.
+    #[test]
+    fn remediation_rebases_a_stale_worker_and_flips_hold_to_pass() {
+        let root = fixture(); // main @ base (shared.txt, a.txt, b.txt)
+
+        // worker w0 forks from base and commits a fix on a.txt, in its OWN worktree (the real shape).
+        let wt = add_worktree(&root, "w0").expect("worktree add");
+        std::fs::write(wt.cwd.join("a.txt"), "alpha\nFIX-BY-W0\n").unwrap();
+        git(&wt.cwd, &["add", "-A"]);
+        git(&wt.cwd, &["commit", "-qm", "bridge:run:w0 fix"]);
+
+        // main ADVANCES on a DIFFERENT file (disjoint from the worker's a.txt) → w0 is now behind 1.
+        std::fs::write(root.join("b.txt"), "beta\nMAIN-MOVED\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "main advances"]);
+
+        // (1) BEFORE: stale → StaleBase → Hold (the incident state).
+        let stale = gather_pane_truth(&root, "w0", &wt.cwd);
+        assert!(stale.base_vs_main.contains("STALE BASE"), "worker should read stale: {}", stale.base_vs_main);
+        assert_eq!(classify_hold(TestVerdict::Pass, &[stale.clone()]), HoldKind::StaleBase);
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &[stale]), BridgeVerdict::Hold);
+
+        // (2) REMEDIATE: rebase the worker branch onto fresh main — keep the commit.
+        assert!(rebase_worktree_onto(&wt.cwd, "main"), "disjoint rebase onto fresh main must be clean");
+
+        // (3) AFTER: fresh → None → the verdict genuinely flips to Pass (not by fiat — by re-truth).
+        let fresh = gather_pane_truth(&root, "w0", &wt.cwd);
+        assert!(!fresh.base_vs_main.contains("STALE BASE"), "no longer stale: {}", fresh.base_vs_main);
+        assert_eq!(classify_hold(TestVerdict::Pass, &[fresh.clone()]), HoldKind::None);
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &[fresh]), BridgeVerdict::Pass);
+
+        // (4) the re-fold PINNED to fresh main is clean and carries BOTH the worker fix and main's move.
+        let main_sha = git_capture(&root, &["rev-parse", "main"]).unwrap();
+        let asm = assemble_integration_blocking_with_base(&root, "bridge-integ-test", &["w0".to_string()], Some(&main_sha));
+        assert!(asm.pass, "clean integration on fresh base; conflicts={:?} note={}", asm.conflicts, asm.note);
+        let iwt = asm.worktree.expect("integration worktree minted");
+        let a = std::fs::read_to_string(Path::new(&iwt).join("a.txt")).unwrap();
+        let b = std::fs::read_to_string(Path::new(&iwt).join("b.txt")).unwrap();
+        assert!(a.contains("FIX-BY-W0"), "worker fix carried into integration: {a}");
+        assert!(b.contains("MAIN-MOVED"), "main's advance carried into integration: {b}");
+
+        let _ = remove_worktree(&root, "bridge-integ-test", Path::new(&iwt));
+        let _ = remove_worktree(&root, "w0", &wt.root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // The fold-base fix: panes fork from HEAD, so the fold must base on the FORK-POINT
     // (`merge-base(branches + HEAD)`), NOT hardcoded `main`. When HEAD is AHEAD of main, the old
     // main-base dragged the HEAD−main delta into the merge; the fork-point base folds only the
@@ -9803,6 +10334,88 @@ mod synth_timeout_tests {
                 );
             }
         }
+    }
+
+    // §6-v2: classify_hold maps the SAME (test, truth) bridge_verdict keys on into the granular
+    // HoldKind the remediation loop branches on. StaleBase is the ONLY auto-fixable Pass-hold, and
+    // ONLY when every contradicted pane is contradicted SOLELY by a stale base.
+    #[test]
+    fn classify_hold_only_calls_pure_stale_base_fixable() {
+        let stale = |p: &str| {
+            let mut t = clean_truth(p);
+            t.base_vs_main = "STALE BASE — 5 commits behind main def5678 (HEAD abc1234, merge-base 000); SUSPECT".into();
+            t
+        };
+        let gone = |p: &str| {
+            let mut t = clean_truth(p);
+            t.worktree_found = false;
+            t.base_vs_main = "worktree NOT FOUND — this pane's file/test claims are UNVERIFIABLE".into();
+            t
+        };
+        let unknown = |p: &str| {
+            let mut t = clean_truth(p);
+            t.base_vs_main = "base UNKNOWN — could not resolve the 'main' ref; do NOT assume fresh".into();
+            t
+        };
+
+        // Reject dominates — a real test failure is never auto-fixable.
+        assert_eq!(classify_hold(TestVerdict::Fail, &[clean_truth("p")]), HoldKind::Reject);
+        // Unverified → UncollectedEvidence (the recoverable-evidence class).
+        assert_eq!(classify_hold(TestVerdict::Unverified, &[]), HoldKind::UncollectedEvidence);
+        // Pass + all clean → None (not held).
+        assert_eq!(classify_hold(TestVerdict::Pass, &[clean_truth("a"), clean_truth("b")]), HoldKind::None);
+        // Pass + PURELY stale → StaleBase (the incident class, the single auto-fixable Pass-hold).
+        assert_eq!(classify_hold(TestVerdict::Pass, &[stale("p0"), stale("p1")]), HoldKind::StaleBase);
+        assert_eq!(classify_hold(TestVerdict::Pass, &[clean_truth("ok"), stale("p1")]), HoldKind::StaleBase);
+        // A vanished worktree DOMINATES — never mislabeled stale (non-fixable).
+        assert_eq!(classify_hold(TestVerdict::Pass, &[stale("p0"), gone("p1")]), HoldKind::WorktreeGone);
+        // An unresolved base → BaseUnknown (non-fixable in v1).
+        assert_eq!(classify_hold(TestVerdict::Pass, &[stale("p0"), unknown("p1")]), HoldKind::BaseUnknown);
+    }
+
+    // The deterministic security-surface scanner: any auth/socket/euid/secret/unsafe/spawn/perms/
+    // signing touch → true (force HELD). Fail-closed on binary hunks. NOT the LLM prose marker.
+    #[test]
+    fn diff_security_scanner_flags_sensitive_surfaces_and_clears_boring_ones() {
+        // A pure UI/logic diff (no sensitive path, no sensitive token) → clean.
+        let boring = "diff --git a/app/src/main.js b/app/src/main.js\n--- a/app/src/main.js\n+++ b/app/src/main.js\n@@\n-  const x = 1;\n+  const x = 2;\n";
+        assert!(!diff_touches_security_surface(boring));
+
+        // A path under a security-critical crate → flagged on the header line.
+        let socket = "diff --git a/core/mcp/src/lib.rs b/core/mcp/src/lib.rs\n+++ b/core/mcp/src/lib.rs\n@@\n+  // tweak\n";
+        assert!(diff_touches_security_surface(socket));
+
+        // A process-spawn token added in a non-sensitive path → flagged on content.
+        let spawn = "diff --git a/app/src-tauri/src/lib.rs b/app/src-tauri/src/lib.rs\n+++ b/app/src-tauri/src/lib.rs\n@@\n+    let c = std::process::Command::new(\"git\");\n";
+        assert!(diff_touches_security_surface(spawn));
+
+        // unsafe block → flagged.
+        let uns = "+++ b/app/src/whatever.rs\n@@\n+    unsafe { ptr.read() }\n";
+        assert!(diff_touches_security_surface(uns));
+
+        // a binary hunk is uninspectable → fail-closed (flagged).
+        let bin = "diff --git a/x.png b/x.png\nBinary files a/x.png and b/x.png differ\n";
+        assert!(diff_touches_security_surface(bin));
+
+        // a CONTEXT line (no +/- prefix) mentioning a token must NOT trip — only added/removed lines.
+        let context_only = "diff --git a/app/src/safe.js b/app/src/safe.js\n+++ b/app/src/safe.js\n@@\n   // see Command::new docs\n+  const y = 3;\n";
+        assert!(!diff_touches_security_surface(context_only));
+    }
+
+    // Trusted-gate integrity: the authoritative gate must be byte-identical between origin/main and
+    // the folded tree — a worker that added/removed/changed bridge-tests.json is tampering.
+    #[test]
+    fn gate_tampered_detects_any_divergence_or_add_remove() {
+        // identical (modulo trailing whitespace) → not tampered.
+        assert!(!gate_tampered(Some("{\"manifests\":[\"a\"]}"), Some("{\"manifests\":[\"a\"]}\n")));
+        // neither defines a gate → fine (both fall back to default cargo).
+        assert!(!gate_tampered(None, None));
+        // a worker CHANGED the gate → tampered.
+        assert!(gate_tampered(Some("{\"manifests\":[\"a\"]}"), Some("{\"commands\":[[\"true\"]]}")));
+        // a worker ADDED a gate origin/main lacks (the [\"true\"] false-PASS trap) → tampered.
+        assert!(gate_tampered(None, Some("{\"commands\":[[\"true\"]]}")));
+        // a worker REMOVED the gate → tampered.
+        assert!(gate_tampered(Some("{\"manifests\":[\"a\"]}"), None));
     }
 
     // The report-only predicate: TRUE only when every worktree was found AND left clean (no
