@@ -2358,6 +2358,35 @@ function admitPending(id, harness) {
 // never appear in list_queue, never double-count, and never enter the "who needs you"
 // queue. Hidden entirely when nothing is queued (the header still carries the cap).
 let _schedWorking = 0;
+// Keyed reconcile (perf): the scheduler repaints every ~1s WHILE anything is pending
+// (elapsedLabel ticks the "queued 12s" clock), but the ONLY thing that changes most
+// ticks is each row's meta text. The old ul.replaceChildren() rebuilt every <li> + the
+// i-play SVG + re-bound the run-now handler every second; now we keep nodes keyed by
+// pending id and mutate only the meta text in place.
+const schedNodes = new Map(); // id -> { li, meta }
+
+function buildSchedRow(id) {
+  const li = document.createElement("li");
+  li.className = "schedrow";
+  li.dataset.id = id;
+  const dot = document.createElement("span");
+  dot.className = "sched-dot";
+  const sid = document.createElement("span");
+  sid.className = "sched-id";
+  sid.textContent = id;
+  const meta = document.createElement("span");
+  meta.className = "sched-meta";
+  const run = document.createElement("button");
+  run.className = "sched-run";
+  run.title = "Admit now — bypass the concurrency cap";
+  run.append(svgIcon("i-play"), document.createTextNode("run now"));
+  run.onclick = (e) => { e.stopPropagation(); runNow(id); };
+  li.append(dot, sid, meta, run);
+  const rec = { li, meta };
+  schedNodes.set(id, rec);
+  return rec;
+}
+
 function renderScheduler(queue) {
   if (Array.isArray(queue)) _schedWorking = queue.filter((r) => r.state === "working").length;
   const max = schedMax();
@@ -2366,30 +2395,22 @@ function renderScheduler(queue) {
   const ul = document.getElementById("scheduler");
   if (!ul) return;
   const ids = Object.keys(pending);
-  ul.replaceChildren();
+  const live = new Set(ids);
+  // EXIT — drop nodes for panes that left the pending set (admitted / cancelled).
+  for (const [id, rec] of [...schedNodes]) {
+    if (!live.has(id)) { rec.li.remove(); schedNodes.delete(id); }
+  }
   if (ids.length === 0) { ul.style.display = "none"; return; }
   ul.style.display = "";
+  // REUSE / BUILD + update the only per-tick-varying field (live position + elapsed).
   ids.forEach((id, i) => {
-    const rec = pending[id];
-    const li = document.createElement("li");
-    li.className = "schedrow";
-    const dot = document.createElement("span");
-    dot.className = "sched-dot";
-    const sid = document.createElement("span");
-    sid.className = "sched-id";
-    sid.textContent = id;
-    const meta = document.createElement("span");
-    meta.className = "sched-meta";
+    const rec = schedNodes.get(id) || buildSchedRow(id);
+    const p = pending[id];
     // live position (order in the pending list) over the stale enqueue-time position
-    meta.textContent = `#${i + 1} · ${rec.harness} · queued ${elapsedLabel(rec.enqueuedAt)}`;
-    const run = document.createElement("button");
-    run.className = "sched-run";
-    run.title = "Admit now — bypass the concurrency cap";
-    run.append(svgIcon("i-play"), document.createTextNode("run now"));
-    run.onclick = (e) => { e.stopPropagation(); runNow(id); };
-    li.append(dot, sid, meta, run);
-    ul.appendChild(li);
+    rec.meta.textContent = `#${i + 1} · ${p.harness} · queued ${elapsedLabel(p.enqueuedAt)}`;
   });
+  // ORDER — appendChild in pending order reorders existing nodes (no clone/rebuild).
+  for (const id of ids) ul.appendChild(schedNodes.get(id).li);
 }
 
 // ---- workspaces (frontend grouping of PTY panes) ----
@@ -2682,6 +2703,59 @@ function openWorkspaceMenu(wsId, x, y) {
   document.addEventListener("keydown", onWsMenuKey, true);
 }
 
+// The WORKSPACES list is the always-visible sidebar; pollQueue re-renders it on every
+// queue-signature change (~1Hz during active runs). The old ul.replaceChildren() wipe
+// rebuilt every row + re-bound every listener per tick — churning GC, dropping :hover /
+// :focus, and killing CSS transitions. We keep nodes keyed by wsId and mutate only the
+// changed fields in place. Listeners (built once) read `workspaces[wsId]` LIVE at click
+// time, since the node now outlives the tick that built it.
+const wsNodes = new Map(); // wsId -> { li, dot, name, badge, close }
+
+function buildWsRow(wsId) {
+  const li = document.createElement("li");
+  li.dataset.ws = wsId;
+  const dot = document.createElement("span");
+  dot.className = "ws-dot";
+  const name = document.createElement("span");
+  name.className = "ws-name";
+  name.addEventListener("dblclick", (e) => { e.stopPropagation(); beginWorkspaceRename(wsId, name, li); });
+  const badge = document.createElement("span");
+  badge.className = "ws-badge";
+  // Clean row (dot · name · badge · ✕) — Rename / Change Color / Add agent live in the
+  // right-click context menu (the inline ✎/+ overflowed the 5-col grid and wrapped the ✕).
+  const close = document.createElement("button");
+  close.className = "ws-close";
+  close.textContent = "✕";
+  close.onclick = (e) => { e.stopPropagation(); closeWorkspaceGroup(wsId); };
+  li.append(dot, name, badge, close);
+  // read dormant LIVE — the persistent node would otherwise capture a stale ws (the old
+  // per-tick rebuild made the closure fresh for free; reconcile must read at click time).
+  li.onclick = () => { const w = workspaces[wsId]; if (w) (w.dormant ? reopenWorkspace(wsId) : setActiveWs(wsId)); };
+  li.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openWorkspaceMenu(wsId, e.clientX, e.clientY); });
+  const rec = { li, dot, name, badge, close };
+  wsNodes.set(wsId, rec);
+  return rec;
+}
+
+function updateWsRow(rec, wsId, needIds, errIds) {
+  const ws = workspaces[wsId];
+  // A known-dead pane outranks needs-you: a corpse can't be replied to, so its
+  // terminal-red wins over amber (and the backend may still report it needs_human
+  // while it lingers in `sups`). Dead is a SEPARATE tier above the existing
+  // list_queue "error" state — both paint --danger, neither regresses the other.
+  const dead = !ws.dormant && ws.paneIds.some((p) => deadPanes.has(p));
+  const needs = !ws.dormant && !dead && ws.paneIds.some((p) => needIds.has(p));
+  const errored = !ws.dormant && !dead && !needs && ws.paneIds.some((p) => errIds.has(p));
+  rec.li.className = "wsrow" + (wsId === activeWs ? " active" : "") + (ws.dormant ? " dormant" : "");
+  // dot precedence: dormant → muted, dead/errored → red, needs-you → amber, else identity color
+  rec.dot.style.background = ws.dormant ? "var(--muted)" : dead ? "var(--danger)" : needs ? "var(--need)" : errored ? "var(--danger)" : ws.color;
+  if (rec.name.textContent !== ws.name) rec.name.textContent = ws.name;
+  rec.name.title = (ws.dormant ? `${ws.name} — click to reopen (${ws.repo})` : ws.repo) + "  ·  right-click for actions · F2 to rename";
+  const badgeText = String(ws.dormant ? ws.count : ws.paneIds.length);
+  if (rec.badge.textContent !== badgeText) rec.badge.textContent = badgeText;
+  rec.close.title = ws.dormant ? "Forget workspace" : "Close workspace (kills agents)";
+}
+
 // Render the WORKSPACES list. `queue` (latest poll) drives the amber dot.
 function renderWorkspaces(queue) {
   const ul = document.getElementById("workspaces");
@@ -2691,43 +2765,19 @@ function renderWorkspaces(queue) {
   if (renamingWs) { if (ul.querySelector("input.ws-rename")) return; renamingWs = null; }
   const needIds = new Set((queue || []).filter((r) => r.needs_human).map((r) => r.id));
   const errIds = new Set((queue || []).filter((r) => r.state === "error").map((r) => r.id));
-  ul.replaceChildren();
-  for (const wsId of Object.keys(workspaces)) {
-    const ws = workspaces[wsId];
-    // A known-dead pane outranks needs-you: a corpse can't be replied to, so its
-    // terminal-red wins over amber (and the backend may still report it needs_human
-    // while it lingers in `sups`). Dead is a SEPARATE tier above the existing
-    // list_queue "error" state — both paint --danger, neither regresses the other.
-    const dead = !ws.dormant && ws.paneIds.some((p) => deadPanes.has(p));
-    const needs = !ws.dormant && !dead && ws.paneIds.some((p) => needIds.has(p));
-    const errored = !ws.dormant && !dead && !needs && ws.paneIds.some((p) => errIds.has(p));
-    const li = document.createElement("li");
-    li.className = "wsrow" + (wsId === activeWs ? " active" : "") + (ws.dormant ? " dormant" : "");
-    const dot = document.createElement("span");
-    dot.className = "ws-dot";
-    // dot precedence: dormant → muted, dead/errored → red, needs-you → amber, else identity color
-    dot.style.background = ws.dormant ? "var(--muted)" : dead ? "var(--danger)" : needs ? "var(--need)" : errored ? "var(--danger)" : ws.color;
-    const name = document.createElement("span");
-    name.className = "ws-name";
-    name.textContent = ws.name;
-    name.title = (ws.dormant ? `${ws.name} — click to reopen (${ws.repo})` : ws.repo) + "  ·  right-click for actions · F2 to rename";
-    name.addEventListener("dblclick", (e) => { e.stopPropagation(); beginWorkspaceRename(wsId, name, li); });
-    const badge = document.createElement("span");
-    badge.className = "ws-badge";
-    badge.textContent = String(ws.dormant ? ws.count : ws.paneIds.length);
-    // Clean row (dot · name · badge · ✕) — Rename / Change Color / Add agent live in the
-    // right-click context menu (the inline ✎/+ overflowed the 5-col grid and wrapped the ✕).
-    const close = document.createElement("button");
-    close.className = "ws-close";
-    close.textContent = "✕";
-    close.title = ws.dormant ? "Forget workspace" : "Close workspace (kills agents)";
-    close.onclick = (e) => { e.stopPropagation(); closeWorkspaceGroup(wsId); };
-    li.dataset.ws = wsId;
-    li.append(dot, name, badge, close);
-    li.onclick = () => (ws.dormant ? reopenWorkspace(wsId) : setActiveWs(wsId));
-    li.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openWorkspaceMenu(wsId, e.clientX, e.clientY); });
-    ul.appendChild(li);
+  const wsIds = Object.keys(workspaces);
+  const live = new Set(wsIds);
+  // EXIT — drop nodes for workspaces that no longer exist (closed / forgotten).
+  for (const [wsId, rec] of [...wsNodes]) {
+    if (!live.has(wsId)) { rec.li.remove(); wsNodes.delete(wsId); }
   }
+  // REUSE / BUILD + update in place.
+  for (const wsId of wsIds) {
+    const rec = wsNodes.get(wsId) || buildWsRow(wsId);
+    updateWsRow(rec, wsId, needIds, errIds);
+  }
+  // ORDER — appendChild in key order moves existing nodes into place (no clone/rebuild).
+  for (const wsId of wsIds) ul.appendChild(wsNodes.get(wsId).li);
 }
 
 // ---- workspace persistence (defs only; PTYs don't survive restart, D7) ----
