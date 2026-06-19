@@ -6190,17 +6190,22 @@ fn flywheel_push_and_pr(
 fn emit_consolidated_artifact(
     durable_dir: &Path,
     integ_wt: &Path,
+    base: &str,
     run_id: &str,
     repo: &str,
     verdict_wire: &str,
     report_name: &str,
     dispatched_ids: &[String],
 ) -> Option<PathBuf> {
-    // The shipped diff is the integ tree vs `main` (the PR `--base`), the SAME two-dot comparison
-    // the no-op ship guard uses. On any shippable run HEAD==main (the branch-base gate blocks a
-    // parent checkout ahead of main), so `main HEAD` is precisely the workers' consolidated fix.
-    let patch = git_capture(integ_wt, &["diff", "main", "HEAD"])?;
-    let base_sha = git_capture(integ_wt, &["rev-parse", "main"]).map(|s| s.trim().to_string()).unwrap_or_default();
+    // Diff the integ tree against the run's STABLE base SHA (captured at the top of `flywheel_tail`,
+    // before the fold) — NOT the live `main` ref. A multi-worker fold can transiently advance local
+    // `main` to an intermediate merge commit (live-fired 06-19: `rev-parse main` returned a fold-merge
+    // SHA, not the run's fork base), which under-captured the diff to a doc-only delta. The captured
+    // base matches what the PR ships against (`gh pr create --base main` → origin/main). Fall back to
+    // the live `main` ref ONLY if no stable base was resolvable.
+    let base_ref = if base.is_empty() { "main" } else { base };
+    let patch = git_capture(integ_wt, &["diff", base_ref, "HEAD"])?;
+    let base_sha = git_capture(integ_wt, &["rev-parse", base_ref]).map(|s| s.trim().to_string()).unwrap_or_default();
     let head_sha = git_capture(integ_wt, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string()).unwrap_or_default();
     let _ = std::fs::write(durable_dir.join("consolidated.patch"), &patch);
     let manifest = serde_json::json!({
@@ -7122,6 +7127,19 @@ fn flywheel_tail(
     // contributed. Base each check on the FORK-POINT (merge-base HEAD branch) to match the
     // integration fold (707074a) — divergence-immune if the parent checkout's HEAD moves off the
     // fork-point mid-run; identical to HEAD.. under forward-only HEAD movement.
+
+    // The run's STABLE base SHA, captured ONCE HERE — before the fold loop. The fold (and esp. the
+    // LLM conflict coordinator) can transiently advance the local `main` ref to an intermediate
+    // merge commit, so the POST-VERDICT tail (artifact emit + the no-op ship guard) must NOT read
+    // the live `main` ref for "what did this run change" — it would under-read the diff and could
+    // suppress a real ship (live-fired 06-19: `rev-parse main` returned a fold-merge SHA mid-run).
+    // Prefer origin/main (the PR's actual `--base`, immutable locally); else read local main NOW,
+    // while it still equals the fork base. `None` ⇒ callers fall back to the live `main` ref.
+    let run_base_sha = git_capture(Path::new(&repo), &["rev-parse", "origin/main"])
+        .or_else(|| git_capture(Path::new(&repo), &["rev-parse", "main"]))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let mut all_committed = true;
     if write_mode {
         let non_committers: Vec<String> = dispatched_ids
@@ -7316,7 +7334,7 @@ fn flywheel_tail(
                         .map(|p| p.to_path_buf())
                         .unwrap_or_else(|| state_sibling(&app.state::<AppState>().state_root, "flywheel-reports").join(run_id));
                     let report_name = res.path.file_name().and_then(|s| s.to_str()).unwrap_or("final.md");
-                    if let Some(art) = emit_consolidated_artifact(&durable, &integ_wt, run_id, repo, res.wire, report_name, dispatched_ids) {
+                    if let Some(art) = emit_consolidated_artifact(&durable, &integ_wt, run_base_sha.as_deref().unwrap_or(""), run_id, repo, res.wire, report_name, dispatched_ids) {
                         say_back(&format!(
                             "[flywheel] consolidated artifact written → {}/consolidated.patch (+ artifact.json)",
                             art.to_string_lossy()
@@ -7352,12 +7370,16 @@ fn flywheel_tail(
             if write_mode && ship_mode && res.wire == "pass" && integ_clean && all_committed && !cancelled() {
                 if let Some(integ_wt) = read_integration_target(&dirp) {
                     // NO-OP GUARD: refuse to open a PR when the integration tree has NO net diff vs
-                    // main — a goal with no matching artifact (live-fired: the agent-teams combine()
-                    // run made an empty commit → a no-op PASS). `git diff --quiet main HEAD` exits 0
-                    // when there is NO difference; only PR when there IS a real change to ship.
+                    // the run's STABLE base — a goal with no matching artifact (live-fired: the
+                    // agent-teams combine() run made an empty commit → a no-op PASS). Uses the
+                    // captured `run_base_sha`, NOT the live `main` ref: the fold can transiently
+                    // advance `main` to a commit that already contains HEAD's tree, making
+                    // `diff --quiet main HEAD` exit 0 and WRONGLY suppress a real ship. `--quiet`
+                    // exits 0 when there is NO difference; only PR when there IS a real change.
+                    let noop_base = run_base_sha.as_deref().unwrap_or("main");
                     let has_changes = std::process::Command::new("git")
                         .arg("-C").arg(&integ_wt)
-                        .args(["diff", "--quiet", "main", "HEAD"])
+                        .args(["diff", "--quiet", noop_base, "HEAD"])
                         .env("PATH", supervisor::harness_path())
                         .status()
                         .map(|s| !s.success()) // non-zero exit ⇒ a diff exists ⇒ real change
