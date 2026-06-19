@@ -143,6 +143,16 @@ ran `gh pr merge` ITSELF — the red line, breached at the harness layer, not th
 
 Net: the human is the merge boundary at BOTH layers — the flywheel never merges, and no agent pane can.
 
+**3. Expected-repo pin (wrong-repo accidents).** The repo is bound to the firing pane's workspace
+(`lib.rs:6189`) — the orchestrator/goal can NEVER set it — so an un-armed repo is refused and an
+ahead-of-main repo is ship-blocked. But firing a goal *written for repo X* on a different *armed*
+repo Y (on main) would still proceed. Now a goal may PIN its target:
+- **`@repo:<name>` directive** (leading token in the goal) → the controller HARD-REFUSES before
+  spawning unless `<name>` matches the workspace repo (exact path or case-insensitive basename). The
+  directive is stripped from the goal used downstream. `parse_repo_pin` + `repo_pin_matches` (pure).
+- **`flywheel_require_repo_pin`** (McpConfig, default OFF) → when ON, an UNPINNED autonomous run is
+  refused too — forcing every run to confirm its target. Opt-in for the strictest posture.
+
 ## Out of scope (deliberate)
 
 - Multi-wave / worker re-spawn / re-orchestrate remediation (cap stays 1; quota-burn + thrash risk).
