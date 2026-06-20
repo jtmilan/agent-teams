@@ -4201,7 +4201,7 @@ async function submitDelegate() {
   if (fire) { fire.disabled = true; fire.textContent = "Delegating…"; }
   try {
     // camelCase args → Tauri maps them to the snake_case Rust params (parent_id/max_workers).
-    const res = await invoke("delegate", { parentId, goal, maxWorkers: dlWorkers, depth: 1, workspaceId: paneOwner(parentId) || "" });
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: dlWorkers, depth: 1, workspaceId: paneOwner(parentId) || "", critique: bridgeAutoPlan });
     const runId = res && res.run_id ? res.run_id : null;
     const n = res && res.workers != null ? res.workers : dlWorkers;
     showToast(`Delegated to ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch them in Delegations.`);
@@ -4479,7 +4479,7 @@ async function submitFlywheel() {
     // Phase 0 rides the SAME delegate command. camelCase → snake_case Rust params.
     // harness/model = the operator's per-run worker choice (blank model → harness account default).
     const model = (fwModelTextEl()?.value || "").trim();
-    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1, harness: fwHarness, model: model || null, workspaceId: paneOwner(parentId) || "" });
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1, harness: fwHarness, model: model || null, workspaceId: paneOwner(parentId) || "", critique: bridgeAutoPlan });
     const runId = res && res.run_id ? res.run_id : null;
     const n = res && res.workers != null ? res.workers : fwWorkers;
     showToast(`Flywheel cycle started — ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch it in Delegations; the result card lands when it settles.`);

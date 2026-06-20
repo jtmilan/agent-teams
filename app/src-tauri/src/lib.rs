@@ -101,6 +101,11 @@ struct AppState {
     // kill command (or the ceiling→0 poll) can signal an in-flight run (FR-14).
     #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
     delegate_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // EVE-MODE per-run critique gate (mirrors `delegate_cancel`): the GUI eve toggle sets this so a
+    // flywheel ship run runs the cross-domain critique even when the `flywheel_critique` config flag
+    // is off. Read in `delegate_synthesize` (OR'd with the config flag). Inert unless delegate-live.
+    #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+    delegate_critique: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Phase-16: live HEADLESS delegate workers (`claude -p`), keyed by worker id. NOT in
     // `sups` (they aren't PTY Supervisors) → invisible to the rail/queue/orchestrate (so no
     // stale empty tab); the guard kills the child + sweeps the worktree on retire.
@@ -6422,7 +6427,15 @@ fn delegate(
     // History scope (v2): the workspace the human fired this from (frontend maps the active pane →
     // its workspace id). Absent → "" → falls into the History "All workspaces" bucket.
     workspace_id: Option<String>,
+    // EVE-MODE: when true, this run ALSO runs the cross-domain critique on the folded diff (the GUI
+    // eve toggle passes its state here) — OR'd with the `flywheel_critique` config flag. Default off.
+    critique: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    // Stamp the per-run critique gate before the controller spawns (mirrors the delegate_cancel
+    // single-run pattern). Fresh each run → a prior run's value never leaks.
+    app.state::<AppState>()
+        .delegate_critique
+        .store(critique.unwrap_or(false), std::sync::atomic::Ordering::SeqCst);
     let allow = {
         let st = app.state::<AppState>();
         read_mcp_config(&st.state_root).allow_mutations
@@ -8577,7 +8590,9 @@ fn delegate_synthesize(
     // terminal HOLD → human), never entering the auto-remediation StaleBase/Unverified loop.
     let mut critique_reason: Option<String> = None;
     let mut critique_findings: Vec<(roles::AgentRole, Finding)> = Vec::new();
-    if read_mcp_config(&state.state_root).flywheel_critique {
+    let critique_on = state.delegate_critique.load(std::sync::atomic::Ordering::SeqCst)
+        || read_mcp_config(&state.state_root).flywheel_critique;
+    if critique_on {
         if let Some(integ) = integ_target.as_deref() {
             // Diff the FOLDED tree vs the immutable origin/main base (never fold-mutated local main).
             let base = git_capture(integ, &["rev-parse", "origin/main"])
@@ -9574,6 +9589,7 @@ pub fn run() {
                 delegation_in_flight: Mutex::new(None),
                 worker_registry: Mutex::new(HashMap::new()),
                 delegate_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delegate_critique: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 headless_workers: Mutex::new(HashMap::new()),
             });
 
