@@ -2352,6 +2352,11 @@ async fn orchestrate(
     // at the target repo (not $HOME) and can actually read it. Optional/additive — a
     // missing arg (older frontend) falls back to $HOME (today's behavior).
     repo: Option<String>,
+    // FEATURE TOGGLE (UI checkbox `br-autoplan`, localStorage-persisted): when false/absent the
+    // Team Planner is SKIPPED and orchestration is byte-identical to the original manual flow
+    // (panes keep their pinned/None roles — the "normal world"). When true the planner
+    // auto-assigns a role to each unpinned pane. Default OFF → no behavior change unless enabled.
+    auto_plan: Option<bool>,
 ) -> Result<Orchestration, String> {
     // 17-01 role wiring: the pane's typed ROLE (and its authoritative HARNESS) are
     // BACKEND-owned — set at spawn on the live `Supervisor`, keyed by pane id. We
@@ -2377,14 +2382,20 @@ async fn orchestrate(
             })
             .collect()
     }; // lock dropped before the await — never held across spawn_blocking
+    let do_plan = auto_plan.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let repo_path = repo.as_deref().map(Path::new);
-        // Team Planner (eve-style auto-role-assignment): fill a role on each UNPINNED pane so the
-        // operator no longer hand-fills "focus / role" per pane. FAIL-SOFT — on any planner
-        // error/timeout the panes pass through unchanged (today's behavior). The human still
-        // previews the result and clicks Send (Section-07 gate #1); nothing is dispatched here.
-        let planned = apply_team_plan(enriched, &goal, repo_path);
-        orchestrate_sync(&planned, &goal, repo_path)
+        // Team Planner (eve-style auto-role-assignment), GATED by the feature toggle. ON: fill a
+        // role on each UNPINNED pane so the operator no longer hand-fills "focus / role"; FAIL-SOFT
+        // (a planner error/timeout passes the panes through unchanged); the human still previews +
+        // clicks Send (Section-07 gate #1). OFF (default): SKIP the planner entirely → the original
+        // manual orchestration runs byte-identical (the "normal world" takes over).
+        let panes_final = if do_plan {
+            apply_team_plan(enriched, &goal, repo_path)
+        } else {
+            enriched
+        };
+        orchestrate_sync(&panes_final, &goal, repo_path)
     })
     .await
     .map_err(|e| e.to_string())?

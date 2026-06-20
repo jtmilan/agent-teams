@@ -3471,6 +3471,9 @@ let bridgeAuto = (localStorage.getItem("at_bridge_auto") !== "0"); // default ON
 // When ON, a finished synthesis reveals a "Run Flywheel" button that loads the synthesized
 // PRD into the (triple-gated) Flywheel goal so the human can ship it as a coordinated PR.
 let bridgeUnify = (localStorage.getItem("at_bridge_unify") === "1");
+// Feature toggle (default OFF → orchestration stays byte-identical when off): the eve Team
+// Planner auto-assigns per-pane roles ONLY when this is on. Persisted; wired to #br-autoplan.
+let bridgeAutoPlan = (localStorage.getItem("at_bridge_autoplan") === "1");
 let bridgePrdPath = null; // abs path of the last synthesized PRD (carried into the seam)
 let bridgeSpawnHarnesses = ["claude"]; // multi-select team harnesses for auto-spawn (round-robin)
 let bridgeSpawnCount = 3;              // auto-spawn team size
@@ -4631,7 +4634,7 @@ async function synthesizeBridge() {
     // runs ROOTED at the target repo (not $HOME) and can actually read it. Optional —
     // a missing repo falls back to $HOME (today's behavior).
     const orchRepo = (activeWs && workspaces[activeWs] && workspaces[activeWs].repo) || undefined;
-    const dispatch = await invoke("orchestrate", { panes, goal, repo: orchRepo });
+    const dispatch = await invoke("orchestrate", { panes, goal, repo: orchRepo, autoPlan: bridgeAutoPlan });
     // 07-04: `orchestrate` now returns {two_wave, tasks}. Back-compat: a bare array (older
     // backend) → two_wave=false (single-wave). Capture the run-level flag for dispatchBridge.
     const tasks = Array.isArray(dispatch) ? dispatch : (dispatch && dispatch.tasks) || [];
@@ -5281,6 +5284,17 @@ if (bcUnifyEl) {
     const m = document.getElementById("br-unify");
     if (m) { m.checked = bcUnifyEl.checked; m.dispatchEvent(new Event("change")); }
     else { bridgeUnify = bcUnifyEl.checked; try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {} }
+  };
+}
+// Feature toggle: the eve Team Planner (auto-role assignment). Default OFF → original manual
+// orchestration. Restores persisted state on load; persists on change. `bridgeAutoPlan` is read
+// in synthesizeBridge and passed to the `orchestrate` command as `autoPlan`.
+const brAutoPlanEl = document.getElementById("br-autoplan");
+if (brAutoPlanEl) {
+  brAutoPlanEl.checked = bridgeAutoPlan;
+  brAutoPlanEl.onchange = () => {
+    bridgeAutoPlan = brAutoPlanEl.checked;
+    try { localStorage.setItem("at_bridge_autoplan", bridgeAutoPlan ? "1" : "0"); } catch (_) {}
   };
 }
 // W3: project every #br-note / #br-error write into the chat (MutationObserver — zero
