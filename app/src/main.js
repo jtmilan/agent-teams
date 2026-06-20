@@ -3456,6 +3456,12 @@ renderBrowserRecents();
 // own pane after a read-only preview.
 const bridgeEl = document.getElementById("bridge");
 let bridgePreview = []; // last synthesized [{id, task}]
+// 06-19: planner-assigned roles by pane id. renderBridgePaneRows honors this as an OVERLAY
+// so the auto-role pill SURVIVES a re-render — the live supervisor's role is None for an
+// auto-planned pane, so without this the pill reverts to "no role" on the next render (e.g.
+// after Send / a status repaint). Filled in synthesizeBridge, cleared in resetBridgePreview.
+// Display-only — never a write surface (mirrors the request-only `focus`/`role` contract).
+let bridgePlannedRoles = {};
 let bridgeRunDir = null; // fan-in dir for the last dispatch (<dir>/<pane>.md per agent)
 let bridgeGoal = ""; // goal carried from dispatch into result synthesis
 // 07-02 auto-synthesis: monitor the dispatched panes' <run>/<id>.md reports and fan-in
@@ -3592,10 +3598,21 @@ function bridgeAllLivePanes() {
 }
 
 // resets only the SYNTHESIS PREVIEW (not the fan-in run state — see restoreBridgeRun)
+// Resets only the SYNTHESIS PREVIEW (the #br-preview task list). It must NOT drop the
+// auto-role overlay: openBridge() calls this on every modal OPEN, and the operator reopens
+// the modal to watch the grid (and after Cancel) — clearing the overlay there is exactly
+// what made the role pills revert to "no role" on reopen / pane-finish. The overlay is
+// dropped ONLY when a genuinely fresh plan is about to recompute every role (resetBridgePlan).
 function resetBridgePreview() {
   bridgePreview = [];
   document.getElementById("br-preview").classList.add("hidden");
   document.getElementById("br-preview-list").replaceChildren();
+}
+
+// Drops the planner's auto-role overlay. Called ONLY right before a new plan is synthesized
+// (the roles are about to be recomputed) — never on a bare modal open / cancel / reopen.
+function resetBridgePlan() {
+  bridgePlannedRoles = {};
 }
 
 // A dispatched fan-in run survives modal close (agents write for minutes while the
@@ -3696,15 +3713,19 @@ function renderBridgePaneRows(panes) {
     // 17-01: the per-pane ROLE as its own always-legible pill (accent when set, a muted
     // "no role" otherwise so every pane's role slot is visible — the same role the
     // backend honors in orchestrate). The cramped .br-pane-id label was hiding it.
+    // effective role = pinned/spawn-time role, ELSE the planner's auto-assigned role (overlay)
+    // — so the pill survives a re-render even though the live supervisor's role is None for an
+    // auto-planned pane (the "role disappears after Send" fix).
+    const effRole = p.role || bridgePlannedRoles[p.id] || "";
     const rolePill = document.createElement("span");
-    rolePill.className = "br-role-pill" + (p.role ? "" : " empty");
-    rolePill.textContent = p.role || "no role";
-    if (p.role) rolePill.title = `role: ${p.role}`;
+    rolePill.className = "br-role-pill" + (effRole ? "" : " empty");
+    rolePill.textContent = effRole || "no role";
+    if (effRole) rolePill.title = `role: ${effRole}`;
     const input = document.createElement("input");
     input.className = "br-focus";
     input.dataset.id = p.id;
     input.dataset.harness = p.harness;
-    input.dataset.role = p.role || ""; // carry the typed role to synthesizeBridge (→ orchestrate)
+    input.dataset.role = effRole; // carry the typed/planned role to synthesizeBridge (→ orchestrate)
     input.placeholder = "focus / role (optional — auto-assigned)";
     input.value = ""; // 07-04: empty by default — the orchestrator infers role+task from the
                       // goal. A typed value is an optional PIN the prompt is told to honor
@@ -4603,6 +4624,7 @@ async function synthesizeBridge() {
   if (!hasTauri()) { err.textContent = "Tauri API unavailable."; return; }
   setBridgePhase("planning");
   resetBridgePreview();
+  resetBridgePlan(); // a fresh plan recomputes every role → drop the prior overlay first
   let planned = false;
   try {
     // 17-01: pass the active workspace's repo so a Scout/Coordinator synthesis pass
@@ -4616,6 +4638,19 @@ async function synthesizeBridge() {
     bridgeTwoWaveAuto = !Array.isArray(dispatch) && !!(dispatch && dispatch.two_wave);
     bridgePreview = tasks.filter((d) => d && d.id && d.task);
     if (bridgePreview.length === 0) { err.textContent = "Synthesis produced no tasks."; return; }
+    // 06-19: surface the Team Planner's auto-assigned roles back onto the pane rows (pill +
+    // dataset.role) so the operator SEES the team the planner formed, and a re-synthesize
+    // treats an accepted role as a PIN (orchestrate falls back to the frontend role when the
+    // live pane has none). A user can still override by editing the focus input before Send.
+    for (const d of bridgePreview) {
+      if (!d.role) continue;
+      bridgePlannedRoles[d.id] = d.role; // persist so re-renders (Send / status repaint) keep the pill
+      const inp = document.querySelector(`#br-panes .br-focus[data-id="${d.id}"]`);
+      if (inp) inp.dataset.role = d.role;
+      const paneRow = inp && inp.closest(".br-pane-row");
+      const pill = paneRow && paneRow.querySelector(".br-role-pill");
+      if (pill) { pill.textContent = d.role; pill.classList.remove("empty"); pill.title = `role: ${d.role}`; }
+    }
     // Carry the typed role + owns hint (omnigent Dispatch envelope) into the plan card
     // when the backend supplied them; absent → no-op, same {id,task,wave} shape.
     bcEmit({ type: "plan", tasks: bridgePreview.map((d) => ({
@@ -4631,10 +4666,16 @@ async function synthesizeBridge() {
       const pid = document.createElement("div");
       pid.className = "br-task-id";
       pid.textContent = d.id;
+      // 06-19: show the planner's auto-assigned ROLE per task (same pill style as the pane
+      // rows) so the operator SEES the team the planner formed before sending.
+      const rolePill = document.createElement("span");
+      rolePill.className = "br-role-pill" + (d.role ? "" : " empty");
+      rolePill.textContent = d.role || "no role";
+      if (d.role) rolePill.title = `role: ${d.role}`;
       const task = document.createElement("div");
       task.className = "br-task-text";
       task.textContent = d.task;
-      row.append(pid, task);
+      row.append(pid, rolePill, task);
       plist.appendChild(row);
     }
     document.getElementById("br-preview").classList.remove("hidden");
@@ -4727,6 +4768,17 @@ async function dispatchBridge() {
   bridgeVerifyDispatched = false;
   bridgeIntegPath = null;
   setBridgePhase("running", "Sending tasks…");
+  // SSOT: persist the accepted planner roles onto the live supervisors NOW (the commit gate),
+  // so bridgeLivePanes().role is authoritative for every staffed pane → the role pill survives
+  // ALL re-renders + a webview reload (no longer dependent on the in-memory overlay), and the
+  // fan-in attribution (pane_contributors) becomes role-aware. Covers the code wave AND the held
+  // verify wave (reviewer/security). Best-effort — a failure leaves the overlay as the fallback.
+  try {
+    const rolePairs = bridgePreview
+      .filter((d) => d.role && sessions[d.id] && !deadPanes.has(d.id))
+      .map((d) => [d.id, d.role]);
+    if (rolePairs.length) await invoke("set_pane_roles", { roles: rolePairs });
+  } catch (_) { /* non-fatal: the bridgePlannedRoles overlay still covers the pill */ }
   // await each send (order preserved) so a pane that dies ON dispatch is caught and
   // skipped from fan-in, not silently swallowed by a fire-and-forget invoke.
   // sendTaskSubmit = paste then a separate deferred Enter (long pastes can sit
