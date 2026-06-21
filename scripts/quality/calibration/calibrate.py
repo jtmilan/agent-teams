@@ -58,7 +58,10 @@ def parse_verdict(raw, label):
     if not isinstance(v, dict):
         raise ValueError("%s verdict must be a JSON object" % label)
 
-    decision = v.get("decision")
+    # Accept either case: the Rust review gate emits lowercase (approve/request_changes). Normalize to
+    # upper and write back so validation + downstream reads (decision_is_approve) are case-insensitive.
+    decision = (v.get("decision") or "").upper()
+    v["decision"] = decision
     if decision not in VALID_DECISIONS:
         raise ValueError(
             "%s verdict.decision must be one of %s, got %r"
