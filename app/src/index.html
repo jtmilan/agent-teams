@@ -220,8 +220,36 @@
         <h2>⌖ Orchestrate the team</h2>
         <p class="modal-sub">One goal → a tailored task per open pane. Broadcast sends the same keystrokes; Orchestrate splits the work.</p>
         <label>Goal<textarea id="br-goal" rows="3" placeholder="e.g. add a /health endpoint returning {status:ok}, wire it up, and test it"></textarea></label>
-        <div class="br-section-label">Panes (give each a focus — optional)</div>
-        <div id="br-panes"></div>
+        <div class="br-section-label">Runner</div>
+        <div id="br-runner" class="chip-row" role="group" aria-label="Runner">
+          <button type="button" class="count-tile active" data-runner="panes">Live panes</button>
+          <button type="button" class="count-tile" data-runner="headless">Headless</button>
+        </div>
+        <div id="br-panes-wrap">
+          <div class="br-section-label">Panes (give each a focus — optional)</div>
+          <div id="br-panes"></div>
+        </div>
+        <div id="br-headless" class="hidden">
+          <p class="modal-sub">Headless — spawn throwaway workers in isolated git worktrees (no panes). One merged result returns. Ship off = report only; Ship on = Flywheel (opens one PR).</p>
+          <label>Workers</label>
+          <div id="br-hl-count" class="chip-row">
+            <button type="button" class="count-tile" data-n="2">2</button>
+            <button type="button" class="count-tile active" data-n="3">3</button>
+            <button type="button" class="count-tile" data-n="4">4</button>
+            <button type="button" class="count-tile" data-n="5">5</button>
+            <button type="button" class="count-tile" data-n="6">6</button>
+            <button type="button" class="count-tile" data-n="8">8</button>
+            <button type="button" class="count-tile" data-n="10">10</button>
+          </div>
+          <label>Worker harness <span id="br-hl-harness-note" class="fw-note"></span></label>
+          <div id="br-hl-harness" class="chip-row" role="group" aria-label="Worker harness"></div>
+          <label>Model <span class="fw-note">— quick-pick, or type any model below (blank = harness default)</span> <span id="br-hl-model-src" class="fw-note"></span></label>
+          <div id="br-hl-model" class="chip-row" role="group" aria-label="Model quick-pick"></div>
+          <input id="br-hl-model-text" type="text" class="fw-model-text" list="br-hl-model-list" placeholder="model id (blank = the harness's account default)" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <datalist id="br-hl-model-list"></datalist>
+          <label id="br-hl-repo-row" class="hidden">Repo folder <span class="fw-note">— no agent open; the cycle will auto-create a 1-pane workspace here</span><input id="br-hl-repo" type="text" class="fw-model-text" placeholder="/path/to/your/repo" autocomplete="off" autocapitalize="off" spellcheck="false" /></label>
+          <p class="modal-sub dl-trust">⚠ Workers run your repo's build/tests in throwaway worktrees, swept when done. Not a sandbox — only run in a repo you trust.</p>
+        </div>
         <div id="br-spawn" class="hidden">
           <p class="modal-sub">No agents open — spawn a team to ideate with. Pick a repo and the harnesses to fan the idea across.</p>
           <label>Repo folder<input id="br-repo" type="text" class="fw-model-text" placeholder="/path/to/your/repo" autocomplete="off" autocapitalize="off" spellcheck="false" /></label>
@@ -247,7 +275,12 @@
         <p id="br-note" class="modal-sub hidden"></p>
         <label class="modal-sub"><input type="checkbox" id="br-autoplan" /> Eve mode — auto-plan the team's roles + agents cross-examine the merged diff on ship (off = normal orchestration)</label>
         <label id="br-auto-wrap" class="modal-sub br-auto hidden"><input type="checkbox" id="br-auto" checked /> Auto-synthesize when the agents finish</label>
-        <label class="modal-sub br-auto"><input type="checkbox" id="br-unify" /> Ship mode — after synthesis, offer to run the Flywheel on the PRD (opens one PR)</label>
+        <label class="modal-sub br-auto"><input type="checkbox" id="br-unify" /> Ship — open a PR (off = report only)</label>
+        <label class="modal-sub br-auto"><input type="checkbox" id="br-loop" /> Loop — re-run on a schedule until it passes (coming soon — P3)</label>
+        <div id="br-loop-config" class="hidden">
+          <p class="modal-sub br-loop-note">⚠ Loop execution is not wired in this build (P3). Turning this on will report "loop: coming soon (P3)" — the run will not start.</p>
+        </div>
+        <div id="br-hl-gate" class="dl-gate hidden"></div>
         <div class="modal-actions">
           <button id="br-cancel">Cancel</button>
           <button id="br-primary" class="primary">Plan tasks →</button>

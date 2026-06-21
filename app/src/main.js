@@ -3478,6 +3478,17 @@ let bridgePrdPath = null; // abs path of the last synthesized PRD (carried into 
 let bridgeSpawnHarnesses = ["claude"]; // multi-select team harnesses for auto-spawn (round-robin)
 let bridgeSpawnCount = 3;              // auto-spawn team size
 
+// ---- P2 unified entry: runner / loop axes (ship = existing bridgeUnify) ----
+// runner: 'panes' (default = today's Orchestrate, byte-identical) | 'headless' (delegate/flywheel).
+// loop:   off (default) | on (STUB this phase — routes to "coming soon (P3)", no execution).
+// Both persisted file-local; defaults keep the modal behaviorally identical to today's Orchestrate.
+let bridgeRunner = (localStorage.getItem("at_orch_runner") === "headless") ? "headless" : "panes";
+let bridgeLoop   = (localStorage.getItem("at_orch_loop") === "1");
+// Headless sub-block state (mirrors the #fw-* / #dl-* widgets the old Delegate/Flywheel modals used).
+let brHlWorkers = 3;          // worker count (== old dlWorkers / fwWorkers default)
+let brHlHarness = "claude";   // worker harness (validated against FW_HARNESSES, == old fwHarness)
+function brHlModelTextEl() { return document.getElementById("br-hl-model-text"); }
+
 // ---- Bridge DOCKED CHAT PANE (bc-*) — the non-blocking "Hermes" Bridge ----
 // The phase machine stays the SSOT; the dock is a PROJECTOR: wrappers at the existing
 // choke points (setBridgePhase / setPaneState / #br-note / #br-error) emit events into
@@ -3955,6 +3966,44 @@ function toggleBridgeDock() {
 function openBridge() {
   const err = document.getElementById("br-error");
   if (err) err.textContent = "";
+  // P2: restore the runner/loop axes from disk + sync their widgets. setBridgeRunner swaps the
+  // panes/headless sub-blocks; for the DEFAULT (panes) it just re-asserts today's view and hands
+  // the label back to the phase machine — the rest of openBridge below is the UNCHANGED panes path.
+  bridgeRunner = (localStorage.getItem("at_orch_runner") === "headless") ? "headless" : "panes";
+  bridgeLoop = (localStorage.getItem("at_orch_loop") === "1");
+  const brLoopChk = document.getElementById("br-loop");
+  if (brLoopChk) brLoopChk.checked = bridgeLoop;
+  document.getElementById("br-loop-config")?.classList.toggle("hidden", !bridgeLoop);
+  for (const t of document.querySelectorAll("#br-runner .count-tile")) t.classList.toggle("active", t.dataset.runner === bridgeRunner);
+  document.getElementById("br-panes-wrap")?.classList.toggle("hidden", bridgeRunner === "headless");
+  document.getElementById("br-headless")?.classList.toggle("hidden", bridgeRunner !== "headless");
+  if (bridgeRunner === "headless") {
+    // Headless runner: no panes required (ship-on auto-creates a workspace; ship-off errors at submit
+    // like the old Delegate). Open the modal with the headless widgets + gate; do NOT walk the
+    // pane phase machine. The old #delegate/#flywheel modals stay in-DOM as fallback.
+    document.getElementById("br-spawn")?.classList.add("hidden");
+    document.getElementById("br-note")?.classList.add("hidden");
+    document.getElementById("br-panes")?.replaceChildren();
+    {
+      let draft = "";
+      try { draft = localStorage.getItem("at_bridge_goal_draft") || ""; } catch (_) {}
+      const g = document.getElementById("br-goal"); if (g) g.value = draft;
+    }
+    initBrHeadless();
+    const noPane = !delegateParentId();
+    syncBrHeadlessRepoRow();
+    if (noPane && hasTauri()) {
+      const repoEl = document.getElementById("br-hl-repo");
+      if (repoEl && !repoEl.value) { invoke("default_folder").then((d) => { if (repoEl && !repoEl.value) repoEl.value = d; }).catch(() => {}); }
+    }
+    paintBridgePrimaryLabel();
+    refreshBridgeHeadlessGate();
+    bridgeEl.classList.remove("hidden");
+    requestAnimationFrame(() => document.getElementById("br-goal").focus());
+    return;
+  }
+  // ── runner = 'panes' (DEFAULT): the UNCHANGED pre-P2 Orchestrate open path ──
+  document.getElementById("br-hl-gate")?.classList.add("hidden");
   // UNIFY: distribute across every connected harness (all live workspaces on the active repo);
   // default Bridge stays scoped to the active workspace.
   const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
@@ -4545,6 +4594,197 @@ if (fwCountEl) fwCountEl.addEventListener("click", (e) => {
   for (const t of fwCountEl.querySelectorAll(".count-tile")) t.classList.toggle("active", t === tile);
 });
 if (flywheelEl) flywheelEl.addEventListener("mousedown", (e) => { if (e.target === flywheelEl) closeFlywheel(); });
+
+// ─────────────────── P2 unified entry: headless sub-block (in #bridge) ───────────────────
+// Mirrors the #fw-* harness/model/count widgets that the old Flywheel modal owned, but rendered
+// into the #br-hl-* ids inside the unified Orchestrate modal. Reuses FW_HARNESSES / FW_MODELS /
+// FW_HARNESS_LABEL / ensureModelsLoaded (the model cache is keyed by harness → shared). No new
+// backend; these only collect the {workers, harness, model} the unified submit forwards.
+function renderBrHlHarness() {
+  const row = document.getElementById("br-hl-harness");
+  if (!row) return;
+  row.replaceChildren();
+  for (const h of FW_HARNESSES) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "count-tile" + (h === brHlHarness ? " active" : "");
+    b.textContent = FW_HARNESS_LABEL[h] || h;
+    b.onclick = () => {
+      if (brHlHarness === h) return;
+      brHlHarness = h;
+      try { localStorage.setItem("at_fw_harness", h); } catch (_) {} // shared key with Flywheel — last pick sticks
+      const txt = brHlModelTextEl(); if (txt) txt.value = ""; // a model id is harness-specific
+      renderBrHlHarness();
+      renderBrHlModels();
+      paintBrHlHarnessNote();
+      ensureModelsLoaded(h);
+    };
+    row.appendChild(b);
+  }
+}
+function renderBrHlModels() {
+  const row = document.getElementById("br-hl-model");
+  if (!row) return;
+  const txt = brHlModelTextEl();
+  const cur = txt ? txt.value.trim() : "";
+  row.replaceChildren();
+  const mk = (id, label) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "count-tile" + ((id === "" ? cur === "" : cur === id) ? " active" : "");
+    b.textContent = label;
+    b.onclick = () => { if (txt) txt.value = id; renderBrHlModels(); };
+    return b;
+  };
+  row.appendChild(mk("", "default"));
+  for (const m of (FW_MODELS[brHlHarness] || [])) row.appendChild(mk(m, m));
+  const entry = fwModelCache[brHlHarness];
+  const dl = document.getElementById("br-hl-model-list");
+  if (dl) {
+    dl.replaceChildren();
+    const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[brHlHarness] || []);
+    for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
+  }
+  const src = document.getElementById("br-hl-model-src");
+  if (src) {
+    if (entry && entry.source === "dynamic" && entry.models.length) src.textContent = `· ${entry.models.length} live models — type to search`;
+    else if (entry && entry.source === "fallback") src.textContent = "· curated (this harness can't list models) — type any id";
+    else src.textContent = "";
+  }
+}
+function paintBrHlHarnessNote() {
+  const note = document.getElementById("br-hl-harness-note");
+  if (!note) return;
+  if (brHlHarness === "claude") {
+    note.textContent = "— token/cost meter on · commit ✓ / push ✗";
+    note.className = "fw-note";
+  } else {
+    note.textContent = `— experimental · runs on your ${FW_HARNESS_LABEL[brHlHarness]} subscription (no per-token meter) · broader commit grant`;
+    note.className = "fw-note fw-note-warn";
+  }
+}
+// Initialize the headless harness/model widgets (called from openBridge). Restores the last-picked
+// harness (shared key with Flywheel), renders tiles, kicks the live-model fetch.
+function initBrHeadless() {
+  try { brHlHarness = localStorage.getItem("at_fw_harness") || "claude"; } catch (_) { brHlHarness = "claude"; }
+  if (!FW_HARNESSES.includes(brHlHarness)) brHlHarness = "claude";
+  brHlWorkers = 3;
+  for (const t of document.querySelectorAll("#br-hl-count .count-tile")) t.classList.toggle("active", t.dataset.n === String(brHlWorkers));
+  const mt = brHlModelTextEl(); if (mt) mt.value = "";
+  renderBrHlHarness();
+  renderBrHlModels();
+  paintBrHlHarnessNote();
+  ensureModelsLoaded(brHlHarness);
+}
+// Headless count tiles.
+const brHlCountEl = document.getElementById("br-hl-count");
+if (brHlCountEl) brHlCountEl.addEventListener("click", (e) => {
+  const tile = e.target.closest(".count-tile");
+  if (!tile) return;
+  brHlWorkers = parseInt(tile.dataset.n, 10) || 3;
+  for (const t of brHlCountEl.querySelectorAll(".count-tile")) t.classList.toggle("active", t === tile);
+});
+
+// Paint #br-hl-gate + gate #br-primary (headless runner only) from the SAME delegate triple-gate.
+// Mirrors refreshFlywheelGate; only runs when the headless block is showing.
+async function refreshBridgeHeadlessGate() {
+  const strip = document.getElementById("br-hl-gate");
+  if (bridgeRunner !== "headless") { if (strip) strip.classList.add("hidden"); return; }
+  if (!hasTauri()) return;
+  let g;
+  try { g = await invoke("delegate_gate_status"); } catch (_) { return; }
+  const mut = !!(g && g.allow_mutations);
+  const live = !!(g && g.delegate_live);
+  const armed = !!(g && Number(g.autonomy_ceiling) >= 1);
+  const inFlight = !!(g && g.in_flight);
+  const ready = mut && live && armed && !inFlight;
+  if (strip) {
+    strip.classList.remove("hidden");
+    let msg;
+    if (ready) msg = "✓ Ready — headless workers will run.";
+    else if (inFlight) msg = "A run is already going — wait for it to finish (one at a time).";
+    else if (!live) msg = "This build can't run headless workers yet (it needs the delegate-live build).";
+    else if (!mut) msg = "Agent actions are off — set \"allow_mutations\": true in mcp-config.json, then reopen.";
+    else msg = "Not armed yet — turn on “Autonomous delegation” in Settings to enable this.";
+    strip.textContent = msg;
+    strip.classList.toggle("ready", ready);
+  }
+}
+
+// ─────────────────── P2 unified submit (collapses submitDelegate + submitFlywheel) ───────────────────
+// ONE parameterized headless submit. Builds the SAME invoke('delegate', {...}) arg objects the old
+// two functions built, parameterized by {runner, ship, loop, workers, harness, model, critique}.
+//   ship=false → report-only = OLD submitDelegate arg shape (NO harness/model field), requires a live pane.
+//   ship=true  → flywheel armed = OLD submitFlywheel arg shape (adds harness + model||null), auto-creates a
+//                1-pane workspace from #br-hl-repo when no pane is live (the Flywheel P3 bootstrap).
+// critique:bridgeAutoPlan in BOTH — byte-identical to the old code. depth:1 + workspaceId:paneOwner||"" in both.
+async function submitUnifiedHeadless() {
+  const err = document.getElementById("br-error");
+  if (err) err.textContent = "";
+  const goal = (document.getElementById("br-goal")?.value || "").trim();
+  if (!goal) { if (err) err.textContent = "Enter a goal first."; return; }
+  if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  const ship = !!bridgeUnify;
+  const btn = document.getElementById("br-primary");
+  // headless restore: repaint the ship-driven label (Delegate/Start cycle), NOT the panes phase label.
+  const restore = () => { if (btn) { btn.disabled = false; paintBridgePrimaryLabel(); } };
+
+  let parentId = delegateParentId();
+  if (ship) {
+    // Flywheel path: no live pane → auto-create a 1-pane workspace from the repo folder (P3 bootstrap).
+    if (!parentId) {
+      const repo = (document.getElementById("br-hl-repo")?.value || "").trim();
+      if (!repo) { if (err) err.textContent = "No live agent — enter a repo folder to auto-create a workspace, or open one first."; return; }
+      let ok = false;
+      try { ok = await invoke("path_is_dir", { path: repo }); } catch (_) { ok = false; }
+      if (!ok) { if (err) err.textContent = "Folder not found: " + repo; return; }
+      if (btn) { btn.disabled = true; btn.textContent = "Creating workspace…"; }
+      try {
+        const name = repo.split("/").filter(Boolean).pop() || "workspace";
+        const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+        const wsId = await createWorkspace({ name, color, repo, harness: brHlHarness, count: 1 });
+        parentId = workspaces[wsId] && workspaces[wsId].paneIds && workspaces[wsId].paneIds[0];
+        for (let i = 0; i < 40 && parentId && !sessions[parentId]; i++) { await new Promise((r) => setTimeout(r, 200)); }
+      } catch (e) {
+        if (err) err.textContent = "Couldn't create a workspace: " + e;
+        restore(); return;
+      }
+      if (!parentId || !sessions[parentId]) {
+        if (err) err.textContent = "The auto-created agent didn't come live (it may be queued — free a slot or open a 1-pane workspace manually).";
+        restore(); return;
+      }
+    }
+  } else {
+    // Report-only path = old Delegate: a live parent pane is REQUIRED (no auto-create).
+    if (!parentId) { if (err) err.textContent = "No live parent pane to delegate from."; return; }
+  }
+  if (!(await ensureRepoArmed(parentId, err))) { restore(); return; } // §9.3 arm-confirm (shared)
+  if (btn) { btn.disabled = true; btn.textContent = ship ? "Starting cycle…" : "Delegating…"; }
+  try {
+    // BUILD THE EXACT OLD ARG OBJECTS — field-for-field:
+    //   ship=false → submitDelegate's:  { parentId, goal, maxWorkers, depth:1, workspaceId, critique }
+    //   ship=true  → submitFlywheel's:  { parentId, goal, maxWorkers, depth:1, harness, model:model||null, workspaceId, critique }
+    let args;
+    if (ship) {
+      const model = (brHlModelTextEl()?.value || "").trim();
+      args = { parentId, goal, maxWorkers: brHlWorkers, depth: 1, harness: brHlHarness, model: model || null, workspaceId: paneOwner(parentId) || "", critique: bridgeAutoPlan };
+    } else {
+      args = { parentId, goal, maxWorkers: brHlWorkers, depth: 1, workspaceId: paneOwner(parentId) || "", critique: bridgeAutoPlan };
+    }
+    const res = await invoke("delegate", args);
+    const runId = res && res.run_id ? res.run_id : null;
+    const n = res && res.workers != null ? res.workers : brHlWorkers;
+    showToast(ship
+      ? `Flywheel cycle started — ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch it in Delegations; the result card lands when it settles.`
+      : `Delegated to ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch them in Delegations.`);
+    closeBridge();
+    openDelegations();
+  } catch (e) {
+    if (err) err.textContent = delegateRefusalCopy(String(e)); // same refusal taxonomy
+  } finally {
+    restore();
+  }
+}
 
 // P1.7: read the delegate triple-gate (C3) and paint BOTH the Delegate-modal strip and the Settings
 // arming readout. delegate_live is the compile-time cargo feature (cfg!), reported by the backend.
@@ -5339,10 +5579,29 @@ if (brCancelEl) brCancelEl.onclick = () => {
   }
   closeBridge();
 };
-// ONE primary button — the click means whatever the current phase says it means.
-// (prd = the UNIFY seam: load the PRD into the gated Flywheel; the human still fires there.)
+// ONE primary button — THE single router. It reads three axes at click time:
+//   runner (at_orch_runner, default 'panes') · ship (bridgeUnify) · loop (at_orch_loop, default off).
+// DESIGN §2.3 matrix:
+//   panes    + ship off + loop off → today's orchestrate → bridge_synthesize  (DEFAULT — UNCHANGED)
+//   panes    + ship on  + loop off → orchestrate → synthesize → prd → Open PR (today's ship path)
+//   headless + ship off + loop off → delegate report-only (old submitDelegate)
+//   headless + ship on  + loop off → delegate + flywheel armed → PR (old submitFlywheel)
+//   any      + loop on             → STUB "loop: coming soon (P3)" — no execution
+// HARD INVARIANT: runner='panes' && loop=off falls through to the EXACT pre-P2 phase machine below
+// (byte-identical: same bridgePhase branches, same synthesizeBridge/dispatchBridge/synthesizeResults
+// /bridgeOpenPr/runFlywheelFromPrd calls). The ship-on PANES path was ALREADY this same chain.
 const brPrimaryEl = document.getElementById("br-primary");
 if (brPrimaryEl) brPrimaryEl.onclick = () => {
+  // Loop axis (any runner): STUB this phase — error/log, do NOT execute.
+  if (bridgeLoop) {
+    const err = document.getElementById("br-error");
+    if (err) err.textContent = "loop: coming soon (P3)";
+    console.warn("loop: coming soon (P3)");
+    return;
+  }
+  // Headless runner (loop off): the unified submit (report-only when ship off, flywheel when ship on).
+  if (bridgeRunner === "headless") { submitUnifiedHeadless(); return; }
+  // Live-panes runner (loop off) — the UNCHANGED phase machine (ship on/off both ride this chain).
   if (bridgePhase === "idle") synthesizeBridge();
   else if (bridgePhase === "preview") dispatchBridge();
   else if (bridgePhase === "ready") synthesizeResults();
@@ -5383,9 +5642,73 @@ if (brUnifyEl) {
     try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {}
     // ship-mode turned OFF at the PRD checkpoint → there's nothing left to do here; reset.
     if (!bridgeUnify && bridgePhase === "prd") { bridgePrdPath = null; bridgeShipDir = null; setBridgePhase("idle"); }
+    // headless: the primary label is ship-driven (Delegate ↔ Start cycle) → repaint on toggle;
+    // and the repo-folder row is ship-on-only → re-sync its visibility.
+    if (bridgeRunner === "headless") { paintBridgePrimaryLabel(); syncBrHeadlessRepoRow(); }
   };
 }
 // 07-04 two-wave is auto-decided per run (orchestrator emits `two_wave`) — no toggle to wire.
+
+// ─────────────────── P2 unified entry: runner + loop toggle wiring ───────────────────
+// setBridgeRunner swaps the panes ↔ headless sub-blocks and repaints the primary label.
+//  - panes  : show #br-panes-wrap; restore the phase-driven label (the UNCHANGED phase machine).
+//  - headless: show #br-headless; set a static label by ship; init the headless widgets + gate.
+// The DEFAULT (panes) leaves the modal byte-identical to today — setBridgePhase keeps owning the label.
+// The repo-folder row is ONLY meaningful for the ship-on auto-create bootstrap (flywheel parity).
+// Report-only (ship-off) requires a live pane and ignores the repo input → hide it there to avoid
+// implying it does anything. Re-evaluated on open, runner switch, and ship toggle.
+function syncBrHeadlessRepoRow() {
+  const noPane = !delegateParentId();
+  document.getElementById("br-hl-repo-row")?.classList.toggle("hidden", !(noPane && bridgeUnify));
+}
+function paintBridgePrimaryLabel() {
+  const b = document.getElementById("br-primary");
+  if (!b) return;
+  if (bridgeRunner === "headless") {
+    b.classList.remove("hidden");
+    b.disabled = false;
+    b.textContent = bridgeUnify ? "Start cycle →" : "Delegate →";
+    b.title = "";
+    bcSyncAction();
+  } else {
+    // panes → hand the label back to the phase machine (idle → "Plan tasks →", etc.).
+    setBridgePhase(bridgePhase);
+  }
+}
+function setBridgeRunner(runner) {
+  bridgeRunner = (runner === "headless") ? "headless" : "panes";
+  try { localStorage.setItem("at_orch_runner", bridgeRunner); } catch (_) {}
+  for (const t of document.querySelectorAll("#br-runner .count-tile")) t.classList.toggle("active", t.dataset.runner === bridgeRunner);
+  const panesWrap = document.getElementById("br-panes-wrap");
+  const headless = document.getElementById("br-headless");
+  if (panesWrap) panesWrap.classList.toggle("hidden", bridgeRunner === "headless");
+  if (headless) headless.classList.toggle("hidden", bridgeRunner !== "headless");
+  if (bridgeRunner === "headless") {
+    initBrHeadless();
+    syncBrHeadlessRepoRow();
+    refreshBridgeHeadlessGate();
+  } else {
+    document.getElementById("br-hl-gate")?.classList.add("hidden");
+  }
+  paintBridgePrimaryLabel();
+}
+const brRunnerEl = document.getElementById("br-runner");
+if (brRunnerEl) brRunnerEl.addEventListener("click", (e) => {
+  const tile = e.target.closest(".count-tile");
+  if (!tile) return;
+  setBridgeRunner(tile.dataset.runner);
+});
+// Loop toggle (default OFF, persisted). ON reveals the #br-loop-config stub + repaints the primary
+// label note. The loop ROUTE is a STUB (P3) — wired in the #br-primary router as "coming soon".
+const brLoopEl = document.getElementById("br-loop");
+if (brLoopEl) {
+  brLoopEl.checked = bridgeLoop;
+  brLoopEl.onchange = () => {
+    bridgeLoop = brLoopEl.checked;
+    try { localStorage.setItem("at_orch_loop", bridgeLoop ? "1" : "0"); } catch (_) {}
+    document.getElementById("br-loop-config")?.classList.toggle("hidden", !bridgeLoop);
+  };
+}
 
 // ---- Speak & Send (Plan 05-03): human replies to the top who-needs-you agent ----
 // Voice + reply: speak the human's text aloud, THEN deliver it to the agent at the
