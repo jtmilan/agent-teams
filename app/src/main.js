@@ -4885,7 +4885,12 @@ async function refreshDelegateGate() {
     // Plain status — say what's READY or what's blocking, not "gates — mutations ✓ · …" jargon.
     let msg;
     if (mut && live && armed && !inFlight) msg = "✓ Ready to delegate.";
-    else if (inFlight) msg = "A delegation is already running — wait for it to finish (one at a time).";
+    else if (inFlight) {
+      const a = g && g.active;
+      if (a && a.stale) msg = `⚠ A run looks stuck (no progress ${Math.floor((a.idle_ms || 0) / 60000)}m) — clear it from the progress chip (bottom-right).`;
+      else if (a) msg = `A delegation is running — ${a.phase || "working"} · ${fmtElapsed(a.elapsed_ms)} (one at a time).`;
+      else msg = "A delegation is already running — wait for it to finish (one at a time).";
+    }
     else if (!live) msg = "This build can't delegate yet (it needs the delegate-live build).";
     else if (!mut) msg = "Agent actions are off — set \"allow_mutations\": true in mcp-config.json, then reopen.";
     else msg = "Not armed yet — turn on “Autonomous delegation” in Settings to enable this.";
@@ -4902,6 +4907,75 @@ async function refreshDelegateGate() {
       !mut ? "Mutations are disabled in mcp-config.json." :
       "Autonomous delegation is disarmed — arm it in Settings.";
   }
+}
+
+// ── Background headless-run HUD (persistent progress chip) ────────────────────────────────────────
+// A delegate/flywheel run is a DETACHED backend controller — once you close the modal there is no sign
+// it is still working. This chip (bottom-right, app-wide) shows it is alive: the current phase + a live
+// elapsed timer + an animated bar. CRITICALLY, it also surfaces a STUCK run: a hung controller never
+// runs its RAII release, so the single-flight lock would jam silently and every new run would bounce —
+// the chip flips to a "no progress for Nm" warning with a human Force-clear, so recovery no longer means
+// restarting the whole app. Polls `delegate_gate_status` (1.2s while live for the timer, 4s when idle).
+let _dlHudTimer = null;
+function dlHudEl() {
+  let h = document.getElementById("dl-hud");
+  if (!h) {
+    h = document.createElement("div");
+    h.id = "dl-hud";
+    h.className = "dl-hud hidden";
+    document.body.appendChild(h);
+  }
+  return h;
+}
+function fmtElapsed(ms) {
+  const s = Math.max(0, Math.floor((ms || 0) / 1000));
+  const m = Math.floor(s / 60);
+  return m > 0 ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
+}
+async function pollDelegateHud() {
+  let g = null;
+  if (hasTauri()) { try { g = await invoke("delegate_gate_status"); } catch (_) {} }
+  const a = g && g.active;
+  const h = dlHudEl();
+  if (a) {
+    const stale = !!a.stale;
+    h.classList.remove("hidden");
+    h.classList.toggle("stale", stale);
+    h.replaceChildren(); // clear (all content below is set via textContent / createElement — no HTML injection)
+    const bar = document.createElement("div"); bar.className = "dl-hud-bar";
+    const fill = document.createElement("div"); fill.className = "dl-hud-fill"; bar.appendChild(fill);
+    const label = document.createElement("div"); label.className = "dl-hud-label";
+    label.textContent = stale
+      ? `⚠ No progress for ${Math.floor((a.idle_ms || 0) / 60000)}m — run may be stuck`
+      : `⟳ ${(a.phase || "working").toString()}`;
+    const meta = document.createElement("div"); meta.className = "dl-hud-meta";
+    meta.textContent = `${(a.run_id || "").replace(/^delegate-/, "run ")} · ${fmtElapsed(a.elapsed_ms)}`;
+    h.appendChild(bar); h.appendChild(label); h.appendChild(meta);
+    if (stale) {
+      const btn = document.createElement("button");
+      btn.className = "dl-hud-clear";
+      btn.textContent = "Force clear";
+      btn.onclick = forceClearInFlight;
+      h.appendChild(btn);
+    }
+  } else {
+    h.classList.add("hidden");
+    h.classList.remove("stale");
+  }
+  clearTimeout(_dlHudTimer);
+  _dlHudTimer = setTimeout(pollDelegateHud, a ? 1200 : 4000);
+}
+// Operator escape hatch for a stuck single-flight lock. The backend REFUSES unless the run is provably
+// stale (no heartbeat past its threshold), so this can never clear a healthy live run.
+async function forceClearInFlight() {
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  try {
+    const r = await invoke("delegate_force_clear_in_flight");
+    if (r && r.cleared) showToast("Cleared the stuck run lock — you can start a new run now.");
+    else showToast((r && r.detail) || "Nothing to clear.");
+  } catch (e) { showToast("Force-clear failed: " + String(e)); }
+  pollDelegateHud();
+  refreshDelegateGate();
 }
 
 // Two-step ARM (no window.confirm — wry/WKWebView may no-op it). Checking the box REVEALS an inline
@@ -7749,6 +7823,7 @@ if (Number.isFinite(parseInt(localStorage.getItem("at_max_concurrent2"), 10))) s
 else renderScheduler();
 pollOutput();
 pollQueue();
+pollDelegateHud(); // background headless-run progress chip (+ stuck-lock force-clear)
 restoreBridgeRun(); // resume an in-flight Bridge fan-in after a webview reload — else pollBridgeReady's guard (bridgeRunDir && bridgePaneIds.length) stays false and auto-synth is silently inert until the modal is reopened
 // dock: a reload during a run reopens the dock showing the resumed run (the restore
 // above already emitted its turns via the wrappers/observers).

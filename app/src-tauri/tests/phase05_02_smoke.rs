@@ -102,7 +102,7 @@ fn ac3_fanin_reads_agent_markdown_and_writes_final_markdown() {
     // `route_synthesis` (Pass → final.md; Hold/Reject → final.HELD.md). The synthesized
     // doc is still written from bridge_synthesize — now via the routed (write_path, body).
     assert!(
-        rs.contains("route_synthesis(verdict, result, &held_reason, &dirp)")
+        rs.contains("route_synthesis(verdict, &result, &held_reason, dirp)")
             && rs.contains("std::fs::write(&write_path, &body)"),
         "bridge_synthesize must write the synthesized doc via the verdict-routed route_synthesis"
     );

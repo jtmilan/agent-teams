@@ -1928,3 +1928,37 @@ body.pane-dragging { user-select: none; -webkit-user-select: none; }
 .ph-color-sw { width: 16px; height: 16px; border-radius: 50%; border: 1px solid color-mix(in srgb, #fff 18%, transparent); cursor: pointer; padding: 0; transition: transform var(--dur-fast) var(--ease-standard); }
 .ph-color-sw:hover { transform: scale(1.18); }
 .ph-color-sw.active { box-shadow: 0 0 0 2px var(--overlay), 0 0 0 3px var(--fg); }
+
+/* ── Background headless-run HUD (persistent progress chip) ──────────────────────
+   A detached delegate/flywheel controller is invisible once the modal closes; this
+   chip (bottom-right, app-wide) shows it is alive (phase + live elapsed + animated
+   bar). On a stuck run (no heartbeat past the backend threshold) it flips to a warn
+   state with a human Force-clear — recovery without restarting the app. */
+.dl-hud {
+  position: fixed; right: var(--s-6); bottom: var(--s-6); z-index: 55;
+  width: 252px; padding: var(--s-3) var(--s-4);
+  background: var(--overlay); color: var(--fg);
+  border: 1px solid var(--line); border-top-color: var(--hairline-hi);
+  border-radius: var(--r-3); box-shadow: var(--shadow-toast);
+  font-size: 12px; line-height: 1.45;
+  display: flex; flex-direction: column; gap: 6px;
+  transition: opacity var(--dur-base) var(--ease-standard), transform var(--dur-base) var(--ease-standard);
+}
+.dl-hud.hidden { opacity: 0; transform: translateY(8px); pointer-events: none; }
+.dl-hud-bar { position: relative; height: 3px; border-radius: 2px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.dl-hud-fill {
+  position: absolute; top: 0; left: -42%; height: 100%; width: 40%; border-radius: 2px;
+  background: var(--accent); animation: dlHudSlide 1.3s var(--ease-standard) infinite;
+}
+@keyframes dlHudSlide { 0% { left: -42%; } 100% { left: 102%; } }
+.dl-hud-label { font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dl-hud-meta { font-family: var(--font-mono); font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dl-hud.stale { border-color: var(--warning); }
+.dl-hud.stale .dl-hud-fill { animation: none; left: 0; width: 100%; background: var(--warning); opacity: 0.45; }
+.dl-hud.stale .dl-hud-label { color: var(--warning); }
+.dl-hud-clear {
+  margin-top: 2px; align-self: flex-start; cursor: pointer;
+  background: var(--warning); color: #1a1205; border: 0; border-radius: var(--r-2);
+  padding: 4px 10px; font-size: 11px; font-weight: 600;
+}
+.dl-hud-clear:hover { filter: brightness(1.08); }

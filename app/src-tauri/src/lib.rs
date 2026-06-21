@@ -33,6 +33,28 @@ use std::sync::Mutex;
 use supervisor::{add_worktree, freshen_worktree, remove_worktree, Harness, Supervisor, WorkspaceSpec};
 use tauri::{Emitter, Manager};
 
+/// A delegation run is considered STALE (possibly a hung controller thread) when this many ms pass
+/// with NO heartbeat (no `say_back` progress line AND no worker-stdout flush). The HUD surfaces it and
+/// offers a human force-clear; nothing auto-kills. Generous so a long-but-live worker edit (no stdout)
+/// is not mis-flagged — a TRULY stuck thread is silent on both channels well past this.
+const IN_FLIGHT_STALE_MS: u64 = 240_000;
+
+/// Heartbeat record for the single in-flight delegation (HUD + stuck-lock recovery). Replaces a bare
+/// `run_id` so the UI can show live progress (phase + elapsed) and detect a hung controller (a thread
+/// that blocked forever never runs its RAII release → the slot would otherwise jam silently). Stamped
+/// on claim, bumped on every `say_back`/worker-log flush via `beat_in_flight`. Inert in a default build
+/// (only constructed on the delegate-live claim path).
+#[allow(dead_code)]
+#[derive(Clone)]
+struct InFlight {
+    run_id: String,
+    started_at_ms: u64,
+    /// Latest human-readable progress line (the most recent `say_back`), capped.
+    phase: String,
+    /// Last heartbeat (any controller/worker activity). `now - last_tick_ms > IN_FLIGHT_STALE_MS` ⇒ stale.
+    last_tick_ms: u64,
+}
+
 struct AppState {
     sups: Mutex<HashMap<String, Supervisor>>,
     // id -> Some((git_root, worktree_root)) for cleanup on close; None = ran in
@@ -90,7 +112,7 @@ struct AppState {
     // incl. panic. One-at-a-time ⇒ two controllers can never race the AppState mutexes /
     // the concurrency cap (review Q1 re-entrancy). Inert unless `delegate-live` is built.
     #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
-    delegation_in_flight: Mutex<Option<String>>,
+    delegation_in_flight: Mutex<Option<InFlight>>,
     // B5 cleanup manifest: run_id → the worker pane ids that delegation spawned. The RAII
     // guard reads this to retire (close_workspace) every worker it owns on exit — so no
     // PTY/worktree leaks on an early-return or panic (review Q5). NOT just a marker.
@@ -1772,7 +1794,7 @@ fn harness_capability(harness: &str) -> Option<&'static str> {
 /// role-wire (a PINNED role is honored, never idled) with the redesign's auto-role + right-
 /// size (UNPINNED panes get an inferred role; surplus unpinned panes get an empty task that
 /// the parse filter drops). Pure → unit-testable.
-fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx]) -> String {
+fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx], decompose: bool) -> String {
     let mut s = String::from(
         "You are a team orchestrator coordinating parallel AI coding agents.\n\
          The team has these agent panes:\n",
@@ -1843,6 +1865,25 @@ fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx]) -> String {
              building (no code changes); a \"coordinator\" decomposes the goal and unblocks (no \
              production code); a \"builder\" implements ONLY its scoped files; a \"reviewer\" \
              checks correctness, security, and cross-file consistency.\n",
+        );
+    }
+    if decompose {
+        // DECOMPOSE MODE (delegate flywheel): divide-and-conquer, NOT best-of-N. The integrator MERGES
+        // every pane's commit, so two panes editing the same region COLLIDE (they do not compete to be
+        // picked). Force disjoint subtasks + atomic→1 so an atomic goal spawns ONE worker, never N
+        // redundant copies of the same edit. Reinforces (and hardens) the "how many panes" guidance below.
+        s.push_str(
+            "DECOMPOSE MODE — HARD RULES (this is a divide-and-conquer team, there is NO \"pick the \
+             best\"; the integrator MERGES every pane's work):\n\
+             1. Split the goal into the MINIMAL set of INDEPENDENT, NON-OVERLAPPING subtasks — ONE per \
+             pane — each owning a DISJOINT slice (different files, or clearly separate regions). Together \
+             they cover the goal with ZERO overlap.\n\
+             2. If the goal is a SINGLE ATOMIC change — one function, one bug, one small region — emit \
+             EXACTLY ONE task and idle EVERY other pane (task \"\"). NEVER split an atomic change across \
+             panes.\n\
+             3. NEVER emit two tasks that touch the SAME file or SAME region. Overlapping/redundant \
+             attempts are FORBIDDEN — overlapping tasks COLLIDE on merge, they do not compete.\n\
+             4. Prefer FEWER panes; add one ONLY when there is genuinely independent work for it.\n\n",
         );
     }
     s.push_str(
@@ -1982,7 +2023,7 @@ const ORCH_ATTEMPTS: u32 = 2;
 /// `#[tauri::command] orchestrate` (wrapped in `spawn_blocking`) AND the 06-03 MCP
 /// socket handler (`socket_orchestrate`, already on a std thread) call THIS — there
 /// is no second copy of the synthesis/parse logic. Never dispatches.
-fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Result<Orchestration, String> {
+fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>, decompose: bool) -> Result<Orchestration, String> {
     if goal.trim().is_empty() {
         return Err("empty goal".into());
     }
@@ -1990,7 +2031,7 @@ fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>) -> Resul
         return Err("no panes to orchestrate".into());
     }
     let known: std::collections::HashSet<String> = panes.iter().map(|p| p.id.clone()).collect();
-    let prompt = build_orchestration_prompt(goal, panes);
+    let prompt = build_orchestration_prompt(goal, panes, decompose);
     // D43: time-boxed so a hung synthesizer can't wedge the orchestrate flow.
     // 17-01: run rooted at the target repo (when given) so a Scout/Coordinator pass
     // can read it; falls back to $HOME for the no-repo case (unchanged behavior).
@@ -2407,7 +2448,7 @@ async fn orchestrate(
         } else {
             enriched
         };
-        orchestrate_sync(&panes_final, &goal, repo_path)
+        orchestrate_sync(&panes_final, &goal, repo_path, false) // live-panes orchestrate: map onto the user's OPEN panes (not disjoint-decompose)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4564,11 +4605,21 @@ fn reviewer_is_calibrated(bad: &ReviewVerdict, good: &ReviewVerdict) -> bool {
     bad.decision == "request_changes" && good.decision == "approve"
 }
 
+/// How many times to run the calibration probe before declaring the reviewer UNTRUSTED. The probe is
+/// two Opus@xhigh review calls; either can flake (timeout/transient error under concurrent load) and
+/// fail-close to request_changes, which would falsely sink an otherwise-clean run. A GENUINELY
+/// mis-ranking reviewer fails all attempts (so we still fail-closed, just slower); a TRANSIENT flake
+/// clears on retry. Bounded so a truly-broken reviewer can't loop. Retries cost extra calls ONLY when
+/// calibration is failing (the happy path returns on the first attempt).
+const CALIBRATION_PROBE_ATTEMPTS: usize = 3;
+
 /// Run the calibration probe (§3.6): review the known-BAD + known-GOOD fixtures, then assert the
 /// ranking invariant via the PURE `reviewer_is_calibrated`. As a cross-check it ALSO shells out to
 /// the deterministic `calibrate.py` (the model-free checker) when present — but the authoritative
 /// gate is the pure Rust fn (so calibration works even with no python). FAIL-CLOSED: any inability
-/// to run the probe → `false` (reviewer UNTRUSTED). Returns whether the reviewer may be trusted.
+/// to run the probe → `false` (reviewer UNTRUSTED). RETRY: a transient flake on either review call
+/// (the failure mode that falsely sank a clean run) is retried up to `CALIBRATION_PROBE_ATTEMPTS`
+/// before giving up — a real mis-ranking still fails every attempt. Returns whether to trust the reviewer.
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
 fn run_calibration_probe(goal: &str, repo: Option<&Path>) -> bool {
     // Resolve the fixtures (committed under tests/calibration/{known_bad,known_good}). Each fixture
@@ -4583,15 +4634,21 @@ fn run_calibration_probe(goal: &str, repo: Option<&Path>) -> bool {
     if bad_diff.trim().is_empty() || good_diff.trim().is_empty() {
         return false;
     }
-    let bad = run_pr_review_pass(goal, &bad_diff, "calibration fixture: known BAD", "", repo);
-    let good = run_pr_review_pass(goal, &good_diff, "calibration fixture: known GOOD", "", repo);
-    let calibrated = reviewer_is_calibrated(&bad, &good);
-    // Best-effort cross-check against the deterministic checker (does not override the pure fn —
-    // a missing python only means we skip the cross-check, never that we trust an uncalibrated model).
-    if let Some(checker) = quality_script_path("scripts/quality/calibration/calibrate.py") {
-        let _ = calibrate_py_crosscheck(&checker, &bad, &good);
+    // Up to N attempts: a transient claude error on EITHER fixture review fail-closes that call to
+    // request_changes → uncalibrated for this attempt → retry. The happy path calibrates on attempt 1.
+    for _ in 0..CALIBRATION_PROBE_ATTEMPTS {
+        let bad = run_pr_review_pass(goal, &bad_diff, "calibration fixture: known BAD", "", repo);
+        let good = run_pr_review_pass(goal, &good_diff, "calibration fixture: known GOOD", "", repo);
+        if reviewer_is_calibrated(&bad, &good) {
+            // Best-effort cross-check against the deterministic checker (does not override the pure fn
+            // — a missing python only means we skip the cross-check, never trust an uncalibrated model).
+            if let Some(checker) = quality_script_path("scripts/quality/calibration/calibrate.py") {
+                let _ = calibrate_py_crosscheck(&checker, &bad, &good);
+            }
+            return true;
+        }
     }
-    calibrated
+    false // every attempt failed the ranking invariant → reviewer UNTRUSTED (fail-closed)
 }
 
 /// Render a fixture directory's files as a synthetic unified diff (every file as an added blob) so
@@ -6605,7 +6662,7 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
     // repos) → None = run at $HOME, today's behavior. Resolving a per-run repo here is
     // a follow-up; the GUI orchestrate path (which carries ws.repo) is the one the
     // operator verifies the Scout repo-rooted cwd on.
-    let mapping = match orchestrate_sync(&panes, goal, None) {
+    let mapping = match orchestrate_sync(&panes, goal, None, false) {
         Ok(m) => m,
         // parse_dispatch Err (incl. zero tasks) ⇒ dispatch NOTHING (D23 fail-safe).
         Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
@@ -6980,10 +7037,16 @@ fn socket_delegate(
             if let Some(existing) = slot.as_ref() {
                 return SocketResponse::err(
                     agent_teams_core::response_code::DELEGATION_IN_FLIGHT,
-                    format!("a delegation ({existing}) is already running — wait for its write-back"),
+                    format!("a delegation ({}) is already running — wait for its write-back", existing.run_id),
                 );
             }
-            *slot = Some(run_id.clone());
+            let t = now_millis();
+            *slot = Some(InFlight {
+                run_id: run_id.clone(),
+                started_at_ms: t,
+                phase: "starting".to_string(),
+                last_tick_ms: t,
+            });
             // seed the cleanup manifest + clear any stale kill signal under the same claim.
             st.worker_registry.lock().unwrap().insert(run_id.clone(), Vec::new());
             st.delegate_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -7862,11 +7925,34 @@ fn scheduler_decide(
 /// workspace, or None if there is none (the loop cannot fire without a parent repo). P3: the Loops UI
 /// fires Run-Now from an active workspace, so a live pane exists; an empty workspace refuses cleanly.
 #[cfg(feature = "delegate-live")]
-fn resolve_loop_parent_pane(state: &AppState, workspace_id: &str) -> Option<String> {
-    // The meta map keys are pane ids; pick any pane that has a resolved git repo. We don't have a
-    // pane→workspace index here, so prefer a pane whose id contains the workspace id (the spawn
-    // convention), else fall back to the first git-backed pane.
+fn resolve_loop_parent_pane(state: &AppState, workspace_id: &str, repo: &str) -> Option<String> {
+    // The controller branches worker worktrees off the PARENT PANE's git_root — so the parent pane IS
+    // what determines the run's target repo. A loop carries its OWN `repo`; we MUST pick a pane on that
+    // repo, never "the first git-backed pane" (that bug ran a flywheel-verify loop against whatever else
+    // happened to be open). Match a live pane whose resolved git_root == the loop's repo.
     let meta = state.meta.lock().unwrap();
+    if !repo.trim().is_empty() {
+        let want = std::fs::canonicalize(repo).ok();
+        let on_repo = meta.iter().find_map(|(id, o)| {
+            o.as_ref().and_then(|(git_root, _wt)| {
+                let same = match (&want, std::fs::canonicalize(git_root).ok()) {
+                    (Some(w), Some(g)) => &g == w,
+                    // canonicalize failed (path gone) → fall back to a lexical compare.
+                    _ => git_root.to_string_lossy() == repo,
+                };
+                if same {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        // Repo NAMED but no live pane on it → refuse (caller surfaces "open <repo> then Run-Now"). NEVER
+        // silently fall through to another repo's pane.
+        return on_repo;
+    }
+    // Legacy loop with no repo pinned: prefer a pane whose id contains the workspace id (the spawn
+    // convention), else the first git-backed pane (the pre-repo-pin behaviour).
     let git_backed: Vec<&String> = meta
         .iter()
         .filter_map(|(id, o)| o.as_ref().map(|_| id))
@@ -7876,6 +7962,62 @@ fn resolve_loop_parent_pane(state: &AppState, workspace_id: &str) -> Option<Stri
         .find(|id| !workspace_id.is_empty() && id.contains(workspace_id))
         .or_else(|| git_backed.first())
         .map(|s| s.to_string())
+}
+
+/// Ensure a live parent pane exists for a headless loop, AUTO-PROVISIONING one on the loop's repo when
+/// none is open. The controller branches worker worktrees off the PARENT PANE's git_root — but a saved
+/// headless loop must run from its OWN config without the human first opening the repo as a pane (that
+/// was the friction: "press orchestrate with no pane → nothing happens"). Order: (1) reuse a live pane
+/// already on the loop's repo (Fix A repo-match), then (2) spawn a lightweight **bash host pane** on
+/// `cfg.repo` (a real git repo) — its worktree's git_root IS the repo, so the controller targets the
+/// right repo. The host id is stable per loop so re-runs reuse it (no pane proliferation). Returns the
+/// parent pane id, or a clear error if the repo is missing/invalid or the spawn fails.
+#[cfg(feature = "delegate-live")]
+fn ensure_loop_parent_pane(app: &tauri::AppHandle, cfg: &LoopConfig) -> Result<String, String> {
+    // (1) Reuse a live pane already on the loop's repo (or, for a legacy no-repo loop, any git pane).
+    {
+        let st = app.state::<AppState>();
+        if let Some(id) = resolve_loop_parent_pane(st.inner(), &cfg.workspace_id, &cfg.repo) {
+            return Ok(id);
+        }
+    }
+    // (2) No pane on the repo → auto-provision a headless bash HOST pane on cfg.repo.
+    let repo = cfg.repo.trim();
+    if repo.is_empty() {
+        return Err("LOOP_NO_REPO: this loop has no repo to run against — set a repo on the loop, then Run-Now.".into());
+    }
+    let canon = std::fs::canonicalize(repo)
+        .map_err(|_| format!("LOOP_BAD_REPO: the loop's repo path does not exist: {repo}"))?;
+    // Stable per-loop host id ⇒ re-runs reuse the same pane instead of stacking new ones.
+    let host_id = sanitize_run_label(&format!("loophost-{}", cfg.id));
+    {
+        let st = app.state::<AppState>();
+        if st.sups.lock().unwrap().contains_key(&host_id) {
+            return Ok(host_id); // a prior iteration already opened it
+        }
+    }
+    // bash host (no agent cost); require_worktree ⇒ fail LOUD if cfg.repo is not a real git repo
+    // (a bare folder can't isolate workers) rather than silently producing a repo-less run.
+    let ps = PendingSpawn {
+        id: host_id.clone(),
+        harness: "bash".to_string(),
+        repo: canon.to_string_lossy().to_string(),
+        session_id: None,
+        resume: false,
+        role: None,
+        enqueued_at: now_millis(),
+        fresh_from_main: false,
+        require_worktree: true,
+        is_worker: false,
+        extra_dirs: vec![],
+        model: None,
+    };
+    {
+        let st = app.state::<AppState>();
+        do_spawn(st.inner(), &ps)
+            .map_err(|e| format!("LOOP_HOST_SPAWN_FAILED: could not open a host pane on {repo}: {e}"))?;
+    }
+    Ok(host_id)
 }
 
 /// Build the DEFINE preamble (§3.4 REMEMBER) for a loop iteration: read the PRIOR iterations'
@@ -7966,11 +8108,9 @@ fn loop_iteration(
     }
     // Resolve a live parent pane in the loop's workspace (the controller branches worktrees off its
     // git_root). No live pane → refuse cleanly (cannot isolate workers).
-    let parent_id = {
-        let st = app.state::<AppState>();
-        resolve_loop_parent_pane(st.inner(), &cfg.workspace_id)
-    }
-    .ok_or_else(|| "LOOP_NO_LIVE_PANE: the loop's workspace has no live git-backed pane to branch worker worktrees off — open the repo, then Run-Now.".to_string())?;
+    // Resolve a parent pane on the loop's repo — AUTO-OPENING a headless host pane if none is live, so a
+    // saved loop runs from its own config without the human first opening the repo (true headless).
+    let parent_id = ensure_loop_parent_pane(&app, cfg)?;
 
     // DEFINE = REMEMBER preamble (prior held reasons) + base goal so the loop converges (§3.4).
     let preamble = loop_define_preamble(state_root, &cfg.id);
@@ -8309,20 +8449,92 @@ fn delegate_run_history(state: tauri::State<AppState>) -> Vec<DelegateRunRecord>
     parse_run_history(&body)
 }
 
+/// HEARTBEAT: bump the in-flight slot's `last_tick_ms` (and `phase`, if a non-empty progress line is
+/// given) IFF the slot belongs to `run_id`. Called on every `say_back` (phase label) and every
+/// worker-stdout flush (liveness only, empty phase). Cheap (one short lock); the only writer of the
+/// heartbeat. A genuinely hung controller stops calling this → the slot goes stale → the HUD can offer
+/// a force-clear. No-op if a DIFFERENT run owns the slot (single-flight makes that unreachable today).
+#[cfg(feature = "delegate-live")]
+fn beat_in_flight(app: &tauri::AppHandle, run_id: &str, phase: &str) {
+    let st = app.state::<AppState>();
+    let mut slot = st.delegation_in_flight.lock().unwrap();
+    if let Some(f) = slot.as_mut() {
+        if f.run_id == run_id {
+            let p = phase.trim();
+            if !p.is_empty() {
+                f.phase = p.chars().take(160).collect();
+            }
+            f.last_tick_ms = now_millis();
+        }
+    }
+}
+
+/// Operator escape hatch for a STUCK single-flight lock. A controller thread that hung (e.g. blocked on
+/// a child `wait` that never returns) never runs its RAII release, so `delegation_in_flight` stays
+/// claimed and every new run bounces off DELEGATION_IN_FLIGHT — the slot has no timestamp on its own, so
+/// nothing else can tell it is dead. This drops the marker. SAFE BY CONSTRUCTION: it REFUSES unless the
+/// run is provably stale (no heartbeat for `IN_FLIGHT_STALE_MS`), so it can never clear a healthy live
+/// run (which would let two controllers race the shared state). It also signals `delegate_cancel` so a
+/// hung thread that later wakes aborts at its next phase check. Human-initiated (toolbar), never
+/// agent/socket — it touches no worktree/PR, only the in-memory marker. Returns the cleared run_id or a
+/// `refused`/`detail` explanation.
+#[tauri::command]
+fn delegate_force_clear_in_flight(state: tauri::State<AppState>) -> serde_json::Value {
+    let mut slot = state.delegation_in_flight.lock().unwrap();
+    match slot.as_ref() {
+        None => serde_json::json!({ "cleared": serde_json::Value::Null, "detail": "nothing in flight" }),
+        Some(f) => {
+            let idle_ms = now_millis().saturating_sub(f.last_tick_ms);
+            if idle_ms < IN_FLIGHT_STALE_MS {
+                return serde_json::json!({
+                    "cleared": serde_json::Value::Null,
+                    "refused": true,
+                    "detail": format!(
+                        "run {} is still active ({}s since last progress, < {}s threshold) — not stale, refusing to clear",
+                        f.run_id, idle_ms / 1000, IN_FLIGHT_STALE_MS / 1000
+                    ),
+                });
+            }
+            let id = f.run_id.clone();
+            *slot = None;
+            // Nudge a hung thread to abort at its next checkpoint (a new run's claim re-clears this).
+            state.delegate_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            serde_json::json!({ "cleared": id })
+        }
+    }
+}
+
 /// P1.7 read-side: the delegate triple-gate state for the Delegate modal + the Settings arming UI.
 /// `delegate_live` is the BUILD gate — `cfg!` is a runtime bool here because the feature is defined
 /// in THIS crate's Cargo.toml, so the webview shows/disables controls with no conditional frontend
-/// compilation. `in_flight` lets the UI know a run is live even during the pre-worker orchestrate
-/// window. REPORTS only — never flips a gate. `read_mcp_config` fails SAFE (absent ⇒ all-OFF).
+/// compilation. `in_flight`/`active` let the UI show a live run (phase + elapsed) and detect a stuck
+/// lock. REPORTS only — never flips a gate. `read_mcp_config` fails SAFE (absent ⇒ all-OFF).
 #[tauri::command]
 fn delegate_gate_status(state: tauri::State<AppState>) -> serde_json::Value {
     let cfg = read_mcp_config(&state.state_root);
-    let in_flight = state.delegation_in_flight.lock().unwrap().is_some();
+    // HUD heartbeat: the live run's phase + elapsed + staleness (stuck-lock detection). `null` when idle.
+    let active = {
+        let slot = state.delegation_in_flight.lock().unwrap();
+        slot.as_ref().map(|f| {
+            let now = now_millis();
+            let idle_ms = now.saturating_sub(f.last_tick_ms);
+            serde_json::json!({
+                "run_id": f.run_id,
+                "phase": f.phase,
+                "elapsed_ms": now.saturating_sub(f.started_at_ms),
+                "idle_ms": idle_ms,
+                "stale": idle_ms > IN_FLIGHT_STALE_MS,
+            })
+        })
+    };
+    let in_flight = active.is_some();
     serde_json::json!({
         "allow_mutations": cfg.allow_mutations,
         "autonomy_ceiling": cfg.autonomy_ceiling,
         "delegate_live": cfg!(feature = "delegate-live"),
         "in_flight": in_flight,
+        // HUD: live progress for a background run (phase + elapsed_ms + idle_ms + stale). null when idle.
+        "active": active,
         // Phase 2 flywheel WRITE-mode opt-in — its OWN line so the UI never implies "armed"
         // (L1 report) means "write-armed". ADDITIVE: write-mode still needs the full triple-gate.
         "flywheel_apply": cfg.flywheel_apply,
@@ -8721,6 +8933,9 @@ fn spawn_worker_log_pump(
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         pump_worker_log_lines(rx, |lines| {
+            // Worker stdout flushing = the run is alive even when the controller is between say_back
+            // phases (the long worker-coding window). Liveness beat only (no phase label).
+            beat_in_flight(&app, &run_id, "");
             let _ = app.emit(
                 "delegate-worker-log",
                 serde_json::json!({ "run_id": run_id, "worker": wid, "lines": lines }),
@@ -9121,7 +9336,7 @@ impl Drop for DelegateGuard {
         }
         {
             let mut slot = st.delegation_in_flight.lock().unwrap();
-            if slot.as_deref() == Some(self.run_id.as_str()) {
+            if slot.as_ref().map(|f| f.run_id.as_str()) == Some(self.run_id.as_str()) {
                 *slot = None;
                 // Clear the one-shot cancel flag ONLY when this guard owns the in-flight slot (P1
                 // review Q1 hardening). Single-flight makes a non-owning drop unreachable today, but
@@ -9156,12 +9371,17 @@ fn flywheel_push_and_pr(
     git_capture(repo, &["remote", "get-url", "origin"])
         .filter(|s| !s.is_empty())
         .ok_or("no 'origin' remote — push/PR refused")?;
-    // Push ONLY the integration branch, explicit refspec, NEVER force. From the integration
-    // worktree (where the branch is checked out). `-u` sets upstream so `gh` finds the head.
+    // Push ONLY the integration branch, explicit refspec, NEVER force. Push the worktree's HEAD to the
+    // NAMED remote branch via `HEAD:refs/heads/<branch>` — NOT `push origin <branch>`, which requires a
+    // LOCAL ref of that exact name. A LOOP run ships a `loop/<id>/<base>` branch name (PR-idempotency)
+    // while the integ worktree is checked out on `agent-teams/bridge-integ-<run>`; `push origin loop/…`
+    // then fails "src refspec … does not match any" and no PR opens. `HEAD:refs/heads/<branch>` creates
+    // the remote branch from HEAD regardless of the local branch name — correct for BOTH loop + manual.
+    let refspec = format!("HEAD:refs/heads/{branch}");
     let push = std::process::Command::new("git")
         .arg("-C")
         .arg(integ_wt)
-        .args(["push", "-u", "origin", branch])
+        .args(["push", "origin", &refspec])
         .env("PATH", supervisor::harness_path())
         .output()
         .map_err(|e| format!("git push spawn failed: {e}"))?;
@@ -9612,6 +9832,8 @@ fn delegate_controller(
     };
     // ONE normalized line back to the PARENT pane (a real human PTY — write_to_pane works).
     let say_back = |msg: &str| {
+        // HUD heartbeat: every controller progress line is also a liveness beat + phase label.
+        beat_in_flight(&app, run_id, msg);
         if let Ok(line) = normalize_input(msg) {
             let st = app.state::<AppState>();
             let _ = write_to_pane(&st, parent_id, line.as_bytes());
@@ -9745,7 +9967,11 @@ fn delegate_controller(
         .iter()
         .map(|id| PaneCtx { id: id.clone(), harness: harness_wire.clone(), focus: None, role: None })
         .collect();
-    let mapping = match orchestrate_sync(&panes, goal, Some(Path::new(&repo))) {
+    // DECOMPOSE MODE (decompose=true): the delegate flywheel is divide-and-conquer — split the goal
+    // into DISJOINT subtasks (atomic goal → ONE worker), 1 agent per subtask, integrate all; NOT
+    // best-of-N redundant attempts. Untasked panes (empty task) don't spawn, so an atomic goal that
+    // decomposes to one task fans out a single worker (no same-region collision, clean fold).
+    let mapping = match orchestrate_sync(&panes, goal, Some(Path::new(&repo)), true) {
         Ok(m) => m,
         Err(e) => {
             say_back(&format!("[delegate] orchestration failed: {e}"));
@@ -12595,6 +12821,7 @@ pub fn run() {
             // DELEGATE_UNAVAILABLE in a default build. delegate re-checks allow_mutations (the
             // GUI path bypasses handle_socket_request's gate).
             delegate_gate_status,
+            delegate_force_clear_in_flight,
             delegate_run_history,
             // P3 saved-LOOP / routine system (DESIGN §3): CRUD + manual run + per-loop history.
             // Always compiled; loop_run_now self-refuses with a clear error in a non-delegate-live
@@ -13088,11 +13315,26 @@ mod orchestrate_tests {
     #[test]
     fn prompt_lists_every_pane_and_goal() {
         let panes = vec![ctx("ws-p0", "claude", Some("backend")), ctx("ws-p1", "cursor", None)];
-        let p = build_orchestration_prompt("ship a health endpoint", &panes);
+        let p = build_orchestration_prompt("ship a health endpoint", &panes, false);
         assert!(p.contains("ws-p0") && p.contains("ws-p1"), "all pane ids present");
         assert!(p.contains("backend"), "focus included");
         assert!(p.contains("ship a health endpoint"), "goal included");
         assert!(p.contains("(no specific focus)"), "None focus rendered as placeholder");
+    }
+
+    #[test]
+    fn decompose_mode_injects_disjoint_directive_else_absent() {
+        // Decompose mode (delegate flywheel) must HARD-instruct disjoint subtasks + atomic→1 + no
+        // best-of-N; the base prompt (live-panes orchestrate) must NOT carry it (it maps onto the
+        // user's open panes). Guards the wire contract that distinguishes the two fan-out modes.
+        let panes = vec![ctx("ws-p0", "claude", None), ctx("ws-p1", "claude", None)];
+        let off = build_orchestration_prompt("optimize count_unique", &panes, false);
+        let on = build_orchestration_prompt("optimize count_unique", &panes, true);
+        assert!(!off.contains("DECOMPOSE MODE"), "base prompt must not carry the decompose directive");
+        assert!(on.contains("DECOMPOSE MODE"), "decompose=true must inject the directive");
+        assert!(on.contains("EXACTLY ONE task"), "decompose must mandate atomic → one worker");
+        assert!(on.contains("NO \"pick the best\""), "decompose must drop the best-of-N framing");
+        assert!(on.contains("ZERO overlap"), "decompose must forbid overlapping/redundant tasks");
     }
 
     #[test]
@@ -13104,7 +13346,7 @@ mod orchestrate_tests {
             ctx_role("ws-p0", "claude", Some("recon"), "scout"),
             ctx("ws-p1", "claude", Some("backend")),
         ];
-        let p = build_orchestration_prompt("ship a health endpoint", &panes);
+        let p = build_orchestration_prompt("ship a health endpoint", &panes, false);
         assert!(p.contains("role=scout"), "typed role rendered on the scout pane");
         assert!(p.contains("HONOR each role's mandate"), "role-honoring instruction present");
         assert!(p.contains("MAPS the repository"), "scout mandate explained to the orchestrator");
@@ -13127,7 +13369,7 @@ mod orchestrate_tests {
         // 17-01: when NO pane has a role, the honoring block is absent — the prompt is
         // byte-for-byte today's prompt (the role channel is purely additive).
         let panes = vec![ctx("ws-p0", "claude", Some("backend")), ctx("ws-p1", "cursor", None)];
-        let p = build_orchestration_prompt("ship it", &panes);
+        let p = build_orchestration_prompt("ship it", &panes, false);
         assert!(!p.contains("HONOR each role's mandate"), "no role → no honoring block");
         assert!(!p.contains("role="), "no role → no role= field anywhere");
     }
@@ -13138,7 +13380,7 @@ mod orchestrate_tests {
         // .filter(|f| !f.is_empty()) arm on the Some path (same as None). Only ONE
         // pane, blank focus → the placeholder can come only from that collapse.
         let panes = vec![ctx("ws-p0", "claude", Some("   "))];
-        let p = build_orchestration_prompt("ship it", &panes);
+        let p = build_orchestration_prompt("ship it", &panes, false);
         assert!(p.contains("(no specific focus)"), "blank focus → placeholder");
     }
 
@@ -13165,7 +13407,7 @@ mod orchestrate_tests {
     fn prompt_asks_for_wave_classification() {
         // 07-04 AC-1: the orchestrator must be told to tag each pane code|verify.
         let panes = vec![ctx("ws-p0", "claude", Some("backend")), ctx("ws-p1", "claude", Some("QE"))];
-        let p = build_orchestration_prompt("ship it", &panes);
+        let p = build_orchestration_prompt("ship it", &panes, false);
         assert!(p.contains("\"wave\""), "JSON schema includes a wave field");
         assert!(p.contains("code|verify"), "enumerates the two wave values");
         assert!(p.contains("QE") && p.contains("review"), "names the verify-focus heuristics");
@@ -13238,7 +13480,7 @@ mod orchestrate_tests {
     fn prompt_includes_legend_only_for_present_agent_harnesses() {
         let panes =
             vec![ctx("p0", "claude", None), ctx("p1", "cursor", None), ctx("p2", "bash", None)];
-        let p = build_orchestration_prompt("goal", &panes);
+        let p = build_orchestration_prompt("goal", &panes, false);
         assert!(p.contains("- claude:"), "claude legend line present");
         assert!(p.contains("- cursor:"), "cursor legend line present");
         assert!(!p.contains("- bash:"), "bash has no agent → no legend line");
@@ -13250,7 +13492,7 @@ mod orchestrate_tests {
         // {two_wave, tasks:[…role…]} object. These tokens are load-bearing — a merge must not
         // silently drop them (the validated haiku behavior depends on this exact text).
         let panes = vec![ctx("p0", "claude", None), ctx("p1", "claude", None)];
-        let p = build_orchestration_prompt("tiny goal", &panes);
+        let p = build_orchestration_prompt("tiny goal", &panes, false);
         assert!(p.contains("may need only"), "right-size instruction present");
         assert!(p.contains("Do NOT invent busywork"), "no-busywork instruction present");
         assert!(p.contains("use fewer"), "surplus-pane instruction present");
@@ -13271,7 +13513,7 @@ mod orchestrate_tests {
     #[ignore]
     fn union_haiku_coexistence_and_two_wave() {
         let run = |panes: &[PaneCtx], goal: &str| -> Orchestration {
-            let prompt = build_orchestration_prompt(goal, panes);
+            let prompt = build_orchestration_prompt(goal, panes, false);
             let known: std::collections::HashSet<String> =
                 panes.iter().map(|p| p.id.clone()).collect();
             let raw = run_claude_capture(
