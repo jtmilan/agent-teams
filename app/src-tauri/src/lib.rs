@@ -8730,16 +8730,90 @@ fn spawn_worker_log_pump(
     tx
 }
 
+/// Make the harness-injected worktree scaffold UN-COMMITTABLE by the autonomous worker's `git add -A`,
+/// WITHOUT writing a tracked `.gitignore` (that file would itself be a new committed artifact — the same
+/// out-of-scope-artifact class the contract critique flagged). The scaffold (`.claude/skills` symlink →
+/// the operator's `~/.claude/skills`, the `.claude/` parent dir, and `.serena/` when serena is armed) is
+/// injected by `preflight_worktree` for skill-reachability + LSP, but it must never leak into a worker
+/// commit / diff / fold / critique — the proven `[REQUIRES-CRITIQUE-FIX]` BRIDGE HOLD cause.
+///
+/// Mechanism: append the scaffold paths to the worktree's LOCAL git exclude (`.git/info/exclude` in the
+/// COMMON git dir — `info/` is a shared per-repository path, uniform across all linked worktrees since the
+/// scaffold is identical in each). Entries there are UNcommitted and INVISIBLE to `git diff` / the fold /
+/// the critique, so they stop `git add -A` from STAGING the paths without becoming a tracked artifact
+/// themselves. We resolve the path via `git -C <wt> rev-parse --git-path info/exclude` (the worktree `.git`
+/// is a gitfile, never hardcode `.git/info/exclude`).
+///
+/// IDEMPOTENT: read the existing file, append ONLY patterns that are not already present (no dupes across
+/// worktree reuse or the shared exclude). FAIL-SOFT: any rev-parse/read/write error is logged + skipped,
+/// NEVER fatal — matches the link-skills / serena posture (a degraded exclude must never abort the worker).
+/// PATTERNS: trailing-slash dir forms so `.claude/` (covers `.claude/skills`) and `.serena/` are fully
+/// excluded; `.claude/skills` is listed explicitly too for grep-ability of the proven HOLD cause.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn exclude_worktree_scaffold(wt_root: &Path) {
+    // Resolve the LOCAL exclude file (the worktree `.git` is a gitfile → ask git, don't hardcode).
+    let rel = match git_capture(wt_root, &["rev-parse", "--git-path", "info/exclude"]) {
+        Some(p) if !p.is_empty() => p,
+        _ => {
+            eprintln!("[preflight] git-exclude skipped for {} (fail-soft — rev-parse)", wt_root.display());
+            return;
+        }
+    };
+    // `--git-path` may return a path relative to the worktree cwd → resolve against wt_root.
+    let exclude_path = {
+        let p = PathBuf::from(&rel);
+        if p.is_absolute() { p } else { wt_root.join(p) }
+    };
+    // The harness-injected scaffold: dir forms (trailing slash) so the whole tree is suppressed, plus the
+    // explicit skills path (the proven HOLD cause) for grep-ability. `.serena/` is latent unless serena is
+    // armed (default OFF) but excluded pre-emptively so arming it never re-opens the same HOLD.
+    let want = ["/.claude/", "/.claude/skills", "/.serena/"];
+    // Read current contents (missing file → empty); append only absent patterns; never dupe.
+    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    let present: std::collections::HashSet<&str> =
+        existing.lines().map(|l| l.trim()).collect();
+    let to_add: Vec<&str> = want.iter().copied().filter(|p| !present.contains(*p)).collect();
+    if to_add.is_empty() {
+        return; // already excluded (idempotent re-run / shared exclude already seeded).
+    }
+    if let Some(parent) = exclude_path.parent() {
+        let _ = std::fs::create_dir_all(parent); // info/ normally exists; fail-soft if not.
+    }
+    use std::io::Write;
+    let r = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude_path)
+        .and_then(|mut f| {
+            // Lead with a newline iff the file is non-empty and lacks a trailing one, so we never glue
+            // our first pattern onto a pre-existing last line.
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                f.write_all(b"\n")?;
+            }
+            writeln!(f, "# agent-teams: harness-injected worktree scaffold (NOT committable)")?;
+            for p in &to_add {
+                writeln!(f, "{p}")?;
+            }
+            Ok(())
+        });
+    if r.is_err() {
+        eprintln!("[preflight] git-exclude skipped for {} (fail-soft — write)", wt_root.display());
+    }
+}
+
 /// P5 (§3.8 + §3.9-B): per-worktree pre-flight. (1) ALWAYS link the global skills dir into the
 /// worktree via `scripts/preflight/skills/link-skills.sh <root> --quiet` so the headless worker can
-/// reach the global skills (cavecrew-builder/-reviewer, code-review, verify, ponytail). (2) When
-/// `serena_on` (the `serena` mcp gate, default OFF), warm + register ONE project-pinned serena
-/// LSP-MCP server PER worktree (`serena-worktree.sh --index <root>` to warm rust-analyzer off the
-/// timed budget, then `claude mcp add serena -- serena-worktree.sh <root>` so the CLIENT owns the
-/// lifecycle — never a shared multiplexing server). EVERY step is FAIL-SOFT: a missing script, a
-/// missing `uvx`, or a non-zero exit is logged + skipped, NEVER fatal — the worker still runs. With
-/// `serena_on=false` (the default) NO serena process is ever started. The symlink + the per-worktree
-/// serena subprocess die with the worktree (remove_worktree) / session (the MCP client).
+/// reach the global skills (cavecrew-builder/-reviewer, code-review, verify, ponytail), THEN add that
+/// scaffold to the worktree LOCAL git exclude (`exclude_worktree_scaffold`) so the worker's `git add -A`
+/// can NEVER stage it (the proven critique-HOLD cause — see that fn). (2) When `serena_on` (the `serena`
+/// mcp gate, default OFF), warm + register ONE project-pinned serena LSP-MCP server PER worktree
+/// (`serena-worktree.sh --index <root>` to warm rust-analyzer off the timed budget, then
+/// `claude mcp add serena -- serena-worktree.sh <root>` so the CLIENT owns the lifecycle — never a shared
+/// multiplexing server). The `.serena/` it writes is ALSO covered by the exclude above (pre-emptive).
+/// EVERY step is FAIL-SOFT: a missing script, a missing `uvx`, or a non-zero exit is logged + skipped,
+/// NEVER fatal — the worker still runs. With `serena_on=false` (the default) NO serena process is ever
+/// started. The symlink + the per-worktree serena subprocess die with the worktree (remove_worktree) /
+/// session (the MCP client).
 #[cfg(feature = "delegate-live")]
 fn preflight_worktree(wt_root: &Path, serena_on: bool) {
     // (1) global-skills symlink — idempotent, --quiet for headless. Fail-soft.
@@ -8752,6 +8826,9 @@ fn preflight_worktree(wt_root: &Path, serena_on: bool) {
             eprintln!("[preflight] link-skills skipped for {} (fail-soft)", wt_root.display());
         }
     }
+    // (1b) Make the injected scaffold (.claude/skills, .claude/, .serena/) UN-COMMITTABLE via the worktree
+    // LOCAL git exclude — BEFORE the worker runs, BEFORE serena writes .serena/. Idempotent + fail-soft.
+    exclude_worktree_scaffold(wt_root);
     // (2) serena per-worktree — opt-in (default off → not invoked at all).
     if serena_on {
         if let Some(serena) = quality_script_path("scripts/preflight/serena/serena-worktree.sh") {
@@ -13669,6 +13746,91 @@ mod integration_tests {
 
         let _ = remove_worktree(&root, "bridge-integ-test", Path::new(&iwt));
         let _ = remove_worktree(&root, "w0", &wt.root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // P6 PREFLIGHT FIX (the proven [REQUIRES-CRITIQUE-FIX] BRIDGE HOLD): the harness injects a
+    // `.claude/skills` symlink (→ the operator's ~/.claude/skills) into every worker worktree for
+    // skill-reachability. The write-mode worker runs `git add -A` + `git commit`, which STAGED that
+    // symlink — a home-path-leaking, out-of-scope artifact that the cross-domain critique blocked on.
+    // `exclude_worktree_scaffold` seeds the worktree LOCAL git exclude so `git add -A` SKIPS the scaffold
+    // (and `.serena/`) WITHOUT writing a tracked `.gitignore` (which would itself be a new committed
+    // artifact). Proven on REAL git plumbing — create the exact scaffold, run the exact worker command,
+    // assert it never enters the staged set. Idempotent (a re-run does not double-seed). The skill symlink
+    // itself is KEPT (reachability per §3.8) — only its committability is removed.
+    #[test]
+    fn preflight_excludes_injected_scaffold_from_worker_git_add() {
+        let root = fixture(); // main @ base (shared.txt, a.txt, b.txt)
+        let wt = add_worktree(&root, "wexcl").expect("worktree add");
+
+        // Inject the EXACT harness scaffold: `.claude/skills` symlink + a `.serena/` dir (latent unless
+        // serena armed, but excluded pre-emptively). The symlink target need not exist for git to stage it.
+        let dot_claude = wt.cwd.join(".claude");
+        std::fs::create_dir_all(&dot_claude).unwrap();
+        let global_skills = std::env::temp_dir().join(format!("at-fake-skills-{}", std::process::id()));
+        std::fs::create_dir_all(&global_skills).unwrap();
+        std::fs::write(global_skills.join("placeholder.md"), "x\n").unwrap();
+        std::os::unix::fs::symlink(&global_skills, dot_claude.join("skills")).expect("symlink skills");
+        std::fs::create_dir_all(wt.cwd.join(".serena")).unwrap();
+        std::fs::write(wt.cwd.join(".serena").join("project.yml"), "p\n").unwrap();
+        // A REAL in-scope change the worker would legitimately commit — must still be staged.
+        std::fs::write(wt.cwd.join("a.txt"), "alpha\nLEGIT-WORKER-CHANGE\n").unwrap();
+
+        // BEFORE the fix: `git add -A` would stage the scaffold (this is the incident).
+        git(&wt.cwd, &["add", "-A"]);
+        let staged_before = git_capture(&wt.cwd, &["diff", "--cached", "--name-only"]).unwrap_or_default();
+        assert!(
+            staged_before.contains(".claude/skills"),
+            "precondition: without the exclude, the symlink IS staged: {staged_before}"
+        );
+        git(&wt.cwd, &["reset", "-q"]); // unstage everything; now apply the fix.
+
+        // THE FIX: seed the worktree LOCAL exclude. Then the worker's `git add -A` skips the scaffold.
+        exclude_worktree_scaffold(&wt.cwd);
+        git(&wt.cwd, &["add", "-A"]);
+        let staged = git_capture(&wt.cwd, &["diff", "--cached", "--name-only"]).unwrap_or_default();
+
+        assert!(
+            !staged.contains(".claude/skills"),
+            "the injected skills symlink must NOT be staged after the exclude: {staged}"
+        );
+        assert!(
+            !staged.contains(".claude/"),
+            "the whole .claude/ scaffold dir must be excluded: {staged}"
+        );
+        assert!(
+            !staged.contains(".serena"),
+            "the latent .serena/ scaffold must also be excluded: {staged}"
+        );
+        assert!(
+            staged.lines().any(|l| l == "a.txt"),
+            "the LEGIT worker change must still be staged (reachability/scope intact): {staged}"
+        );
+
+        // `git status --porcelain` must also no longer SEE the scaffold (a clean tree but for a.txt).
+        let status = git_capture(&wt.cwd, &["status", "--porcelain"]).unwrap_or_default();
+        assert!(!status.contains(".claude"), "status must not surface .claude: {status}");
+        assert!(!status.contains(".serena"), "status must not surface .serena: {status}");
+
+        // IDEMPOTENT: re-running must not append duplicate patterns to the shared exclude.
+        let excl_rel = git_capture(&wt.cwd, &["rev-parse", "--git-path", "info/exclude"]).unwrap();
+        let excl_path = {
+            let p = std::path::PathBuf::from(&excl_rel);
+            if p.is_absolute() { p } else { wt.cwd.join(p) }
+        };
+        let after_once = std::fs::read_to_string(&excl_path).unwrap_or_default();
+        exclude_worktree_scaffold(&wt.cwd);
+        exclude_worktree_scaffold(&wt.cwd);
+        let after_thrice = std::fs::read_to_string(&excl_path).unwrap_or_default();
+        assert_eq!(after_once, after_thrice, "exclude seeding is idempotent (no dupes on re-run)");
+        assert_eq!(
+            after_thrice.matches("/.claude/skills").count(),
+            1,
+            "the skills pattern appears exactly once: {after_thrice}"
+        );
+
+        let _ = remove_worktree(&root, "wexcl", &wt.root);
+        let _ = std::fs::remove_dir_all(&global_skills);
         let _ = std::fs::remove_dir_all(&root);
     }
 

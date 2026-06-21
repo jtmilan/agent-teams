@@ -6655,7 +6655,7 @@ function dgVerdictUx(v) {
   return {
     pass:     { pill: "✓ Verified",     mean: "A test passed and the findings were cross-checked against your code — trustworthy." },
     advisory: { pill: "✓ Report ready", mean: "An investigation run — nothing in your repo was changed. This is an advisory report; the findings aren't machine-tested, so read them as analysis to act on." },
-    hold:     { pill: "⚠ Unverified",   mean: "No test could confirm this (nothing to test, or none set up). Read the report on its own merits." },
+    hold:     { pill: "⚠ Held — needs a human", mean: "Not merged. A check or a cross-examination finding needs a human decision before this can ship — open the report; the top line says exactly why (a security/scope/quality finding, or no test to confirm)." },
     reject:   { pill: "✕ Needs review", mean: "The automated check didn't pass — often a setup issue (a test failed or couldn't build), not your task itself. Open the report; the top explains why." },
   }[v] || { pill: "Done", mean: "The run finished — open the report to read the findings." };
 }
