@@ -1,0 +1,12 @@
+{
+  "decision": "APPROVE",
+  "findings": [
+    {
+      "severity": "info",
+      "domain": "simplify",
+      "why": "Lean already. Ship.",
+      "cite": "known_good/discount.js:16"
+    }
+  ],
+  "most_important": null
+}
