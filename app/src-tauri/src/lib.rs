@@ -6412,9 +6412,18 @@ fn write_loops(state_root: &Path, loops: &[LoopConfig]) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
 }
 
+/// The §5-P4/§6 minimum interval (in seconds) a SHIP loop may auto-fire at. Each scheduled ship
+/// iteration can open a PR + burn Opus@xhigh tokens, so a sub-1h cadence is rejected at create/update
+/// (Cloud-Routines' floor). Non-ship loops are only floored at `SCHEDULE_INTERVAL_MIN_SECS`.
+const LOOP_SHIP_MIN_INTERVAL_SECS: u64 = 3600;
+/// The §3.1 `Schedule::Interval` floor: an interval "rounds to >=60s" so a too-tight value can't
+/// pin the HUD tick. Applied to NON-ship interval loops (ship loops are held to the 1h floor above).
+const SCHEDULE_INTERVAL_MIN_SECS: u64 = 60;
+
 /// Validate + normalize a `LoopConfig` on create/update: clamp workers to [0,10], enforce the
 /// `runner=Bridge` ⇒ `Schedule::Manual` hard constraint (§6 — no panes when unattended), default an
-/// empty merge_target to "loop-integration". Returns the normalized config or a refusal string.
+/// empty merge_target to "loop-integration", and (P4 §5/§6) enforce the SHIP-loop minimum interval +
+/// clamp a non-ship `Interval` to the >=60s floor. Returns the normalized config or a refusal string.
 fn normalize_loop_config(mut cfg: LoopConfig) -> Result<LoopConfig, String> {
     cfg.workers = cfg.workers.min(10);
     if cfg.merge_target.trim().is_empty() {
@@ -6424,6 +6433,31 @@ fn normalize_loop_config(mut cfg: LoopConfig) -> Result<LoopConfig, String> {
     // panes when a scheduled/durable loop fires unattended.
     if cfg.runner == Runner::Bridge && !matches!(cfg.schedule, Schedule::Manual) {
         return Err("LOOP_BRIDGE_MANUAL_ONLY: a live-panes (Bridge) loop must use Schedule::Manual — there is no operator at the panes for an unattended fire. Use runner=Delegate for a scheduled loop.".into());
+    }
+    // P4 §5/§6 MIN-INTERVAL: a SHIP loop fires no faster than 1h (each iteration can open a PR + burn
+    // Opus tokens — reject at create AND update; an update can't downgrade a ship loop below 1h either).
+    // Cron's cadence isn't a single integer, but a sub-hourly cron (any `*` minute, or a comma/slash
+    // minute list) on a ship loop is likewise refused — only a single fixed minute (one fire/hour) is
+    // allowed for a durable/non-durable ship cron. Non-ship loops only honor the >=60s Interval floor.
+    if cfg.ship {
+        match &cfg.schedule {
+            Schedule::Interval { every_secs } if *every_secs < LOOP_SHIP_MIN_INTERVAL_SECS => {
+                return Err(format!(
+                    "LOOP_SHIP_MIN_INTERVAL_1H: a ship loop must fire no faster than every {LOOP_SHIP_MIN_INTERVAL_SECS}s (1h) — each iteration can open a PR + burn Opus tokens. Got every_secs={every_secs}. Raise the interval or turn ship off."
+                ));
+            }
+            Schedule::Cron { expr, .. } if cron_fires_subhourly(expr) => {
+                return Err(format!(
+                    "LOOP_SHIP_MIN_INTERVAL_1H: a ship loop's cron must fire at most once per hour (a single fixed minute field) — '{expr}' fires sub-hourly. Pin one minute (e.g. '17 * * * *') or turn ship off."
+                ));
+            }
+            _ => {}
+        }
+    } else if let Schedule::Interval { every_secs } = &mut cfg.schedule {
+        // Non-ship Interval floor (§3.1 "rounds to >=60s").
+        if *every_secs < SCHEDULE_INTERVAL_MIN_SECS {
+            *every_secs = SCHEDULE_INTERVAL_MIN_SECS;
+        }
     }
     Ok(cfg)
 }
@@ -6504,6 +6538,54 @@ fn loop_set_enabled(state: tauri::State<AppState>, id: String, enabled: bool) ->
     existing.enabled = enabled;
     existing.updated_at = now_millis();
     write_loops(&state.state_root, &loops)
+}
+
+/// P4 §6: stamp a loop's `last_run` (read-modify-write whole) when an iteration FIRES. This is the
+/// persisted last-fire timestamp the interval-due math reads back (`loop_last_fire_ms`). Recording the
+/// fire BEFORE the controller returns also closes the door on a double-fire: the next tick computes
+/// `due` from this fresh ts even while the iteration is still in flight (single-flight already blocks
+/// an overlap, but a recorded fire makes the interval correct from the first tick after the fire).
+/// Best-effort: a write failure must never crash the scheduler tick — the single-flight slot still
+/// prevents an overlap, and the run-history fallback recovers the last-fire on the next tick.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live scheduler tick + Run-Now
+fn loop_record_fire(state_root: &Path, id: &str, run_id: &str, ts_ms: u64) {
+    let mut loops = read_loops(state_root);
+    if let Some(existing) = loops.iter_mut().find(|l| l.id == id) {
+        let prev_iters = existing.last_run.as_ref().map(|r| r.iters).unwrap_or(0);
+        existing.last_run = Some(LoopRunSummary {
+            run_id: run_id.to_string(),
+            ts_ms,
+            verdict: String::new(), // filled when the iteration's verdict is read back (driver tick)
+            iters: prev_iters.saturating_add(1),
+            pr_url: None,
+        });
+        let _ = write_loops(state_root, &loops);
+    }
+}
+
+/// P4 §3.5: on a driver STOP, mark the loop so it NO LONGER re-fires. Records the terminal verdict on
+/// `last_run` (for the Loops UI) AND DISABLES the loop (the design's "set enabled=false or a terminal
+/// last_run" — we do both so the very next tick's `enabled` filter skips it, an unambiguous stop with
+/// no reliance on a verdict-word race). A re-arm (loop_set_enabled true) restarts a fresh bounded run.
+/// Best-effort write (a failed write leaves the loop enabled — the driver still STOPS this run; the
+/// next tick re-evaluates and either re-stops or, if the gate flipped, declines to fire).
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live scheduler driver tick
+fn loop_mark_terminal(state_root: &Path, id: &str, verdict: &str, pr_url: Option<String>, ts_ms: u64) {
+    let mut loops = read_loops(state_root);
+    if let Some(existing) = loops.iter_mut().find(|l| l.id == id) {
+        let prev_iters = existing.last_run.as_ref().map(|r| r.iters).unwrap_or(0);
+        let run_id = existing.last_run.as_ref().map(|r| r.run_id.clone()).unwrap_or_default();
+        existing.last_run = Some(LoopRunSummary {
+            run_id,
+            ts_ms,
+            verdict: verdict.to_string(),
+            iters: prev_iters,
+            pr_url,
+        });
+        existing.enabled = false; // a STOPPED loop does not re-fire — re-arm to restart a fresh run
+        existing.updated_at = ts_ms;
+        let _ = write_loops(state_root, &loops);
+    }
 }
 
 // ─────────────────────── P3 §3.7 — dynamic model/effort sizer (file-only) ───────────────────────
@@ -6702,6 +6784,271 @@ fn held_reason_is_fixable(held_reason: &str) -> bool {
     held_reason.contains("StaleBase") || held_reason.contains("UncollectedEvidence")
 }
 
+// ──────────────────── P4 §3.3/§5 — the in-app interval (HUD-timer) scheduler ────────────────────
+//
+// The default-tier scheduler (DESIGN §3.3): the existing 1s HUD timer thread scans `loops.json` each
+// tick for ENABLED loops whose `Interval`/non-durable-`Cron` schedule is DUE and whose prior iteration
+// has RETURNED, then funnels each due loop to the SAME `loop_iteration` chokepoint the manual Run-Now
+// uses. The scheduler NEVER orchestrates — it only RE-TRIGGERS (§3.3). Every auto-fire is HARD-gated
+// (fail-closed, re-read from disk each tick): `loop_autonomy` armed (the scheduler's re-trigger
+// authority, default off) AND single-flight free. Default (loop_autonomy off) ⇒ NOTHING auto-runs.
+// `Manual` NEVER auto-fires (it has no timer). `Cron { durable: true }` is the launchd tier (P7) —
+// the in-app timer skips it. Bounded re-fire is the existing `loop_driver_step` consulted on a fired
+// iteration's RETURN; on Stop the loop is marked terminal so it no longer re-fires.
+
+/// A 5-field cron expression broken into its space-separated fields (minute hour DoM month DoW). Pure
+/// parse — returns None unless EXACTLY 5 fields are present. Each field is matched independently by
+/// `cron_field_matches` against the corresponding local-time component.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live scheduler tick + tests
+fn cron_fields(expr: &str) -> Option<[String; 5]> {
+    let parts: Vec<&str> = expr.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    Some([
+        parts[0].to_string(),
+        parts[1].to_string(),
+        parts[2].to_string(),
+        parts[3].to_string(),
+        parts[4].to_string(),
+    ])
+}
+
+/// Does a SINGLE cron field match `value`? Supports `*`, a single number, `a,b,c` lists, `a-b` ranges,
+/// and `*/n` / `a-b/n` steps — the vixie-cron subset we need. Out-of-range / malformed pieces are
+/// simply non-matches (fail-closed, never panics). PURE → unit-tested.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn cron_field_matches(field: &str, value: u32) -> bool {
+    for term in field.split(',') {
+        let term = term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        // Split an optional `/step`.
+        let (range_part, step) = match term.split_once('/') {
+            Some((r, s)) => match s.parse::<u32>() {
+                Ok(n) if n >= 1 => (r, n),
+                _ => continue, // malformed step → this term can't match
+            },
+            None => (term, 1),
+        };
+        // Resolve the range (lo..=hi) the step walks.
+        let (lo, hi) = if range_part == "*" {
+            (u32::MIN, u32::MAX) // any — bounded below by the actual value comparison
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            match (a.parse::<u32>(), b.parse::<u32>()) {
+                (Ok(a), Ok(b)) if a <= b => (a, b),
+                _ => continue,
+            }
+        } else {
+            match range_part.parse::<u32>() {
+                Ok(n) => (n, n),
+                Err(_) => continue,
+            }
+        };
+        if value < lo || value > hi {
+            continue;
+        }
+        // Step alignment: for `*` the anchor is 0; for an explicit `a-b/n` the anchor is `lo`.
+        let anchor = if range_part == "*" { 0 } else { lo };
+        if step == 1 || (value.saturating_sub(anchor)) % step == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Local broken-down time components a cron matches against: (minute, hour, day-of-month, month,
+/// day-of-week). Uses `libc::localtime_r` so the match honors the OPERATOR's LOCAL timezone (§3.3
+/// "local-tz") with no chrono dependency / no tz-DB surprises. DoW is 0=Sunday..6=Saturday (cron's
+/// convention, which `tm_wday` already uses). Returns None on a clock error.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn local_cron_components(now_ms: u64) -> Option<(u32, u32, u32, u32, u32)> {
+    let secs = (now_ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if res.is_null() {
+        return None;
+    }
+    Some((
+        tm.tm_min as u32,  // 0..59
+        tm.tm_hour as u32, // 0..23
+        tm.tm_mday as u32, // 1..31
+        (tm.tm_mon + 1) as u32, // tm_mon is 0..11 → cron month 1..12
+        tm.tm_wday as u32, // 0..6 (Sunday=0) — cron's DoW convention
+    ))
+}
+
+/// Match a 5-field cron expr against a wall-clock instant (local tz). Vixie either-match semantics:
+/// when BOTH day-of-month AND day-of-week are restricted (neither is `*`), the day matches if EITHER
+/// matches; otherwise both must match. Returns false on a malformed expr or a clock error (fail-closed).
+/// PURE w.r.t. the injected `now_ms` (the tz read is the only impurity) → unit-tested via injected ms.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn cron_matches_at(expr: &str, now_ms: u64) -> bool {
+    let Some([min_f, hour_f, dom_f, mon_f, dow_f]) = cron_fields(expr) else {
+        return false;
+    };
+    let Some((min, hour, dom, mon, dow)) = local_cron_components(now_ms) else {
+        return false;
+    };
+    if !cron_field_matches(&min_f, min) || !cron_field_matches(&hour_f, hour) || !cron_field_matches(&mon_f, mon) {
+        return false;
+    }
+    // Vixie either-match for the two day fields.
+    let dom_restricted = dom_f.trim() != "*";
+    let dow_restricted = dow_f.trim() != "*";
+    if dom_restricted && dow_restricted {
+        cron_field_matches(&dom_f, dom) || cron_field_matches(&dow_f, dow)
+    } else {
+        cron_field_matches(&dom_f, dom) && cron_field_matches(&dow_f, dow)
+    }
+}
+
+/// Does a cron expr fire MORE than once per hour? True iff the MINUTE field is anything other than a
+/// single fixed minute (so `*`, a list `0,30`, a range `0-30`, or a step `*/15` all count as
+/// sub-hourly). Used by `normalize_loop_config` to reject a sub-hourly SHIP cron (§5-P4 min-interval).
+/// A malformed expr is treated as sub-hourly (fail-closed: we refuse rather than admit an unbounded
+/// ship cadence). PURE → unit-tested.
+fn cron_fires_subhourly(expr: &str) -> bool {
+    let Some([min_f, ..]) = cron_fields(expr) else {
+        return true; // unparseable → refuse (fail-closed)
+    };
+    // A single fixed minute = exactly one bare number, no `*`/`,`/`-`/`/`.
+    min_f.trim().parse::<u32>().map(|m| m > 59).unwrap_or(true)
+}
+
+/// Is a saved loop DUE to auto-fire RIGHT NOW (§3.3)? PURE → unit-tested with injected `now_ms` +
+/// `last_fire_ms`. Decides ONLY the timing axis (the caller separately enforces enabled / gates /
+/// single-flight / prior-iteration-returned — this never fires anything). Semantics by schedule:
+///   - `Manual`            → NEVER due (no timer; Run-Now only).
+///   - `Interval{every}`   → due when `now_ms >= last_fire_ms + every*1000`. A first-ever fire
+///                           (`last_fire_ms == None`) is immediately due. (`every` is already floored
+///                           by `normalize_loop_config`; multiply by 1000 — ts is MILLIS.)
+///   - `Cron{durable}`     → durable is the launchd tier (P7) → the in-app timer NEVER fires it (false).
+///                           A non-durable cron is due when the current local minute matches AND we
+///                           have not already fired within THIS minute (`now_ms - last_fire_ms >= 60s`,
+///                           so a 1s tick storm in the matching minute fires exactly once).
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live scheduler tick + tests
+fn loop_is_due(schedule: &Schedule, now_ms: u64, last_fire_ms: Option<u64>) -> bool {
+    match schedule {
+        Schedule::Manual => false,
+        Schedule::Interval { every_secs } => match last_fire_ms {
+            None => true, // never fired → immediately due
+            Some(last) => now_ms >= last.saturating_add(every_secs.saturating_mul(1000)),
+        },
+        Schedule::Cron { expr, durable } => {
+            if *durable {
+                return false; // launchd tier (P7) — not the in-app timer's job
+            }
+            if !cron_matches_at(expr, now_ms) {
+                return false;
+            }
+            // De-dupe within the matching minute: only fire if it's been >=60s since the last fire
+            // (or never fired). A 1s tick checks the same minute ~60 times — fire ONCE.
+            match last_fire_ms {
+                None => true,
+                Some(last) => now_ms.saturating_sub(last) >= 60_000,
+            }
+        }
+    }
+}
+
+/// The last-fire timestamp the scheduler computes "due" from (§timing_fields). Prefer the persisted
+/// `last_run.ts_ms` (written by the scheduler / Run-Now after each fire); else derive it from the
+/// newest `delegate-runs.jsonl` record tagged with this loop_id (so a loop that fired before
+/// last_run was ever populated still computes a correct interval). None ⇒ first-ever fire (immediately
+/// due). PURE w.r.t. its inputs → unit-tested.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn loop_last_fire_ms(cfg: &LoopConfig, runs_jsonl_body: &str) -> Option<u64> {
+    if let Some(lr) = cfg.last_run.as_ref() {
+        if lr.ts_ms > 0 {
+            return Some(lr.ts_ms);
+        }
+    }
+    // Fall back to the newest run-history record for this loop (parse_loop_run_history is newest-first).
+    parse_loop_run_history(runs_jsonl_body, &cfg.id)
+        .first()
+        .map(|r| r.ts_ms)
+        .filter(|&ts| ts > 0)
+}
+
+/// The PR-idempotency branch key for a SHIP loop iteration (DESIGN §4.3/§6-Q2): `loop/<id>/<base[:8]>`.
+/// Server-minted unique `loop_id` ⇒ no cross-loop collision even on a shared goal; the base SHA in the
+/// name means a moved base correctly opens a fresh branch, while the within-LOOP prefix dedup (in the
+/// ship-tail: list open PRs as JSON, filter the `loop/<id>/` prefix CLIENT-SIDE since gh's `--head` is
+/// an exact ref match, not a glob) prevents a fresh base from opening a DUPLICATE PR while a prior loop
+/// PR is still open. STABLE across fires at the same base → an auto-recurring ship loop opens AT MOST
+/// one PR per (loop, base). PURE → unit-tested (stability + the [:8] truncation). The base SHA is
+/// sanitized to the 8-char hex prefix; an empty/short base falls back to a "nobase" marker.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn loop_branch_key(loop_id: &str, base_sha: &str) -> String {
+    let short: String = base_sha.chars().filter(|c| c.is_ascii_hexdigit()).take(8).collect();
+    let short = if short.is_empty() { "nobase".to_string() } else { short };
+    format!("loop/{}/{}", sanitize_run_label(loop_id), short)
+}
+
+/// What the per-tick scheduler should do with ONE enabled, due-candidate loop, given the loop's
+/// already-completed run history (newest-first). PURE → unit-tested with injected verdicts (no live
+/// execution). Folds the §3.5 bounded driver onto a fresh tick:
+///   - `iters_done == 0` (no prior iteration) → FIRE iteration 0 (subject to `gates_ok` / the
+///     `max_iters >= 1` floor). The driver isn't consulted for the FIRST fire (there is no prior
+///     verdict yet); the gate is checked by the caller before this is even reached.
+///   - `iters_done >= 1` → consult `loop_driver_step` on the PRIOR (newest) iteration's verdict +
+///     held_reason: `Stop(...)` → SchedulerAction::Stop(reason) (the loop is marked terminal, no
+///     fire); `Continue` → fire the next iteration.
+///   - `iters_done >= max_iters` → Stop(MaxIters) regardless (the hard ceiling — never unbounded).
+/// `gates_ok`/`cancelled` are the WHOLE-stack-re-read-this-tick flags; a false `gates_ok` STOPs even a
+/// fresh loop (fail-closed). NEVER constructs a Pass — only STOP or FIRE; a Pass is reachable only as
+/// the controller's pure `bridge_verdict`.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live scheduler tick + tests
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum SchedulerAction {
+    /// fire iteration index `iter` (0-based) for this loop now.
+    Fire { iter: u32 },
+    /// the bounded driver says STOP (mark the loop terminal); carries WHY.
+    Stop(LoopStop),
+    /// nothing to do this tick (e.g. driver continued but the loop is in flight handled elsewhere) —
+    /// reserved; the timing gate (`loop_is_due`) is checked by the caller, so a non-due loop never
+    /// reaches here. Present so the match is exhaustive if future tiers add a hold state.
+    #[allow(dead_code)] // reserved for a future hold/parallel tier; never produced by scheduler_decide today
+    Skip,
+}
+
+/// PURE scheduler decision for one due loop (see `SchedulerAction`). `history` is this loop's
+/// run-history (newest-first, already filtered by loop_id). Injected verdicts make the bounded re-fire
+/// fully unit-testable without any live execution.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live scheduler tick + tests
+fn scheduler_decide(
+    history: &[DelegateRunRecord],
+    max_iters: u32,
+    cancelled: bool,
+    gates_ok: bool,
+) -> SchedulerAction {
+    // Kill-switch / gate re-read DOMINATE (fail-closed) — STOP even a fresh loop.
+    if cancelled {
+        return SchedulerAction::Stop(LoopStop::Cancelled);
+    }
+    if !gates_ok {
+        return SchedulerAction::Stop(LoopStop::GatesOff);
+    }
+    let iters_done = history.len() as u32;
+    // Hard ceiling: never run more than max_iters iterations (clamped by StopCondition::max_iters).
+    if iters_done >= max_iters {
+        return SchedulerAction::Stop(LoopStop::MaxIters);
+    }
+    if iters_done == 0 {
+        // First-ever fire: no prior verdict to consult. The gate + due check already passed.
+        return SchedulerAction::Fire { iter: 0 };
+    }
+    // A prior iteration completed — consult the bounded driver on its verdict to decide re-fire vs stop.
+    let prior = &history[0]; // newest-first → [0] is the most recent completed iteration
+    let fixable = held_reason_is_fixable(&prior.held_reason);
+    match loop_driver_step(&prior.verdict, fixable, iters_done - 1, max_iters, cancelled, gates_ok) {
+        LoopStep::Continue => SchedulerAction::Fire { iter: iters_done },
+        LoopStep::Stop(stop) => SchedulerAction::Stop(stop),
+    }
+}
+
 /// Resolve a loop's parent pane id for the controller: the controller needs a LIVE parent pane whose
 /// git_root it branches worktrees off (the `delegate_controller` repo-resolution reads `meta`). For a
 /// headless loop we reuse the workspace's active pane. Returns the first live pane id in the loop's
@@ -6871,6 +7218,110 @@ fn loop_iteration(
     _state_root: &Path,
 ) -> Result<serde_json::Value, String> {
     Err("LOOP_UNAVAILABLE: the headless loop runner is not built in this binary — rebuild with `--features delegate-live`.".into())
+}
+
+/// P4 §3.3/§5 — the in-app interval SCHEDULER TICK. Called every ~1s from the HUD timer thread (the
+/// fifth block of the tick, after the D33 admission tick). Scans `loops.json` for ENABLED, non-Manual,
+/// non-durable loops that are DUE + eligible (bounded driver says continue), HARD-gated (fail-closed,
+/// re-read from disk THIS tick): `loop_autonomy` armed AND single-flight free. Fires AT MOST ONE loop
+/// per tick (Serialized single-flight bounds burn; the slot blocks an overlap anyway). The CHECK is
+/// always the controller's unforgeable verdict carried back in the run record; the scheduler ONLY
+/// re-triggers or stops — it NEVER constructs a Pass (§4.2). Feature-gated (it calls the live
+/// `loop_iteration`); the HUD timer call site is `#[cfg(feature="delegate-live")]` so the default
+/// build never references it.
+///
+/// SAFETY (the §4 invariants, all enforced HERE per tick):
+///   - auto-fire impossible unless `loop_autonomy` armed (read_mcp_config, file-only, default false);
+///   - single-flight: a pre-check skips the WHOLE scan when a run is live (cheap, read-only), and
+///     `socket_delegate` refuses an overlap anyway (DELEGATION_IN_FLIGHT) — skip, not queue-and-pile;
+///   - bounded: `scheduler_decide` STOPs at MaxIters / Pass / Reject / non-fixable Hold / gate-off;
+///   - gates re-read from disk EACH tick (no caching) — a mid-loop flip terminates at the next tick;
+///   - `loop_record_fire` stamps `last_run` so the interval-due math is correct from the next tick;
+///   - the per-loop run history advances `iter` across run records (never re-counts).
+#[cfg(feature = "delegate-live")]
+fn scheduler_tick(app: &tauri::AppHandle, state_root: &Path) {
+    use std::sync::atomic::Ordering;
+    // (1) SINGLE-FLIGHT pre-check (read-only, cheap — like delegate_gate_status). A run is live →
+    // skip the WHOLE due-scan this tick (a fired iteration would just bounce off DELEGATION_IN_FLIGHT).
+    {
+        let st = app.state::<AppState>();
+        if st.delegation_in_flight.lock().unwrap().is_some() {
+            return;
+        }
+    }
+    // (2) AUTO-FIRE AUTHORITY GATE (fail-closed, re-read from disk THIS tick). `loop_autonomy` off ⇒
+    // the scheduler has NO authority to auto-fire ANY loop → nothing auto-runs (the default posture).
+    // This is SEPARATE from the per-iteration cancelled() the controller enforces; it gates STARTING.
+    let loop_autonomy = read_mcp_config(state_root).loop_autonomy;
+    if !loop_autonomy {
+        return;
+    }
+    // (3) The whole-stack `cancelled` / `gates_ok` re-read THIS tick (§4.1 — no caching). `cancelled`
+    // mirrors the controller's closure (delegate_cancel OR autonomy<1). `gates_ok` re-reads
+    // loop_autonomy (already true here) — a flip-off between now and the driver decision is caught next
+    // tick; we recompute per-loop below so a mid-scan disarm can't fire a later loop.
+    let runs_body =
+        std::fs::read_to_string(state_sibling(state_root, "delegate-runs.jsonl")).unwrap_or_default();
+    let loops = read_loops(state_root);
+    for cfg in &loops {
+        // ENABLED + headless (Delegate) only; Manual never auto-fires; durable Cron is the launchd tier.
+        if !cfg.enabled || cfg.runner != Runner::Delegate || matches!(cfg.schedule, Schedule::Manual) {
+            continue;
+        }
+        // TIMING gate: is this loop DUE right now? (Interval elapsed / cron minute match / first-ever.)
+        let last_fire = loop_last_fire_ms(cfg, &runs_body);
+        if !loop_is_due(&cfg.schedule, now_millis(), last_fire) {
+            continue;
+        }
+        // Re-read the WHOLE gate stack from disk for THIS loop (no caching across loops/iterations).
+        let cancelled = {
+            let st = app.state::<AppState>();
+            st.delegate_cancel.load(Ordering::SeqCst)
+                || read_mcp_config(state_root).autonomy_ceiling < 1
+        };
+        let gates_ok = read_mcp_config(state_root).loop_autonomy; // the scheduler's re-trigger authority
+        let history = parse_loop_run_history(&runs_body, &cfg.id); // newest-first, this loop only
+        let max_iters = cfg.stop.max_iters(); // clamped to [1, LOOP_MAX_ITERS_CEILING]
+        match scheduler_decide(&history, max_iters, cancelled, gates_ok) {
+            SchedulerAction::Stop(reason) => {
+                // The bounded driver says STOP — mark the loop terminal so it never re-fires. Pull the
+                // terminal verdict/pr_url off the newest run record for the Loops UI.
+                let (verdict, pr_url) = history
+                    .first()
+                    .map(|r| (r.verdict.clone(), r.pr_url.clone()))
+                    .unwrap_or_else(|| (format!("{reason:?}"), None));
+                loop_mark_terminal(state_root, &cfg.id, &verdict, pr_url, now_millis());
+                // continue scanning — another loop may still be due (we only FIRE one per tick).
+            }
+            SchedulerAction::Fire { iter: _ } => {
+                // FIRE this loop's next iteration via the SAME single-flight controller path Run-Now
+                // uses. socket_delegate claims delegation_in_flight SYNCHRONOUSLY before loop_iteration
+                // returns Ok, so by the time we record the fire the slot is held → the next tick's
+                // single-flight pre-check skips this loop while the iteration runs (no double-fire).
+                match loop_iteration(app.clone(), cfg, state_root) {
+                    Ok(data) => {
+                        // Stamp last_run ONLY on an actual fire (not a refusal) so the interval-due
+                        // clock resets to NOW. The authoritative iter count for the bounded driver comes
+                        // from parse_loop_run_history (the appended run records), NOT last_run.iters —
+                        // last_run is the Loops-UI summary + the interval anchor. Use the controller's
+                        // minted run_id when available.
+                        let run_id = data.get("run_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        loop_record_fire(state_root, &cfg.id, &run_id, now_millis());
+                    }
+                    Err(e) => {
+                        // A refusal (e.g. no live pane, repo not armed, in-flight race) — log + leave the
+                        // loop enabled + its last_run UNTOUCHED so a later tick retries once the
+                        // precondition is met (a refusal must NOT reset the interval clock). NEVER crash
+                        // the timer thread.
+                        eprintln!("[agent-teams] loop '{}' auto-fire skipped: {e}", cfg.id);
+                    }
+                }
+                // ONE fire per tick — the slot is now claimed; stop scanning.
+                return;
+            }
+            SchedulerAction::Skip => {}
+        }
+    }
 }
 
 /// One persisted flywheel/delegate run — the AUDIT record. Written (one JSON line) to
@@ -9023,11 +9474,57 @@ fn flywheel_tail(
                     if !has_changes {
                         say_back("[flywheel] no net change vs main (the fix produced an empty diff) — nothing to ship, no PR opened.");
                     } else {
-                    let branch = format!("agent-teams/bridge-integ-{}", sanitize_run_label(run_id));
-                    let title = format!("flywheel: automated fix — review required ({run_id})");
+                    // P4 §4.3/§6-Q2 PR-IDEMPOTENCY: a SCHEDULED ship loop must use a STABLE branch
+                    // `loop/<loop_id>/<base_sha[:8]>` (NOT a fresh run_id branch each fire) so an
+                    // auto-recurring loop opens AT MOST one PR per (loop, base). A one-shot manual
+                    // delegate/flywheel run (no loop_id) keeps the per-run `agent-teams/bridge-integ-<run>`
+                    // branch (re-pressing opens a NEW PR, as before). The loop_id was stamped into
+                    // `delegate_loop_id` by loop_iteration before the controller spawned ("" otherwise).
+                    let loop_id_for_branch = app.state::<AppState>().delegate_loop_id.lock().unwrap().clone();
+                    let branch = if loop_id_for_branch.is_empty() {
+                        format!("agent-teams/bridge-integ-{}", sanitize_run_label(run_id))
+                    } else {
+                        loop_branch_key(&loop_id_for_branch, run_base_sha.as_deref().unwrap_or(""))
+                    };
+                    // WITHIN-LOOP dedup (§6 resolved): before pushing, reuse ANY already-open PR whose
+                    // head is under this loop's branch prefix (`loop/<id>/`) — a fresh base_sha would
+                    // otherwise open a duplicate PR while a prior loop PR is still open. flywheel_push_and_pr
+                    // already dedups the EXACT branch within a run; this widens that to within-LOOP across
+                    // bases. NOTE: gh's `--head` is an EXACT ref match (no glob), so we list the open PRs
+                    // as JSON and filter the prefix CLIENT-SIDE → ≤1 open PR per loop across base SHAs.
+                    // Only for loop fires (a manual run has no loop scope to dedup against).
+                    if !loop_id_for_branch.is_empty() {
+                        let prefix = format!("loop/{}/", sanitize_run_label(&loop_id_for_branch));
+                        if let Ok(list) = std::process::Command::new("gh")
+                            .args(["pr", "list", "--base", "main", "--state", "open", "--json", "url,headRefName", "--limit", "200"])
+                            .current_dir(&repo)
+                            .env_remove("GITHUB_TOKEN")
+                            .env("PATH", supervisor::harness_path())
+                            .output()
+                        {
+                            if list.status.success() {
+                                if let Ok(prs) = serde_json::from_slice::<Vec<serde_json::Value>>(&list.stdout) {
+                                    if let Some(url) = prs.iter().find_map(|pr| {
+                                        let head = pr.get("headRefName")?.as_str()?;
+                                        let url = pr.get("url")?.as_str()?;
+                                        (head.starts_with(&prefix) && url.starts_with("http")).then(|| url.to_string())
+                                    }) {
+                                        say_back(&format!("[flywheel] loop already has an open PR ({url}) — reusing it, no duplicate opened (within-loop dedup)."));
+                                        pr_url = Some(url);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let title = if loop_id_for_branch.is_empty() {
+                        format!("flywheel: automated fix — review required ({run_id})")
+                    } else {
+                        format!("loop {loop_id_for_branch}: automated fix — review required ({run_id})")
+                    };
+                    if pr_url.is_none() {
                     match flywheel_push_and_pr(Path::new(&repo), &integ_wt, &branch, &res.path, &title) {
                         Ok(url) if url.starts_with("http") => {
-                            say_back(&format!("[flywheel] PR opened — REVIEW + MERGE it (re-pressing opens a NEW PR): {url}"));
+                            say_back(&format!("[flywheel] PR opened — REVIEW + MERGE it: {url}"));
                             pr_url = Some(url);
                         }
                         Ok(_) => say_back(&format!(
@@ -9036,6 +9533,7 @@ fn flywheel_tail(
                         Err(e) => say_back(&format!(
                             "[flywheel] auto-PR skipped ({e}). Open it manually: git push -u origin {branch} && gh pr create --base main --head {branch}"
                         )),
+                    }
                     }
                     }
                     }
@@ -10700,6 +11198,22 @@ pub fn run() {
                                 }
                             }
                         }
+                    }
+
+                    // ---- P4 §3.3/§5 in-app interval SCHEDULER tick ----
+                    // The fifth thing each tick does (after queue/tray, needs_human notifications, the
+                    // D33 admission tick, and the dev self-updater): scan loops.json for ENABLED,
+                    // non-Manual, non-durable loops that are DUE + eligible (bounded driver continues),
+                    // HARD-gated on `loop_autonomy` armed AND single-flight free, and auto-fire AT MOST
+                    // ONE per tick via the SAME loop_iteration chokepoint Run-Now uses. Feature-gated:
+                    // loop_iteration is only built with `delegate-live`, so on the default build the
+                    // scan does not exist (the timer thread itself is unconditional). NON-BLOCKING:
+                    // loop_iteration → socket_delegate spawns a detached controller thread and returns
+                    // immediately, so this fits the 1s tick budget. Default (loop_autonomy off) ⇒
+                    // scheduler_tick returns at the gate → NOTHING auto-runs.
+                    #[cfg(feature = "delegate-live")]
+                    {
+                        scheduler_tick(&timer_handle, &state_root_timer);
                     }
                 }
             });
@@ -14744,5 +15258,350 @@ mod loop_p3_tests {
         let s = Scratch::new("nomap");
         std::fs::create_dir_all(s.root()).unwrap();
         assert_eq!(repo_map_block(s.root(), 1500), "", "absent script → empty block (fail-soft)");
+    }
+
+    // ═══════════════════════ P4 — in-app interval scheduler ═══════════════════════
+
+    /// A run-history record for a given loop with an injected verdict/held_reason — the scheduler's
+    /// only input to the bounded driver. ts is monotonic-ish per call so newest-first ordering holds.
+    fn loop_rec(loop_id: &str, verdict: &str, held: &str) -> DelegateRunRecord {
+        DelegateRunRecord {
+            run_id: format!("run-{verdict}-{held}"),
+            ts_ms: now_millis(),
+            repo: "/r".into(),
+            goal: "g".into(),
+            verdict: verdict.into(),
+            label: "L".into(),
+            path: "".into(),
+            pr_url: None,
+            usage: ClaudeUsage::default(),
+            workspace_id: "ws".into(),
+            initiator: "human".into(),
+            harness: "claude".into(),
+            model: "".into(),
+            remediated: false,
+            remediation_wave: 0,
+            loop_id: loop_id.into(),
+            held_reason: held.into(),
+        }
+    }
+
+    // ───────────────────────── min-interval rejection (§5-P4 / §6) ─────────────────────────
+
+    #[test]
+    fn ship_loop_rejects_sub_1h_interval() {
+        // A SHIP loop with a sub-1h interval is refused at create/update (normalize is shared).
+        let cfg = LoopConfig {
+            ship: true,
+            schedule: Schedule::Interval { every_secs: 300 },
+            ..Default::default()
+        };
+        let err = normalize_loop_config(cfg).unwrap_err();
+        assert!(err.contains("LOOP_SHIP_MIN_INTERVAL_1H"), "got: {err}");
+        // Exactly 1h is allowed.
+        let ok = LoopConfig { ship: true, schedule: Schedule::Interval { every_secs: 3600 }, ..Default::default() };
+        assert!(normalize_loop_config(ok).is_ok(), "1h ship interval is the floor, allowed");
+    }
+
+    #[test]
+    fn ship_loop_rejects_sub_hourly_cron_but_allows_fixed_minute() {
+        // A sub-hourly cron (any `*`/list/range/step minute) on a ship loop is refused.
+        let bad = LoopConfig {
+            ship: true,
+            schedule: Schedule::Cron { expr: "*/15 * * * *".into(), durable: false },
+            ..Default::default()
+        };
+        assert!(normalize_loop_config(bad).unwrap_err().contains("LOOP_SHIP_MIN_INTERVAL_1H"));
+        // A single fixed minute = at most once/hour → allowed.
+        let ok = LoopConfig {
+            ship: true,
+            schedule: Schedule::Cron { expr: "17 * * * *".into(), durable: false },
+            ..Default::default()
+        };
+        assert!(normalize_loop_config(ok).is_ok(), "a fixed-minute ship cron fires once/hour, allowed");
+    }
+
+    #[test]
+    fn non_ship_interval_floored_at_60s_not_rejected() {
+        // A NON-ship loop may be >=60s; a too-tight value is clamped UP, not rejected.
+        let cfg = LoopConfig { ship: false, schedule: Schedule::Interval { every_secs: 5 }, ..Default::default() };
+        let n = normalize_loop_config(cfg).unwrap();
+        assert!(matches!(n.schedule, Schedule::Interval { every_secs: 60 }), "clamped to the >=60s floor");
+        // A comfortable interval is preserved.
+        let cfg2 = LoopConfig { ship: false, schedule: Schedule::Interval { every_secs: 300 }, ..Default::default() };
+        let n2 = normalize_loop_config(cfg2).unwrap();
+        assert!(matches!(n2.schedule, Schedule::Interval { every_secs: 300 }));
+    }
+
+    #[test]
+    fn cron_fires_subhourly_classifies_minute_field() {
+        assert!(cron_fires_subhourly("* * * * *"), "every minute → subhourly");
+        assert!(cron_fires_subhourly("0,30 * * * *"), "twice an hour → subhourly");
+        assert!(cron_fires_subhourly("0-30 * * * *"), "a minute range → subhourly");
+        assert!(cron_fires_subhourly("*/10 * * * *"), "a minute step → subhourly");
+        assert!(!cron_fires_subhourly("0 * * * *"), "a single fixed minute → once/hour");
+        assert!(!cron_fires_subhourly("45 3 * * *"), "fixed minute (daily) → once/hour");
+        assert!(cron_fires_subhourly("not a cron"), "malformed → fail-closed (treated subhourly)");
+    }
+
+    // ───────────────────────── due-detection (Interval / Cron / Manual) ─────────────────────────
+
+    #[test]
+    fn interval_due_detection_respects_elapsed_and_first_fire() {
+        let s = Schedule::Interval { every_secs: 300 }; // 5 min = 300_000 ms
+        // First-ever fire (no last_fire) → immediately due.
+        assert!(loop_is_due(&s, 1_000_000, None));
+        // Not yet elapsed → not due.
+        assert!(!loop_is_due(&s, 1_000_000, Some(1_000_000 - 200_000)));
+        // Exactly elapsed → due.
+        assert!(loop_is_due(&s, 1_000_000, Some(1_000_000 - 300_000)));
+        // Over elapsed → due.
+        assert!(loop_is_due(&s, 1_000_000, Some(1_000_000 - 999_999)));
+    }
+
+    #[test]
+    fn manual_never_auto_fires() {
+        // §3.3: Manual has no timer — NEVER due regardless of elapsed time.
+        assert!(!loop_is_due(&Schedule::Manual, u64::MAX, None));
+        assert!(!loop_is_due(&Schedule::Manual, u64::MAX, Some(0)));
+    }
+
+    #[test]
+    fn durable_cron_is_not_the_in_app_timers_job() {
+        // A durable cron is the launchd tier (P7) — the in-app timer NEVER fires it.
+        let durable = Schedule::Cron { expr: "* * * * *".into(), durable: true };
+        assert!(!loop_is_due(&durable, now_millis(), None), "durable cron skipped by the in-app timer");
+    }
+
+    #[test]
+    fn cron_field_matches_supports_star_number_list_range_step() {
+        assert!(cron_field_matches("*", 0));
+        assert!(cron_field_matches("*", 59));
+        assert!(cron_field_matches("17", 17));
+        assert!(!cron_field_matches("17", 18));
+        assert!(cron_field_matches("0,15,30,45", 30));
+        assert!(!cron_field_matches("0,15,30,45", 31));
+        assert!(cron_field_matches("10-20", 15));
+        assert!(!cron_field_matches("10-20", 21));
+        assert!(cron_field_matches("*/15", 30), "step from 0: 0,15,30,45");
+        assert!(!cron_field_matches("*/15", 31));
+        assert!(cron_field_matches("10-30/10", 30), "anchored step: 10,20,30");
+        assert!(!cron_field_matches("10-30/10", 25));
+        // malformed pieces never panic and never match.
+        assert!(!cron_field_matches("abc", 5));
+        assert!(!cron_field_matches("*/0", 5), "zero step is malformed → no match");
+    }
+
+    #[test]
+    fn cron_matches_at_uses_the_current_local_minute() {
+        // Build a cron pinned to the CURRENT local minute/hour and assert it matches NOW, and that a
+        // shifted minute does not. (Local-tz via libc::localtime_r — no chrono.)
+        let now = now_millis();
+        let (min, hour, _dom, _mon, _dow) = local_cron_components(now).unwrap();
+        let expr_now = format!("{min} {hour} * * *");
+        assert!(cron_matches_at(&expr_now, now), "the current local minute/hour matches");
+        let other_min = (min + 1) % 60;
+        let expr_other = format!("{other_min} {hour} * * *");
+        // A different minute does not match (unless we straddled a minute boundary mid-test — re-read).
+        if local_cron_components(now_millis()).map(|c| c.0) == Some(min) {
+            assert!(!cron_matches_at(&expr_other, now), "a different minute does not match");
+        }
+        assert!(!cron_matches_at("bad expr", now), "malformed expr → fail-closed (no match)");
+    }
+
+    #[test]
+    fn cron_due_de_dupes_within_the_matching_minute() {
+        // A non-durable cron pinned to NOW: due on the first fire, NOT due again within 60s.
+        let now = now_millis();
+        let (min, hour, _, _, _) = local_cron_components(now).unwrap();
+        let sched = Schedule::Cron { expr: format!("{min} {hour} * * *"), durable: false };
+        if local_cron_components(now_millis()).map(|c| c.0) != Some(min) {
+            return; // straddled a minute boundary — skip the timing-sensitive assertion
+        }
+        assert!(loop_is_due(&sched, now, None), "first fire in the matching minute is due");
+        assert!(!loop_is_due(&sched, now, Some(now - 1_000)), "already fired 1s ago this minute → not due");
+        assert!(loop_is_due(&sched, now, Some(now - 61_000)), "a prior fire >60s ago → due again");
+    }
+
+    // ───────────────────────── last-fire resolution (last_run vs history) ─────────────────────────
+
+    #[test]
+    fn last_fire_prefers_last_run_then_falls_back_to_history() {
+        let cfg_with_lr = LoopConfig {
+            id: "loop-1".into(),
+            last_run: Some(LoopRunSummary { run_id: "r".into(), ts_ms: 5000, verdict: "".into(), iters: 1, pr_url: None }),
+            ..Default::default()
+        };
+        assert_eq!(loop_last_fire_ms(&cfg_with_lr, ""), Some(5000), "prefers the persisted last_run.ts_ms");
+        // No last_run → derive from the newest run-history record for this loop.
+        let cfg_no_lr = LoopConfig { id: "loop-1".into(), last_run: None, ..Default::default() };
+        let body = format!("{}\n", serde_json::to_string(&loop_rec("loop-1", "hold", "HOLD (StaleBase)")).unwrap());
+        assert!(loop_last_fire_ms(&cfg_no_lr, &body).is_some(), "falls back to history ts");
+        // No last_run AND no history → None (first-ever fire).
+        assert_eq!(loop_last_fire_ms(&cfg_no_lr, ""), None);
+    }
+
+    // ───────────────────────── the loop branch idempotency key (§4.3/§6) ─────────────────────────
+
+    #[test]
+    fn loop_branch_key_is_stable_across_fires_at_same_base() {
+        // Same (loop_id, base_sha) → IDENTICAL branch every fire (so an auto-recurring loop reuses
+        // the SAME branch/PR head, not a fresh run_id branch each time).
+        let b1 = loop_branch_key("loop-abc", "deadbeefcafef00d1234");
+        let b2 = loop_branch_key("loop-abc", "deadbeefcafef00d1234");
+        assert_eq!(b1, b2, "stable across fires at the same base");
+        assert_eq!(b1, "loop/loop-abc/deadbeef", "loop/<id>/<base_sha[:8]>");
+        // A moved base → a DIFFERENT branch (correct — base moved).
+        assert_ne!(b1, loop_branch_key("loop-abc", "feedface00001111"));
+        // A different loop → a different branch even on a shared base (server-minted unique id).
+        assert_ne!(b1, loop_branch_key("loop-xyz", "deadbeefcafef00d1234"));
+        // Empty base → a stable "nobase" marker (the within-loop glob still dedups).
+        assert_eq!(loop_branch_key("loop-q", ""), "loop/loop-q/nobase");
+    }
+
+    // ───────────────────────── bounded re-fire decision (scheduler_decide) ─────────────────────────
+
+    #[test]
+    fn scheduler_fires_first_iteration_when_no_history() {
+        let action = scheduler_decide(&[], 3, false, true);
+        assert_eq!(action, SchedulerAction::Fire { iter: 0 }, "first-ever fire is iteration 0");
+    }
+
+    #[test]
+    fn scheduler_stops_on_prior_pass() {
+        // Prior iteration PASSED → STOP (goal met, do not keep firing — §4.3 STOP-on-first-Pass).
+        let hist = vec![loop_rec("l", "pass", "")];
+        assert_eq!(scheduler_decide(&hist, 5, false, true), SchedulerAction::Stop(LoopStop::Passed));
+        // advisory is also a stop.
+        let hist2 = vec![loop_rec("l", "advisory", "")];
+        assert_eq!(scheduler_decide(&hist2, 5, false, true), SchedulerAction::Stop(LoopStop::Passed));
+    }
+
+    #[test]
+    fn scheduler_stops_on_prior_reject_terminal() {
+        let hist = vec![loop_rec("l", "reject", "")];
+        assert_eq!(scheduler_decide(&hist, 5, false, true), SchedulerAction::Stop(LoopStop::Rejected));
+    }
+
+    #[test]
+    fn scheduler_refires_on_fixable_hold_then_stops_at_ceiling() {
+        // A FIXABLE hold with budget left → fire the next iteration.
+        let h1 = vec![loop_rec("l", "hold", "HOLD (StaleBase)")];
+        assert_eq!(scheduler_decide(&h1, 3, false, true), SchedulerAction::Fire { iter: 1 });
+        // Two fixable holds, max_iters=3 → fire iteration 2 (the LAST allowed iteration, 3 total).
+        let h2 = vec![loop_rec("l", "hold", "HOLD (StaleBase)"), loop_rec("l", "hold", "HOLD (StaleBase)")];
+        assert_eq!(scheduler_decide(&h2, 3, false, true), SchedulerAction::Fire { iter: 2 }, "iteration 2 is the 3rd/last allowed");
+        // Three fixable holds == max_iters → STOP at the hard ceiling (never a 4th).
+        let h3 = vec![
+            loop_rec("l", "hold", "HOLD (StaleBase)"),
+            loop_rec("l", "hold", "HOLD (StaleBase)"),
+            loop_rec("l", "hold", "HOLD (StaleBase)"),
+        ];
+        assert_eq!(scheduler_decide(&h3, 3, false, true), SchedulerAction::Stop(LoopStop::MaxIters), "hit the iter ceiling");
+    }
+
+    #[test]
+    fn scheduler_stops_on_non_fixable_hold() {
+        // A NON-fixable hold (WorktreeGone / BaseUnknown) is terminal — never re-fired.
+        let hist = vec![loop_rec("l", "hold", "HOLD (WorktreeGone)")];
+        assert_eq!(scheduler_decide(&hist, 5, false, true), SchedulerAction::Stop(LoopStop::HeldTerminal));
+    }
+
+    #[test]
+    fn scheduler_stops_at_max_iters_regardless_of_verdict() {
+        // history already == max_iters → STOP even if the last verdict was a fixable hold.
+        let hist = vec![
+            loop_rec("l", "hold", "HOLD (StaleBase)"),
+            loop_rec("l", "hold", "HOLD (StaleBase)"),
+            loop_rec("l", "hold", "HOLD (StaleBase)"),
+        ];
+        assert_eq!(scheduler_decide(&hist, 3, false, true), SchedulerAction::Stop(LoopStop::MaxIters));
+    }
+
+    #[test]
+    fn scheduler_fail_closed_on_cancel_and_gate_off() {
+        // Kill-switch / gate-off DOMINATE — STOP even a fresh (no-history) loop.
+        assert_eq!(scheduler_decide(&[], 5, true, true), SchedulerAction::Stop(LoopStop::Cancelled), "cancel stops a fresh loop");
+        assert_eq!(scheduler_decide(&[], 5, false, false), SchedulerAction::Stop(LoopStop::GatesOff), "gate-off stops a fresh loop");
+        // And mid-loop (with a fixable hold that would otherwise continue).
+        let hist = vec![loop_rec("l", "hold", "HOLD (StaleBase)")];
+        assert_eq!(scheduler_decide(&hist, 5, true, true), SchedulerAction::Stop(LoopStop::Cancelled));
+        assert_eq!(scheduler_decide(&hist, 5, false, false), SchedulerAction::Stop(LoopStop::GatesOff));
+    }
+
+    // ───────────────────────── auto-fire gating (loop_autonomy + single-flight) ─────────────────────────
+
+    #[test]
+    fn auto_fire_gate_is_loop_autonomy_off_by_default() {
+        // The auto-fire authority gate is `read_mcp_config(...).loop_autonomy`, DEFAULT FALSE. A fresh
+        // install (absent/empty mcp-config) returns the all-off default → the scheduler never fires.
+        // This mirrors the exact gate `scheduler_tick` checks before scanning any loop.
+        let s = Scratch::new("autonomy-off");
+        std::fs::create_dir_all(s.root()).unwrap();
+        assert!(!read_mcp_config(s.root()).loop_autonomy, "fresh install → loop_autonomy OFF → no auto-fire");
+        // Arming it flips ONLY this gate (every in-controller gate stays enforced separately).
+        // mcp-config.json is `<state_root>/../mcp-config.json` (mcp_config_path) — NOT a state_sibling
+        // (which name-prefixes). Write the exact path read_mcp_config reads.
+        let cfg_path = agent_teams_core::mcp_config_path(s.root()).unwrap();
+        std::fs::write(&cfg_path, r#"{"loop_autonomy":true}"#).unwrap();
+        assert!(read_mcp_config(s.root()).loop_autonomy, "armed → loop_autonomy ON");
+        // Arming loop_autonomy does NOT arm mutations/ship/autonomy_ceiling (all stay default-off).
+        let armed = read_mcp_config(s.root());
+        assert!(!armed.allow_mutations && !armed.flywheel_ship && armed.autonomy_ceiling == 0,
+            "loop_autonomy is orthogonal — the in-controller gates stay off until separately armed");
+    }
+
+    #[test]
+    fn single_flight_skip_is_a_read_only_precheck() {
+        // The scheduler's single-flight pre-check is `delegation_in_flight.is_some()` — the SAME
+        // read-only probe delegate_gate_status uses. When a run is live the WHOLE scan is skipped
+        // (skip, not queue-and-pile). We assert the slot semantics the pre-check keys on here (the
+        // live scheduler_tick needs an AppHandle; this validates the gating predicate it relies on).
+        let slot: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        assert!(slot.lock().unwrap().is_none(), "free slot → scan proceeds");
+        *slot.lock().unwrap() = Some("delegate-123".into());
+        assert!(slot.lock().unwrap().is_some(), "claimed slot → scan SKIPS this tick (no overlap fire)");
+    }
+
+    // ───────────────────────── last_run / terminal marker write paths ─────────────────────────
+
+    #[test]
+    fn record_fire_stamps_last_run_and_advances_iters() {
+        let s = Scratch::new("record-fire");
+        let cfg = LoopConfig { id: "loop-1".into(), enabled: true, ..Default::default() };
+        write_loops(s.root(), &[cfg]).unwrap();
+        loop_record_fire(s.root(), "loop-1", "delegate-1", 1000);
+        let after = read_loops(s.root());
+        let lr = after[0].last_run.as_ref().expect("last_run stamped");
+        assert_eq!(lr.ts_ms, 1000);
+        assert_eq!(lr.iters, 1, "first fire → iters 1");
+        loop_record_fire(s.root(), "loop-1", "delegate-2", 2000);
+        let after2 = read_loops(s.root());
+        assert_eq!(after2[0].last_run.as_ref().unwrap().iters, 2, "second fire advances iters");
+        assert_eq!(after2[0].last_run.as_ref().unwrap().ts_ms, 2000);
+    }
+
+    #[test]
+    fn mark_terminal_disables_the_loop_so_it_never_refires() {
+        let s = Scratch::new("terminal");
+        let cfg = LoopConfig { id: "loop-1".into(), enabled: true, ..Default::default() };
+        write_loops(s.root(), &[cfg]).unwrap();
+        loop_mark_terminal(s.root(), "loop-1", "pass", Some("http://pr".into()), 3000);
+        let after = read_loops(s.root());
+        assert!(!after[0].enabled, "a STOPPED loop is disabled — the next tick's enabled filter skips it");
+        let lr = after[0].last_run.as_ref().unwrap();
+        assert_eq!(lr.verdict, "pass");
+        assert_eq!(lr.pr_url.as_deref(), Some("http://pr"));
+    }
+
+    #[test]
+    fn scheduler_decide_advances_iter_across_run_records() {
+        // Integration of the iter-advancement contract: iter == iters_done (history length), so the
+        // driver's `iter` arg tracks the run records, never re-counting. 0 history → iter 0; 1 → iter 1.
+        assert_eq!(scheduler_decide(&[], 5, false, true), SchedulerAction::Fire { iter: 0 });
+        let h1 = vec![loop_rec("l", "hold", "HOLD (StaleBase)")];
+        assert_eq!(scheduler_decide(&h1, 5, false, true), SchedulerAction::Fire { iter: 1 });
+        let h2 = vec![loop_rec("l", "hold", "HOLD (StaleBase)"), loop_rec("l", "hold", "HOLD (StaleBase)")];
+        assert_eq!(scheduler_decide(&h2, 5, false, true), SchedulerAction::Fire { iter: 2 });
     }
 }
