@@ -3501,6 +3501,11 @@ let bcState = initialChat();
 //   prd        → "Run Flywheel →"      (ship mode only — hand the PRD to the gated Flywheel)
 //   spawn      → hidden (the spawn UI has its own button)
 let bridgePhase = "idle";
+// Bumped on Cancel / modal reopen to invalidate an in-flight planner: the ~90s Opus planner
+// runs async, so a late result from a cancelled/superseded run must NOT flip the modal back to
+// a preview or leave it stuck on "Planning…". synthesizeBridge captures the token at start and
+// only applies its result + phase if it's still the latest.
+let bridgePlanToken = 0;
 const BR_PHASE_LABEL = {
   idle: "Plan tasks →",
   planning: "Planning…",
@@ -3961,6 +3966,7 @@ function openBridge() {
   }
   // normal orchestrate view: spawn UI hidden, primary button starts at "Plan tasks".
   document.getElementById("br-spawn")?.classList.add("hidden");
+  bridgePlanToken++; // a fresh open invalidates any in-flight planner from a prior open
   setBridgePhase("idle");
   renderBridgePaneRows(panes);
   // GOAL = a persistent DRAFT, not per-open scratch: Cancel→reopen used to blank it,
@@ -4628,6 +4634,7 @@ async function synthesizeBridge() {
   setBridgePhase("planning");
   resetBridgePreview();
   resetBridgePlan(); // a fresh plan recomputes every role → drop the prior overlay first
+  const myToken = ++bridgePlanToken; // Cancel/reopen invalidates this run → a late result is discarded
   let planned = false;
   try {
     // 17-01: pass the active workspace's repo so a Scout/Coordinator synthesis pass
@@ -4635,6 +4642,7 @@ async function synthesizeBridge() {
     // a missing repo falls back to $HOME (today's behavior).
     const orchRepo = (activeWs && workspaces[activeWs] && workspaces[activeWs].repo) || undefined;
     const dispatch = await invoke("orchestrate", { panes, goal, repo: orchRepo, autoPlan: bridgeAutoPlan });
+    if (myToken !== bridgePlanToken) return; // cancelled/superseded during the await → discard this result
     // 07-04: `orchestrate` now returns {two_wave, tasks}. Back-compat: a bare array (older
     // backend) → two_wave=false (single-wave). Capture the run-level flag for dispatchBridge.
     const tasks = Array.isArray(dispatch) ? dispatch : (dispatch && dispatch.tasks) || [];
@@ -4688,7 +4696,9 @@ async function synthesizeBridge() {
     err.textContent = "Planning failed: " + String(e);
   } finally {
     // next click: send the previewed tasks; a failed/empty plan returns to "Plan tasks".
-    setBridgePhase(planned ? "preview" : "idle");
+    // Only the LATEST plan owns the phase — a cancelled/superseded run must NOT flip the UI
+    // (otherwise a late planner result reopens a stale preview, or leaves a stuck "Planning…").
+    if (myToken === bridgePlanToken) setBridgePhase(planned ? "preview" : "idle");
   }
 }
 
@@ -5318,7 +5328,17 @@ if (brAutoPlanEl) {
   }).observe(errEl, { childList: true, characterData: true, subtree: true });
 }
 const brCancelEl = document.getElementById("br-cancel");
-if (brCancelEl) brCancelEl.onclick = () => closeBridge();
+if (brCancelEl) brCancelEl.onclick = () => {
+  // Cancel actually cancels: invalidate any in-flight planner (so its late result can't flip the
+  // modal back / leave it stuck on "Planning…"), and reset a PRE-DISPATCH phase to idle so a
+  // reopen is clean. A live run (running/ready/prd) is left intact — the dock keeps tracking it.
+  bridgePlanToken++;
+  if (bridgePhase === "planning" || bridgePhase === "preview" || bridgePhase === "idle") {
+    resetBridgePreview();
+    setBridgePhase("idle");
+  }
+  closeBridge();
+};
 // ONE primary button — the click means whatever the current phase says it means.
 // (prd = the UNIFY seam: load the PRD into the gated Flywheel; the human still fires there.)
 const brPrimaryEl = document.getElementById("br-primary");
