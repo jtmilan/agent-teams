@@ -6,6 +6,53 @@
     <title>Agent Teams</title>
     <link rel="stylesheet" href="/vendor/xterm.css" />
     <link rel="stylesheet" href="/styles.css" />
+    <!-- P5 (unified-engine §3.6/§3.10) smart-PR-review + CRAP-delta surface. READ-ONLY display
+         in the run-result detail; absent on advisory/old runs (degrades gracefully → nothing
+         rendered). Kept here (not styles.css) because P5 edits are scoped to main.js + index.html. -->
+    <style>
+      .dg-review { margin-bottom: var(--s-2); border-top: 1px solid var(--line); padding-top: var(--s-2); }
+      .dg-review-head { display: flex; align-items: center; gap: var(--s-2); margin-bottom: var(--s-2); flex-wrap: wrap; }
+      .dg-review-decision {
+        font-size: 10px; font-weight: var(--fw-semibold); letter-spacing: 0.02em;
+        border-radius: var(--r-pill, 999px); padding: 1px var(--s-2); white-space: nowrap;
+      }
+      .dg-review-decision.approve { background: var(--success); color: var(--on-attention); }
+      .dg-review-decision.request_changes { background: var(--danger); color: var(--on-attention); }
+      .dg-review-decision.unknown { background: var(--bg-hover); color: var(--muted); border: 1px solid var(--line); }
+      /* ADVISORY-ONLY badge: P5 reviewer logs but never blocks — say so plainly so the
+         decision word isn't misread as this run's gate outcome (that's the verdict pill above). */
+      .dg-review-advisory { font-size: 10px; color: var(--muted); font-style: italic; }
+      /* Calibration: the reviewer must pass the known-bad<known-good self-test to be trusted.
+         UNTRUSTED → its APPROVE was coerced to REQUEST_CHANGES (fail-closed); warn loudly. */
+      .dg-review-cal { font-size: 11px; line-height: 1.4; margin-bottom: var(--s-2); }
+      .dg-review-cal.trusted { color: var(--success); }
+      .dg-review-cal.untrusted { color: var(--need); font-weight: var(--fw-semibold); }
+      .dg-review-findings { display: flex; flex-direction: column; gap: var(--s-1); }
+      .dg-finding {
+        display: flex; align-items: baseline; gap: var(--s-2); font-size: 11px; line-height: 1.4;
+        border-left: 3px solid var(--line); padding: 2px 0 2px var(--s-2);
+      }
+      .dg-finding.block,  .dg-finding.major { border-left-color: var(--danger); }
+      .dg-finding.minor { border-left-color: var(--need); }
+      .dg-finding.info  { border-left-color: var(--info); }
+      .dg-finding-sev {
+        font-size: 9px; font-weight: var(--fw-semibold); text-transform: uppercase; letter-spacing: 0.04em;
+        border-radius: var(--r-pill, 999px); padding: 0 var(--s-2); white-space: nowrap; flex: 0 0 auto;
+      }
+      .dg-finding-sev.block, .dg-finding-sev.major { background: var(--danger); color: var(--on-attention); }
+      .dg-finding-sev.minor { background: var(--need); color: var(--on-attention); }
+      .dg-finding-sev.info  { background: var(--info); color: var(--on-accent); }
+      .dg-finding-domain { font-family: var(--font-mono); font-size: 10px; color: var(--fg-secondary); flex: 0 0 auto; }
+      .dg-finding-why { color: var(--fg); }
+      .dg-finding-cite { font-family: var(--font-mono); font-size: 10px; color: var(--muted); flex: 0 0 auto; margin-left: auto; }
+      /* CRAP delta (§3.10): deterministic coverage-regression veto, advisory display in P5. */
+      .dg-crap { margin-top: var(--s-2); border-top: 1px solid var(--line); padding-top: var(--s-2); }
+      .dg-crap-head { font-size: 11px; line-height: 1.4; margin-bottom: var(--s-1); }
+      .dg-crap-head.block { color: var(--danger); font-weight: var(--fw-semibold); }
+      .dg-crap-head.clear { color: var(--success); }
+      .dg-crap-list { font-family: var(--font-mono); font-size: 10px; line-height: 1.5; color: var(--fg-secondary); margin: 0 0 var(--s-1) var(--s-3); padding: 0; list-style: none; }
+      .dg-crap-list li::before { content: "· "; color: var(--muted); }
+    </style>
   </head>
   <body>
     <svg id="icon-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">

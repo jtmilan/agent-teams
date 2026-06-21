@@ -6660,6 +6660,124 @@ function dgVerdictUx(v) {
   }[v] || { pill: "Done", mean: "The run finished — open the report to read the findings." };
 }
 
+// P5 (unified-engine §3.6/§3.10): does THIS run carry a smart-PR-review verdict or a CRAP delta?
+// Advisory/old runs carry none → null (caller skips the whole block). Pure read of the record;
+// the gate-2 reviewer's APPROVE/REQUEST_CHANGES is LOGGED here but does NOT drive the verdict pill.
+function dgReviewData(run) {
+  if (!run) return null;
+  const dec = (run.review_decision || "").toLowerCase();
+  const findings = Array.isArray(run.review_findings) ? run.review_findings : [];
+  const crap = (run.crap_delta && typeof run.crap_delta === "object") ? run.crap_delta : null;
+  // Nothing to show: no decision word, no findings, no crap delta, and calibration unknown.
+  if (!dec && !findings.length && !crap && run.review_calibrated == null) return null;
+  return { dec, findings, crap, calibrated: run.review_calibrated };
+}
+
+// Render the READ-ONLY P5 review/CRAP block into `wrap` (an EXPANDED run detail). Display only —
+// the verdict pill above remains driven by the pure bridge/CRAP verdict; here we surface the
+// reviewer's decision, severity-colored findings ({severity,domain,why,cite}), the calibrated flag
+// (warn when UNTRUSTED), and the CRAP delta summary (gate_would_block + regressed/over-threshold
+// methods). Every model-derived string via textContent (reviewer output is untrusted).
+function dgRenderReview(wrap, data) {
+  const sec = document.createElement("div");
+  sec.className = "dg-review";
+
+  // ── decision + advisory note ──
+  const head = document.createElement("div");
+  head.className = "dg-review-head";
+  const known = data.dec === "approve" || data.dec === "request_changes";
+  const pill = document.createElement("span");
+  pill.className = "dg-review-decision " + (known ? data.dec : "unknown");
+  pill.textContent = data.dec === "approve" ? "✓ Reviewer: APPROVE"
+    : data.dec === "request_changes" ? "✕ Reviewer: REQUEST CHANGES"
+    : "Reviewer";
+  head.appendChild(pill);
+  const adv = document.createElement("span");
+  adv.className = "dg-review-advisory";
+  adv.textContent = "advisory — logged, not yet enforced";
+  adv.title = "P5: the smart PR-review gate records its verdict + findings but does NOT block or merge. The verdict badge above is the run's enforced outcome.";
+  head.appendChild(adv);
+  sec.appendChild(head);
+
+  // ── calibration (the ponytail self-test): UNTRUSTED → its APPROVE was coerced to REQUEST_CHANGES ──
+  if (data.calibrated != null) {
+    const cal = document.createElement("div");
+    cal.className = "dg-review-cal " + (data.calibrated ? "trusted" : "untrusted");
+    cal.textContent = data.calibrated
+      ? "✓ Reviewer calibrated — passed the known-bad / known-good self-test this run."
+      : "⚠ Reviewer UNTRUSTED — failed the calibration self-test this run; its verdict was coerced to REQUEST CHANGES (fail-closed). Treat the decision as unreliable.";
+    sec.appendChild(cal);
+  }
+
+  // ── findings: severity-colored {severity, domain, why, cite} ──
+  const findings = Array.isArray(data.findings) ? data.findings : [];
+  if (findings.length) {
+    const list = document.createElement("div");
+    list.className = "dg-review-findings";
+    for (const f of findings) {
+      if (!f || typeof f !== "object") continue;
+      const sev = (typeof f.severity === "string" ? f.severity : "").toLowerCase();
+      const sevCls = (sev === "block" || sev === "major" || sev === "minor" || sev === "info") ? sev : "info";
+      const fEl = document.createElement("div");
+      fEl.className = "dg-finding " + sevCls;
+      const sevEl = document.createElement("span");
+      sevEl.className = "dg-finding-sev " + sevCls;
+      sevEl.textContent = sev || "info";
+      const domEl = document.createElement("span");
+      domEl.className = "dg-finding-domain";
+      domEl.textContent = typeof f.domain === "string" && f.domain ? f.domain : "—";
+      const whyEl = document.createElement("span");
+      whyEl.className = "dg-finding-why";
+      whyEl.textContent = typeof f.why === "string" ? f.why : "";
+      fEl.append(sevEl, domEl, whyEl);
+      if (typeof f.cite === "string" && f.cite) {
+        const citeEl = document.createElement("span");
+        citeEl.className = "dg-finding-cite";
+        citeEl.textContent = f.cite;
+        fEl.appendChild(citeEl);
+      }
+      list.appendChild(fEl);
+    }
+    if (list.childElementCount) sec.appendChild(list);
+  }
+
+  // ── CRAP delta (§3.10): coverage-regression veto. gate_would_block + regressed / new-over-threshold. ──
+  if (data.crap && typeof data.crap === "object") {
+    const crapEl = document.createElement("div");
+    crapEl.className = "dg-crap";
+    const wouldBlock = data.crap.gate_would_block === true;
+    const ch = document.createElement("div");
+    ch.className = "dg-crap-head " + (wouldBlock ? "block" : "clear");
+    ch.textContent = wouldBlock
+      ? "⚠ CRAP gate would block — coverage regressed on touched methods."
+      : "✓ CRAP delta clean — no coverage regression on touched methods.";
+    crapEl.appendChild(ch);
+    const named = (arr, label) => {
+      if (!Array.isArray(arr) || !arr.length) return;
+      const cap = document.createElement("div");
+      cap.className = "dg-crap-head";
+      cap.textContent = label;
+      crapEl.appendChild(cap);
+      const ul = document.createElement("ul");
+      ul.className = "dg-crap-list";
+      for (const m of arr) {
+        const li = document.createElement("li");
+        // entries may be a bare method name or an object {method, crap, ...} — render readably.
+        li.textContent = (m && typeof m === "object")
+          ? [m.method || m.name || m.ref || "", m.crap != null ? `CRAP ${m.crap}` : ""].filter(Boolean).join(" — ")
+          : String(m);
+        ul.appendChild(li);
+      }
+      crapEl.appendChild(ul);
+    };
+    named(data.crap.regressions, "Regressed methods:");
+    named(data.crap.new_over_threshold, "New methods over threshold:");
+    sec.appendChild(crapEl);
+  }
+
+  wrap.appendChild(sec);
+}
+
 // Build the FULL detail block for an EXPANDED run row — created LAZILY (only for expanded rows) so a
 // long history renders as cheap one-line rows by default. All model-derived strings via textContent
 // (goal/path are untrusted).
@@ -6714,6 +6832,11 @@ function dgBuildDetail(runId, run) {
     costEl.title = "Run cost — orchestrator + workers + synthesizer (input/output = billed tokens; cached = cache-read).";
     wrap.appendChild(costEl);
   }
+
+  // P5 (unified-engine §3.6/§3.10): smart-PR-review verdict + CRAP delta, READ-ONLY. Rendered only
+  // when the run carries them (advisory/old runs → null → block skipped).
+  const reviewData = dgReviewData(run);
+  if (reviewData) dgRenderReview(wrap, reviewData);
 
   if (run.path || run.pr_url) {
     const foot = document.createElement("div");
@@ -6870,6 +6993,15 @@ function renderHistory() {
     const cost = run.usage && Number(run.usage.cost_usd);
     if (cost) metaStr += ` · $${cost.toFixed(cost < 1 ? 4 : 2)}`;
     if (run.pr_url) metaStr += " · 🔀 PR";
+    // P5: at-a-glance review markers on the collapsed row (full detail on expand). The reviewer is
+    // ADVISORY in P5, so these annotate — they don't replace the enforced verdict pill on the left.
+    const rd = dgReviewData(run);
+    if (rd) {
+      if (rd.calibrated === false) metaStr += " · ⚠ uncal";
+      else if (rd.dec === "request_changes") metaStr += " · ✕ review";
+      else if (rd.dec === "approve") metaStr += " · ✓ review";
+      if (rd.crap && rd.crap.gate_would_block === true) metaStr += " · ⚠ CRAP";
+    }
     meta.textContent = metaStr;
 
     row.append(chev, verd, when, harn, meta);
@@ -7061,6 +7193,12 @@ async function loadDelegateHistory() {
       initiator: r.initiator || "human",
       harness: r.harness || "",
       model: r.model || "",
+      // P5: persisted review/CRAP fields (DelegateRunRecord, serde-default → may be absent on
+      // old records → normalized to empty/null so the History detail degrades gracefully).
+      review_decision: typeof r.review_decision === "string" ? r.review_decision : "",
+      review_findings: Array.isArray(r.review_findings) ? r.review_findings : [],
+      review_calibrated: typeof r.review_calibrated === "boolean" ? r.review_calibrated : null,
+      crap_delta: (r.crap_delta && typeof r.crap_delta === "object") ? r.crap_delta : null,
       historic: true,
     });
     added = true;
@@ -7466,6 +7604,13 @@ if (tauriEvent && tauriEvent.listen) {
       initiator: typeof p.initiator === "string" ? p.initiator : "human",
       harness: typeof p.harness === "string" ? p.harness : "",
       model: typeof p.model === "string" ? p.model : "",
+      // P5 (unified-engine §3.6/§3.10): smart-PR-review verdict + CRAP delta. ADVISORY in P5
+      // (logged-only, does NOT drive `verdict` above) — absent on advisory/old runs → omitted,
+      // so dgReviewData() degrades to null and nothing is rendered. Normalized at READ time.
+      review_decision: typeof p.review_decision === "string" ? p.review_decision : "",
+      review_findings: Array.isArray(p.review_findings) ? p.review_findings : [],
+      review_calibrated: typeof p.review_calibrated === "boolean" ? p.review_calibrated : null,
+      crap_delta: (p.crap_delta && typeof p.crap_delta === "object") ? p.crap_delta : null,
     });
     // spoken completion (continuous-monitoring ask): the flywheel verdict, hands-free.
     announce(`Flywheel run finished — verdict ${p.verdict || "unknown"}${p.pr_url ? ". A pull request was opened." : "."}`);

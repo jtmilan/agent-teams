@@ -659,6 +659,33 @@ pub struct McpConfig {
     /// LLM-settable; the scheduler itself (timer/launchd) is P4+ — this is the gate it will consult.
     #[serde(default)]
     pub loop_autonomy: bool,
+    /// P5 SMART-PR-REVIEW gate (§3.6): when `true`, the fan-in runs an adversarial PR-level reviewer
+    /// over the folded diff (a calibrated, self-tested headless pass) and a `REQUEST_CHANGES` verdict
+    /// carrying a `major`/`block` finding DOWNGRADES a `Pass` to `Hold` (`[REQUIRES-REVIEW-FIX]`).
+    /// STRICTER-ONLY by construction — same monotonicity as `flywheel_critique` (it can only ADD
+    /// caution, never forge a pass; the base verdict is still the pure `bridge_verdict` on real tests).
+    /// Default `false`: P5 ships the reviewer ADVISORY-FIRST — with the gate OFF the verdict + findings
+    /// are LOGGED + rendered but the verdict is UNCHANGED. File-only, not LLM-settable; re-read each
+    /// iteration so flipping it off terminates the downgrade at the next boundary.
+    #[serde(default)]
+    pub flywheel_review: bool,
+    /// P5 CRAP-DELTA gate (§3.10): when `true`, a CRAP regression on a touched method (or a NEW method
+    /// with CRAP > 30), measured DELTA vs a captured `origin/main` base (NEVER whole-repo, NEVER live
+    /// main), DOWNGRADES a `Pass` to `Hold`. STRICTER-ONLY veto downstream of GATE-1 — it can never
+    /// flip a test FAIL to pass and is never itself the pass signal. FAIL-SOFT: when the coverage
+    /// artifact / CRAP tool is absent the gate degrades to NO veto (today's behavior). Default `false`
+    /// — with the gate OFF the crap_delta is LOGGED + fed to the reviewer as evidence but the verdict
+    /// is UNCHANGED. File-only, not LLM-settable; re-read each iteration.
+    #[serde(default)]
+    pub flywheel_crap: bool,
+    /// P5 SERENA pre-flight (§3.9-B): when `true`, a per-worker worktree registers ONE project-pinned
+    /// serena LSP-MCP server (stdio, dies with the session — NEVER a shared multiplexing server) so the
+    /// fix worker can make symbol-accurate edits + the reviewer can pull reference truth. Default
+    /// `false` — serena is opt-in (rust-analyzer is RAM-hungry; it ties to the concurrency cap). With
+    /// the gate OFF no serena process is ever started. Fail-soft: a missing `uvx` / index failure is
+    /// logged + skipped, never fatal. File-only, not LLM-settable.
+    #[serde(default)]
+    pub serena: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -670,7 +697,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false }
     }
 }
 
@@ -1361,6 +1388,85 @@ mod tests {
         let c2: McpConfig = serde_json::from_str(&body).unwrap();
         assert_eq!(c, c2);
         assert!(c2.loop_autonomy);
+    }
+
+    #[test]
+    fn mcp_config_flywheel_review_defaults_off_and_round_trips() {
+        // §3.6 (P5): the smart-PR-review arm — file-only, default OFF, fail-closed like every gate.
+        let d = McpConfig::default();
+        assert!(!d.flywheel_review, "fresh install never runs the review-block downgrade");
+
+        let s = Scratch::new("mcp-config-flywheel-review");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent ⇒ SAFE default (never fails open).
+        assert!(!read_mcp_config(s.path()).flywheel_review);
+        // Malformed ⇒ SAFE default.
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).flywheel_review);
+        // Missing field on a real config ⇒ serde default false (byte-compatible with old files).
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).flywheel_review);
+        // An explicit true round-trips, independent of the other gates.
+        fs::write(&p, r#"{"flywheel_review":true}"#).unwrap();
+        let c = read_mcp_config(s.path());
+        assert!(c.flywheel_review);
+        assert!(!c.allow_mutations, "flywheel_review is independent of allow_mutations");
+        assert!(!c.flywheel_crap, "flywheel_review is independent of flywheel_crap");
+        // Serialize → re-read preserves it (the read-modify-write discipline relies on this).
+        let body = serde_json::to_string_pretty(&c).unwrap();
+        let c2: McpConfig = serde_json::from_str(&body).unwrap();
+        assert_eq!(c, c2);
+        assert!(c2.flywheel_review);
+    }
+
+    #[test]
+    fn mcp_config_flywheel_crap_defaults_off_and_round_trips() {
+        // §3.10 (P5): the CRAP-delta veto arm — file-only, default OFF, fail-closed like every gate.
+        let d = McpConfig::default();
+        assert!(!d.flywheel_crap, "fresh install never runs the CRAP-delta downgrade");
+
+        let s = Scratch::new("mcp-config-flywheel-crap");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent ⇒ SAFE default.
+        assert!(!read_mcp_config(s.path()).flywheel_crap);
+        // Malformed ⇒ SAFE default.
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).flywheel_crap);
+        // Missing field on a real config ⇒ serde default false.
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).flywheel_crap);
+        // An explicit true round-trips, independent of the other gates.
+        fs::write(&p, r#"{"flywheel_crap":true}"#).unwrap();
+        let c = read_mcp_config(s.path());
+        assert!(c.flywheel_crap);
+        assert!(!c.flywheel_review, "flywheel_crap is independent of flywheel_review");
+        // Serialize → re-read preserves it.
+        let body = serde_json::to_string_pretty(&c).unwrap();
+        let c2: McpConfig = serde_json::from_str(&body).unwrap();
+        assert_eq!(c, c2);
+        assert!(c2.flywheel_crap);
+    }
+
+    #[test]
+    fn mcp_config_serena_defaults_off_and_round_trips() {
+        // §3.9-B (P5): the serena per-worktree LSP-MCP opt-in — file-only, default OFF.
+        let d = McpConfig::default();
+        assert!(!d.serena, "fresh install never starts a serena server");
+
+        let s = Scratch::new("mcp-config-serena");
+        let p = mcp_config_path(s.path()).unwrap();
+        assert!(!read_mcp_config(s.path()).serena); // absent ⇒ off
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).serena); // malformed ⇒ off
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).serena); // missing field ⇒ off
+        fs::write(&p, r#"{"serena":true}"#).unwrap();
+        let c = read_mcp_config(s.path());
+        assert!(c.serena);
+        let body = serde_json::to_string_pretty(&c).unwrap();
+        let c2: McpConfig = serde_json::from_str(&body).unwrap();
+        assert_eq!(c, c2);
+        assert!(c2.serena);
     }
 
     #[test]
