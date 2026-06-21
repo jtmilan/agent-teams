@@ -4786,6 +4786,80 @@ async function submitUnifiedHeadless() {
   }
 }
 
+// ─────────────────── P3 LOOPS: save-from-modal + Run-Now ───────────────────
+// Build a LoopConfig from the current Orchestrate modal (goal / runner / ship / harness /
+// workers + the #br-loop-config widgets) and call loop_create (server mints the id), then
+// loop_run_now to enqueue ONE immediate manual iteration. Mirrors the SHARED CONTRACT shape
+// verbatim — every field optional backend-side (#[serde(default)]), so we only send what the
+// modal knows. Manual schedule only this phase.
+function readLoopStopFromModal() {
+  const kind = document.getElementById("br-loop-stop")?.value || "until_pass";
+  let n = parseInt(document.getElementById("br-loop-maxiters")?.value || "3", 10);
+  if (!Number.isFinite(n) || n < 1) n = 3;
+  if (n > 20) n = 20;
+  // EVERY StopCondition variant carries max_iters (CONTRACT §3.1).
+  if (kind === "max_iters") return { kind: "max_iters", max_iters: n };
+  if (kind === "goal_met") return { kind: "goal_met", check_goal: "", max_iters: n };
+  return { kind: "until_pass", max_iters: n };
+}
+function bridgeLoopConfigFromModal() {
+  const goal = (document.getElementById("br-goal")?.value || "").trim();
+  const runner = "delegate"; // P3: loops run headless (delegate); bridge-runner loops are P4+
+  const model = (brHlModelTextEl()?.value || "").trim();
+  const parentId = delegateParentId();
+  const wsId = paneOwner(parentId) || activeWs || "";
+  const repo = (workspaces[wsId] && workspaces[wsId].repo) || (document.getElementById("br-hl-repo")?.value || "").trim();
+  const concurrency = document.getElementById("br-loop-concurrency")?.value === "parallel" ? "parallel" : "serialized";
+  const name = goal ? (goal.length > 60 ? goal.slice(0, 57) + "…" : goal) : "Untitled loop";
+  return {
+    name,
+    goal,
+    repo,
+    workspace_id: wsId,
+    runner,                                  // "bridge" | "delegate"
+    ship: !!bridgeUnify,
+    harness: brHlHarness,
+    model: model || null,
+    workers: brHlWorkers,
+    concurrency,                             // "serialized" | "parallel"
+    preflight: { repo_map: true, serena: false },
+    merge_target: "loop-integration",
+    schedule: { kind: "manual" },            // P3: Manual only
+    stop: readLoopStopFromModal(),
+    gates_required: [],
+    enabled: true,
+  };
+}
+async function submitBridgeLoop() {
+  const err = document.getElementById("br-error");
+  if (err) err.textContent = "";
+  const goal = (document.getElementById("br-goal")?.value || "").trim();
+  if (!goal) { if (err) err.textContent = "Enter a goal first."; return; }
+  if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  const btn = document.getElementById("br-primary");
+  const cfg = bridgeLoopConfigFromModal();
+  if (btn) { btn.disabled = true; btn.textContent = "Saving loop…"; }
+  let id = null;
+  try {
+    id = await invoke("loop_create", { cfg });   // server mints + returns the id
+  } catch (e) {
+    if (err) err.textContent = "Couldn't save the loop: " + String(e);
+    if (btn) { btn.disabled = false; paintBridgePrimaryLabel(); }
+    return;
+  }
+  // Fire ONE immediate manual iteration. A run-now failure shouldn't lose the saved loop.
+  try {
+    await invoke("loop_run_now", { id });
+    showToast(`Loop “${cfg.name}” saved and started — watch iterations in Runs.`);
+  } catch (e) {
+    showToast(`Loop “${cfg.name}” saved, but Run-Now failed: ${String(e)}`);
+  } finally {
+    if (btn) { btn.disabled = false; paintBridgePrimaryLabel(); }
+  }
+  closeBridge();
+  if (loopsEl && !loopsEl.classList.contains("hidden")) renderLoops();
+}
+
 // P1.7: read the delegate triple-gate (C3) and paint BOTH the Delegate-modal strip and the Settings
 // arming readout. delegate_live is the compile-time cargo feature (cfg!), reported by the backend.
 async function refreshDelegateGate() {
@@ -5592,13 +5666,8 @@ if (brCancelEl) brCancelEl.onclick = () => {
 // /bridgeOpenPr/runFlywheelFromPrd calls). The ship-on PANES path was ALREADY this same chain.
 const brPrimaryEl = document.getElementById("br-primary");
 if (brPrimaryEl) brPrimaryEl.onclick = () => {
-  // Loop axis (any runner): STUB this phase — error/log, do NOT execute.
-  if (bridgeLoop) {
-    const err = document.getElementById("br-error");
-    if (err) err.textContent = "loop: coming soon (P3)";
-    console.warn("loop: coming soon (P3)");
-    return;
-  }
+  // Loop axis (any runner): SAVE a LoopConfig from the modal, then fire one manual iteration (P3).
+  if (bridgeLoop) { submitBridgeLoop(); return; }
   // Headless runner (loop off): the unified submit (report-only when ship off, flywheel when ship on).
   if (bridgeRunner === "headless") { submitUnifiedHeadless(); return; }
   // Live-panes runner (loop off) — the UNCHANGED phase machine (ship on/off both ride this chain).
@@ -7137,6 +7206,204 @@ if (histCloseEl) histCloseEl.onclick = () => closeHistory();
 if (historyEl) historyEl.addEventListener("click", (e) => { if (e.target === historyEl) closeHistory(); });
 const histWsEl = document.getElementById("hist-ws");
 if (histWsEl) histWsEl.addEventListener("change", () => { histWsFilter = histWsEl.value; dgShowAllHistory = false; dgExpandedId = dgNewestInScope(); renderHistory(); });
+
+// ─────────────────────────── P3 LOOPS surface ───────────────────────────
+// A sibling to the #history list: lists saved loops (loop_list) with create/edit/pause/delete/
+// Run-Now. CRUD maps 1:1 to the SHARED CONTRACT commands (loop_create/loop_update/loop_delete/
+// loop_set_enabled/loop_run_now). Loops are SAVED from the Orchestrate modal (submitBridgeLoop);
+// this panel manages the saved set. Per-loop iterations land in Runs (delegate-runs.jsonl, the
+// backend tags each record with loop_id).
+const loopsEl = document.getElementById("loops");
+let loopsCache = [];           // last loop_list() result
+let loopsExpandedId = null;    // accordion: which loop is open
+
+function loopsSetError(msg) {
+  const e = document.getElementById("loops-error");
+  if (!e) return;
+  e.textContent = msg || "";
+  e.classList.toggle("hidden", !msg);
+}
+function loopStopLabel(stop) {
+  if (!stop || typeof stop !== "object") return "—";
+  const k = stop.kind || "";
+  const n = stop.max_iters != null ? stop.max_iters : "?";
+  if (k === "max_iters") return `max ${n} iters`;
+  if (k === "goal_met") return `goal-met · ≤${n}`;
+  return `until pass · ≤${n}`;   // until_pass (default)
+}
+function loopScheduleLabel(sched) {
+  const k = sched && sched.kind ? sched.kind : "manual";
+  return k.charAt(0).toUpperCase() + k.slice(1);
+}
+async function loadLoops() {
+  if (!hasTauri()) { loopsCache = []; return; }
+  try { loopsCache = await invoke("loop_list") || []; }
+  catch (e) { loopsCache = []; loopsSetError("Couldn't load loops: " + String(e)); return; }
+  if (!Array.isArray(loopsCache)) loopsCache = [];
+}
+function renderLoops() {
+  const host = document.getElementById("loops-list");
+  if (!host) return;
+  host.replaceChildren();
+  const empty = document.getElementById("loops-empty");
+  if (empty) empty.classList.toggle("hidden", loopsCache.length > 0);
+  if (!loopsCache.length) return;
+
+  const rows = document.createElement("div");
+  rows.className = "dg-rows";
+  host.appendChild(rows);
+
+  for (const lp of loopsCache) {
+    const expanded = lp.id === loopsExpandedId;
+    const rcard = document.createElement("div");
+    rcard.className = "dg-result" + (expanded ? " expanded" : "");
+
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "dg-result-row";
+    row.setAttribute("aria-expanded", String(expanded));
+    row.title = lp.id || "";
+
+    const chev = document.createElement("span");
+    chev.className = "dg-row-chev";
+    chev.textContent = expanded ? "▾" : "▸";
+
+    const verd = document.createElement("span");
+    const lastV = (lp.last_run && lp.last_run.verdict || "").toLowerCase();
+    const knownV = lastV === "pass" || lastV === "hold" || lastV === "reject" || lastV === "advisory";
+    verd.className = "dg-verdict " + (knownV ? lastV : (lp.enabled ? "unknown" : "hold"));
+    verd.textContent = lp.enabled ? (knownV ? lastV : "loop") : "paused";
+
+    const name = document.createElement("span");
+    name.className = "dg-row-when";
+    name.textContent = lp.name || lp.goal || "(untitled)";
+
+    const harn = document.createElement("span");
+    harn.className = "dg-row-harness";
+    harn.textContent = lp.runner || "";
+    harn.title = `${lp.runner || "?"}${lp.ship ? " · ship" : ""} · ${lp.harness || "default"}`;
+
+    const meta = document.createElement("span");
+    meta.className = "dg-row-meta";
+    let metaStr = ` · ${loopScheduleLabel(lp.schedule)} · ${loopStopLabel(lp.stop)}`;
+    if (lp.ship) metaStr += " · ship";
+    if (lp.last_run && lp.last_run.pr_url) metaStr += " · 🔀 PR";
+    meta.textContent = metaStr;
+
+    row.append(chev, verd, name, harn, meta);
+    row.addEventListener("click", () => {
+      loopsExpandedId = (loopsExpandedId === lp.id) ? null : lp.id;
+      renderLoops();
+    });
+    rcard.appendChild(row);
+
+    if (expanded) rcard.appendChild(buildLoopDetail(lp));
+    rows.appendChild(rcard);
+  }
+}
+function buildLoopDetail(lp) {
+  const wrap = document.createElement("div");
+  wrap.className = "dg-result-detail";
+
+  const goal = document.createElement("p");
+  goal.className = "modal-sub";
+  goal.textContent = lp.goal || "(no goal)";
+  wrap.appendChild(goal);
+
+  const facts = document.createElement("p");
+  facts.className = "modal-sub";
+  facts.textContent =
+    `Runner ${lp.runner || "?"} · workers ${lp.workers != null ? lp.workers : "?"} · ` +
+    `concurrency ${lp.concurrency || "serialized"} · merge → ${lp.merge_target || "loop-integration"}` +
+    (lp.last_run && lp.last_run.verdict ? ` · last: ${lp.last_run.verdict}` : "");
+  wrap.appendChild(facts);
+
+  const actions = document.createElement("div");
+  actions.className = "modal-actions";
+
+  const runBtn = document.createElement("button");
+  runBtn.type = "button";
+  runBtn.className = "primary";
+  runBtn.textContent = "Run now";
+  runBtn.addEventListener("click", () => loopRunNow(lp.id));
+
+  const pauseBtn = document.createElement("button");
+  pauseBtn.type = "button";
+  pauseBtn.textContent = lp.enabled ? "Pause" : "Resume";
+  pauseBtn.addEventListener("click", () => loopSetEnabled(lp.id, !lp.enabled));
+
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.textContent = "Edit goal";
+  editBtn.addEventListener("click", () => loopEditGoal(lp));
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "dg-stop-btn";
+  delBtn.textContent = "Delete";
+  delBtn.addEventListener("click", () => loopDelete(lp.id));
+
+  actions.append(runBtn, pauseBtn, editBtn, delBtn);
+  wrap.appendChild(actions);
+  return wrap;
+}
+async function loopRunNow(id) {
+  if (!id || !hasTauri()) return;
+  loopsSetError("");
+  try { await invoke("loop_run_now", { id }); showToast("Loop iteration enqueued — watch it in Runs."); }
+  catch (e) { loopsSetError("Run-Now failed: " + String(e)); }
+}
+async function loopSetEnabled(id, enabled) {
+  if (!id || !hasTauri()) return;
+  loopsSetError("");
+  try { await invoke("loop_set_enabled", { id, enabled }); }
+  catch (e) { loopsSetError("Couldn't update: " + String(e)); }
+  await loadLoops();
+  renderLoops();
+}
+async function loopDelete(id) {
+  if (!id || !hasTauri()) return;
+  loopsSetError("");
+  try { await invoke("loop_delete", { id }); }
+  catch (e) { loopsSetError("Couldn't delete: " + String(e)); return; }
+  if (loopsExpandedId === id) loopsExpandedId = null;
+  await loadLoops();
+  renderLoops();
+}
+async function loopEditGoal(lp) {
+  if (!lp || !lp.id || !hasTauri()) return;
+  // Minimal in-place edit for P3: prompt for a new goal; full edit-form lives in the modal save path.
+  const next = window.prompt("Edit loop goal", lp.goal || "");
+  if (next == null) return;
+  const goal = next.trim();
+  if (!goal || goal === (lp.goal || "")) return;
+  loopsSetError("");
+  const name = goal.length > 60 ? goal.slice(0, 57) + "…" : goal;
+  try { await invoke("loop_update", { id: lp.id, patch: { goal, name } }); }
+  catch (e) { loopsSetError("Couldn't save edit: " + String(e)); return; }
+  await loadLoops();
+  renderLoops();
+}
+async function openLoops() {
+  if (!loopsEl) return;
+  loopsSetError("");
+  await loadLoops();
+  // default-expand the first loop (mirrors History's newest-expanded default)
+  loopsExpandedId = loopsCache.length ? loopsCache[0].id : null;
+  loopsEl.classList.remove("hidden");
+  document.getElementById("loops-btn")?.classList.add("active");
+  renderLoops();
+}
+function closeLoops() {
+  if (!loopsEl) return;
+  loopsEl.classList.add("hidden");
+  document.getElementById("loops-btn")?.classList.remove("active");
+}
+const loopsBtnEl = document.getElementById("loops-btn");
+if (loopsBtnEl) loopsBtnEl.onclick = () => openLoops();
+const loopsCloseEl = document.getElementById("loops-close");
+if (loopsCloseEl) loopsCloseEl.onclick = () => closeLoops();
+if (loopsEl) loopsEl.addEventListener("click", (e) => { if (e.target === loopsEl) closeLoops(); });
 
 // Register the two listeners at module load (NOT inside openDelegations) so the map fills
 // even when the panel is closed. Re-render only when the panel is open (cheap when closed).

@@ -106,6 +106,13 @@ struct AppState {
     // is off. Read in `delegate_synthesize` (OR'd with the config flag). Inert unless delegate-live.
     #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
     delegate_critique: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // P3 LOOP system per-run loop tag (mirrors `delegate_critique`): when `loop_iteration` fires the
+    // controller it stamps the originating `LoopConfig.id` here; the ship-tail run-record reads it so
+    // the iteration is tagged with its `loop_id` in `delegate-runs.jsonl` (the per-loop history view).
+    // Empty for a one-shot manual delegate/flywheel run. Stamped fresh each run so a prior loop's id
+    // never leaks. Inert unless delegate-live.
+    #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+    delegate_loop_id: Mutex<String>,
     // Phase-16: live HEADLESS delegate workers (`claude -p`), keyed by worker id. NOT in
     // `sups` (they aren't PTY Supervisors) → invisible to the rail/queue/orchestrate (so no
     // stale empty tab); the guard kills the child + sweeps the worktree on retire.
@@ -6198,6 +6205,674 @@ fn socket_delegate(
     }
 }
 
+// ═══════════════════════════════ P3 — saved-LOOP / ROUTINE system ═══════════════════════════════
+//
+// A thin, bounded outer-loop driver on top of the consolidated controller (DESIGN §3). It introduces
+// NO new execution path — it RE-FIRES the unified controller, branches on the existing unforgeable
+// `bridge_verdict` (emitted as the run's `verdict` word), persists per-iteration provenance to
+// `delegate-runs.jsonl` (tagged with `loop_id`), and stops at PASS / max_iters / cancel / a now-OFF
+// gate / a terminal verdict. The CHECK is ALWAYS the pure verdict; the driver can only STOP or
+// continue, NEVER construct a Pass (the §4.2 invariant). Persistence mirrors the read-modify-write
+// whole-file discipline of `mcp_http_set_enabled` / `delegate_set_autonomy`. Schedule: ONLY `Manual`
+// is wired in P3 (Interval/Cron are DEFINED for the P4 scheduler but refuse to run here).
+
+/// Which runner a saved loop drives. Mirrors the §2 runner axis: `Delegate` = headless workers (the
+/// only runner allowed for UNATTENDED/scheduled loops — §6 hard constraint); `Bridge` = live PTY
+/// panes (Manual-only, never unattended). Wire = lowercase snake (frontend contract).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+enum Runner {
+    /// live PTY panes (orchestrate path) — Manual schedule only.
+    Bridge,
+    /// headless `claude -p` workers (delegate_controller path) — the headless chokepoint.
+    #[default]
+    Delegate,
+}
+
+/// Multi-loop concurrency posture (§3.1/§3.5). `Serialized` (default) = single-flight across ALL
+/// loops via `delegation_in_flight` (bounds token burn + worktree races). `Parallel` = per-loop slots
+/// plus a worktree pool (more burn/RAM — opt-in; the scheduler that honors it is P4+). P3 stores the
+/// field for forward-compat; the single-flight controller already serializes regardless.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+enum Concurrency {
+    #[default]
+    Serialized,
+    Parallel,
+}
+
+/// DEFINE-enrichment pre-flight toggles (§3.9): `repo_map` (default ON) = cheap deterministic
+/// aider-style symbol map prepended to every worker's investigate prompt; `serena` (default OFF) =
+/// per-worktree LSP-MCP for symbol-accurate drill-down (wired in P5). Stored per-loop.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+struct Preflight {
+    #[serde(default = "preflight_repo_map_default")]
+    repo_map: bool,
+    #[serde(default)]
+    serena: bool,
+}
+fn preflight_repo_map_default() -> bool {
+    true
+}
+impl Default for Preflight {
+    fn default() -> Self {
+        Self { repo_map: true, serena: false }
+    }
+}
+
+/// When a saved loop fires (§3.3). P3 wires ONLY `Manual` (Run-Now); `Interval`/`Cron` are DEFINED
+/// for the P4 scheduler but are NOT scheduled here — `loop_iteration` refuses an auto-fire of a
+/// non-Manual schedule with "scheduler not wired (P4)".
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Schedule {
+    /// Run-Now only (no timer). The only schedule wired in P3.
+    #[default]
+    Manual,
+    /// /loop Nm analog — rounds to >=60s. DEFINED, not scheduled in P3.
+    Interval { every_secs: u64 },
+    /// 5-field cron. DEFINED, not scheduled in P3. `durable` selects the launchd tier (P7).
+    Cron { expr: String, durable: bool },
+}
+
+/// Loop termination (§3.1). EVERY variant carries `max_iters` — there is NO unbounded form by
+/// construction. `UntilPass` loops while the verdict != Pass; `MaxIters` runs a fixed N regardless of
+/// verdict (nightly sweep); `GoalMet` carries an explicit goal-met probe, backstopped by max_iters.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StopCondition {
+    UntilPass { max_iters: u32 },
+    MaxIters { n: u32 },
+    GoalMet { check_goal: String, max_iters: u32 },
+}
+impl Default for StopCondition {
+    fn default() -> Self {
+        StopCondition::UntilPass { max_iters: 3 }
+    }
+}
+impl StopCondition {
+    /// The hard iteration ceiling for ANY variant — the driver NEVER runs more than this. Clamped to
+    /// a sane band [1, LOOP_MAX_ITERS_CEILING] so a malformed/huge value can't unbound the loop.
+    #[cfg_attr(not(test), allow(dead_code))] // consumed by the P4 scheduler's bounded driver loop
+    fn max_iters(&self) -> u32 {
+        let raw = match self {
+            StopCondition::UntilPass { max_iters } => *max_iters,
+            StopCondition::MaxIters { n } => *n,
+            StopCondition::GoalMet { max_iters, .. } => *max_iters,
+        };
+        raw.clamp(1, LOOP_MAX_ITERS_CEILING)
+    }
+}
+
+/// Absolute ceiling on a loop's outer iteration count — even a config asking for more is clamped
+/// here so the driver is provably bounded regardless of the persisted value.
+#[cfg_attr(not(test), allow(dead_code))] // consumed by StopCondition::max_iters + the P4 scheduler loop
+const LOOP_MAX_ITERS_CEILING: u32 = 20;
+
+/// A one-line summary of a loop's most recent run, surfaced in the Loops list (§3.1).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+struct LoopRunSummary {
+    #[serde(default)]
+    run_id: String,
+    #[serde(default)]
+    ts_ms: u64,
+    #[serde(default)]
+    verdict: String,
+    #[serde(default)]
+    iters: u32,
+    #[serde(default)]
+    pr_url: Option<String>,
+}
+
+/// A saved, schedulable LOOP (§3.1). Persisted in `loops.json` (a state_root SIBLING → survives the
+/// startup wipe). EVERY field `#[serde(default)]` for forward/backward compat (mirrors
+/// `DelegateRunRecord`'s serde-default discipline) so an older/partial line still deserializes and an
+/// unknown future field is simply ignored. The `id` is SERVER-minted on create (append-only genesis,
+/// never a client-supplied id — same posture as `task_create`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+struct LoopConfig {
+    /// server-minted (append-only genesis, never agent-chosen).
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    /// the DEFINE; may carry a leading `@repo:<name>` pin (enforced by the controller as today).
+    #[serde(default)]
+    goal: String,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    workspace_id: String,
+    #[serde(default)]
+    runner: Runner,
+    /// ship REQUEST (open a PR), NOT a grant — still gated by `flywheel_ship` at fire time.
+    #[serde(default)]
+    ship: bool,
+    #[serde(default)]
+    harness: String,
+    #[serde(default)]
+    model: Option<String>,
+    /// capped at 10 (enforced on create/update).
+    #[serde(default)]
+    workers: u32,
+    #[serde(default)]
+    concurrency: Concurrency,
+    #[serde(default)]
+    preflight: Preflight,
+    /// fixed long-lived integration branch; NEVER main (§4.9). Default "loop-integration".
+    #[serde(default = "loop_merge_target_default")]
+    merge_target: String,
+    #[serde(default)]
+    schedule: Schedule,
+    #[serde(default)]
+    stop: StopCondition,
+    /// advisory/UX only; enforcement is ALWAYS `read_mcp_config` at fire time.
+    #[serde(default)]
+    gates_required: Vec<String>,
+    #[serde(default)]
+    created_at: u64,
+    #[serde(default)]
+    updated_at: u64,
+    /// pause/resume (enable/disable). Default false — a fresh loop is paused until armed.
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    last_run: Option<LoopRunSummary>,
+}
+fn loop_merge_target_default() -> String {
+    "loop-integration".to_string()
+}
+
+/// `loops.json` lives as a SIBLING of state_root (§3.2) so it SURVIVES the startup state-dir wipe,
+/// exactly like `delegate-runs.jsonl` and `mcp-config.json`. Small managed array, read/written WHOLE.
+fn loops_path(state_root: &Path) -> PathBuf {
+    state_sibling(state_root, "loops.json")
+}
+
+/// Read the WHOLE managed loop list (empty on absent/malformed — NEVER errors, fail-soft like
+/// `read_mcp_config`). Preserves order. The read half of every read-modify-write-whole mutation.
+fn read_loops(state_root: &Path) -> Vec<LoopConfig> {
+    std::fs::read_to_string(loops_path(state_root))
+        .ok()
+        .and_then(|body| serde_json::from_str::<Vec<LoopConfig>>(&body).ok())
+        .unwrap_or_default()
+}
+
+/// Write the WHOLE managed loop list back (pretty), atomically (temp + rename) so a crash mid-write
+/// can't truncate the registry. The write half of every read-modify-write-whole mutation. Because the
+/// list is read whole, mutated, and written whole, an unknown future field on a deserialized
+/// `LoopConfig` is preserved THROUGH a round-trip only insofar as it maps to a struct field — the
+/// serde-default discipline keeps the schema forward-compatible; we do not drop unknown TOP-LEVEL
+/// array entries.
+fn write_loops(state_root: &Path, loops: &[LoopConfig]) -> Result<(), String> {
+    let path = loops_path(state_root);
+    let body = serde_json::to_string_pretty(loops).map_err(|e| e.to_string())?;
+    let tmp = state_sibling(state_root, "loops.json.tmp");
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// Validate + normalize a `LoopConfig` on create/update: clamp workers to [0,10], enforce the
+/// `runner=Bridge` ⇒ `Schedule::Manual` hard constraint (§6 — no panes when unattended), default an
+/// empty merge_target to "loop-integration". Returns the normalized config or a refusal string.
+fn normalize_loop_config(mut cfg: LoopConfig) -> Result<LoopConfig, String> {
+    cfg.workers = cfg.workers.min(10);
+    if cfg.merge_target.trim().is_empty() {
+        cfg.merge_target = loop_merge_target_default();
+    }
+    // §6 HARD CONSTRAINT: a Bridge (live-panes) loop can ONLY be Manual — there is no operator at the
+    // panes when a scheduled/durable loop fires unattended.
+    if cfg.runner == Runner::Bridge && !matches!(cfg.schedule, Schedule::Manual) {
+        return Err("LOOP_BRIDGE_MANUAL_ONLY: a live-panes (Bridge) loop must use Schedule::Manual — there is no operator at the panes for an unattended fire. Use runner=Delegate for a scheduled loop.".into());
+    }
+    Ok(cfg)
+}
+
+/// `loop_list` — read-only: every saved loop, newest-updated first.
+#[tauri::command]
+fn loop_list(state: tauri::State<AppState>) -> Vec<LoopConfig> {
+    let mut loops = read_loops(&state.state_root);
+    loops.sort_by_key(|l| std::cmp::Reverse(l.updated_at)); // newest-updated first
+    loops
+}
+
+/// `loop_create` — SERVER-MINTS the id (append-only; NEVER trusts a client id, same posture as
+/// `task_create`), stamps created_at/updated_at, normalizes, and appends. Returns the new id.
+#[tauri::command]
+fn loop_create(state: tauri::State<AppState>, cfg: LoopConfig) -> Result<String, String> {
+    let mut cfg = normalize_loop_config(cfg)?;
+    // Server-mint the id — overwrite ANY client-supplied value (append-only genesis).
+    let id = sanitize_run_label(&format!("loop-{}", now_millis()));
+    let ts = now_millis();
+    cfg.id = id.clone();
+    cfg.created_at = ts;
+    cfg.updated_at = ts;
+    let mut loops = read_loops(&state.state_root);
+    loops.push(cfg);
+    write_loops(&state.state_root, &loops)?;
+    Ok(id)
+}
+
+/// `loop_update` — patch ONE loop by id (read-modify-write whole). The patch CANNOT change the id,
+/// created_at, or last_run (those are server-owned); it carries a full `LoopConfig` whose mutable
+/// fields overwrite the stored ones. Bumps updated_at. Errs if the id is unknown.
+#[tauri::command]
+fn loop_update(state: tauri::State<AppState>, id: String, patch: serde_json::Value) -> Result<(), String> {
+    let mut loops = read_loops(&state.state_root);
+    let Some(existing) = loops.iter_mut().find(|l| l.id == id) else {
+        return Err(format!("LOOP_NOT_FOUND: no loop with id '{id}'"));
+    };
+    // Non-destructive SHALLOW merge: only keys PRESENT in `patch` overwrite the existing config; every
+    // unspecified field keeps its current value (a partial {goal,name} edit no longer wipes
+    // runner/stop/schedule/etc. to type defaults).
+    let mut base = serde_json::to_value(&*existing).map_err(|e| e.to_string())?;
+    if let (Some(b), Some(p)) = (base.as_object_mut(), patch.as_object()) {
+        for (k, v) in p {
+            b.insert(k.clone(), v.clone());
+        }
+    }
+    let mut merged: LoopConfig =
+        serde_json::from_value(base).map_err(|e| format!("LOOP_PATCH_INVALID: {e}"))?;
+    // server-owned fields are never patchable
+    merged.id = id.clone();
+    merged.created_at = existing.created_at;
+    merged.updated_at = now_millis();
+    merged.last_run = existing.last_run.clone();
+    *existing = normalize_loop_config(merged)?;
+    write_loops(&state.state_root, &loops)
+}
+
+/// `loop_delete` — remove ONE loop by id (read-retain-write whole). No-op if absent (idempotent).
+#[tauri::command]
+fn loop_delete(state: tauri::State<AppState>, id: String) -> Result<(), String> {
+    let mut loops = read_loops(&state.state_root);
+    let before = loops.len();
+    loops.retain(|l| l.id != id);
+    if loops.len() == before {
+        return Ok(()); // idempotent — deleting an absent loop is not an error
+    }
+    write_loops(&state.state_root, &loops)
+}
+
+/// `loop_set_enabled` — pause/resume ONE loop (read-modify-write whole). Bumps updated_at.
+#[tauri::command]
+fn loop_set_enabled(state: tauri::State<AppState>, id: String, enabled: bool) -> Result<(), String> {
+    let mut loops = read_loops(&state.state_root);
+    let Some(existing) = loops.iter_mut().find(|l| l.id == id) else {
+        return Err(format!("LOOP_NOT_FOUND: no loop with id '{id}'"));
+    };
+    existing.enabled = enabled;
+    existing.updated_at = now_millis();
+    write_loops(&state.state_root, &loops)
+}
+
+// ─────────────────────── P3 §3.7 — dynamic model/effort sizer (file-only) ───────────────────────
+//
+// A DETERMINISTIC, file-only sizer that picks (model, effort) by diff SIZE — never an LLM choosing
+// its own budget. Trivial → Haiku/low, Standard → Sonnet/medium, Hard → Opus/xhigh. A Block-severity
+// finding, a large/multi-file diff, OR `diff_touches_security_surface==true` forces Hard. The
+// security-surface result is an OVERRIDE: efficiency NEVER trumps the §07 risk gate. Thresholds read
+// from mcp-config.json are out of P3 scope (the McpConfig knobs land with the scheduler); the sizer
+// reads its band thresholds from constants here, file-only by construction (no LLM input). The sizer
+// only ever picks DOWN for genuinely small work; it never weakens a safety-critical pass.
+
+/// The three sizing tiers (§3.7). Ordered Trivial < Standard < Hard; `max` bumps a tier up.
+// Consumed by the delegate-live ship-tail sizer log + the P5/P6 fix/review worker model swap; the
+// default build doesn't reach it (the controller path is feature-gated) → allow dead_code there.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
+enum SizeTier {
+    Trivial,
+    Standard,
+    Hard,
+}
+
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // methods consumed by the delegate-live sizer + tests
+impl SizeTier {
+    /// (model, effort) for this tier — the literals `run_claude_capture` takes as `--model`/`--effort`.
+    fn model_effort(self) -> (&'static str, &'static str) {
+        match self {
+            SizeTier::Trivial => ("claude-haiku-4-5", "low"),
+            SizeTier::Standard => ("claude-sonnet-4-6", "medium"),
+            SizeTier::Hard => ("claude-opus-4-8", "xhigh"),
+        }
+    }
+    /// Bump one tier toward Hard (saturating). Used by the `max_touched_CRAP>30` override (§3.10).
+    fn bump(self) -> SizeTier {
+        match self {
+            SizeTier::Trivial => SizeTier::Standard,
+            SizeTier::Standard => SizeTier::Hard,
+            SizeTier::Hard => SizeTier::Hard,
+        }
+    }
+}
+
+/// Trivial-tier upper bound on changed LOC (added+removed hunk lines). At/under this AND a single
+/// file AND no Block finding ⇒ Trivial.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+const SIZER_TRIVIAL_MAX_LOC: usize = 15;
+/// Standard-tier upper bound on changed LOC. Over this ⇒ Hard (large diff).
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+const SIZER_STANDARD_MAX_LOC: usize = 200;
+
+/// Count changed LOC (`+`/`-` hunk lines, excluding the `+++`/`---` file headers) and touched files
+/// (`diff --git` headers) in a unified diff. PURE → unit-tested. The deterministic file-only inputs
+/// the sizer keys on.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn diff_loc_and_files(diff: &str) -> (usize, usize) {
+    let mut loc = 0usize;
+    let mut files = 0usize;
+    for line in diff.lines() {
+        if line.starts_with("diff --git") {
+            files += 1;
+        } else if (line.starts_with('+') && !line.starts_with("+++"))
+            || (line.starts_with('-') && !line.starts_with("---"))
+        {
+            loc += 1;
+        }
+    }
+    (loc, files)
+}
+
+/// The deterministic sizer (§3.7). PURE → unit-tested. Picks a tier from the folded diff + the
+/// worst finding severity + the §07 security-surface override + the §3.10 max-CRAP override. ANY of
+/// {Block finding, large/multi-file diff, security surface} ⇒ Hard; `max_touched_crap > 30` bumps one
+/// tier. `has_block` lets the caller feed gate-2 review severity (P5) without coupling this fn to it;
+/// `max_touched_crap` lets the caller feed CRAP (P3 signal-only) — both default to the conservative
+/// path (false / 0) for the P3 worker/synth selection that has neither yet.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn size_diff(
+    diff: &str,
+    has_block: bool,
+    max_touched_crap: u32,
+) -> SizeTier {
+    // §07 OVERRIDE — a risky surface forces Hard regardless of size. Computed FIRST; nothing below
+    // can pick down past it.
+    if diff_touches_security_surface(diff) {
+        return SizeTier::Hard;
+    }
+    let (loc, files) = diff_loc_and_files(diff);
+    let mut tier = if has_block || loc > SIZER_STANDARD_MAX_LOC || files > 1 {
+        SizeTier::Hard
+    } else if loc <= SIZER_TRIVIAL_MAX_LOC {
+        SizeTier::Trivial
+    } else {
+        SizeTier::Standard
+    };
+    // §3.10 CRAP override: a 5-line edit to a CC-25/0%-cov method outranks 200 lines of tested glue.
+    if max_touched_crap > 30 {
+        tier = tier.bump();
+    }
+    tier
+}
+
+// ─────────────────── P3 §3.5 — the bounded outer-loop driver (state machine) ───────────────────
+//
+// GENERALIZES the existing `flywheel_remediate` cap=1 single-shot to cap=`max_iters`. The OUTER loop
+// wraps a FRESH controller call per iteration; the INNER per-iteration remediation cap
+// (`FLYWHEEL_REMEDIATE_CAP`) stays unchanged (§4.5). STOP conditions are checked BEFORE and AFTER
+// each iteration and re-read the WHOLE gate stack from disk each iteration (§4.1 — NO caching). The
+// CHECK is ALWAYS the pure unforgeable verdict carried back from the controller's run record; the
+// driver can ONLY STOP or continue — it NEVER constructs a Pass (§4.2). NEVER unbounded by
+// construction (`max_iters` is a hard ceiling, clamped to `LOOP_MAX_ITERS_CEILING`).
+
+/// Why a loop driver stopped (or that it should continue). The inner controller-tail Stop arms map
+/// 1:1 to these outer conditions: Pass→Passed, Reject→Rejected, non-fixable Hold→HeldTerminal,
+/// fixable-Hold-but-cap→MaxIters, cancel/gate-off→Cancelled/GatesOff.
+#[cfg_attr(not(test), allow(dead_code))] // the bounded driver outcome — consumed by tests + the P4 scheduler loop
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum LoopStop {
+    /// the unforgeable verdict was Pass (or advisory) — done.
+    Passed,
+    /// real authoritative test failure — terminal, never retried.
+    Rejected,
+    /// a non-fixable Hold (WorktreeGone / BaseUnknown) — terminal.
+    HeldTerminal,
+    /// hit the hard iteration ceiling without converging — STOP HELD.
+    MaxIters,
+    /// `delegate_cancel` set OR autonomy dialed to L0.
+    Cancelled,
+    /// a required gate is now OFF (re-read from disk this iteration) — fail-closed.
+    GatesOff,
+}
+
+/// What the driver should do after one iteration's verdict. PURE → unit-tested with INJECTED
+/// verdicts (no live execution). `Continue` only when the verdict is a FIXABLE hold AND there are
+/// iterations left AND nothing told us to stop.
+#[cfg_attr(not(test), allow(dead_code))] // the bounded driver step — consumed by tests + the P4 scheduler loop
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum LoopStep {
+    Stop(LoopStop),
+    Continue,
+}
+
+/// The PURE driver decision for ONE iteration (§3.5). Mirrors the inner controller-tail STOP arms
+/// (lib.rs ship tail) so the two cannot drift. Inputs are all deterministic:
+///   - `verdict`: the unforgeable run-record verdict word ("pass" | "advisory" | "hold" | "reject").
+///   - `fixable`: whether this is a fixable-Hold class (StaleBase / UncollectedEvidence) — the only
+///     class that warrants another iteration; a non-fixable Hold is terminal.
+///   - `iter`: the 0-based iteration that JUST ran.
+///   - `max_iters`: the hard ceiling (already clamped by `StopCondition::max_iters`).
+///   - `cancelled`: kill-switch OR autonomy<1, re-read this iteration.
+///   - `gates_ok`: the whole required gate stack re-read from disk this iteration is satisfied.
+///
+/// NEVER constructs a Pass — a Pass is reachable ONLY because the controller's pure `bridge_verdict`
+/// returned it; this fn only decides whether to STOP or fire another iteration.
+#[cfg_attr(not(test), allow(dead_code))] // the bounded driver decision — consumed by tests + the P4 scheduler loop
+fn loop_driver_step(
+    verdict: &str,
+    fixable: bool,
+    iter: u32,
+    max_iters: u32,
+    cancelled: bool,
+    gates_ok: bool,
+) -> LoopStep {
+    // Kill-switch + gate re-read DOMINATE every other condition (fail-closed, checked first).
+    if cancelled {
+        return LoopStep::Stop(LoopStop::Cancelled);
+    }
+    if !gates_ok {
+        return LoopStep::Stop(LoopStop::GatesOff);
+    }
+    // The unforgeable verdict.
+    match verdict {
+        "pass" | "advisory" => LoopStep::Stop(LoopStop::Passed),
+        "reject" => LoopStep::Stop(LoopStop::Rejected), // terminal — real failure, never retried
+        _ => {
+            // a Hold (or any non-pass/non-reject word) — only a FIXABLE hold warrants another wave.
+            if !fixable {
+                return LoopStep::Stop(LoopStop::HeldTerminal);
+            }
+            // fixable hold: continue ONLY if there is an iteration budget left after this one.
+            if iter + 1 >= max_iters {
+                LoopStep::Stop(LoopStop::MaxIters)
+            } else {
+                LoopStep::Continue
+            }
+        }
+    }
+}
+
+/// Map a run-record `held_reason` string back to whether the hold was a FIXABLE class. The record
+/// stores `"<label> (<HoldKind>)"`; a fixable hold is StaleBase / UncollectedEvidence (the same set
+/// the inner remediation loop branches on). Pure → unit-testable; used by the driver to decide
+/// whether to fire another iteration when the controller returned a Hold.
+#[cfg_attr(not(test), allow(dead_code))] // consumed by tests + the P4 scheduler's driver loop
+fn held_reason_is_fixable(held_reason: &str) -> bool {
+    held_reason.contains("StaleBase") || held_reason.contains("UncollectedEvidence")
+}
+
+/// Resolve a loop's parent pane id for the controller: the controller needs a LIVE parent pane whose
+/// git_root it branches worktrees off (the `delegate_controller` repo-resolution reads `meta`). For a
+/// headless loop we reuse the workspace's active pane. Returns the first live pane id in the loop's
+/// workspace, or None if there is none (the loop cannot fire without a parent repo). P3: the Loops UI
+/// fires Run-Now from an active workspace, so a live pane exists; an empty workspace refuses cleanly.
+#[cfg(feature = "delegate-live")]
+fn resolve_loop_parent_pane(state: &AppState, workspace_id: &str) -> Option<String> {
+    // The meta map keys are pane ids; pick any pane that has a resolved git repo. We don't have a
+    // pane→workspace index here, so prefer a pane whose id contains the workspace id (the spawn
+    // convention), else fall back to the first git-backed pane.
+    let meta = state.meta.lock().unwrap();
+    let git_backed: Vec<&String> = meta
+        .iter()
+        .filter_map(|(id, o)| o.as_ref().map(|_| id))
+        .collect();
+    git_backed
+        .iter()
+        .find(|id| !workspace_id.is_empty() && id.contains(workspace_id))
+        .or_else(|| git_backed.first())
+        .map(|s| s.to_string())
+}
+
+/// Build the DEFINE preamble (§3.4 REMEMBER) for a loop iteration: read the PRIOR iterations'
+/// `held_reason`s from this loop's run history (`delegate-runs.jsonl` filtered by loop_id, NON-human
+/// filter) and prepend a short "prior attempts held because…" block so the loop CONVERGES instead of
+/// thrashing. NON-AUTHORITATIVE — it carries only held reasons, never a stored verdict; the iteration
+/// always re-runs `bridge_verdict`. Empty when there is no prior held iteration (first run / all
+/// passed). Pure-ish (reads the jsonl) → the assembly is unit-testable via `build_loop_define`.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by loop_iteration (delegate-live) + tests
+fn loop_define_preamble(state_root: &Path, loop_id: &str) -> String {
+    let body = std::fs::read_to_string(state_sibling(state_root, "delegate-runs.jsonl"))
+        .unwrap_or_default();
+    let history = parse_loop_run_history(&body, loop_id); // newest-first
+    let prior: Vec<String> = history
+        .iter()
+        .filter(|r| !r.held_reason.trim().is_empty())
+        .take(3) // the 3 most recent held attempts — enough context, bounded prompt size
+        .map(|r| format!("  - iter held: {}", r.held_reason.trim()))
+        .collect();
+    if prior.is_empty() {
+        return String::new();
+    }
+    format!(
+        "PRIOR LOOP ATTEMPTS (this is a repeat-until-pass loop; do NOT repeat a fix that already \
+         held — converge on the held reason):\n{}\n\n",
+        prior.join("\n")
+    )
+}
+
+/// Assemble the full DEFINE goal for an iteration: the REMEMBER preamble (prior held reasons) +
+/// the base goal. Pure → unit-tested. Keeps the goal ONE logical block (the repo-pin `@repo:` prefix,
+/// if any, stays inside `goal` and is parsed by the controller as today).
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by loop_iteration (delegate-live) + tests
+fn build_loop_define(preamble: &str, goal: &str) -> String {
+    if preamble.is_empty() {
+        goal.to_string()
+    } else {
+        format!("{preamble}{goal}")
+    }
+}
+
+/// `loop_run_now` — enqueue ONE immediate manual iteration of a saved loop (§3.2 Run-Now). Resolves
+/// the `LoopConfig`, stamps the originating `loop_id` (so the iteration is tagged in the run history),
+/// builds the DEFINE preamble from prior held reasons, and funnels to the unified controller via the
+/// SAME single-flight path (`socket_delegate` → `delegation_in_flight`) the human Delegate button
+/// uses — so a manual + a scheduled fire can never run concurrently (§4.5). Returns the controller's
+/// run_id. P3 wires the HEADLESS (Delegate) runner; a Bridge loop (Manual-only) is routed to the
+/// panes orchestrate path by the UI (out of this Rust seam). This kicks ONE iteration; the bounded
+/// multi-iteration driver (`loop_driver_step`) advances across the run records as each completes.
+#[tauri::command]
+fn loop_run_now(app: tauri::AppHandle, id: String) -> Result<serde_json::Value, String> {
+    let (cfg, state_root) = {
+        let st = app.state::<AppState>();
+        let cfg = read_loops(&st.state_root)
+            .into_iter()
+            .find(|l| l.id == id)
+            .ok_or_else(|| format!("LOOP_NOT_FOUND: no loop with id '{id}'"))?;
+        (cfg, st.state_root.clone())
+    };
+    // P3: only the headless (Delegate) runner is wired through this Rust chokepoint. A Bridge loop is
+    // Manual-only and routes through the panes orchestrate path on the frontend.
+    if cfg.runner == Runner::Bridge {
+        return Err("LOOP_BRIDGE_VIA_PANES: a Bridge (live-panes) loop runs via the orchestrate/panes path on the frontend, not loop_run_now. Use the headless (Delegate) runner for a backend-driven loop.".into());
+    }
+    // Interval/Cron are DEFINED but the scheduler that fires them is P4 — a Run-Now of any schedule
+    // is allowed (it is a MANUAL fire of ONE iteration), but auto-firing a non-Manual schedule is not
+    // wired. loop_run_now is itself the manual trigger, so it proceeds regardless of schedule.
+    loop_iteration(app.clone(), &cfg, &state_root)
+}
+
+/// The loop CHOKEPOINT (§3.3): resolve the `LoopConfig` → call the unified controller (the
+/// `delegate_controller` path for headless) with the loop's goal/ship/harness/workers/model — and an
+/// `initiator` that keeps the iteration in the per-loop view. Stamps `delegate_loop_id` so the
+/// ship-tail run record is tagged. Funnels to `socket_delegate` for the single-flight slot + detached
+/// controller. The scheduler (P4) and `loop_run_now` BOTH call this — the scheduler NEVER orchestrates
+/// itself, it only re-triggers this (§3.3). Headless-only in P3 (cfg delegate-live for the live path).
+#[cfg(feature = "delegate-live")]
+fn loop_iteration(
+    app: tauri::AppHandle,
+    cfg: &LoopConfig,
+    state_root: &Path,
+) -> Result<serde_json::Value, String> {
+    // STAMP the loop id so the ship-tail run record is tagged (read in the DelegateRunRecord literal).
+    // Cleared (to "") when a one-shot manual delegate run fires; set here for the loop fire.
+    {
+        let st = app.state::<AppState>();
+        *st.delegate_loop_id.lock().unwrap() = cfg.id.clone();
+    }
+    // Resolve a live parent pane in the loop's workspace (the controller branches worktrees off its
+    // git_root). No live pane → refuse cleanly (cannot isolate workers).
+    let parent_id = {
+        let st = app.state::<AppState>();
+        resolve_loop_parent_pane(st.inner(), &cfg.workspace_id)
+    }
+    .ok_or_else(|| "LOOP_NO_LIVE_PANE: the loop's workspace has no live git-backed pane to branch worker worktrees off — open the repo, then Run-Now.".to_string())?;
+
+    // DEFINE = REMEMBER preamble (prior held reasons) + base goal so the loop converges (§3.4).
+    let preamble = loop_define_preamble(state_root, &cfg.id);
+    let goal = build_loop_define(&preamble, &cfg.goal);
+
+    // Worker harness (default claude). bash is not an agentic worker.
+    let harness = match cfg.harness.trim() {
+        "" => Harness::Claude,
+        w => match parse_harness(w) {
+            Some(Harness::Bash) | None => Harness::Claude, // fall back to claude for an unknown/illegal harness
+            Some(h) => h,
+        },
+    };
+    let model = cfg.model.clone().filter(|m| !m.trim().is_empty());
+    let workers = cfg.workers.clamp(1, 10);
+
+    // Funnel to the SAME single-flight controller path the human Delegate button uses. `initiator`
+    // stays "human" so the existing parse_run_history human filter does NOT hide the iteration; the
+    // per-loop view filters by loop_id on top. socket_delegate claims delegation_in_flight (single
+    // flight — a manual + a scheduled fire can never race) and spawns the detached controller.
+    let resp = socket_delegate(
+        &app,
+        &parent_id,
+        &goal,
+        workers,
+        1,
+        harness,
+        model,
+        cfg.workspace_id.clone(),
+        "human",
+    );
+    if resp.ok {
+        match resp.data {
+            Some(agent_teams_core::SocketData::Delegate { run_id, workers }) => Ok(serde_json::json!({
+                "run_id": run_id,
+                "workers": workers,
+                "loop_id": cfg.id,
+            })),
+            _ => Ok(serde_json::json!({ "loop_id": cfg.id })),
+        }
+    } else {
+        Err(format!("{}: {}", resp.code, resp.detail))
+    }
+}
+
+/// Non-delegate-live build: the headless loop runner is not compiled — refuse cleanly (mirrors
+/// `socket_delegate`'s DELEGATE_UNAVAILABLE posture). The frontend gates the UI on delegate_live.
+#[cfg(not(feature = "delegate-live"))]
+fn loop_iteration(
+    _app: tauri::AppHandle,
+    _cfg: &LoopConfig,
+    _state_root: &Path,
+) -> Result<serde_json::Value, String> {
+    Err("LOOP_UNAVAILABLE: the headless loop runner is not built in this binary — rebuild with `--features delegate-live`.".into())
+}
+
 /// One persisted flywheel/delegate run — the AUDIT record. Written (one JSON line) to
 /// `<state_root>/delegate-runs.jsonl` when a run completes, read back by `delegate_run_history`
 /// so the History view survives app restarts (the in-memory completion card does not). Every
@@ -6247,6 +6922,20 @@ struct DelegateRunRecord {
     /// detect a thrash pattern. Default 0.
     #[serde(default)]
     remediation_wave: u32,
+    /// P3 LOOP system: the saved-loop this iteration belongs to (`LoopConfig.id`), or "" for a
+    /// one-shot manual delegate/flywheel run. `delegate-runs.jsonl` filtered by `loop_id` IS the
+    /// per-loop run-history view (§3.2). `#[serde(default)]` → byte-compatible (omitted in every
+    /// pre-P3 record → reads as ""). Loop iterations keep `initiator == "human"` so the existing
+    /// `parse_run_history` human filter does not silently hide them; the per-loop view filters by
+    /// THIS field on top.
+    #[serde(default)]
+    loop_id: String,
+    /// P3 REMEMBER: the per-iteration held reason (verdict word + held-kind + diffstat tail) the
+    /// next iteration's DEFINE preamble reads back so the loop converges instead of thrashing.
+    /// NON-AUTHORITATIVE provenance — a later iteration NEVER trusts it in lieu of re-running
+    /// `bridge_verdict`. Empty for a Pass / for pre-P3 records.
+    #[serde(default)]
+    held_reason: String,
 }
 
 /// serde default for `DelegateRunRecord::initiator` — a missing field (old record) reads as human.
@@ -6305,6 +6994,31 @@ fn parse_run_history(body: &str) -> Vec<DelegateRunRecord> {
     out.reverse(); // appended oldest→newest; show newest first
     out.truncate(200);
     out
+}
+
+/// P3 per-loop history (§3.2): parse the SAME jsonl audit log but scoped to ONE loop and WITHOUT
+/// the human filter. `parse_run_history` keeps `initiator == "human"` only — loop iterations are
+/// tagged `initiator == "human"` too (so they are NOT hidden there), but the per-loop view must
+/// show EVERY iteration of THIS loop regardless of initiator, so it filters by `loop_id` instead.
+/// NEWEST-first, capped. Pure → unit-testable without a Tauri State. Reused by the REMEMBER preamble
+/// (it reads the PRIOR iteration's `held_reason` from here) and by the Loops UI per-loop run list.
+fn parse_loop_run_history(body: &str, loop_id: &str) -> Vec<DelegateRunRecord> {
+    let mut out: Vec<DelegateRunRecord> = body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<DelegateRunRecord>(l).ok())
+        .filter(|r| !loop_id.is_empty() && r.loop_id == loop_id)
+        .collect();
+    out.reverse(); // appended oldest→newest; show newest first
+    out.truncate(200);
+    out
+}
+
+/// (async): disk read of the whole runs JSONL, scoped to one loop (§3.2 per-loop history view).
+#[tauri::command(async)]
+fn loop_run_history(state: tauri::State<AppState>, loop_id: String) -> Vec<DelegateRunRecord> {
+    let body = std::fs::read_to_string(state_sibling(&state.state_root, "delegate-runs.jsonl"))
+        .unwrap_or_default();
+    parse_loop_run_history(&body, &loop_id)
 }
 
 /// (async): disk read of the whole runs JSONL (grows with history).
@@ -6453,6 +7167,82 @@ fn delegate_trust_repo(state: tauri::State<AppState>, path: String) -> Result<bo
 #[tauri::command]
 fn delegate_is_repo_trusted(state: tauri::State<AppState>, path: String) -> bool {
     is_trusted_repo(&trusted_repos_path(&state.state_root), Path::new(&path))
+}
+
+// ─────────────────── P3 §3.9-A — pre-flight repo-map (DEFINE enrichment) ───────────────────
+//
+// "Map before agents look": before any worker touches code, prepend a cheap, deterministic,
+// LLM-FREE ranked symbol map so the worker NAVIGATES instead of grep-thrashing. Generated by the
+// standalone `scripts/preflight/repomap/repomap.py` (vendored RepoMapper pipeline) via
+// `uv run --no-project --script`. Cached by repo SHA (the script itself disk-caches; we also memoize
+// per (repo, head) in-process so the per-iteration cost is ~0 once warm). FAIL-SOFT — any error
+// (uv missing, script error, timeout) yields an EMPTY block, never failing the run. Default ON via
+// `preflight.repo_map`. The headless worker prompt goes to `claude -p` (not a PTY-submit), so the
+// multi-line `<repo-map>` block is safe to prepend there (the TUI one-line invariant applies only to
+// the live-pane path).
+
+/// In-process memo of the repo-map block keyed by `(repo_abspath, head_sha)`. Lets every worker in a
+/// run reuse ONE generation; a new run on a new SHA regenerates. Bounded implicitly by SHA churn.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live dispatch loop + tests
+fn repo_map_memo() -> &'static Mutex<HashMap<String, String>> {
+    static MEMO: std::sync::OnceLock<Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Generate (or fetch the cached) `<repo-map>` block for `repo`, capped at `max_tokens`. Returns an
+/// EMPTY string on ANY failure (fail-soft, §3.9-A) so the caller simply omits the block. Cached by
+/// `(repo, git HEAD)` in-process; the python script ALSO disk-caches by SHA. The script path is
+/// resolved relative to the repo (the loop runs against a checkout that carries it). `--max-tokens`
+/// is pinned (the §3.9-A gotcha: headless workers have no chat-files → aider/RepoMapper would
+/// auto-inflate without an explicit cap).
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live dispatch loop + tests
+fn repo_map_block(repo: &Path, max_tokens: u32) -> String {
+    // Resolve the vendored script in the target repo. Absent → no map (fail-soft).
+    let script = repo.join("scripts/preflight/repomap/repomap.py");
+    if !script.is_file() {
+        return String::new();
+    }
+    let head = git_capture(repo, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let key = format!("{}@{}#{}", repo.to_string_lossy(), head, max_tokens);
+    if let Some(cached) = repo_map_memo().lock().unwrap().get(&key) {
+        return cached.clone();
+    }
+    // `uv run --no-project --script <script> <repo> --max-tokens N` → prints the <repo-map> block.
+    let out = std::process::Command::new("uv")
+        .args(["run", "--no-project", "--script"])
+        .arg(&script)
+        .arg(repo)
+        .args(["--max-tokens", &max_tokens.to_string()])
+        .env("PATH", supervisor::harness_path())
+        .current_dir(repo)
+        .output();
+    let block = match out {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.starts_with("<repo-map") {
+                s
+            } else {
+                String::new() // unexpected output → omit (fail-soft)
+            }
+        }
+        _ => String::new(), // uv missing / script error / non-zero exit → omit (fail-soft)
+    };
+    repo_map_memo().lock().unwrap().insert(key, block.clone());
+    block
+}
+
+/// Prepend the cached repo-map block (if any) ahead of a worker's wrapped task. Empty block → the
+/// task is returned unchanged (fail-soft). A trailing blank line separates the map from the task.
+/// Pure given the block → unit-tested. The seam §3.9-A names: every dispatched worker carries the map.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live dispatch loop + tests
+fn prepend_repo_map(block: &str, wrapped_task: &str) -> String {
+    if block.trim().is_empty() {
+        wrapped_task.to_string()
+    } else {
+        format!("{block}\n\n{wrapped_task}")
+    }
 }
 
 /// Wrap a worker's orchestrated subtask with the fan-in WRITE PROTOCOL — the SAME instruction
@@ -7578,6 +8368,16 @@ fn delegate_controller(
         ship_mode
     };
     let remediate_mode = remediate_mode && ship_mode; // moot without the ship gate
+    // P3 §3.9-A pre-flight repo-map (default ON): compute ONCE per run (cached by repo SHA), prepend
+    // to every dispatched worker's investigate prompt so the worker navigates instead of grep-
+    // thrashing. FAIL-SOFT — an empty block (uv/script absent or errored) simply omits the map.
+    // Pinned to 1500 tokens (the §3.9-A gotcha: headless workers have no chat-files → uncapped
+    // RepoMapper would auto-inflate). The per-loop preflight.repo_map toggle defaults ON; the
+    // controller has no LoopConfig handle, so it applies the default for every headless run here.
+    let repo_map = repo_map_block(Path::new(&repo), 1500);
+    if !repo_map.is_empty() {
+        say_back("[delegate] pre-flight repo-map attached to worker prompts");
+    }
     let mut dispatched_ids: Vec<String> = Vec::new();
     for d in &mapping.tasks {
         if d.task.trim().is_empty() || !planned.contains(&d.id) {
@@ -7587,7 +8387,7 @@ fn delegate_controller(
             say_back("[delegate] cancelled during spawn");
             return;
         }
-        let wrapped = delegate_wrap_task(&d.task, &dir, &d.id, write_mode);
+        let wrapped = prepend_repo_map(&repo_map, &delegate_wrap_task(&d.task, &dir, &d.id, write_mode));
         match spawn_headless_worker(&app, run_id, &d.id, &repo, &dir, &wrapped, harness, model.as_deref(), write_mode) {
             // spawn_headless_worker registers the worker in worker_registry itself (atomic with
             // the live-child insert) — the controller only tracks dispatched_ids for the manifest.
@@ -8195,6 +8995,13 @@ fn flywheel_tail(
                     // (`run_base_sha`), never the fold-mutated local `main`.
                     let risk_base = run_base_sha.as_deref().unwrap_or("main");
                     let folded_diff = git_capture(&integ_wt, &["diff", risk_base, "HEAD"]).unwrap_or_default();
+                    // P3 §3.7 dynamic sizer (SIGNAL-ONLY in this phase): pick the (model, effort) tier
+                    // the FUTURE fix/review worker (P5/P6) would run at, from the folded diff. The
+                    // security-surface result is an OVERRIDE → Hard. Logged for the operator now;
+                    // wired into the live fix/review worker model swap in P5/P6 (those workers don't
+                    // exist yet). CRAP input is 0 here (P3 CRAP is signal-only, not yet computed).
+                    let (sz_model, sz_effort) = size_diff(&folded_diff, false, 0).model_effort();
+                    say_back(&format!("[flywheel] sizer tier → {sz_model} / --effort {sz_effort} (signal-only in P3; fix/review worker model swap is P5/P6)"));
                     if diff_touches_security_surface(&folded_diff) {
                         say_back("[flywheel] PR HELD [REQUIRES-HUMAN-DESIGN] — the folded change touches a security / human-design surface (auth, secrets, DB migration, public API, infrastructure, or a cross-service boundary). Section-07 requires a human to design + open this PR after review: gh pr create --base main --head agent-teams/bridge-integ-<run>.");
                     } else {
@@ -8259,6 +9066,23 @@ fn flywheel_tail(
                 model: model.map(|s| s.to_string()).unwrap_or_default(), // pinned model ("" = harness default)
                 remediated,            // §6-v2: an autonomous remediation wave ran
                 remediation_wave,      // how many waves (≤ cap)
+                // P3 LOOP: tag the iteration with its originating loop (stamped by loop_iteration into
+                // delegate_loop_id before the controller spawned; "" for a one-shot manual run). The
+                // per-loop history view (parse_loop_run_history) filters delegate-runs.jsonl on this.
+                loop_id: app
+                    .state::<AppState>()
+                    .delegate_loop_id
+                    .lock()
+                    .unwrap()
+                    .clone(),
+                // P3 REMEMBER: a compact NON-AUTHORITATIVE held reason the next iteration's DEFINE
+                // preamble reads back so the loop converges. Empty on a Pass/advisory. Never re-trusted
+                // as a verdict — the next iteration always re-runs bridge_verdict.
+                held_reason: if res.wire == "pass" || res.wire == "advisory" {
+                    String::new()
+                } else {
+                    format!("{} ({:?})", res.label, res.held_kind)
+                },
             };
             append_delegate_run_record(&app.state::<AppState>().state_root, &record);
             // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
@@ -9672,6 +10496,8 @@ pub fn run() {
                 worker_registry: Mutex::new(HashMap::new()),
                 delegate_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 delegate_critique: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                // P3 LOOP: no loop tag at launch (loop_iteration stamps it per-fire).
+                delegate_loop_id: Mutex::new(String::new()),
                 headless_workers: Mutex::new(HashMap::new()),
             });
 
@@ -9895,6 +10721,16 @@ pub fn run() {
             // GUI path bypasses handle_socket_request's gate).
             delegate_gate_status,
             delegate_run_history,
+            // P3 saved-LOOP / routine system (DESIGN §3): CRUD + manual run + per-loop history.
+            // Always compiled; loop_run_now self-refuses with a clear error in a non-delegate-live
+            // build (the headless controller is the only wired runner path).
+            loop_list,
+            loop_create,
+            loop_update,
+            loop_delete,
+            loop_set_enabled,
+            loop_run_now,
+            loop_run_history,
             list_harness_models,
             delegate,
             delegate_stop,
@@ -13408,5 +14244,505 @@ mod notification_tests {
         assert!(next_focused.contains("a"), "prev advances even while focused");
         let (fire, _) = notifications_to_fire(&next_focused, &needs, false);
         assert!(fire.is_empty(), "unfocusing must not re-fire a block seen while focused");
+    }
+}
+
+// ═══════════════════════════════ P3 — saved-LOOP system tests ═══════════════════════════════
+#[cfg(test)]
+mod loop_p3_tests {
+    use super::*;
+
+    /// A throwaway state_root whose PARENT exists (siblings land there), cleaned up on drop.
+    struct Scratch {
+        root: PathBuf,
+    }
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let nonce = now_millis();
+            let parent = std::env::temp_dir().join(format!("at-loop-{tag}-{}-{nonce}", std::process::id()));
+            std::fs::create_dir_all(&parent).unwrap();
+            // state_root is a CHILD; siblings (loops.json etc.) land in `parent`.
+            Scratch { root: parent.join("agent-teams") }
+        }
+        fn root(&self) -> &Path {
+            &self.root
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Some(parent) = self.root.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    // ───────────────────────── loops.json round-trip ─────────────────────────
+
+    #[test]
+    fn loops_json_round_trips_whole_file() {
+        let s = Scratch::new("rt");
+        // Absent file → empty list (fail-soft).
+        assert!(read_loops(s.root()).is_empty());
+
+        let cfg = LoopConfig {
+            id: "loop-1".into(),
+            name: "Keep release green".into(),
+            goal: "@repo:agent-teams keep tests green".into(),
+            repo: "/r".into(),
+            workspace_id: "ws-1".into(),
+            runner: Runner::Delegate,
+            ship: true,
+            harness: "claude".into(),
+            model: Some("claude-opus-4-8".into()),
+            workers: 3,
+            concurrency: Concurrency::Serialized,
+            preflight: Preflight { repo_map: true, serena: false },
+            merge_target: "loop-integration".into(),
+            schedule: Schedule::Manual,
+            stop: StopCondition::UntilPass { max_iters: 3 },
+            gates_required: vec!["flywheel_ship".into()],
+            created_at: 100,
+            updated_at: 100,
+            enabled: true,
+            last_run: None,
+        };
+        write_loops(s.root(), std::slice::from_ref(&cfg)).unwrap();
+        let back = read_loops(s.root());
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0], cfg, "the whole config round-trips byte-for-byte through serde");
+    }
+
+    #[test]
+    fn loop_config_deserializes_exact_ui_payload() {
+        // GUARD against the P3 UI<->backend wire-format drift (the externally- vs internally-tagged
+        // enum bug): the EXACT JSON bridgeLoopConfigFromModal() emits must deserialize, with the
+        // {kind,...} internally-tagged Schedule/StopCondition shapes resolving correctly.
+        let ui = serde_json::json!({
+            "name": "t", "goal": "g", "repo": "/r", "workspace_id": "ws",
+            "runner": "delegate", "ship": true, "harness": "claude", "model": null, "workers": 3,
+            "concurrency": "serialized",
+            "preflight": { "repo_map": true, "serena": false },
+            "merge_target": "loop-integration",
+            "schedule": { "kind": "manual" },
+            "stop": { "kind": "until_pass", "max_iters": 3 },
+            "gates_required": [], "enabled": true
+        });
+        let cfg: LoopConfig =
+            serde_json::from_value(ui).expect("UI payload must deserialize into LoopConfig");
+        assert!(matches!(cfg.schedule, Schedule::Manual));
+        assert!(matches!(cfg.stop, StopCondition::UntilPass { max_iters: 3 }));
+        assert_eq!(cfg.runner, Runner::Delegate);
+        // the other tagged StopCondition shapes the config/edit UI can send:
+        let mi: StopCondition =
+            serde_json::from_value(serde_json::json!({"kind":"max_iters","n":5})).unwrap();
+        assert!(matches!(mi, StopCondition::MaxIters { n: 5 }));
+        let gm: StopCondition =
+            serde_json::from_value(serde_json::json!({"kind":"goal_met","check_goal":"x","max_iters":4}))
+                .unwrap();
+        assert!(matches!(gm, StopCondition::GoalMet { max_iters: 4, .. }));
+    }
+
+    #[test]
+    fn loops_json_preserves_unknown_fields_via_serde_default() {
+        // A file written by a FUTURE version carries an extra top-level field on a loop entry. The
+        // serde-default discipline must let it deserialize (the known fields survive); we do not error.
+        let s = Scratch::new("unknown");
+        let path = loops_path(s.root());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"[{"id":"loop-x","name":"n","future_field_we_dont_know":true,"goal":"g"}]"#,
+        )
+        .unwrap();
+        let back = read_loops(s.root());
+        assert_eq!(back.len(), 1, "an unknown field must not break deserialization");
+        assert_eq!(back[0].id, "loop-x");
+        assert_eq!(back[0].goal, "g");
+        // Missing fields default (merge_target → "loop-integration", repo_map → true).
+        assert_eq!(back[0].merge_target, "loop-integration");
+        assert!(back[0].preflight.repo_map);
+    }
+
+    #[test]
+    fn read_loops_fail_soft_on_malformed() {
+        let s = Scratch::new("malformed");
+        let path = loops_path(s.root());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json at all").unwrap();
+        assert!(read_loops(s.root()).is_empty(), "malformed loops.json → empty list, never an error");
+    }
+
+    // ───────────────────────── normalize / validate ─────────────────────────
+
+    #[test]
+    fn normalize_caps_workers_and_defaults_merge_target() {
+        let cfg = LoopConfig { workers: 99, merge_target: "  ".into(), ..Default::default() };
+        let n = normalize_loop_config(cfg).unwrap();
+        assert_eq!(n.workers, 10, "workers capped at 10");
+        assert_eq!(n.merge_target, "loop-integration", "blank merge_target defaults");
+    }
+
+    #[test]
+    fn normalize_refuses_bridge_with_a_non_manual_schedule() {
+        // §6 HARD CONSTRAINT: a live-panes (Bridge) loop must be Manual-only.
+        let cfg = LoopConfig {
+            runner: Runner::Bridge,
+            schedule: Schedule::Interval { every_secs: 300 },
+            ..Default::default()
+        };
+        let err = normalize_loop_config(cfg).unwrap_err();
+        assert!(err.contains("LOOP_BRIDGE_MANUAL_ONLY"), "got: {err}");
+        // Bridge + Manual is allowed.
+        let ok = LoopConfig { runner: Runner::Bridge, schedule: Schedule::Manual, ..Default::default() };
+        assert!(normalize_loop_config(ok).is_ok());
+    }
+
+    #[test]
+    fn merge_target_defaults_to_integration_branch_never_main() {
+        // §4.9: the loop NEVER targets main. Default + serde-default both yield loop-integration.
+        assert_eq!(loop_merge_target_default(), "loop-integration");
+        assert_eq!(LoopConfig::default().merge_target, ""); // raw Default::default() (not via serde)
+        // via serde-default (a real persisted file with the field omitted):
+        let c: LoopConfig = serde_json::from_str(r#"{"id":"x"}"#).unwrap();
+        assert_eq!(c.merge_target, "loop-integration");
+        assert_ne!(c.merge_target, "main");
+    }
+
+    // ───────────────────────── enum wire-format contract (UI agent builds against this) ─────────
+
+    #[test]
+    fn enums_serialize_snake_case_per_contract() {
+        assert_eq!(serde_json::to_string(&Runner::Bridge).unwrap(), r#""bridge""#);
+        assert_eq!(serde_json::to_string(&Runner::Delegate).unwrap(), r#""delegate""#);
+        assert_eq!(serde_json::to_string(&Concurrency::Serialized).unwrap(), r#""serialized""#);
+        assert_eq!(serde_json::to_string(&Concurrency::Parallel).unwrap(), r#""parallel""#);
+        // Schedule + StopCondition are INTERNALLY-tagged {kind,...} (matches the UI payload shape).
+        assert_eq!(serde_json::to_string(&Schedule::Manual).unwrap(), r#"{"kind":"manual"}"#);
+        let iv = serde_json::to_string(&Schedule::Interval { every_secs: 60 }).unwrap();
+        assert!(iv.contains(r#""kind":"interval""#) && iv.contains("every_secs"), "got: {iv}");
+        // StopCondition — every variant carries max_iters (the bounded-by-construction contract).
+        let up = serde_json::to_string(&StopCondition::UntilPass { max_iters: 5 }).unwrap();
+        assert!(up.contains("until_pass") && up.contains("max_iters"), "got: {up}");
+        let gm = serde_json::to_string(&StopCondition::GoalMet { check_goal: "g".into(), max_iters: 4 }).unwrap();
+        assert!(gm.contains("goal_met") && gm.contains("max_iters"), "got: {gm}");
+    }
+
+    #[test]
+    fn every_stop_condition_variant_carries_a_clamped_max_iters() {
+        assert_eq!(StopCondition::UntilPass { max_iters: 3 }.max_iters(), 3);
+        assert_eq!(StopCondition::MaxIters { n: 7 }.max_iters(), 7);
+        assert_eq!(StopCondition::GoalMet { check_goal: "g".into(), max_iters: 2 }.max_iters(), 2);
+        // clamp band [1, ceiling] — 0 floors to 1, a huge value ceils.
+        assert_eq!(StopCondition::MaxIters { n: 0 }.max_iters(), 1, "never 0 iterations");
+        assert_eq!(
+            StopCondition::MaxIters { n: 9_999 }.max_iters(),
+            LOOP_MAX_ITERS_CEILING,
+            "clamped to the hard ceiling — never unbounded"
+        );
+    }
+
+    // ───────────────────────── the bounded driver state machine (INJECTED verdicts) ─────────
+
+    #[test]
+    fn driver_stops_on_pass_and_advisory() {
+        // PASS (or advisory) → done, regardless of iteration budget.
+        assert_eq!(
+            loop_driver_step("pass", false, 0, 5, false, true),
+            LoopStep::Stop(LoopStop::Passed)
+        );
+        assert_eq!(
+            loop_driver_step("advisory", false, 0, 5, false, true),
+            LoopStep::Stop(LoopStop::Passed)
+        );
+    }
+
+    #[test]
+    fn driver_stops_terminally_on_reject() {
+        // REJECT = real test failure — terminal, never retried, even with budget + a fixable flag.
+        assert_eq!(
+            loop_driver_step("reject", true, 0, 5, false, true),
+            LoopStep::Stop(LoopStop::Rejected)
+        );
+    }
+
+    #[test]
+    fn driver_stops_on_non_fixable_hold() {
+        // A Hold that is NOT a fixable class (WorktreeGone / BaseUnknown) → terminal.
+        assert_eq!(
+            loop_driver_step("hold", false, 0, 5, false, true),
+            LoopStep::Stop(LoopStop::HeldTerminal)
+        );
+    }
+
+    #[test]
+    fn driver_continues_on_fixable_hold_with_budget_then_stops_at_max_iters() {
+        // fixable Hold + budget left → another iteration.
+        assert_eq!(
+            loop_driver_step("hold", true, 0, 3, false, true),
+            LoopStep::Continue
+        );
+        assert_eq!(
+            loop_driver_step("hold", true, 1, 3, false, true),
+            LoopStep::Continue
+        );
+        // last iteration (iter+1 == max_iters) with a still-fixable hold → STOP at the hard cap.
+        assert_eq!(
+            loop_driver_step("hold", true, 2, 3, false, true),
+            LoopStep::Stop(LoopStop::MaxIters)
+        );
+    }
+
+    #[test]
+    fn driver_max_iters_one_runs_exactly_once() {
+        // max_iters=1 → the single iteration runs, then STOP (no second wave even on a fixable hold).
+        assert_eq!(
+            loop_driver_step("hold", true, 0, 1, false, true),
+            LoopStep::Stop(LoopStop::MaxIters)
+        );
+    }
+
+    #[test]
+    fn driver_cancel_and_gate_off_dominate_every_verdict() {
+        // The kill-switch dominates even a fixable hold with budget.
+        assert_eq!(
+            loop_driver_step("hold", true, 0, 5, true, true),
+            LoopStep::Stop(LoopStop::Cancelled)
+        );
+        // A now-OFF required gate dominates (fail-closed), even on what would be a Pass.
+        assert_eq!(
+            loop_driver_step("pass", false, 0, 5, false, false),
+            LoopStep::Stop(LoopStop::GatesOff)
+        );
+        // cancel takes priority over gate-off (both stop; order is deterministic).
+        assert_eq!(
+            loop_driver_step("hold", true, 0, 5, true, false),
+            LoopStep::Stop(LoopStop::Cancelled)
+        );
+    }
+
+    #[test]
+    fn driver_never_constructs_a_pass_from_a_hold() {
+        // INVARIANT: no input combination turns a non-pass verdict into Passed. The driver can only
+        // Stop (terminal/cap/cancel/gate) or Continue — it NEVER fabricates a Pass.
+        for verdict in ["hold", "reject", "unverified", "garbage"] {
+            for fixable in [true, false] {
+                for cancelled in [true, false] {
+                    for gates_ok in [true, false] {
+                        let step = loop_driver_step(verdict, fixable, 0, 5, cancelled, gates_ok);
+                        assert_ne!(
+                            step,
+                            LoopStep::Stop(LoopStop::Passed),
+                            "verdict={verdict} fixable={fixable} cancelled={cancelled} gates_ok={gates_ok} must NEVER yield Passed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn held_reason_fixability_matches_the_inner_remediation_set() {
+        assert!(held_reason_is_fixable("HOLD (StaleBase)"));
+        assert!(held_reason_is_fixable("REPORT HELD (UncollectedEvidence)"));
+        assert!(!held_reason_is_fixable("HOLD (WorktreeGone)"));
+        assert!(!held_reason_is_fixable("HOLD (BaseUnknown)"));
+        assert!(!held_reason_is_fixable("REJECT (Reject)"));
+        assert!(!held_reason_is_fixable(""));
+    }
+
+    // ───────────────────────── §3.7 dynamic sizer tiers ─────────────────────────
+
+    #[test]
+    fn sizer_trivial_for_tiny_single_file_mechanical_diff() {
+        let diff = "diff --git a/src/x.rs b/src/x.rs\n+    let y = 1;\n-    let y = 0;\n";
+        assert_eq!(size_diff(diff, false, 0), SizeTier::Trivial);
+        assert_eq!(SizeTier::Trivial.model_effort(), ("claude-haiku-4-5", "low"));
+    }
+
+    #[test]
+    fn sizer_standard_for_moderate_single_file_diff() {
+        // > trivial LOC, single file, no block, no security surface → Standard.
+        let mut diff = String::from("diff --git a/src/x.rs b/src/x.rs\n");
+        for i in 0..40 {
+            diff.push_str(&format!("+    let v{i} = {i};\n"));
+        }
+        assert_eq!(size_diff(&diff, false, 0), SizeTier::Standard);
+        assert_eq!(SizeTier::Standard.model_effort(), ("claude-sonnet-4-6", "medium"));
+    }
+
+    #[test]
+    fn sizer_hard_for_large_or_multi_file_or_block() {
+        // multi-file → Hard.
+        let multi = "diff --git a/a.rs b/a.rs\n+x\ndiff --git a/b.rs b/b.rs\n+y\n";
+        assert_eq!(size_diff(multi, false, 0), SizeTier::Hard);
+        // large LOC → Hard.
+        let mut large = String::from("diff --git a/x.rs b/x.rs\n");
+        for i in 0..250 {
+            large.push_str(&format!("+line{i}\n"));
+        }
+        assert_eq!(size_diff(&large, false, 0), SizeTier::Hard);
+        // a Block-severity finding (P5 input) → Hard even on a tiny diff.
+        let tiny = "diff --git a/x.rs b/x.rs\n+a\n";
+        assert_eq!(size_diff(tiny, true, 0), SizeTier::Hard);
+        assert_eq!(SizeTier::Hard.model_effort(), ("claude-opus-4-8", "xhigh"));
+    }
+
+    #[test]
+    fn sizer_security_surface_overrides_to_hard_regardless_of_size() {
+        // A one-line edit to core/mcp (a PATH_MARKER) → Hard — efficiency never trumps the §07 gate.
+        let diff = "diff --git a/core/mcp/src/lib.rs b/core/mcp/src/lib.rs\n+// noop\n";
+        assert_eq!(size_diff(diff, false, 0), SizeTier::Hard);
+        // A `git push` content token on a tiny diff → Hard.
+        let push = "diff --git a/x.sh b/x.sh\n+git push origin main\n";
+        assert_eq!(size_diff(push, false, 0), SizeTier::Hard);
+    }
+
+    #[test]
+    fn sizer_crap_override_bumps_one_tier() {
+        // §3.10: max_touched_CRAP > 30 bumps one tier (Trivial → Standard).
+        let tiny = "diff --git a/x.rs b/x.rs\n+a\n";
+        assert_eq!(size_diff(tiny, false, 0), SizeTier::Trivial);
+        assert_eq!(size_diff(tiny, false, 31), SizeTier::Standard, "CRAP>30 bumps Trivial→Standard");
+        // at/under 30 does not bump.
+        assert_eq!(size_diff(tiny, false, 30), SizeTier::Trivial);
+    }
+
+    #[test]
+    fn diff_loc_and_files_counts_correctly() {
+        let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n+added\n-removed\n context\ndiff --git a/b.rs b/b.rs\n+x\n";
+        let (loc, files) = diff_loc_and_files(diff);
+        assert_eq!(files, 2);
+        assert_eq!(loc, 3, "the +/- hunk lines, excluding +++/--- headers + context");
+    }
+
+    // ───────────────────────── REMEMBER / DEFINE preamble ─────────────────────────
+
+    #[test]
+    fn define_preamble_empty_when_no_prior_held_iterations() {
+        let s = Scratch::new("preamble-empty");
+        // No history file → empty preamble; build_loop_define returns the bare goal.
+        let pre = loop_define_preamble(s.root(), "loop-1");
+        assert!(pre.is_empty());
+        assert_eq!(build_loop_define(&pre, "do the thing"), "do the thing");
+    }
+
+    #[test]
+    fn define_preamble_includes_prior_held_reasons_for_convergence() {
+        let s = Scratch::new("preamble");
+        // Seed delegate-runs.jsonl with two iterations of loop-1 (one held, one passed) + an
+        // unrelated loop's record that must NOT leak in.
+        let path = state_sibling(s.root(), "delegate-runs.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rec = |loop_id: &str, verdict: &str, held: &str| {
+            let r = DelegateRunRecord {
+                run_id: format!("r-{verdict}"),
+                ts_ms: 1,
+                repo: "/r".into(),
+                goal: "g".into(),
+                verdict: verdict.into(),
+                label: "L".into(),
+                path: "".into(),
+                pr_url: None,
+                usage: ClaudeUsage::default(),
+                workspace_id: "ws".into(),
+                initiator: "human".into(),
+                harness: "claude".into(),
+                model: "".into(),
+                remediated: false,
+                remediation_wave: 0,
+                loop_id: loop_id.into(),
+                held_reason: held.into(),
+            };
+            serde_json::to_string(&r).unwrap()
+        };
+        let body = format!(
+            "{}\n{}\n{}\n",
+            rec("loop-1", "hold", "HOLD (StaleBase)"),
+            rec("loop-2", "hold", "OTHER LOOP (StaleBase)"),
+            rec("loop-1", "hold", "HOLD (UncollectedEvidence)"),
+        );
+        std::fs::write(&path, body).unwrap();
+
+        let pre = loop_define_preamble(s.root(), "loop-1");
+        assert!(pre.contains("PRIOR LOOP ATTEMPTS"), "preamble framed as convergence guidance");
+        assert!(pre.contains("StaleBase"), "carries loop-1's held reason");
+        assert!(pre.contains("UncollectedEvidence"), "carries loop-1's second held reason");
+        assert!(!pre.contains("OTHER LOOP"), "must NOT leak another loop's history");
+        // build_loop_define prepends the preamble ahead of the goal.
+        let full = build_loop_define(&pre, "@repo:x fix it");
+        assert!(full.ends_with("@repo:x fix it"), "the base goal stays at the tail");
+        assert!(full.starts_with("PRIOR LOOP ATTEMPTS"));
+    }
+
+    // ───────────────────────── per-loop history filtering (loop_id, non-human filter) ─────────
+
+    #[test]
+    fn parse_loop_run_history_filters_by_loop_id_without_the_human_gate() {
+        // Two loops + an agent-initiated loop iteration that the HUMAN filter would hide but the
+        // per-loop view must still show (§3.2 mismatch note).
+        let mk = |loop_id: &str, initiator: &str, run: &str| {
+            let r = DelegateRunRecord {
+                run_id: run.into(),
+                ts_ms: 1,
+                repo: "/r".into(),
+                goal: "g".into(),
+                verdict: "hold".into(),
+                label: "L".into(),
+                path: "".into(),
+                pr_url: None,
+                usage: ClaudeUsage::default(),
+                workspace_id: "ws".into(),
+                initiator: initiator.into(),
+                harness: "claude".into(),
+                model: "".into(),
+                remediated: false,
+                remediation_wave: 0,
+                loop_id: loop_id.into(),
+                held_reason: "HOLD (StaleBase)".into(),
+            };
+            serde_json::to_string(&r).unwrap()
+        };
+        let body = format!(
+            "{}\n{}\n{}\n{}\n",
+            mk("loop-1", "human", "a"),
+            mk("loop-2", "human", "b"),
+            mk("loop-1", "agent", "c"), // agent-initiated — human filter would hide this
+            mk("", "human", "d"),        // a one-shot manual run (no loop) — excluded from any loop view
+        );
+        let h = parse_loop_run_history(&body, "loop-1");
+        let ids: Vec<&str> = h.iter().map(|r| r.run_id.as_str()).collect();
+        // newest-first: the agent-initiated 'c' THEN the human 'a'; 'b'/'d' excluded.
+        assert_eq!(ids, vec!["c", "a"], "per-loop view shows every iteration of loop-1 regardless of initiator");
+        // An empty loop_id never matches (one-shot runs are not a loop view).
+        assert!(parse_loop_run_history(&body, "").is_empty());
+    }
+
+    #[test]
+    fn delegate_run_record_loop_id_is_serde_default_byte_compatible() {
+        // A pre-P3 record (no loop_id / held_reason) must still deserialize (the byte-compat guarantee).
+        let old = r#"{"run_id":"r1","verdict":"pass","initiator":"human"}"#;
+        let r: DelegateRunRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(r.run_id, "r1");
+        assert_eq!(r.loop_id, "", "omitted loop_id → default empty");
+        assert_eq!(r.held_reason, "", "omitted held_reason → default empty");
+    }
+
+    // ───────────────────────── repo-map prepend (fail-soft) ─────────────────────────
+
+    #[test]
+    fn prepend_repo_map_is_fail_soft_on_empty_block() {
+        assert_eq!(prepend_repo_map("", "the task"), "the task", "empty block → task unchanged");
+        assert_eq!(prepend_repo_map("   ", "the task"), "the task", "whitespace block → task unchanged");
+        let withmap = prepend_repo_map("<repo-map>...</repo-map>", "the task");
+        assert!(withmap.starts_with("<repo-map>"), "map leads");
+        assert!(withmap.ends_with("the task"), "task follows");
+    }
+
+    #[test]
+    fn repo_map_block_fail_soft_when_script_absent() {
+        // A repo without the vendored script → empty block (never errors, never blocks the run).
+        let s = Scratch::new("nomap");
+        std::fs::create_dir_all(s.root()).unwrap();
+        assert_eq!(repo_map_block(s.root(), 1500), "", "absent script → empty block (fail-soft)");
     }
 }

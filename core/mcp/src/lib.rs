@@ -649,6 +649,16 @@ pub struct McpConfig {
     /// the other flywheel gates. File-only, not LLM-settable.
     #[serde(default)]
     pub flywheel_critique: bool,
+    /// LOOP scheduler AUTONOMY gate (§4.6): when `true`, the schedulable saved-LOOP system may
+    /// AUTO-FIRE an iteration (the scheduler's ability to re-trigger the unified controller without a
+    /// human pressing a button each time). Default `false` — a fresh install NEVER auto-fires a loop
+    /// even when the rest of the stack is armed. This gates the SCHEDULER's re-trigger authority ONLY;
+    /// every in-controller capability (write/ship/remediate) stays enforced by its own gate as today.
+    /// Re-read each iteration so flipping it OFF terminates the loop at the next boundary. The durable
+    /// (unattended) scheduler tier additionally requires a non-empty repo-pin. File-only, not
+    /// LLM-settable; the scheduler itself (timer/launchd) is P4+ — this is the gate it will consult.
+    #[serde(default)]
+    pub loop_autonomy: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -660,7 +670,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false }
     }
 }
 
@@ -1323,6 +1333,34 @@ mod tests {
         let c = read_mcp_config(s.path());
         assert!(!c.allow_mutations);
         assert!(c.http_enabled);
+    }
+
+    #[test]
+    fn mcp_config_loop_autonomy_defaults_off_and_round_trips() {
+        // §4.6: the loop scheduler arm — file-only, default OFF, fail-closed like every other gate.
+        let d = McpConfig::default();
+        assert!(!d.loop_autonomy, "fresh install never auto-fires a loop");
+
+        let s = Scratch::new("mcp-config-loop-autonomy");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent ⇒ SAFE default (never fails open).
+        assert!(!read_mcp_config(s.path()).loop_autonomy);
+        // Malformed ⇒ SAFE default.
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).loop_autonomy);
+        // Missing field on a real config ⇒ serde default false (byte-compatible with old files).
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).loop_autonomy);
+        // An explicit true round-trips, independent of the other gates.
+        fs::write(&p, r#"{"loop_autonomy":true}"#).unwrap();
+        let c = read_mcp_config(s.path());
+        assert!(c.loop_autonomy);
+        assert!(!c.allow_mutations, "loop_autonomy is independent of allow_mutations");
+        // Serialize → re-read preserves it (the read-modify-write discipline relies on this).
+        let body = serde_json::to_string_pretty(&c).unwrap();
+        let c2: McpConfig = serde_json::from_str(&body).unwrap();
+        assert_eq!(c, c2);
+        assert!(c2.loop_autonomy);
     }
 
     #[test]

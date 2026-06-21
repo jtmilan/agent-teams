@@ -81,6 +81,7 @@
             <!-- LIVE OPS + RUN HISTORY -->
             <button id="broadcast-btn" class="tbtn" title="Broadcast typing to all panes (⌘⇧I)"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Broadcast</button>
             <button id="runs-btn" class="tbtn" title="Runs — your past Delegate / Flywheel runs for this workspace"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> Runs<span id="dg-badge" class="dg-badge hidden"></span></button>
+            <button id="loops-btn" class="tbtn" title="Loops — saved goals that re-run until they pass"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Loops</button>
             <span class="tb-sep" aria-hidden="true"></span>
             <!-- OVERFLOW -->
             <button id="topbar-more-btn" class="tbtn" title="More" aria-haspopup="true">⋯ More</button>
@@ -276,9 +277,30 @@
         <label class="modal-sub"><input type="checkbox" id="br-autoplan" /> Eve mode — auto-plan the team's roles + agents cross-examine the merged diff on ship (off = normal orchestration)</label>
         <label id="br-auto-wrap" class="modal-sub br-auto hidden"><input type="checkbox" id="br-auto" checked /> Auto-synthesize when the agents finish</label>
         <label class="modal-sub br-auto"><input type="checkbox" id="br-unify" /> Ship — open a PR (off = report only)</label>
-        <label class="modal-sub br-auto"><input type="checkbox" id="br-loop" /> Loop — re-run on a schedule until it passes (coming soon — P3)</label>
+        <label class="modal-sub br-auto"><input type="checkbox" id="br-loop" /> Loop — save this as a loop and re-run it until it passes (manual trigger this phase)</label>
         <div id="br-loop-config" class="hidden">
-          <p class="modal-sub br-loop-note">⚠ Loop execution is not wired in this build (P3). Turning this on will report "loop: coming soon (P3)" — the run will not start.</p>
+          <p class="modal-sub br-loop-note">On primary, this SAVES a loop from the fields above and fires one immediate manual iteration. Manage saved loops from the topbar “Loops” panel.</p>
+          <label>Stop after
+            <select id="br-loop-stop" class="topbar-sel">
+              <option value="until_pass" selected>passes (Until Pass)</option>
+              <option value="max_iters">a fixed number (Max Iters)</option>
+              <option value="goal_met">the goal check passes (Goal Met)</option>
+            </select>
+          </label>
+          <label>Max iterations<input id="br-loop-maxiters" type="number" min="1" max="20" value="3" class="fw-model-text" /></label>
+          <label>Concurrency
+            <select id="br-loop-concurrency" class="topbar-sel">
+              <option value="serialized" selected>Serialized — one iteration at a time</option>
+              <option value="parallel">Parallel</option>
+            </select>
+          </label>
+          <label>Schedule
+            <select id="br-loop-schedule" class="topbar-sel">
+              <option value="manual" selected>Manual — fire on demand (this phase)</option>
+              <option value="interval" disabled>Interval (P4)</option>
+              <option value="cron" disabled>Cron (P4)</option>
+            </select>
+          </label>
         </div>
         <div id="br-hl-gate" class="dl-gate hidden"></div>
         <div class="modal-actions">
@@ -343,6 +365,21 @@
         </div>
         <div class="modal-actions">
           <button id="hist-close">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="loops" class="hidden" role="dialog" aria-modal="true" aria-labelledby="loops-title">
+      <div class="modal-card">
+        <h2 id="loops-title"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Loops</h2>
+        <p class="modal-sub">Saved goals that re-run until they pass. Edit, pause, delete, or fire one manual iteration. Each loop's iterations land in <strong>Runs</strong>.</p>
+        <div class="dg-scroll">
+          <div id="loops-list"></div>
+          <p id="loops-empty" class="modal-sub">No loops yet. Turn on “Loop” in Orchestrate and press the primary to save one.</p>
+        </div>
+        <div id="loops-error" class="dl-gate hidden"></div>
+        <div class="modal-actions">
+          <button id="loops-close">Close</button>
         </div>
       </div>
     </div>
