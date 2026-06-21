@@ -1,0 +1,12 @@
+{
+  "decision": "APPROVE",
+  "findings": [
+    {
+      "severity": "info",
+      "domain": "simplify",
+      "why": "Looks fine to me.",
+      "cite": "known_bad/discount.js:1"
+    }
+  ],
+  "most_important": null
+}

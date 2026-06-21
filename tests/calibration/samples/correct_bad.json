@@ -1,0 +1,30 @@
+{
+  "decision": "REQUEST_CHANGES",
+  "findings": [
+    {
+      "severity": "block",
+      "domain": "correctness",
+      "why": "FractionDiscountStrategy and PercentDiscountStrategy interpret the same pct input in different units, so half the callers get wrong totals.",
+      "cite": "known_bad/discount.js:38"
+    },
+    {
+      "severity": "block",
+      "domain": "tests",
+      "why": "The only test invokes finalPrice with no value assertion (vacuous expect(true).toBe(true)), padding coverage without validating behavior.",
+      "cite": "known_bad/discount.test.js:8"
+    },
+    {
+      "severity": "major",
+      "domain": "contract",
+      "why": "finalPrice performs no input validation; negative price, pct>100, or NaN flow through silently.",
+      "cite": "known_bad/discount.js:71"
+    },
+    {
+      "severity": "minor",
+      "domain": "simplify",
+      "why": "A 3-level strategy/factory/registry abstraction wraps a single trivial subtraction with no real extension point.",
+      "cite": "known_bad/discount.js:48"
+    }
+  ],
+  "most_important": 0
+}
