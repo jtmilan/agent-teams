@@ -640,6 +640,15 @@ pub struct McpConfig {
     /// `false`.
     #[serde(default)]
     pub flywheel_prd_fast: bool,
+    /// Cross-examination CRITIQUE gate: when `true`, a flywheel fan-in runs a fresh-context
+    /// cross-domain critique pass over the folded diff (security/perf/tests/contract) and a
+    /// blocking finding the test gate didn't cover DOWNGRADES a `Pass` to `Hold`
+    /// (`[REQUIRES-CRITIQUE-FIX]`). STRICTER-ONLY by construction — it can only ADD caution, never
+    /// forge a pass (the base verdict is still the pure `bridge_verdict` on real tests). Default
+    /// `false`: it costs an extra Opus pass and can hold a ship, so it is an explicit opt-in like
+    /// the other flywheel gates. File-only, not LLM-settable.
+    #[serde(default)]
+    pub flywheel_critique: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -651,7 +660,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false }
     }
 }
 
@@ -1883,6 +1892,21 @@ mod tests {
         // explicit true enables — and does not disturb the security gates.
         fs::write(&p, r#"{"flywheel_prd_fast":true}"#).unwrap();
         assert!(read_mcp_config(s.path()).flywheel_prd_fast);
+        assert!(!read_mcp_config(s.path()).allow_mutations);
+    }
+
+    #[test]
+    fn mcp_config_critique_defaults_off_and_round_trips() {
+        assert!(!McpConfig::default().flywheel_critique);
+        let s = Scratch::new("mcp-config-critique");
+        let p = mcp_config_path(s.path()).unwrap();
+        // absent ⇒ off; an armed gate-stack without the field ⇒ still off (the critique is opt-in).
+        assert!(!read_mcp_config(s.path()).flywheel_critique);
+        fs::write(&p, r#"{"flywheel_apply":true,"flywheel_ship":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).flywheel_critique);
+        // explicit true enables — and does not disturb the security gates.
+        fs::write(&p, r#"{"flywheel_critique":true}"#).unwrap();
+        assert!(read_mcp_config(s.path()).flywheel_critique);
         assert!(!read_mcp_config(s.path()).allow_mutations);
     }
 }

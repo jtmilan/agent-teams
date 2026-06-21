@@ -3471,6 +3471,9 @@ let bridgeAuto = (localStorage.getItem("at_bridge_auto") !== "0"); // default ON
 // When ON, a finished synthesis reveals a "Run Flywheel" button that loads the synthesized
 // PRD into the (triple-gated) Flywheel goal so the human can ship it as a coordinated PR.
 let bridgeUnify = (localStorage.getItem("at_bridge_unify") === "1");
+// Feature toggle (default OFF → orchestration stays byte-identical when off): the eve Team
+// Planner auto-assigns per-pane roles ONLY when this is on. Persisted; wired to #br-autoplan.
+let bridgeAutoPlan = (localStorage.getItem("at_bridge_autoplan") === "1");
 let bridgePrdPath = null; // abs path of the last synthesized PRD (carried into the seam)
 let bridgeSpawnHarnesses = ["claude"]; // multi-select team harnesses for auto-spawn (round-robin)
 let bridgeSpawnCount = 3;              // auto-spawn team size
@@ -3498,6 +3501,11 @@ let bcState = initialChat();
 //   prd        → "Run Flywheel →"      (ship mode only — hand the PRD to the gated Flywheel)
 //   spawn      → hidden (the spawn UI has its own button)
 let bridgePhase = "idle";
+// Bumped on Cancel / modal reopen to invalidate an in-flight planner: the ~90s Opus planner
+// runs async, so a late result from a cancelled/superseded run must NOT flip the modal back to
+// a preview or leave it stuck on "Planning…". synthesizeBridge captures the token at start and
+// only applies its result + phase if it's still the latest.
+let bridgePlanToken = 0;
 const BR_PHASE_LABEL = {
   idle: "Plan tasks →",
   planning: "Planning…",
@@ -3958,6 +3966,7 @@ function openBridge() {
   }
   // normal orchestrate view: spawn UI hidden, primary button starts at "Plan tasks".
   document.getElementById("br-spawn")?.classList.add("hidden");
+  bridgePlanToken++; // a fresh open invalidates any in-flight planner from a prior open
   setBridgePhase("idle");
   renderBridgePaneRows(panes);
   // GOAL = a persistent DRAFT, not per-open scratch: Cancel→reopen used to blank it,
@@ -4198,7 +4207,7 @@ async function submitDelegate() {
   if (fire) { fire.disabled = true; fire.textContent = "Delegating…"; }
   try {
     // camelCase args → Tauri maps them to the snake_case Rust params (parent_id/max_workers).
-    const res = await invoke("delegate", { parentId, goal, maxWorkers: dlWorkers, depth: 1, workspaceId: paneOwner(parentId) || "" });
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: dlWorkers, depth: 1, workspaceId: paneOwner(parentId) || "", critique: bridgeAutoPlan });
     const runId = res && res.run_id ? res.run_id : null;
     const n = res && res.workers != null ? res.workers : dlWorkers;
     showToast(`Delegated to ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch them in Delegations.`);
@@ -4476,7 +4485,7 @@ async function submitFlywheel() {
     // Phase 0 rides the SAME delegate command. camelCase → snake_case Rust params.
     // harness/model = the operator's per-run worker choice (blank model → harness account default).
     const model = (fwModelTextEl()?.value || "").trim();
-    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1, harness: fwHarness, model: model || null, workspaceId: paneOwner(parentId) || "" });
+    const res = await invoke("delegate", { parentId, goal, maxWorkers: fwWorkers, depth: 1, harness: fwHarness, model: model || null, workspaceId: paneOwner(parentId) || "", critique: bridgeAutoPlan });
     const runId = res && res.run_id ? res.run_id : null;
     const n = res && res.workers != null ? res.workers : fwWorkers;
     showToast(`Flywheel cycle started — ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch it in Delegations; the result card lands when it settles.`);
@@ -4625,13 +4634,15 @@ async function synthesizeBridge() {
   setBridgePhase("planning");
   resetBridgePreview();
   resetBridgePlan(); // a fresh plan recomputes every role → drop the prior overlay first
+  const myToken = ++bridgePlanToken; // Cancel/reopen invalidates this run → a late result is discarded
   let planned = false;
   try {
     // 17-01: pass the active workspace's repo so a Scout/Coordinator synthesis pass
     // runs ROOTED at the target repo (not $HOME) and can actually read it. Optional —
     // a missing repo falls back to $HOME (today's behavior).
     const orchRepo = (activeWs && workspaces[activeWs] && workspaces[activeWs].repo) || undefined;
-    const dispatch = await invoke("orchestrate", { panes, goal, repo: orchRepo });
+    const dispatch = await invoke("orchestrate", { panes, goal, repo: orchRepo, autoPlan: bridgeAutoPlan });
+    if (myToken !== bridgePlanToken) return; // cancelled/superseded during the await → discard this result
     // 07-04: `orchestrate` now returns {two_wave, tasks}. Back-compat: a bare array (older
     // backend) → two_wave=false (single-wave). Capture the run-level flag for dispatchBridge.
     const tasks = Array.isArray(dispatch) ? dispatch : (dispatch && dispatch.tasks) || [];
@@ -4685,7 +4696,9 @@ async function synthesizeBridge() {
     err.textContent = "Planning failed: " + String(e);
   } finally {
     // next click: send the previewed tasks; a failed/empty plan returns to "Plan tasks".
-    setBridgePhase(planned ? "preview" : "idle");
+    // Only the LATEST plan owns the phase — a cancelled/superseded run must NOT flip the UI
+    // (otherwise a late planner result reopens a stale preview, or leaves a stuck "Planning…").
+    if (myToken === bridgePlanToken) setBridgePhase(planned ? "preview" : "idle");
   }
 }
 
@@ -5283,6 +5296,17 @@ if (bcUnifyEl) {
     else { bridgeUnify = bcUnifyEl.checked; try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {} }
   };
 }
+// Feature toggle: the eve Team Planner (auto-role assignment). Default OFF → original manual
+// orchestration. Restores persisted state on load; persists on change. `bridgeAutoPlan` is read
+// in synthesizeBridge and passed to the `orchestrate` command as `autoPlan`.
+const brAutoPlanEl = document.getElementById("br-autoplan");
+if (brAutoPlanEl) {
+  brAutoPlanEl.checked = bridgeAutoPlan;
+  brAutoPlanEl.onchange = () => {
+    bridgeAutoPlan = brAutoPlanEl.checked;
+    try { localStorage.setItem("at_bridge_autoplan", bridgeAutoPlan ? "1" : "0"); } catch (_) {}
+  };
+}
 // W3: project every #br-note / #br-error write into the chat (MutationObserver — zero
 // call-site edits, future sites covered). Dedupe identical text so the 2.5s poll's
 // rewrite of the same progress line can't flood the thread.
@@ -5304,7 +5328,17 @@ if (bcUnifyEl) {
   }).observe(errEl, { childList: true, characterData: true, subtree: true });
 }
 const brCancelEl = document.getElementById("br-cancel");
-if (brCancelEl) brCancelEl.onclick = () => closeBridge();
+if (brCancelEl) brCancelEl.onclick = () => {
+  // Cancel actually cancels: invalidate any in-flight planner (so its late result can't flip the
+  // modal back / leave it stuck on "Planning…"), and reset a PRE-DISPATCH phase to idle so a
+  // reopen is clean. A live run (running/ready/prd) is left intact — the dock keeps tracking it.
+  bridgePlanToken++;
+  if (bridgePhase === "planning" || bridgePhase === "preview" || bridgePhase === "idle") {
+    resetBridgePreview();
+    setBridgePhase("idle");
+  }
+  closeBridge();
+};
 // ONE primary button — the click means whatever the current phase says it means.
 // (prd = the UNIFY seam: load the PRD into the gated Flywheel; the human still fires there.)
 const brPrimaryEl = document.getElementById("br-primary");
