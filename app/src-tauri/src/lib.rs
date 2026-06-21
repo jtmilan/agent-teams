@@ -7340,19 +7340,42 @@ fn loop_list(state: tauri::State<AppState>) -> Vec<LoopConfig> {
     loops
 }
 
-/// `loop_create` — SERVER-MINTS the id (append-only; NEVER trusts a client id, same posture as
-/// `task_create`), stamps created_at/updated_at, normalizes, and appends. Returns the new id.
+/// A loop's STABLE identity, derived from its (repo, goal) — NOT a timestamp. Two saves of the same
+/// goal on the same repo yield the SAME id, so the PR-idempotency branch `loop/<id>/<base>` is stable
+/// across fires and the within-loop dedup reuses the open PR (kills the duplicate-PR-per-Start-cycle
+/// bug, where a fresh `loop-<now_millis()>` id each fire produced a new branch the dedup never matched).
+/// DefaultHasher is fixed-seed → deterministic across processes/builds; non-crypto is fine for an id.
+fn stable_loop_id(repo: &str, goal: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    repo.trim().hash(&mut h);
+    "\u{1f}".hash(&mut h); // domain separator so ("ab","c") and ("a","bc") never collide
+    goal.trim().hash(&mut h);
+    sanitize_run_label(&format!("loop-{:016x}", h.finish()))
+}
+
+/// `loop_create` — SERVER-DERIVES a STABLE id from (repo, goal) (NEVER trusts a client id), stamps
+/// created_at/updated_at, normalizes, and UPSERTS. Re-creating the same (repo, goal) loop updates it
+/// in place (so re-running the same goal reuses ONE PR-idempotency branch, not a duplicate per fire).
+/// Returns the id.
 #[tauri::command]
 fn loop_create(state: tauri::State<AppState>, cfg: LoopConfig) -> Result<String, String> {
     let mut cfg = normalize_loop_config(cfg)?;
-    // Server-mint the id — overwrite ANY client-supplied value (append-only genesis).
-    let id = sanitize_run_label(&format!("loop-{}", now_millis()));
+    // STABLE identity: a loop IS its (repo, goal). Server-derived — a client-supplied id is ignored.
+    let id = stable_loop_id(&cfg.repo, &cfg.goal);
     let ts = now_millis();
     cfg.id = id.clone();
-    cfg.created_at = ts;
     cfg.updated_at = ts;
     let mut loops = read_loops(&state.state_root);
-    loops.push(cfg);
+    // UPSERT by the stable id: same (repo, goal) → update in place (preserve the original created_at),
+    // never append a duplicate row.
+    if let Some(existing) = loops.iter_mut().find(|l| l.id == id) {
+        cfg.created_at = existing.created_at;
+        *existing = cfg;
+    } else {
+        cfg.created_at = ts;
+        loops.push(cfg);
+    }
     write_loops(&state.state_root, &loops)?;
     Ok(id)
 }
@@ -17211,6 +17234,20 @@ mod loop_p3_tests {
         assert_ne!(b1, loop_branch_key("loop-xyz", "deadbeefcafef00d1234"));
         // Empty base → a stable "nobase" marker (the within-loop glob still dedups).
         assert_eq!(loop_branch_key("loop-q", ""), "loop/loop-q/nobase");
+    }
+
+    #[test]
+    fn stable_loop_id_is_deterministic_per_repo_goal() {
+        // A loop's identity is (repo, goal): same input → same id (so re-running the same goal reuses
+        // ONE PR-idempotency branch, not a duplicate per fire). Trim-insensitive; repo XOR goal change
+        // → different id; domain-separated so concatenation can't collide.
+        let a = stable_loop_id("/r/repo", "optimize count_unique");
+        assert_eq!(a, stable_loop_id("/r/repo", "optimize count_unique"), "same (repo,goal) → same id");
+        assert_eq!(a, stable_loop_id(" /r/repo ", "  optimize count_unique  "), "trim-insensitive");
+        assert_ne!(a, stable_loop_id("/r/repo", "optimize count_distinct"), "different goal → different id");
+        assert_ne!(a, stable_loop_id("/r/other", "optimize count_unique"), "different repo → different id");
+        assert_ne!(stable_loop_id("ab", "c"), stable_loop_id("a", "bc"), "domain-separated (no concat collision)");
+        assert!(a.starts_with("loop-"), "branch-safe id prefix");
     }
 
     // ───────────────────────── bounded re-fire decision (scheduler_decide) ─────────────────────────
