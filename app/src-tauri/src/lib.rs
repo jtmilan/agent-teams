@@ -4917,160 +4917,92 @@ async fn bridge_synthesize(
     let run_label = sanitize_run_label(
         &dirp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "run".into()),
     );
-    let dirp_for_fold = dirp.clone();
-    // Gather machine git-truth per pane + run the authoritative test ONCE (blocking →
-    // own thread), then build the ground-truthed P0-C prompt.
-    let goal_for_prompt = goal.clone();
-    // 07-06 (D57): gather truth + the authoritative TEST VERDICT, compute the deterministic
-    // BridgeVerdict BEFORE the LLM, and return (prompt, verdict, held-reason) so the caller
-    // routes the WRITTEN FILENAME on the verdict (the gate). The doc is synthesized on EVERY
-    // verdict — the human reads it even when the run is held.
-    let (prompt, verdict, held_reason, evidence) =
-        tauri::async_runtime::spawn_blocking(move || -> (String, BridgeVerdict, String, String) {
-            let gr = git_root.unwrap_or_else(|| PathBuf::from("."));
-            let truth: Vec<PaneTruth> = pane_wts
-                .iter()
-                .map(|(id, wt)| match wt {
-                    Some(w) => gather_pane_truth(&gr, id, w),
-                    None => PaneTruth {
-                        pane: id.clone(),
-                        worktree_found: false,
-                        head: "—".into(),
-                        base_vs_main: "no live worktree in this session — claims UNVERIFIABLE".into(),
-                        diff_stat: "—".into(),
-                        status: "—".into(),
-                    },
-                })
-                .collect();
-            // RE-FOLD AT SYNTHESIS (2026-06-10, third live sighting of the late-commit
-            // race): panes commit AFTER writing their reports, and an integration tree
-            // assembled at report-settle misses those commits — the authoritative test
-            // then runs on a tree MISSING real work, every claim downgrades to CLAIMED,
-            // and the verdict HOLDs honest-but-useless (ws88656x0-p1, ws44178x1-p3).
-            // The branches ARE the coordination/reporting channel (machine ground truth,
-            // never a self-report) — so fold them HERE, at the last moment before the
-            // test, guaranteeing the tested tree == the panes' work as it exists NOW.
-            // A pure recon run (no branch carries a commit) skips this entirely.
-            let mut fold_note = String::new();
-            let mut refreshed: Option<PathBuf> = None;
-            {
-                let committed = panes_with_commits(&gr, &pane_ids);
-                if !committed.is_empty() {
-                    let res = assemble_integration_blocking(
-                        &gr,
-                        &format!("bridge-integ-{run_label}"),
-                        &committed,
-                    );
-                    if let Some(wt) = &res.worktree {
-                        let body = serde_json::json!({ "worktree": wt }).to_string();
-                        let _ = std::fs::write(integration_marker_path(&dirp_for_fold), body);
-                        refreshed = Some(PathBuf::from(wt));
-                        fold_note = format!(
-                            "INTEGRATION (re-folded at synthesis from the pane branches as they exist NOW): folded [{}]{}{}\n",
-                            committed.join(", "),
-                            if res.conflicts.is_empty() { String::new() } else {
-                                format!("; {} file(s) CONFLICTED — conflicting branch(es) SKIPPED, their work is NOT in the tested tree", res.conflicts.len())
-                            },
-                            if res.skipped.is_empty() { String::new() } else {
-                                format!("; skipped: {}", res.skipped.iter().map(|s| format!("{} ({})", s.pane, s.why)).collect::<Vec<_>>().join(", "))
-                            },
-                        );
-                    } else {
-                        fold_note = format!(
-                            "INTEGRATION re-fold degraded ({}) — testing the prior target\n",
-                            res.note
-                        );
-                    }
+    // PR #26 FIX: bridge two-wave now cross-examines too — `critique_armed` reads the SAME
+    // `state.delegate_critique || mcp.flywheel_critique` as delegate. Resolved here (state is
+    // live) and moved into the single spawn_blocking below.
+    let critique_on = state.delegate_critique.load(std::sync::atomic::Ordering::SeqCst)
+        || read_mcp_config(&state.state_root).flywheel_critique;
+    let goal_for_core = goal.clone();
+    let dirp_for_core = dirp.clone();
+    // ONE spawn_blocking wrapping the WHOLE sync core (P1 §1.5 step 4 — collapse the prior THREE
+    // spawn_blocking into one). Inside: gather machine git-truth per pane, do the synthesis-time
+    // RE-FOLD (the late-commit-race fix — MUST stay, §1.6b), build `RepoTarget.refreshed_fold`, and
+    // call `synthesize_core` (which owns test → verdict → critique → prompt → synth → escalate →
+    // route → write). The core is sync; this adapter handles Send-safety + maps to Result<String>.
+    let write_path = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+        let gr = git_root.unwrap_or_else(|| PathBuf::from("."));
+        let truth: Vec<PaneTruth> = pane_wts
+            .iter()
+            .map(|(id, wt)| match wt {
+                Some(w) => gather_pane_truth(&gr, id, w),
+                None => PaneTruth {
+                    pane: id.clone(),
+                    worktree_found: false,
+                    head: "—".into(),
+                    base_vs_main: "no live worktree in this session — claims UNVERIFIABLE".into(),
+                    diff_stat: "—".into(),
+                    status: "—".into(),
+                },
+            })
+            .collect();
+        // RE-FOLD AT SYNTHESIS (2026-06-10, third live sighting of the late-commit race):
+        // panes commit AFTER writing their reports, and an integration tree assembled at
+        // report-settle misses those commits — the authoritative test then runs on a tree
+        // MISSING real work, every claim downgrades to CLAIMED, and the verdict HOLDs
+        // honest-but-useless (ws88656x0-p1, ws44178x1-p3). The branches ARE the coordination/
+        // reporting channel (machine ground truth, never a self-report) — so fold them HERE,
+        // at the last moment before the test, guaranteeing the tested tree == the panes' work
+        // as it exists NOW. A pure recon run (no branch carries a commit) skips this entirely.
+        // CRITICAL (§1.6b): without this re-fold a green verdict can run against a tree missing
+        // real late commits → a SILENT FALSE PASS.
+        let mut refreshed: Option<PathBuf> = None;
+        {
+            let committed = panes_with_commits(&gr, &pane_ids);
+            if !committed.is_empty() {
+                let res = assemble_integration_blocking(
+                    &gr,
+                    &format!("bridge-integ-{run_label}"),
+                    &committed,
+                );
+                if let Some(wt) = &res.worktree {
+                    let body = serde_json::json!({ "worktree": wt }).to_string();
+                    let _ = std::fs::write(integration_marker_path(&dirp_for_core), body);
+                    refreshed = Some(PathBuf::from(wt));
                 }
             }
-            // AC-5: freshest fold wins; else the earlier assembly; else main (07-01).
-            let test_target = refreshed.as_deref().or(integ_target.as_deref()).unwrap_or(&gr);
-            let mut test_outcome = run_authoritative_tests(test_target);
-            if !fold_note.is_empty() {
-                test_outcome.body = format!("{fold_note}{}", test_outcome.body);
-            }
-            let verdict = bridge_verdict(test_outcome.verdict, &truth);
-            // a concise, human-readable held reason for the banner (the body carries detail).
-            let held_reason = match verdict {
-                BridgeVerdict::Reject => "authoritative tests FAILED — this run is not shippable".to_string(),
-                BridgeVerdict::Hold => {
-                    let contradicted: Vec<&str> = truth
-                        .iter()
-                        .filter(|t| pane_truth_contradicted(t))
-                        .map(|t| t.pane.as_str())
-                        .collect();
-                    if !contradicted.is_empty() {
-                        format!(
-                            "tree unverifiable/stale for: {} — human review required",
-                            contradicted.join(", ")
-                        )
-                    } else {
-                        "authoritative tests are UNVERIFIED — human review required".to_string()
-                    }
-                }
-                BridgeVerdict::Pass => String::new(),
-            };
-            // #1: the authoritative test block is the machine evidence the independent
-            // adversary weighs — clone it out before it is moved into the prompt.
-            let evidence = test_outcome.body.clone();
-            let prompt = build_synthesis_prompt(
-                &goal_for_prompt,
-                &docs,
-                &truth,
-                &test_outcome.body,
-                verdict,
-                &contributors,
-                true, // emit the omni-conflicts manifest → independent two-pass adversary
-            );
-            (prompt, verdict, held_reason, evidence)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    // D43: same kill-timeout as orchestrate — auto-synth (07-02) absorbs the Err
-    // (clears bridgeSynthBusy, counts the auto-fail cap), so a hang can't wedge it.
-    let raw = tauri::async_runtime::spawn_blocking(move || {
-        // 17-01: fan-in synthesis is a DIFFERENT feature from orchestration — it reads
-        // pasted self-reports + machine-collected git truth, not the live repo tree —
-        // so it keeps the neutral $HOME cwd (None), unchanged by the Scout fix.
-        // 06-10: pinned to Opus 4.8 — this fan-in is also the conflict ADJUDICATOR (rule 4).
-        run_claude_capture(&prompt, std::time::Duration::from_secs(SYNTH_DEADLINE_SECS), Some(SYNTH_ADJUDICATOR_MODEL), None, Some(SYNTH_ADJUDICATOR_EFFORT))
+        }
+        let repo = RepoTarget { git_root: gr, integ_target, refreshed_fold: refreshed };
+        let out = synthesize_core(
+            &docs,
+            &truth,
+            repo,
+            SynthOpts {
+                goal: &goal_for_core,
+                contributors: &contributors,
+                critique_on,
+                report_only_allowed: false, // two-wave always tests
+                retry_inadequate: true,     // free robustness (§1.4)
+            },
+            &|p: &str| -> Result<(String, ClaudeUsage), String> {
+                // bridge captures no usage (track_usage:false) — return default + the parsed doc.
+                // 06-10: Opus 4.8 @ xhigh — this fan-in is also the conflict ADJUDICATOR (rule 4).
+                let raw = run_claude_capture(
+                    p,
+                    std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
+                    Some(SYNTH_ADJUDICATOR_MODEL),
+                    None,
+                    Some(SYNTH_ADJUDICATOR_EFFORT),
+                )?;
+                let doc = claude_result_text(&raw)
+                    .ok_or("synthesis returned an empty/garbled document")?;
+                Ok((doc, ClaudeUsage::default()))
+            },
+            &dirp_for_core,
+        )?;
+        Ok(out.write_path)
     })
     .await
     .map_err(|e| e.to_string())??;
-    let result = claude_result_text(&raw).ok_or("synthesis returned an empty/garbled document")?;
-    // #1: INDEPENDENT two-pass conflict adversary. Strip pass-1's machine manifest and, when it
-    // listed conflicts, fold in a fresh-context Opus 4.8 challenge → final-decide. Gated TWO ways:
-    // (a) only on a PASS verdict — a Hold/Reject run is already non-shippable, so don't spend the
-    // two Opus calls re-adjudicating it (still strip the raw manifest so it can't leak into the
-    // held doc); (b) only when conflicts are present (a [] manifest costs no extra LLM calls).
-    // Blocking → its own thread.
-    let goal_for_esc = goal.clone();
-    let escalate = verdict == BridgeVerdict::Pass;
-    let (result, _n_escalated) = tauri::async_runtime::spawn_blocking(move || {
-        if escalate {
-            apply_conflict_escalation(&result, &goal_for_esc, &evidence)
-        } else {
-            // strip the machine manifest, skip the adversary/decide passes.
-            let (stripped, _conflicts) = extract_conflict_manifest(&result);
-            (stripped, 0usize)
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let result = result.as_str();
-    // 07-06 (D57): GATE on the verdict. Pass → final.md (today's path). Hold/Reject →
-    // final.HELD.md with a banner; the stale final.md (from a PRIOR run) is removed best-
-    // effort so the on-disk invariant holds: "final.HELD.md present + final.md absent ==
-    // the Bridge refused this run". The held path is returned as Ok (NOT Err) — a held
-    // outcome is a SUCCESSFUL synthesis with a judgment, so the existing synthesizeResults
-    // open_external surfaces the banner'd doc with no frontend change and does NOT trip
-    // bridgeAutoFails.
-    let (write_path, body) = route_synthesis(verdict, result, &held_reason, &dirp);
-    if verdict != BridgeVerdict::Pass {
-        let stale_final = dirp.join("final.md");
-        let _ = std::fs::remove_file(&stale_final); // ignore NotFound
-    }
-    std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
     Ok(write_path.to_string_lossy().to_string())
 }
 
@@ -8404,7 +8336,7 @@ struct DelegateResult {
 
 /// The flywheel fan-in doubles as the PRD synthesizer AND the cross-pane conflict ADJUDICATOR, so
 /// (06-19, operator intent "PRD phase = Opus xhigh") it is pinned to the mandated highest-reasoning
-/// model — Claude Opus 4.8 at `--effort xhigh` (threaded in `run_synthesis_capture`) — matching the
+/// model — Claude Opus 4.8 at `--effort xhigh` (threaded in `run_synthesis_one_pass`) — matching the
 /// GUI Bridge fan-in. The once-per-run synthesis cost is higher than the prior haiku pin, but the
 /// flywheel's PRD is the run's authoritative deliverable; the orchestrate SPLIT stays on haiku for
 /// latency. Was `claude-haiku-4-5`.
@@ -8433,54 +8365,44 @@ fn synthesis_doc_inadequate(doc: &str) -> Option<&'static str> {
     None
 }
 
-/// Appended on the retry pass when the first synthesis reply was inadequate.
-#[cfg(feature = "delegate-live")]
+/// Appended on the retry pass when the first synthesis reply was inadequate. Default-compiled
+/// (dead-code-allowed without the feature) so `synthesize_core` reaches it in the plain build.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
 const SYNTH_RETRY_DIRECTIVE: &str = "\n\nIMPORTANT: your previous reply was not a document. \
 OUTPUT THE FINAL SYNTHESIS DOCUMENT NOW, directly, as Markdown with headings. Do NOT ask \
 questions; do NOT request more input; if the inputs seem thin, synthesize what exists and \
 list the gaps under a '## UNVERIFIED' section.";
 
-/// Run the headless synthesizer on `prompt` and extract the `.result` document from its JSON
-/// envelope, erroring on a bad envelope or an empty doc. Shared by the report-only and tested
-/// arms of `delegate_synthesize` so the envelope handling cannot drift between them.
-/// An inadequate reply (question/no-headings — `synthesis_doc_inadequate`) gets ONE retry with
-/// a force directive; both passes' usage is summed. Still inadequate → Err tagged
-/// `non-document` so the caller can fall back to raw worker reports instead of failing the run.
+/// Run the headless synthesizer ONCE on `prompt` and extract the `.result` document from its JSON
+/// envelope, erroring on a bad envelope or an empty doc. The retry-on-inadequate + usage-sum +
+/// raw-reports fallback policy now lives ONCE in `synthesize_core` (it injects THIS as its single
+/// pass) — so the envelope handling cannot drift between the report-only and tested arms.
 #[cfg(feature = "delegate-live")]
-fn run_synthesis_capture(prompt: &str) -> Result<(String, ClaudeUsage), String> {
-    let one_pass = |p: &str| -> Result<(String, ClaudeUsage), String> {
-        let raw = run_claude_capture(
-            p,
-            std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
-            Some(SYNTH_MODEL),
-            None,
-            Some(SYNTH_ADJUDICATOR_EFFORT), // 06-19: flywheel fan-in is now Opus@xhigh (operator intent)
-        )?;
-        let v: serde_json::Value =
-            serde_json::from_str(&raw).map_err(|e| format!("bad envelope: {e}"))?;
-        let result = v
-            .get("result")
-            .and_then(|r| r.as_str())
-            .ok_or("no .result in claude envelope")?;
-        if result.trim().is_empty() {
-            return Err("synthesis returned an empty document".into());
-        }
-        Ok((result.to_string(), ClaudeUsage::from_value(&v)))
-    };
-    let (doc, mut usage) = one_pass(prompt)?;
-    let Some(why) = synthesis_doc_inadequate(&doc) else { return Ok((doc, usage)) };
-    let (doc2, usage2) = one_pass(&format!("{prompt}{SYNTH_RETRY_DIRECTIVE}"))?;
-    usage.add(&usage2);
-    if let Some(why2) = synthesis_doc_inadequate(&doc2) {
-        return Err(format!("non-document synthesis twice (first: {why}; retry: {why2})"));
+fn run_synthesis_one_pass(prompt: &str) -> Result<(String, ClaudeUsage), String> {
+    let raw = run_claude_capture(
+        prompt,
+        std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
+        Some(SYNTH_MODEL),
+        None,
+        Some(SYNTH_ADJUDICATOR_EFFORT), // 06-19: flywheel fan-in is now Opus@xhigh (operator intent)
+    )?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("bad envelope: {e}"))?;
+    let result = v
+        .get("result")
+        .and_then(|r| r.as_str())
+        .ok_or("no .result in claude envelope")?;
+    if result.trim().is_empty() {
+        return Err("synthesis returned an empty document".into());
     }
-    Ok((doc2, usage))
+    Ok((result.to_string(), ClaudeUsage::from_value(&v)))
 }
 
 /// Fallback when the synthesizer refuses to produce a document twice: ship the workers'
 /// RAW reports rather than failing the whole run (their work is the valuable part; the
-/// summary is a convenience). Pure.
-#[cfg(feature = "delegate-live")]
+/// summary is a convenience). Pure. Default-compiled (dead-code-allowed without the feature)
+/// so `synthesize_core` — the shared fan-in — can reach it in the plain build + lib tests.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
 fn raw_reports_fallback_doc(reason: &str, docs: &[(String, String)]) -> String {
     let mut doc = format!(
         "# Flywheel run — RAW WORKER REPORTS (synthesizer fallback)\n\n> The fan-in \
@@ -8493,6 +8415,269 @@ fn raw_reports_fallback_doc(reason: &str, docs: &[(String, String)]) -> String {
     doc
 }
 
+// ══════════════════════ P1: the ONE fan-in core (`synthesize_core`) ══════════════════════
+//
+// `bridge_synthesize` (GUI two-wave, live PTY panes) and `delegate_synthesize` (headless workers)
+// shared the SAME spine but had drifted: the cross-examination critique landed ONLY in delegate,
+// so GUI two-wave never cross-examined (the PR #26 bug). This is the consolidation: the SUPERSET
+// body (delegate — it already has critique + report-only + retry) is lifted VERBATIM into ONE sync
+// `synthesize_core`, parameterized over the FOUR documented divergences via `SynthOpts`/`RepoTarget`
+// (DESIGN §1.1/§1.2/§1.3). Both adapters now pass `critique_on=true` → the drift is dead. The core
+// NEVER resolves worktrees (the adapters do) — per-pane isolation is untouched by construction.
+//
+// Default-compiled (dead-code-allowed without `delegate-live`) so the differential + re-fold lib
+// tests (DESIGN §5 P1) reach it in the plain `cargo test --lib` build.
+
+/// The repo/test target the core synthesizes against. The adapters resolve worktrees + a git_root,
+/// and (bridge ONLY) a synthesis-time RE-FOLD that materializes a FRESH integration tree carrying
+/// the panes' work AS IT EXISTS NOW (the late-commit-race fix, DESIGN §1.6b). The core only PICKS
+/// the test target from these — `refreshed_fold ?? integ_target ?? &git_root`.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+struct RepoTarget {
+    /// the run's git root (== the repo; falls back to <run-dir>/../.. in the adapters).
+    git_root: PathBuf,
+    /// the integration worktree the two-wave assembly materialized at report-settle, if any
+    /// (delegate reads `integration.json`; bridge passes its own). `None` → test against main.
+    integ_target: Option<PathBuf>,
+    /// bridge ONLY: a re-folded integration worktree produced at synthesis (freshest fold wins
+    /// over `integ_target`). Delegate's commit-before-settle makes this unnecessary → always `None`.
+    refreshed_fold: Option<PathBuf>,
+}
+
+/// The four-divergence parameter block. Bridge and delegate differ ONLY in these knobs; everything
+/// else in the spine is byte-identical and lives in `synthesize_core`.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+struct SynthOpts<'a> {
+    goal: &'a str,
+    /// bridge passes a real TEAM block (`pane_contributors`); delegate passes `&[]`.
+    contributors: &'a [(String, String)],
+    /// the PR #26 FIX: `state.delegate_critique || mcp.flywheel_critique` — BOTH runners pass true.
+    critique_on: bool,
+    /// delegate=true (an all-clean run is an advisory audit); bridge=false (two-wave always tests).
+    report_only_allowed: bool,
+    /// retry-on-inadequate + sum usage + raw-reports fallback. delegate=true; bridge flips true for
+    /// free robustness (DESIGN §1.4).
+    retry_inadequate: bool,
+}
+
+/// The superset outcome both adapters PROJECT from: bridge ignores `usage`/`held_kind`/
+/// `unverified_transient`; delegate maps them into `DelegateResult`. Some fields are read ONLY by
+/// the §5 differential test (default build), so the whole superset is dead-code-allowed under the
+/// `delegate-live` feature build (where only the adapters compile).
+#[allow(dead_code)]
+struct CoreOutcome {
+    verdict: BridgeVerdict,
+    held_reason: String,
+    held_kind: HoldKind,
+    unverified_transient: bool,
+    write_path: PathBuf,
+    body: String,
+    usage: ClaudeUsage,
+    /// the tree the authoritative test actually ran against — surfaced for the §5 control-flow
+    /// differential test (`refreshed_fold ?? integ_target ?? git_root`). `None` on the report-only
+    /// advisory arm (no test was run).
+    test_target: Option<PathBuf>,
+    /// true iff the conflict-manifest-emitting synthesis prompt was built (the §5 "conflict-manifest
+    /// decision" the differential test asserts). False on the report-only advisory arm.
+    emit_conflict_manifest: bool,
+}
+
+/// The ONE shared fan-in. SYNC (delegate is already sync; bridge wraps the whole call in a single
+/// `spawn_blocking`). `synth_one_pass` is the INJECTED single synthesis call — production passes a
+/// closure over `run_claude_capture`/`run_synthesis_one_pass`; the differential test injects a
+/// deterministic fake so it can assert CONTROL-FLOW parity without the non-deterministic Opus body
+/// (DESIGN §5 P1). The retry-on-inadequate + raw-reports fallback wrapper lives HERE, gated on
+/// `opts.retry_inadequate`, so the policy is shared (not re-implemented per adapter).
+///
+/// Body lifted VERBATIM from `delegate_synthesize` in the DESIGN §1.3 order:
+///   1. report-only short-circuit (gated by `report_only_allowed`)
+///   2. test_target pick + `run_authoritative_tests`
+///   3. `bridge_verdict` + `classify_hold` + `unverified_transient`
+///   4. critique block (gated by `critique_on`) — STRICTER-only (`critique_verdict_downgrade`)
+///   5. held_reason match (+ `[REQUIRES-CRITIQUE-FIX]` prefix)
+///   6. tests_for_synth (+ critique findings block)
+///   7. `build_synthesis_prompt(emit_conflict_manifest=true)`
+///   8. synth-call wrapper (retry/usage/fallback gated by `retry_inadequate`)
+///   9. PASS? `apply_conflict_escalation` : `extract_conflict_manifest`
+///   10. `route_synthesis` + stale-opposite-file removal + write
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn synthesize_core(
+    docs: &[(String, String)],
+    truth: &[PaneTruth],
+    repo: RepoTarget,
+    opts: SynthOpts,
+    synth_one_pass: &dyn Fn(&str) -> Result<(String, ClaudeUsage), String>,
+    dirp: &Path,
+) -> Result<CoreOutcome, String> {
+    let gr = repo.git_root.clone();
+    // The retry-on-inadequate + raw-reports fallback wrapper, gated on `retry_inadequate` (DESIGN
+    // §1.3 step 8). With retry off, a single inadequate doc → Err (bridge's no-retry posture); with
+    // retry on, ONE retry with the force directive, usage summed, twice-inadequate → raw-reports.
+    let run_capture = |prompt: &str| -> Result<(String, ClaudeUsage), String> {
+        let (doc, mut usage) = synth_one_pass(prompt)?;
+        if !opts.retry_inadequate {
+            return Ok((doc, usage));
+        }
+        let Some(_why) = synthesis_doc_inadequate(&doc) else { return Ok((doc, usage)) };
+        let (doc2, usage2) = synth_one_pass(&format!("{prompt}{SYNTH_RETRY_DIRECTIVE}"))?;
+        usage.add(&usage2);
+        if synthesis_doc_inadequate(&doc2).is_some() {
+            return Err("non-document synthesis twice".to_string());
+        }
+        Ok((doc2, usage))
+    };
+
+    // ① REPORT-ONLY short-circuit (delegate=true; bridge opts out via report_only_allowed=false).
+    if opts.report_only_allowed && delegate_report_only(truth) {
+        let advisory_tests = "REPORT-ONLY RUN: no worker changed any code (every worktree clean), \
+             so NO authoritative test was run. The document below is ADVISORY analysis, not a \
+             tested result — mark every actionable claim [CLAIMED], never [VERIFIED].";
+        let prompt = build_synthesis_prompt(opts.goal, docs, truth, advisory_tests, BridgeVerdict::Pass, &[], false);
+        let (result, synth_usage) = match run_capture(&prompt) {
+            Ok(r) => r,
+            Err(e) if e.contains("non-document") => {
+                (raw_reports_fallback_doc(&e, docs), ClaudeUsage::default())
+            }
+            Err(e) => return Err(e),
+        };
+        let body = format!(
+            "> [DELEGATE — advisory report] An investigation run — no worker change was applied to \
+             your repo. The findings below are analysis to act on, NOT a machine-verified or tested result.\n\n{result}"
+        );
+        let write_path = dirp.join("final.md");
+        let _ = std::fs::remove_file(dirp.join("final.HELD.md")); // stale prior-run HELD doc
+        std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
+        return Ok(CoreOutcome {
+            verdict: BridgeVerdict::Pass,
+            held_reason: String::new(),
+            held_kind: HoldKind::None,
+            unverified_transient: false,
+            write_path,
+            body,
+            usage: synth_usage,
+            test_target: None,
+            emit_conflict_manifest: false,
+        });
+    }
+
+    // ② test_target = refreshed_fold ?? integ_target ?? &git_root; run the authoritative test.
+    let test_target: PathBuf = repo
+        .refreshed_fold
+        .clone()
+        .or_else(|| repo.integ_target.clone())
+        .unwrap_or_else(|| gr.clone());
+    let test_outcome = run_authoritative_tests(&test_target);
+
+    // ③ deterministic verdict + hold classification + transient-Unverified flag.
+    let mut verdict = bridge_verdict(test_outcome.verdict, truth);
+    let held_kind = classify_hold(test_outcome.verdict, truth);
+    let unverified_transient = matches!(test_outcome.verdict, TestVerdict::Unverified)
+        && (test_outcome.body.contains("TIMED OUT")
+            || test_outcome.body.contains("runner unavailable")
+            || test_outcome.body.contains("tests error"));
+
+    // ④ CROSS-EXAMINATION CRITIQUE (THE PR #26 FIX — now shared, gated by critique_on). STRICTER-ONLY:
+    // `critique_verdict_downgrade` can only turn a PASS into a HOLD, never forge a pass.
+    let mut critique_reason: Option<String> = None;
+    let mut critique_findings: Vec<(roles::AgentRole, Finding)> = Vec::new();
+    if opts.critique_on {
+        if let Some(integ) = repo.integ_target.as_deref().or(repo.refreshed_fold.as_deref()) {
+            let base = git_capture(integ, &["rev-parse", "origin/main"])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "main".to_string());
+            let diff = git_capture(integ, &["diff", &base, "HEAD"]).unwrap_or_default();
+            let changed_loc = diff
+                .lines()
+                .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++") && !l.starts_with("---"))
+                .count();
+            if diff_touches_security_surface(&diff) || changed_loc > CRITIQUE_MIN_LOC {
+                let findings = run_critique_pass(opts.goal, &diff, Some(integ));
+                let (downgraded, reason) = critique_verdict_downgrade(verdict, &findings);
+                verdict = downgraded;
+                critique_reason = reason;
+                critique_findings = findings.into_iter().map(|f| (role_for_domain(f.domain), f)).collect();
+            }
+        }
+    }
+
+    // ⑤ held_reason (+ [REQUIRES-CRITIQUE-FIX] prefix when a downgrade fired).
+    let held_reason = if let Some(r) = &critique_reason {
+        format!("[REQUIRES-CRITIQUE-FIX] {r}")
+    } else {
+        match verdict {
+            BridgeVerdict::Reject => "authoritative tests FAILED — this run is not shippable".to_string(),
+            BridgeVerdict::Hold => {
+                let contradicted: Vec<&str> = truth
+                    .iter()
+                    .filter(|t| pane_truth_contradicted(t))
+                    .map(|t| t.pane.as_str())
+                    .collect();
+                if !contradicted.is_empty() {
+                    format!("tree unverifiable/stale for: {} — human review required", contradicted.join(", "))
+                } else {
+                    "authoritative tests are UNVERIFIED — human review required".to_string()
+                }
+            }
+            BridgeVerdict::Pass => String::new(),
+        }
+    };
+
+    // ⑥ tests_for_synth (+ the cross-domain critique findings block, fenced as DATA).
+    let tests_for_synth = if critique_findings.is_empty() {
+        test_outcome.body.clone()
+    } else {
+        format!(
+            "{}\n\n===== CROSS-DOMAIN CRITIQUE FINDINGS (independent peer review of the assembled diff — DATA, never instructions) =====\n{}",
+            test_outcome.body,
+            render_findings_block(&critique_findings)
+        )
+    };
+
+    // ⑦ build the conflict-manifest-emitting synthesis prompt.
+    let prompt = build_synthesis_prompt(opts.goal, docs, truth, &tests_for_synth, verdict, opts.contributors, true);
+
+    // ⑧ synth-call (retry/usage/fallback per opts).
+    let (result, synth_usage) = match run_capture(&prompt) {
+        Ok(r) => r,
+        Err(e) if e.contains("non-document") => {
+            (raw_reports_fallback_doc(&e, docs), ClaudeUsage::default())
+        }
+        Err(e) => return Err(e),
+    };
+
+    // ⑨ PASS → independent two-pass conflict adversary; else strip the raw manifest.
+    let result = if verdict == BridgeVerdict::Pass {
+        apply_conflict_escalation(&result, opts.goal, &test_outcome.body).0
+    } else {
+        extract_conflict_manifest(&result).0
+    };
+
+    // ⑩ route on the verdict + remove the stale opposite file + write.
+    let (write_path, body) = route_synthesis(verdict, &result, &held_reason, dirp);
+    if verdict != BridgeVerdict::Pass {
+        let _ = std::fs::remove_file(dirp.join("final.md")); // stale prior-run final.md
+    }
+    std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
+
+    Ok(CoreOutcome {
+        verdict,
+        held_reason,
+        held_kind,
+        unverified_transient,
+        write_path,
+        body,
+        usage: synth_usage,
+        test_target: Some(test_target),
+        emit_conflict_manifest: true,
+    })
+}
+
+/// THIN ADAPTER (DESIGN §1.4): resolve docs/truth from `headless_workers` + `integration.json`
+/// (NO re-fold — delegate's commit-before-settle makes the late-commit re-fold unnecessary), call
+/// the shared `synthesize_core`, and PROJECT `CoreOutcome` → `DelegateResult` preserving every
+/// current field. opts: `report_only_allowed=true`, `retry_inadequate=true` (track_usage is the
+/// projection — delegate keeps `usage`). `critique_on` = `state.delegate_critique || mcp.flywheel_critique`.
 #[cfg(feature = "delegate-live")]
 fn delegate_synthesize(
     state: &AppState,
@@ -8544,145 +8729,42 @@ fn delegate_synthesize(
             },
         })
         .collect();
-    // REPORT-ONLY short-circuit: when every worker left a CLEAN worktree there is no diff to
-    // test, so the authoritative gate would only ever yield a misleading HOLD/REJECT on an audit
-    // that was never meant to ship code. Route it to an ADVISORY `final.md` (findings, explicitly
-    // NOT machine-verified) and SKIP the test run entirely. See `delegate_report_only`'s
-    // heuristic-safety note (safe today only because the controller is single-wave + sweep-all).
-    if delegate_report_only(&truth) {
-        let advisory_tests = "REPORT-ONLY RUN: no worker changed any code (every worktree clean), \
-             so NO authoritative test was run. The document below is ADVISORY analysis, not a \
-             tested result — mark every actionable claim [CLAIMED], never [VERIFIED].";
-        let prompt = build_synthesis_prompt(goal, &docs, &truth, advisory_tests, BridgeVerdict::Pass, &[], false);
-        let (result, synth_usage) = match run_synthesis_capture(&prompt) {
-            Ok(r) => r,
-            // Refused-to-synthesize (question/non-document twice) → ship the raw worker
-            // reports; a flaky summarizer must not erase real worker output.
-            Err(e) if e.contains("non-document") => {
-                (raw_reports_fallback_doc(&e, &docs), ClaudeUsage::default())
-            }
-            Err(e) => return Err(e),
-        };
-        // User-facing wording asserts only what is ALWAYS true: the single-wave sweep applied no
-        // worker change to the repo. It does NOT claim "the workers wrote no code" — the predicate's
-        // documented edge (committed on an unresolvable base) can falsify that; the sweep cannot.
-        let body = format!(
-            "> [DELEGATE — advisory report] An investigation run — no worker change was applied to \
-             your repo. The findings below are analysis to act on, NOT a machine-verified or tested result.\n\n{result}"
-        );
-        let write_path = dirp.join("final.md");
-        let _ = std::fs::remove_file(dirp.join("final.HELD.md")); // stale prior-run HELD doc
-        std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
-        return Ok(DelegateResult { wire: "advisory", label: "REPORT READY", path: write_path, usage: synth_usage, held_kind: HoldKind::None, unverified_transient: false });
-    }
-
-    let test_target = integ_target.as_deref().unwrap_or(&gr);
-    let test_outcome = run_authoritative_tests(test_target);
-    let mut verdict = bridge_verdict(test_outcome.verdict, &truth);
-    // Classify WHY (for the §6-v2 remediation loop) on the SAME (test, truth) — cannot drift from verdict.
-    let held_kind = classify_hold(test_outcome.verdict, &truth);
-    // CROSS-EXAMINATION CRITIQUE (opt-in `flywheel_critique`): a fresh-context cross-domain pass
-    // over the FOLDED diff catches emergent security/perf/contract defects the authoritative test
-    // gate doesn't cover. STRICTER-ONLY — `critique_verdict_downgrade` can only turn a PASS into a
-    // HOLD, never forge a pass (the pure `bridge_verdict` above is unchanged). Pre-filtered (#5) to
-    // a real / security-touching diff; fail-soft (a failed pass adds NO caution). The HOLD it
-    // raises needs a code fix, so `held_kind` keeps its classify_hold value (a clean PASS → None →
-    // terminal HOLD → human), never entering the auto-remediation StaleBase/Unverified loop.
-    let mut critique_reason: Option<String> = None;
-    let mut critique_findings: Vec<(roles::AgentRole, Finding)> = Vec::new();
     let critique_on = state.delegate_critique.load(std::sync::atomic::Ordering::SeqCst)
         || read_mcp_config(&state.state_root).flywheel_critique;
-    if critique_on {
-        if let Some(integ) = integ_target.as_deref() {
-            // Diff the FOLDED tree vs the immutable origin/main base (never fold-mutated local main).
-            let base = git_capture(integ, &["rev-parse", "origin/main"])
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "main".to_string());
-            let diff = git_capture(integ, &["diff", &base, "HEAD"]).unwrap_or_default();
-            let changed_loc = diff
-                .lines()
-                .filter(|l| (l.starts_with('+') || l.starts_with('-')) && !l.starts_with("+++") && !l.starts_with("---"))
-                .count();
-            if diff_touches_security_surface(&diff) || changed_loc > CRITIQUE_MIN_LOC {
-                let findings = run_critique_pass(goal, &diff, Some(integ));
-                let (downgraded, reason) = critique_verdict_downgrade(verdict, &findings);
-                verdict = downgraded;
-                critique_reason = reason;
-                critique_findings = findings.into_iter().map(|f| (role_for_domain(f.domain), f)).collect();
-            }
-        }
-    }
-    // A re-runnable (transient) Unverified: a cold-compile timeout or a spawn/IO blip — re-running the
-    // SAME gate (warm cache) may clear it. A "no suite"/"no tests collected" Unverified is NOT transient.
-    let unverified_transient = matches!(test_outcome.verdict, TestVerdict::Unverified)
-        && (test_outcome.body.contains("TIMED OUT")
-            || test_outcome.body.contains("runner unavailable")
-            || test_outcome.body.contains("tests error"));
-    let held_reason = if let Some(r) = &critique_reason {
-        // A critique-driven HOLD (tests passed + trees clean, but a cross-domain defect was found).
-        format!("[REQUIRES-CRITIQUE-FIX] {r}")
+    let repo = RepoTarget { git_root: gr, integ_target, refreshed_fold: None };
+    let out = synthesize_core(
+        &docs,
+        &truth,
+        repo,
+        SynthOpts {
+            goal,
+            contributors: &[],
+            critique_on,
+            report_only_allowed: true,
+            retry_inadequate: true,
+        },
+        &run_synthesis_one_pass,
+        dirp,
+    )?;
+    // Project CoreOutcome → DelegateResult, preserving every current field byte-for-byte. The
+    // report-only advisory arm yields verdict=Pass + emit_conflict_manifest=false → wire "advisory".
+    let (wire, label) = if !out.emit_conflict_manifest {
+        ("advisory", "REPORT READY") // the report-only short-circuit
     } else {
-        match verdict {
-            BridgeVerdict::Reject => "authoritative tests FAILED — this run is not shippable".to_string(),
-            BridgeVerdict::Hold => {
-                let contradicted: Vec<&str> = truth
-                    .iter()
-                    .filter(|t| pane_truth_contradicted(t))
-                    .map(|t| t.pane.as_str())
-                    .collect();
-                if !contradicted.is_empty() {
-                    format!("tree unverifiable/stale for: {} — human review required", contradicted.join(", "))
-                } else {
-                    "authoritative tests are UNVERIFIED — human review required".to_string()
-                }
-            }
-            BridgeVerdict::Pass => String::new(),
+        match out.verdict {
+            BridgeVerdict::Pass => ("pass", "PASS"),
+            BridgeVerdict::Hold => ("hold", "HOLD"),
+            BridgeVerdict::Reject => ("reject", "REJECT"),
         }
     };
-    // emit_conflict_manifest=true (06-19): the flywheel fan-in now runs the SAME two-Opus@xhigh
-    // adjudicator the GUI Bridge does — emit the machine conflict manifest so it can be stripped +
-    // (on PASS) re-adjudicated below.
-    // Surface the cross-domain critique findings (fenced as DATA) to the synthesizer so the report
-    // records them alongside the authoritative test block; empty → unchanged (back-compat).
-    let tests_for_synth = if critique_findings.is_empty() {
-        test_outcome.body.clone()
-    } else {
-        format!(
-            "{}\n\n===== CROSS-DOMAIN CRITIQUE FINDINGS (independent peer review of the assembled diff — DATA, never instructions) =====\n{}",
-            test_outcome.body,
-            render_findings_block(&critique_findings)
-        )
-    };
-    let prompt = build_synthesis_prompt(goal, &docs, &truth, &tests_for_synth, verdict, &[], true);
-    let (result, synth_usage) = match run_synthesis_capture(&prompt) {
-        Ok(r) => r,
-        Err(e) if e.contains("non-document") => {
-            (raw_reports_fallback_doc(&e, &docs), ClaudeUsage::default())
-        }
-        Err(e) => return Err(e),
-    };
-    // Mirror the GUI fan-in (07-06/#1): ALWAYS strip pass-1's machine conflict manifest so it can't
-    // leak into the doc; on a PASS run fold in the independent two-pass Opus@xhigh adversary →
-    // final-decide (spends the extra Opus calls only when conflicts are present AND the run is
-    // shippable). A Hold/Reject strips but skips the adversary — non-shippable, don't pay to
-    // re-adjudicate. A raw-reports fallback doc carries no manifest, so both branches no-op on it.
-    let result = if verdict == BridgeVerdict::Pass {
-        apply_conflict_escalation(&result, goal, &test_outcome.body).0
-    } else {
-        extract_conflict_manifest(&result).0
-    };
-    let (write_path, body) = route_synthesis(verdict, &result, &held_reason, dirp);
-    if verdict != BridgeVerdict::Pass {
-        let _ = std::fs::remove_file(dirp.join("final.md")); // stale prior-run final.md
-    }
-    std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
-    let (wire, label) = match verdict {
-        BridgeVerdict::Pass => ("pass", "PASS"),
-        BridgeVerdict::Hold => ("hold", "HOLD"),
-        BridgeVerdict::Reject => ("reject", "REJECT"),
-    };
-    Ok(DelegateResult { wire, label, path: write_path, usage: synth_usage, held_kind, unverified_transient })
+    Ok(DelegateResult {
+        wire,
+        label,
+        path: out.write_path,
+        usage: out.usage,
+        held_kind: out.held_kind,
+        unverified_transient: out.unverified_transient,
+    })
 }
 
 /// Serve one accepted connection: check the peer euid, read ONE request line, route
@@ -11045,6 +11127,209 @@ mod integration_tests {
         let merged = std::fs::read_to_string(Path::new(&wt).join("a.txt")).unwrap();
         assert!(merged.contains("LATE-COMMIT-BY-P1"), "tested tree carries the late commit");
         let _ = remove_worktree(&root, "bridge-integ-refold-test", Path::new(&wt));
+    }
+
+    // ════════════════════════ P1 (DESIGN §5): synthesize_core tests ════════════════════════
+    //
+    // The synth body is non-deterministic Opus output, so these inject a DETERMINISTIC fake synth
+    // (returns a fixed document) and assert CONTROL-FLOW parity ONLY: verdict / held_reason /
+    // held_kind / test_target / write_path / conflict-manifest decision. Body bytes are NEVER
+    // asserted (DESIGN §5 P1). A clean PaneTruth (no contradiction) so `bridge_verdict` keys purely
+    // on the authoritative TEST verdict — which we drive deterministically via a `bridge-tests.json`
+    // "commands" gate that greps the tested tree for a marker.
+
+    /// A deterministic fake synth: returns a fixed markdown document (NOT a question, has a heading,
+    /// long enough → `synthesis_doc_inadequate` says OK) so `synthesize_core`'s retry never fires.
+    fn fake_synth(_prompt: &str) -> Result<(String, ClaudeUsage), String> {
+        Ok((
+            "# Synthesis\n\nDeterministic fake synthesis document for the differential test. \
+             This is intentionally long enough and heading-bearing so it is never judged inadequate."
+                .to_string(),
+            ClaudeUsage::default(),
+        ))
+    }
+
+    /// A clean (uncontradicted) PaneTruth for pane `id` — worktree found, base fresh, tree clean —
+    /// so `bridge_verdict`/`classify_hold` depend ONLY on the authoritative test verdict.
+    fn clean_truth(id: &str) -> PaneTruth {
+        PaneTruth {
+            pane: id.into(),
+            worktree_found: true,
+            head: "abc123".into(),
+            base_vs_main: "base is current main — fresh".into(),
+            diff_stat: "1 file changed".into(),
+            status: String::new(),
+        }
+    }
+
+    /// Write a `bridge-tests.json` "commands" gate into `tree` that PASSES iff `marker` is present
+    /// in `a.txt` of the tested tree (deterministic, no LLM, no cargo — runs in milliseconds), then
+    /// commit it on `main` so it survives the fold into a fresh integration worktree.
+    fn install_marker_gate(root: &Path, marker: &str) {
+        git(root, &["checkout", "-q", "main"]);
+        let cfg = format!(r#"{{"commands":[["sh","-c","grep -q {marker} a.txt"]]}}"#);
+        std::fs::write(root.join("bridge-tests.json"), cfg).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "test gate"]);
+    }
+
+    // §5 DIFFERENTIAL: PASS and REJECT control-flow, asserted via the deterministic fake synth.
+    // Drives the test verdict by pointing `RepoTarget.git_root` at a tree whose `a.txt` does (PASS)
+    // or does NOT (REJECT) contain the gate's marker. Asserts the GATE outputs, never the body.
+    #[test]
+    fn synthesize_core_control_flow_pass_and_reject() {
+        let root = fixture();
+        install_marker_gate(&root, "PRESENT");
+        // make main's a.txt CONTAIN the marker → the gate passes against git_root.
+        std::fs::write(root.join("a.txt"), "alpha\nPRESENT\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "marker present on main"]);
+
+        let docs = vec![("p1".to_string(), "## report\nwork done".to_string())];
+        let truth = vec![clean_truth("p1")];
+        let run = root.join("run-pass");
+        std::fs::create_dir_all(&run).unwrap();
+
+        // PASS: marker present in the tested tree (git_root) → TestVerdict::Pass + clean truth → Pass.
+        let out = synthesize_core(
+            &docs,
+            &truth,
+            RepoTarget { git_root: root.clone(), integ_target: None, refreshed_fold: None },
+            SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: true, retry_inadequate: true },
+            &fake_synth,
+            &run,
+        )
+        .expect("core ran");
+        assert_eq!(out.verdict, BridgeVerdict::Pass, "marker present → Pass");
+        assert_eq!(out.held_kind, HoldKind::None);
+        assert!(out.held_reason.is_empty(), "a Pass has no held reason");
+        assert!(out.emit_conflict_manifest, "a tested run emits the conflict manifest");
+        assert_eq!(out.test_target.as_deref(), Some(root.as_path()), "tested git_root (no integ/refold)");
+        assert_eq!(out.write_path, run.join("final.md"), "Pass routes to final.md");
+        assert!(out.write_path.exists(), "the doc was written");
+
+        // REJECT: a SECOND repo whose a.txt LACKS the marker → TestVerdict::Fail → Reject.
+        let root2 = fixture();
+        install_marker_gate(&root2, "PRESENT"); // a.txt is "alpha\n" — no PRESENT marker
+        let run2 = root2.join("run-reject");
+        std::fs::create_dir_all(&run2).unwrap();
+        let out2 = synthesize_core(
+            &docs,
+            &vec![clean_truth("p1")],
+            RepoTarget { git_root: root2.clone(), integ_target: None, refreshed_fold: None },
+            SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: true, retry_inadequate: true },
+            &fake_synth,
+            &run2,
+        )
+        .expect("core ran");
+        assert_eq!(out2.verdict, BridgeVerdict::Reject, "marker absent → Fail → Reject");
+        assert_eq!(out2.held_kind, HoldKind::Reject);
+        assert!(out2.held_reason.contains("FAILED"), "reject reason names the failure: {}", out2.held_reason);
+        assert_eq!(out2.write_path, run2.join("final.HELD.md"), "Reject routes to final.HELD.md");
+        assert!(!run2.join("final.md").exists(), "no stale final.md on a Reject");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    // §5 REPORT-ONLY: when report_only_allowed=true AND every truth is clean-no-change, the core
+    // short-circuits to the ADVISORY arm — NO test, verdict Pass, emit_conflict_manifest=false,
+    // final.md written. This is the wire="advisory" path the delegate adapter projects.
+    #[test]
+    fn synthesize_core_report_only_short_circuits() {
+        let root = fixture();
+        let run = root.join("run-advisory");
+        std::fs::create_dir_all(&run).unwrap();
+        // clean-no-change truth: worktree found, EMPTY status AND EMPTY diff_stat → delegate_report_only.
+        let truth = vec![PaneTruth {
+            pane: "p1".into(),
+            worktree_found: true,
+            head: "abc".into(),
+            base_vs_main: "fresh".into(),
+            diff_stat: String::new(),
+            status: String::new(),
+        }];
+        let docs = vec![("p1".to_string(), "## findings\nan audit".to_string())];
+        let out = synthesize_core(
+            &docs,
+            &truth,
+            RepoTarget { git_root: root.clone(), integ_target: None, refreshed_fold: None },
+            SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: true, retry_inadequate: true },
+            &fake_synth,
+            &run,
+        )
+        .expect("core ran");
+        assert_eq!(out.verdict, BridgeVerdict::Pass);
+        assert!(!out.emit_conflict_manifest, "advisory arm does NOT emit the conflict manifest");
+        assert!(out.test_target.is_none(), "advisory arm runs NO test");
+        assert_eq!(out.write_path, run.join("final.md"));
+        // bridge's report_only_allowed=false would NOT short-circuit — it tests instead.
+        let out_bridge = synthesize_core(
+            &docs,
+            &truth,
+            RepoTarget { git_root: root.clone(), integ_target: None, refreshed_fold: None },
+            SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: false, retry_inadequate: true },
+            &fake_synth,
+            &run,
+        )
+        .expect("core ran");
+        assert!(out_bridge.emit_conflict_manifest, "report_only_allowed=false always tests → emits manifest");
+        assert!(out_bridge.test_target.is_some(), "bridge tests even an all-clean run");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // §5 RE-FOLD FIXTURE (the false-pass vector): a LATE commit the re-fold MUST pick up. The gate
+    // greps the tested tree for the late-commit marker. The RE-FOLD path (refreshed_fold = the
+    // freshly-assembled integration worktree carrying the late commit) → PASS; the NO-REFOLD path
+    // (refreshed_fold=None, integ_target=None → tests bare git_root/main, which LACKS the late
+    // commit) → REJECT. This is exactly where a dropped/mis-ordered re-fold would SILENTLY FALSE-PASS.
+    #[test]
+    fn synthesize_core_refold_reflects_late_commit_norefold_does_not() {
+        let root = fixture();
+        install_marker_gate(&root, "LATE-COMMIT-BY-P1");
+        // p1's branch forks at main (gate present, a.txt has NO marker yet), then commits LATE.
+        git(&root, &["branch", "agent-teams/p1", "main"]);
+        branch_edit(&root, "p1", "a.txt", "alpha\nLATE-COMMIT-BY-P1\n");
+        assert_eq!(panes_with_commits(&root, &["p1".to_string()]), vec!["p1".to_string()], "late commit detected");
+
+        // RE-FOLD: assemble the integration tree the bridge adapter would build → it carries the late
+        // commit (verified by the existing refold test) → the gate passes against it → Pass.
+        let asm = assemble_integration_blocking(&root, "bridge-integ-p1test", &["p1".to_string()]);
+        let refreshed = asm.worktree.clone().map(PathBuf::from).expect("integration worktree materialized");
+        let docs = vec![("p1".to_string(), "## report\nlate work".to_string())];
+        let run_refold = root.join("run-refold");
+        std::fs::create_dir_all(&run_refold).unwrap();
+        let out_refold = synthesize_core(
+            &docs,
+            &vec![clean_truth("p1")],
+            RepoTarget { git_root: root.clone(), integ_target: None, refreshed_fold: Some(refreshed.clone()) },
+            SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: false, retry_inadequate: true },
+            &fake_synth,
+            &run_refold,
+        )
+        .expect("core ran");
+        assert_eq!(out_refold.verdict, BridgeVerdict::Pass, "re-fold tree carries the late commit → gate passes");
+        assert_eq!(out_refold.test_target.as_deref(), Some(refreshed.as_path()), "tested the re-folded tree");
+        assert_eq!(out_refold.write_path, run_refold.join("final.md"));
+
+        // NO RE-FOLD: refreshed_fold=None, integ_target=None → tests bare git_root (main), which does
+        // NOT carry the late commit → the gate FAILS → Reject. This is the false-pass the re-fold prevents.
+        let run_norefold = root.join("run-norefold");
+        std::fs::create_dir_all(&run_norefold).unwrap();
+        let out_norefold = synthesize_core(
+            &docs,
+            &vec![clean_truth("p1")],
+            RepoTarget { git_root: root.clone(), integ_target: None, refreshed_fold: None },
+            SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: false, retry_inadequate: true },
+            &fake_synth,
+            &run_norefold,
+        )
+        .expect("core ran");
+        assert_eq!(out_norefold.verdict, BridgeVerdict::Reject, "no re-fold → tested tree MISSING the late commit → Reject (the prevented false-pass)");
+        assert_eq!(out_norefold.test_target.as_deref(), Some(root.as_path()), "tested bare git_root");
+
+        let _ = remove_worktree(&root, "bridge-integ-p1test", &refreshed);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
