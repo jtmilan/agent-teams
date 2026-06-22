@@ -33,6 +33,15 @@ use std::sync::Mutex;
 use supervisor::{add_worktree, freshen_worktree, remove_worktree, Harness, Supervisor, WorkspaceSpec};
 use tauri::{Emitter, Manager};
 
+// P10.1/P10.3 — InsForge dashboard emitter (additive, default-OFF, fail-soft; the ONLY new
+// surface for the ACP observability layer). Gated to the delegate-live build so a non-delegate
+// build never references it — the wiring call sites in `delegate_controller`/`flywheel_tail`/
+// `loop_create`/`loop_update`/`beat_in_flight` are all themselves delegate-live-gated. See the
+// module doc-comment for the four-invariant best-effort contract it mirrors from
+// `emit_consolidated_artifact`.
+#[cfg(feature = "delegate-live")]
+mod insforge_emit;
+
 /// A delegation run is considered STALE (possibly a hung controller thread) when this many ms pass
 /// with NO heartbeat (no `say_back` progress line AND no worker-stdout flush). The HUD surfaces it and
 /// offers a human force-clear; nothing auto-kills. Generous so a long-but-live worker edit (no stdout)
@@ -7377,6 +7386,27 @@ fn loop_create(state: tauri::State<AppState>, cfg: LoopConfig) -> Result<String,
         loops.push(cfg);
     }
     write_loops(&state.state_root, &loops)?;
+    // P10.1 (§5 "Loop saved/updated"): mirror the saved loop into the dashboard. Fail-soft,
+    // default-OFF (no-op unless `insforge_dashboard` + the env are set). Re-read the just-written
+    // row (the upsert target) so the emitted shape matches exactly what's persisted.
+    #[cfg(feature = "delegate-live")]
+    if let Some(l) = read_loops(&state.state_root).into_iter().find(|l| l.id == id) {
+        insforge_emit::upsert_loop(
+            &state.state_root,
+            &l.id,
+            &l.name,
+            &l.goal,
+            &l.repo,
+            &l.workspace_id,
+            &l.harness,
+            l.model.as_deref(),
+            l.workers,
+            &l.merge_target,
+            l.ship,
+            &serde_json::to_value(&l.schedule).unwrap_or_else(|_| serde_json::json!({})),
+            l.enabled,
+        );
+    }
     Ok(id)
 }
 
@@ -7406,7 +7436,28 @@ fn loop_update(state: tauri::State<AppState>, id: String, patch: serde_json::Val
     merged.updated_at = now_millis();
     merged.last_run = existing.last_run.clone();
     *existing = normalize_loop_config(merged)?;
-    write_loops(&state.state_root, &loops)
+    write_loops(&state.state_root, &loops)?;
+    // P10.1 (§5 "Loop saved/updated"): mirror the updated loop into the dashboard (UPSERT on the
+    // stable loop_id). Fail-soft, default-OFF. Re-read the persisted row so the emit matches disk.
+    #[cfg(feature = "delegate-live")]
+    if let Some(l) = read_loops(&state.state_root).into_iter().find(|l| l.id == id) {
+        insforge_emit::upsert_loop(
+            &state.state_root,
+            &l.id,
+            &l.name,
+            &l.goal,
+            &l.repo,
+            &l.workspace_id,
+            &l.harness,
+            l.model.as_deref(),
+            l.workers,
+            &l.merge_target,
+            l.ship,
+            &serde_json::to_value(&l.schedule).unwrap_or_else(|_| serde_json::json!({})),
+            l.enabled,
+        );
+    }
+    Ok(())
 }
 
 /// `loop_delete` — remove ONE loop by id (read-retain-write whole). No-op if absent (idempotent).
@@ -8481,6 +8532,20 @@ fn delegate_run_history(state: tauri::State<AppState>) -> Vec<DelegateRunRecord>
 fn beat_in_flight(app: &tauri::AppHandle, run_id: &str, phase: &str) {
     let st = app.state::<AppState>();
     let mut slot = st.delegation_in_flight.lock().unwrap();
+    // P10.3 (§5 "Phase / heartbeat — the live feed"): emit ONLY on a coarse phase CHANGE, not on
+    // every 1.2s beat. `say_back` lines are free-form, so classify each to one of the schema phase
+    // words and compare against the PRIOR message's class (`f.phase` before we overwrite it). A no-op
+    // class change (same phase) skips the network entirely → no event spam. Fail-soft, default-OFF.
+    let mut phase_change: Option<&'static str> = None;
+    if let Some(f) = slot.as_ref() {
+        if f.run_id == run_id {
+            let prev = classify_run_phase(&f.phase);
+            let now = classify_run_phase(phase);
+            if now != prev {
+                phase_change = Some(now);
+            }
+        }
+    }
     if let Some(f) = slot.as_mut() {
         if f.run_id == run_id {
             let p = phase.trim();
@@ -8489,6 +8554,34 @@ fn beat_in_flight(app: &tauri::AppHandle, run_id: &str, phase: &str) {
             }
             f.last_tick_ms = now_millis();
         }
+    }
+    drop(slot); // release the in-flight lock before the (fire-and-forget) emit
+    if let Some(p) = phase_change {
+        let loop_id = st.delegate_loop_id.lock().unwrap().clone();
+        insforge_emit::emit_phase(&st.state_root, run_id, &loop_id, p);
+    }
+}
+
+/// Map a free-form controller `say_back` line to a coarse schema phase word (the `acp_runs.phase`
+/// vocabulary). Used ONLY to throttle the dashboard phase feed to one event per phase CHANGE — it
+/// never influences any engine decision. Conservative substring match on the stable line prefixes
+/// the controller/tail emit; an unrecognized line maps to "validating" (the start phase) so it does
+/// not spuriously advance the phase. Pure → cheap + side-effect-free.
+#[cfg(feature = "delegate-live")]
+fn classify_run_phase(line: &str) -> &'static str {
+    let l = line.to_ascii_lowercase();
+    if l.contains("pr opened") || l.contains("pushed ") || l.contains("ship") {
+        "shipping"
+    } else if l.contains("verdict") || l.contains("synthesis") || l.contains("worker(s) —") {
+        "reviewing"
+    } else if l.contains("consolidated artifact") || l.contains("fold") || l.contains("integration") {
+        "folding"
+    } else if l.contains("deadline") || l.contains("streaming") || l.contains("settl") {
+        "settling"
+    } else if l.contains("repo-map") || l.contains("orchestrat") {
+        "orchestrating"
+    } else {
+        "validating"
     }
 }
 
@@ -9959,6 +10052,15 @@ fn delegate_controller(
         return;
     }
 
+    // P10.1 (§5 "Loop fire start"): the run dir exists, the repo is validated + ARMED, and the
+    // run_id is minted — INSERT the acp_runs row (phase='validating'). loop_id is the scheduler's
+    // stamp ("" for a one-shot manual run → NULL loop_id). Fail-soft, default-OFF, write-only.
+    {
+        let st = app.state::<AppState>();
+        let loop_id = st.delegate_loop_id.lock().unwrap().clone();
+        insforge_emit::insert_run(&st.state_root, run_id, &loop_id, &repo, goal);
+    }
+
     // B2 occupancy gate (review Q4): never exceed the LIVE concurrency cap, even if humans hold
     // slots or the cap moved since admission. budget = min(admitted, cap - OCCUPIED). P2 fix:
     // count only OCCUPIED slots (not every alive pane) so a workspace of IDLE panes no longer
@@ -10078,6 +10180,32 @@ fn delegate_controller(
         return;
     }
     let _ = bridge_write_manifest(dir.clone(), dispatched_ids.clone());
+
+    // P10.3 (§5 "Orchestration done"): record the decomposed subtasks + dispatched worker panes +
+    // the orchestrator token spend; phase → 'dispatched'. Also append one worker_start event per
+    // dispatched worker (the per-worker timeline). Fail-soft, default-OFF, write-only.
+    {
+        let st = app.state::<AppState>();
+        let loop_id = st.delegate_loop_id.lock().unwrap().clone();
+        // Compact {id,task} list (the orchestrator's disjoint decompose) for the dashboard.
+        let decompose: Vec<serde_json::Value> = mapping
+            .tasks
+            .iter()
+            .filter(|d| dispatched_ids.contains(&d.id))
+            .map(|d| serde_json::json!({ "id": d.id, "task": d.task }))
+            .collect();
+        insforge_emit::update_run_dispatch(
+            &st.state_root,
+            run_id,
+            &serde_json::Value::Array(decompose),
+            &dispatched_ids,
+            mapping.usage.input,
+            mapping.usage.output,
+        );
+        for wid in &dispatched_ids {
+            insforge_emit::emit_worker(&st.state_root, run_id, &loop_id, wid, "worker_start");
+        }
+    }
 
     // Settle loop: wait until every dispatched worker's report has `## BOUNDARIES` OR its child
     // exited OR the deadline elapses. Re-check the kill-switch each tick. PROGRESS-AWARE: at
@@ -11053,6 +11181,66 @@ fn flywheel_tail(
                     .unwrap_or(false),
             };
             append_delegate_run_record(&app.state::<AppState>().state_root, &record);
+
+            // P10.1 (§5 "Verdict decided") + P10.3 (worker_end / pr_open): mirror the FINAL run state
+            // into the dashboard. Read straight off the SAME values that fed the audit record +
+            // emit_consolidated_artifact — never a forged/re-derived verdict (write-only w.r.t. the
+            // engine). Fail-soft, default-OFF. The verdict WORD is mapped host→schema (pass→PASS,
+            // hold→HELD, reject→FAIL, advisory→PASS).
+            {
+                let st = app.state::<AppState>();
+                let loop_id = record.loop_id.clone();
+                // worker_end per dispatched worker — closes each worker's timeline.
+                for wid in dispatched_ids {
+                    insforge_emit::emit_worker(&st.state_root, run_id, &loop_id, wid, "worker_end");
+                }
+                // base/head/diff_bytes — recomputed the SAME way emit_consolidated_artifact does
+                // (diff the folded integ tree against the run's STABLE base, NOT the live `main`
+                // ref). None when no integ tree (report-only / no fold) → the columns stay null.
+                let (base_sha, head_sha, diff_bytes) = match read_integration_target(&dirp) {
+                    Some(integ_wt) => {
+                        let base_ref = run_base_sha.as_deref().filter(|s| !s.is_empty()).unwrap_or("main");
+                        let bytes = git_capture(&integ_wt, &["diff", base_ref, "HEAD"]).map(|p| p.len() as u64);
+                        let bsha = git_capture(&integ_wt, &["rev-parse", base_ref]).map(|s| s.trim().to_string());
+                        let hsha = git_capture(&integ_wt, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string());
+                        (bsha, hsha, bytes)
+                    }
+                    None => (run_base_sha.clone(), None, None),
+                };
+                let schema_verdict = match res.wire {
+                    "pass" | "advisory" => "PASS",
+                    "reject" => "FAIL",
+                    _ => "HELD", // hold + any future word → HELD
+                };
+                let held_kind = if matches!(res.held_kind, HoldKind::None) {
+                    None
+                } else {
+                    Some(format!("{:?}", res.held_kind))
+                };
+                let report_name = res.path.file_name().and_then(|s| s.to_str()).unwrap_or("final.md");
+                insforge_emit::finish_run(
+                    &st.state_root,
+                    run_id,
+                    &loop_id,
+                    schema_verdict,
+                    held_kind.as_deref(),
+                    res.review_verdict.as_ref().map(|rv| rv.calibrated),
+                    res.review_verdict.as_ref().map(|rv| rv.decision.as_str()),
+                    base_sha.as_deref(),
+                    head_sha.as_deref(),
+                    diff_bytes,
+                    record.usage.input,   // `usage` was moved into `record`; read it back from there
+                    record.usage.output,
+                    record.usage.cost_usd,
+                    report_name,
+                );
+                // P10.1 (§5 "PR opened"): if the ship tail opened/reused a PR, record its url +
+                // append a pr_open event. None ⇒ no call (HELD / report-only / blocked ship).
+                if let Some(url) = pr_url.as_deref() {
+                    insforge_emit::set_pr_url(&st.state_root, run_id, &loop_id, url);
+                }
+            }
+
             // P0.2: run-level completion event (outcome computed ONCE in delegate_synthesize)
             // so the Delegations panel can surface an outcome-aware completion card + open link.
             let _ = app.emit(
