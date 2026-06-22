@@ -2018,8 +2018,15 @@ fn parse_dispatch(
 /// not deep doc reading. Measured median ~12s (vs ~35s, p-max 95s on the default model);
 /// tools stay ON (disabling them makes the weak model fixate on the doc → no JSON).
 const ORCH_MODEL: &str = "claude-haiku-4-5";
-/// Kill-timeout margin (D43). With ORCH_MODEL the observed max is ~18s; 120s is pure safety.
-const ORCH_DEADLINE_SECS: u64 = 120;
+/// Kill-timeout margin (D43). With the 1P ORCH_MODEL the observed max is ~18s and 120s was pure
+/// safety — but on a BEDROCK repo the synthesizer maps to the repo's Bedrock haiku id
+/// ([`resolve_headless_model`]), which generates ~10× slower wall-time, and the prompt forces the
+/// full goal to be copied VERBATIM into EVERY per-pane task (5 panes × a long multi-lane goal can
+/// be ~4-10k output tokens → 30-100s+). 120s killed those mid-generation ("synthesis TIMED OUT").
+/// 300s keeps a generous ceiling for the slow-but-healthy Bedrock path while still bounding a truly
+/// hung call. The GUI "Plan tasks" path (the `orchestrate` command via spawn_blocking) is gated
+/// only by this; the MCP socket path has its own wider synthesis window (core/mcp).
+const ORCH_DEADLINE_SECS: u64 = 300;
 /// Synthesis attempts within the single [`ORCH_DEADLINE_SECS`] budget (resilience: a lone
 /// transient/fenced-envelope hiccup retries instead of failing the whole dispatch). Each
 /// attempt gets the REMAINING time, so the total never exceeds the deadline (or the socket
@@ -3704,6 +3711,49 @@ fn resolve_synth_cwd(repo: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".to_string())))
 }
 
+/// Map an Anthropic-1P model ALIAS (`claude-haiku-4-5`, `claude-opus-4-8`, `claude-sonnet-4-6`) to
+/// the cwd repo's configured BEDROCK id when that repo runs on Bedrock. The app's headless passes
+/// (orchestration synthesis, ship adjudicator, delegate synthesize) pin these 1P aliases, but
+/// [`run_claude_capture`] roots the call at `cwd` — and if cwd is a Bedrock repo (its
+/// `.claude/settings.local.json` sets `CLAUDE_CODE_USE_BEDROCK`), the bare alias is NOT a valid
+/// Bedrock model identifier, so the call 400s with "provided model identifier is invalid" and the
+/// whole synthesis fails. Translate the alias to the repo's own `ANTHROPIC_DEFAULT_{HAIKU,SONNET,
+/// OPUS}_MODEL` for the matching tier. A non-Bedrock repo, a missing/empty matching default, or
+/// anything unreadable → return the alias unchanged (today's behavior on the operator account).
+fn resolve_headless_model(cwd: &Path, requested: &str) -> String {
+    let settings = cwd.join(".claude").join("settings.local.json");
+    let Ok(body) = std::fs::read_to_string(&settings) else {
+        return requested.to_string();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return requested.to_string();
+    };
+    let Some(env) = v.get("env").and_then(|e| e.as_object()) else {
+        return requested.to_string();
+    };
+    let bedrock = env
+        .get("CLAUDE_CODE_USE_BEDROCK")
+        .map(|x| x.as_str() == Some("1") || x.as_bool() == Some(true))
+        .unwrap_or(false);
+    if !bedrock {
+        return requested.to_string();
+    }
+    let key = if requested.contains("haiku") {
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL"
+    } else if requested.contains("opus") {
+        "ANTHROPIC_DEFAULT_OPUS_MODEL"
+    } else if requested.contains("sonnet") {
+        "ANTHROPIC_DEFAULT_SONNET_MODEL"
+    } else {
+        return requested.to_string();
+    };
+    env.get(key)
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| requested.to_string())
+}
+
 /// Token/cost usage of ONE `claude` call, summed across a flywheel/delegate run (orchestrator +
 /// each worker + synthesizer) so the completion card can show what a cycle cost. The shape is
 /// shared by the `--output-format json` envelope (top-level `usage` + `total_cost_usd`) AND a
@@ -3788,9 +3838,12 @@ fn run_claude_capture(
     effort: Option<&str>,
 ) -> Result<String, String> {
     let cwd = resolve_synth_cwd(repo);
+    // A Bedrock repo (settings.local.json CLAUDE_CODE_USE_BEDROCK) rejects the 1P model aliases the
+    // app pins for headless passes — map them to the repo's own Bedrock id, else the call 400s.
+    let mapped_model = model.map(|m| resolve_headless_model(&cwd, m));
     let mut cmd = std::process::Command::new("claude");
     cmd.args(["-p", "--output-format", "json", "--no-session-persistence"]);
-    if let Some(m) = model {
+    if let Some(m) = mapped_model.as_deref() {
         cmd.args(["--model", m]);
     }
     // --effort is fixed-arity (one value) → safe before the trailing prompt, exactly like
@@ -15128,6 +15181,67 @@ mod dictation_tests {
         let missing = std::env::temp_dir().join("at-17-01-definitely-not-a-real-dir-xyz");
         let _ = std::fs::remove_dir_all(&missing);
         assert_eq!(resolve_synth_cwd(Some(&missing)), home);
+    }
+
+    // Bedrock-alias fix: resolve_headless_model maps the app's 1P model aliases to the cwd repo's
+    // configured Bedrock ids when CLAUDE_CODE_USE_BEDROCK is set (else the headless synthesis 400s
+    // with "provided model identifier is invalid"); the matching tier is chosen by substring.
+    #[test]
+    fn resolve_headless_model_maps_alias_on_bedrock_repo() {
+        let root = std::env::temp_dir().join(format!("at-bedrock-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(
+            root.join(".claude/settings.local.json"),
+            r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL":"us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL":"us.anthropic.claude-opus-4-8[1m]",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL":"us.anthropic.claude-sonnet-4-5-20250929-v1:0[1m]"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_headless_model(&root, "claude-haiku-4-5"),
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+        );
+        assert_eq!(resolve_headless_model(&root, "claude-opus-4-8"), "us.anthropic.claude-opus-4-8[1m]");
+        assert_eq!(
+            resolve_headless_model(&root, "claude-sonnet-4-6"),
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0[1m]"
+        );
+        // a model with no tier token is left untouched
+        assert_eq!(resolve_headless_model(&root, "some-other-model"), "some-other-model");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Passthrough: a non-Bedrock repo, no settings file, or a missing matching default → the alias
+    // is returned unchanged (today's operator-account behavior; never invent an id).
+    #[test]
+    fn resolve_headless_model_passthrough_when_not_bedrock() {
+        let root = std::env::temp_dir().join(format!("at-nobedrock-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // no settings file at all
+        assert_eq!(resolve_headless_model(&root, "claude-haiku-4-5"), "claude-haiku-4-5");
+
+        // settings present but Bedrock OFF
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(
+            root.join(".claude/settings.local.json"),
+            r#"{"env":{"ANTHROPIC_DEFAULT_HAIKU_MODEL":"us.anthropic.claude-haiku-4-5-20251001-v1:0"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_headless_model(&root, "claude-haiku-4-5"), "claude-haiku-4-5");
+
+        // Bedrock ON but the matching default is absent → passthrough (don't fabricate an id)
+        std::fs::write(
+            root.join(".claude/settings.local.json"),
+            r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_headless_model(&root, "claude-opus-4-8"), "claude-opus-4-8");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // resolve_whisper_bin honors the env override (the dev/test seam, mirroring
