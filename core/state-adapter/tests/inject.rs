@@ -32,7 +32,7 @@ fn cursor_inject_writes_config_and_keeps_git_clean() {
         repo_key: "ws-test".into(),
         task_scope: "ws-test-p0".into(),
     };
-    let out = inject(&cfg, InjectHarness::Cursor).unwrap();
+    let out = inject(&cfg, InjectHarness::Cursor, "").unwrap();
 
     let rendered = std::fs::read_to_string(&out).unwrap();
     assert!(rendered.contains("ws-test"), "WSID rendered");
@@ -91,7 +91,7 @@ fn claude_inject_writes_config_and_keeps_git_clean() {
     std::fs::create_dir_all(&tmp).unwrap();
     git_init(&tmp);
 
-    let out = inject(&cfg_for(&tmp), InjectHarness::Claude).unwrap();
+    let out = inject(&cfg_for(&tmp), InjectHarness::Claude, "").unwrap();
     assert!(out.ends_with(".claude/settings.local.json"), "claude target path: {out:?}");
     let rendered = std::fs::read_to_string(&out).unwrap();
     assert!(rendered.contains("ws-test"), "WSID rendered");
@@ -112,7 +112,7 @@ fn inject_into_non_git_dir_writes_config_and_is_ok() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     // no `git init` → the .git/info dir is absent
-    let out = inject(&cfg_for(&tmp), InjectHarness::Cursor).expect("inject Ok even without a git repo");
+    let out = inject(&cfg_for(&tmp), InjectHarness::Cursor, "").expect("inject Ok even without a git repo");
     assert!(std::fs::read_to_string(&out).unwrap().contains("ws-test"), "config still written");
     assert!(!tmp.join(".git/info/exclude").exists(), "exclude step skipped (no .git)");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -126,8 +126,8 @@ fn repeat_inject_does_not_duplicate_exclude_entry() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     git_init(&tmp);
-    inject(&cfg_for(&tmp), InjectHarness::Cursor).unwrap();
-    inject(&cfg_for(&tmp), InjectHarness::Cursor).unwrap();
+    inject(&cfg_for(&tmp), InjectHarness::Cursor, "").unwrap();
+    inject(&cfg_for(&tmp), InjectHarness::Cursor, "").unwrap();
     let exclude = std::fs::read_to_string(tmp.join(".git/info/exclude")).unwrap();
     assert_eq!(exclude.matches(".cursor/hooks.json").count(), 1, "exclude entry not duplicated on re-inject");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -142,8 +142,49 @@ fn inject_separates_exclude_entry_when_prior_content_lacks_newline() {
     std::fs::create_dir_all(&tmp).unwrap();
     git_init(&tmp);
     std::fs::write(tmp.join(".git/info/exclude"), "*.log").unwrap(); // NO trailing newline
-    inject(&cfg_for(&tmp), InjectHarness::Cursor).unwrap();
+    inject(&cfg_for(&tmp), InjectHarness::Cursor, "").unwrap();
     let exclude = std::fs::read_to_string(tmp.join(".git/info/exclude")).unwrap();
     assert!(exclude.contains("*.log\n.cursor/hooks.json"), "rel must land on its own line, got: {exclude:?}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// Fix-B: a non-empty `env_block` is spliced into the claude template's {{ENV_BLOCK}}
+// slot and the result is still valid JSON carrying the env (the Bedrock-merge surface).
+#[test]
+fn claude_inject_with_env_block_renders_valid_json_with_env() {
+    let tmp = std::env::temp_dir().join(format!("at-inject-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    git_init(&tmp);
+
+    // exactly what the supervisor's env-merge helper renders: a leading-comma `"env"` frag
+    let env_block = ",\n  \"env\": {\n    \"CLAUDE_CODE_USE_BEDROCK\": \"1\",\n    \"AWS_PROFILE\": \"staging\"\n  }";
+    let out = inject(&cfg_for(&tmp), InjectHarness::Claude, env_block).unwrap();
+
+    let rendered = std::fs::read_to_string(&out).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&rendered).expect("merged settings.local.json must be valid JSON");
+    // hooks survive AND the env block merged in
+    assert!(v.get("hooks").is_some(), "hooks preserved");
+    assert_eq!(v["env"]["CLAUDE_CODE_USE_BEDROCK"], "1", "bedrock switch merged");
+    assert_eq!(v["env"]["AWS_PROFILE"], "staging", "aws profile merged");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// Fix-B: the empty `env_block` (the default / no-env case) must still produce valid JSON —
+// the {{ENV_BLOCK}} token vanishes cleanly, leaving the hooks-only object.
+#[test]
+fn claude_inject_empty_env_block_is_valid_json() {
+    let tmp = std::env::temp_dir().join(format!("at-inject-noenv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    git_init(&tmp);
+
+    let out = inject(&cfg_for(&tmp), InjectHarness::Claude, "").unwrap();
+    let rendered = std::fs::read_to_string(&out).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&rendered).expect("hooks-only settings.local.json must be valid JSON");
+    assert!(v.get("hooks").is_some(), "hooks present");
+    assert!(v.get("env").is_none(), "no env key when env_block empty");
     let _ = std::fs::remove_dir_all(&tmp);
 }
