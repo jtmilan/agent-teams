@@ -6,6 +6,53 @@
     <title>Agent Teams</title>
     <link rel="stylesheet" href="/vendor/xterm.css" />
     <link rel="stylesheet" href="/styles.css" />
+    <!-- P5 (unified-engine §3.6/§3.10) smart-PR-review + CRAP-delta surface. READ-ONLY display
+         in the run-result detail; absent on advisory/old runs (degrades gracefully → nothing
+         rendered). Kept here (not styles.css) because P5 edits are scoped to main.js + index.html. -->
+    <style>
+      .dg-review { margin-bottom: var(--s-2); border-top: 1px solid var(--line); padding-top: var(--s-2); }
+      .dg-review-head { display: flex; align-items: center; gap: var(--s-2); margin-bottom: var(--s-2); flex-wrap: wrap; }
+      .dg-review-decision {
+        font-size: 10px; font-weight: var(--fw-semibold); letter-spacing: 0.02em;
+        border-radius: var(--r-pill, 999px); padding: 1px var(--s-2); white-space: nowrap;
+      }
+      .dg-review-decision.approve { background: var(--success); color: var(--on-attention); }
+      .dg-review-decision.request_changes { background: var(--danger); color: var(--on-attention); }
+      .dg-review-decision.unknown { background: var(--bg-hover); color: var(--muted); border: 1px solid var(--line); }
+      /* ADVISORY-ONLY badge: P5 reviewer logs but never blocks — say so plainly so the
+         decision word isn't misread as this run's gate outcome (that's the verdict pill above). */
+      .dg-review-advisory { font-size: 10px; color: var(--muted); font-style: italic; }
+      /* Calibration: the reviewer must pass the known-bad<known-good self-test to be trusted.
+         UNTRUSTED → its APPROVE was coerced to REQUEST_CHANGES (fail-closed); warn loudly. */
+      .dg-review-cal { font-size: 11px; line-height: 1.4; margin-bottom: var(--s-2); }
+      .dg-review-cal.trusted { color: var(--success); }
+      .dg-review-cal.untrusted { color: var(--need); font-weight: var(--fw-semibold); }
+      .dg-review-findings { display: flex; flex-direction: column; gap: var(--s-1); }
+      .dg-finding {
+        display: flex; align-items: baseline; gap: var(--s-2); font-size: 11px; line-height: 1.4;
+        border-left: 3px solid var(--line); padding: 2px 0 2px var(--s-2);
+      }
+      .dg-finding.block,  .dg-finding.major { border-left-color: var(--danger); }
+      .dg-finding.minor { border-left-color: var(--need); }
+      .dg-finding.info  { border-left-color: var(--info); }
+      .dg-finding-sev {
+        font-size: 9px; font-weight: var(--fw-semibold); text-transform: uppercase; letter-spacing: 0.04em;
+        border-radius: var(--r-pill, 999px); padding: 0 var(--s-2); white-space: nowrap; flex: 0 0 auto;
+      }
+      .dg-finding-sev.block, .dg-finding-sev.major { background: var(--danger); color: var(--on-attention); }
+      .dg-finding-sev.minor { background: var(--need); color: var(--on-attention); }
+      .dg-finding-sev.info  { background: var(--info); color: var(--on-accent); }
+      .dg-finding-domain { font-family: var(--font-mono); font-size: 10px; color: var(--fg-secondary); flex: 0 0 auto; }
+      .dg-finding-why { color: var(--fg); }
+      .dg-finding-cite { font-family: var(--font-mono); font-size: 10px; color: var(--muted); flex: 0 0 auto; margin-left: auto; }
+      /* CRAP delta (§3.10): deterministic coverage-regression veto, advisory display in P5. */
+      .dg-crap { margin-top: var(--s-2); border-top: 1px solid var(--line); padding-top: var(--s-2); }
+      .dg-crap-head { font-size: 11px; line-height: 1.4; margin-bottom: var(--s-1); }
+      .dg-crap-head.block { color: var(--danger); font-weight: var(--fw-semibold); }
+      .dg-crap-head.clear { color: var(--success); }
+      .dg-crap-list { font-family: var(--font-mono); font-size: 10px; line-height: 1.5; color: var(--fg-secondary); margin: 0 0 var(--s-1) var(--s-3); padding: 0; list-style: none; }
+      .dg-crap-list li::before { content: "· "; color: var(--muted); }
+    </style>
   </head>
   <body>
     <svg id="icon-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -81,6 +128,7 @@
             <!-- LIVE OPS + RUN HISTORY -->
             <button id="broadcast-btn" class="tbtn" title="Broadcast typing to all panes (⌘⇧I)"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Broadcast</button>
             <button id="runs-btn" class="tbtn" title="Runs — your past Delegate / Flywheel runs for this workspace"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> Runs<span id="dg-badge" class="dg-badge hidden"></span></button>
+            <button id="loops-btn" class="tbtn" title="Loops — saved goals that re-run until they pass"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Loops</button>
             <span class="tb-sep" aria-hidden="true"></span>
             <!-- OVERFLOW -->
             <button id="topbar-more-btn" class="tbtn" title="More" aria-haspopup="true">⋯ More</button>
@@ -220,13 +268,37 @@
         <h2>⌖ Orchestrate the team</h2>
         <p class="modal-sub">One goal → a tailored task per open pane. Broadcast sends the same keystrokes; Orchestrate splits the work.</p>
         <label>Goal<textarea id="br-goal" rows="3" placeholder="e.g. add a /health endpoint returning {status:ok}, wire it up, and test it"></textarea></label>
-        <div class="br-section-label">Panes (give each a focus — optional)</div>
-        <div id="br-panes"></div>
-        <div id="br-spawn" class="hidden">
-          <p class="modal-sub">No agents open — spawn a team to ideate with. Pick a repo and the harnesses to fan the idea across.</p>
-          <label>Repo folder<input id="br-repo" type="text" class="fw-model-text" placeholder="/path/to/your/repo" autocomplete="off" autocapitalize="off" spellcheck="false" /></label>
-          <label>Team size</label>
-          <div id="br-count" class="chip-row">
+        <div class="br-section-label">Runner</div>
+        <div id="br-runner" class="chip-row" role="group" aria-label="Runner">
+          <button type="button" class="count-tile active" data-runner="panes">Live panes</button>
+          <button type="button" class="count-tile" data-runner="headless">Headless</button>
+        </div>
+        <div id="br-panes-wrap">
+          <div class="br-section-label">Panes (give each a focus — optional)</div>
+          <div id="br-panes"></div>
+          <div id="br-spawn" class="hidden">
+            <p class="modal-sub">No agents open — spawn a team to ideate with. Pick a repo and the harnesses to fan the idea across.</p>
+            <label>Repo folder<input id="br-repo" type="text" class="fw-model-text" placeholder="/path/to/your/repo" autocomplete="off" autocapitalize="off" spellcheck="false" /></label>
+            <label>Team size</label>
+            <div id="br-count" class="chip-row">
+              <button type="button" class="count-tile" data-n="2">2</button>
+              <button type="button" class="count-tile active" data-n="3">3</button>
+              <button type="button" class="count-tile" data-n="4">4</button>
+              <button type="button" class="count-tile" data-n="5">5</button>
+              <button type="button" class="count-tile" data-n="6">6</button>
+              <button type="button" class="count-tile" data-n="8">8</button>
+              <button type="button" class="count-tile" data-n="10">10</button>
+            </div>
+            <label>Harnesses <span class="fw-note">— tap to combine; round-robin across the team</span></label>
+            <div id="br-harness" class="chip-row" role="group" aria-label="Team harnesses"></div>
+            <div id="br-models"></div>
+            <button id="br-spawn-go" class="primary">Spawn team &amp; plan →</button>
+          </div>
+        </div>
+        <div id="br-headless" class="hidden">
+          <p class="modal-sub">Headless — spawn throwaway workers in isolated git worktrees (no panes). One merged result returns. Ship off = report only; Ship on = Flywheel (opens one PR).</p>
+          <label>Workers</label>
+          <div id="br-hl-count" class="chip-row">
             <button type="button" class="count-tile" data-n="2">2</button>
             <button type="button" class="count-tile active" data-n="3">3</button>
             <button type="button" class="count-tile" data-n="4">4</button>
@@ -235,10 +307,14 @@
             <button type="button" class="count-tile" data-n="8">8</button>
             <button type="button" class="count-tile" data-n="10">10</button>
           </div>
-          <label>Harnesses <span class="fw-note">— tap to combine; round-robin across the team</span></label>
-          <div id="br-harness" class="chip-row" role="group" aria-label="Team harnesses"></div>
-          <div id="br-models"></div>
-          <button id="br-spawn-go" class="primary">Spawn team &amp; plan →</button>
+          <label>Worker harness <span id="br-hl-harness-note" class="fw-note"></span></label>
+          <div id="br-hl-harness" class="chip-row" role="group" aria-label="Worker harness"></div>
+          <label>Model <span class="fw-note">— quick-pick, or type any model below (blank = harness default)</span> <span id="br-hl-model-src" class="fw-note"></span></label>
+          <div id="br-hl-model" class="chip-row" role="group" aria-label="Model quick-pick"></div>
+          <input id="br-hl-model-text" type="text" class="fw-model-text" list="br-hl-model-list" placeholder="model id (blank = the harness's account default)" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <datalist id="br-hl-model-list"></datalist>
+          <label id="br-hl-repo-row" class="hidden">Repo folder <span class="fw-note">— no agent open; the cycle will auto-create a 1-pane workspace here</span><input id="br-hl-repo" type="text" class="fw-model-text" placeholder="/path/to/your/repo" autocomplete="off" autocapitalize="off" spellcheck="false" /></label>
+          <p class="modal-sub dl-trust">⚠ Workers run your repo's build/tests in throwaway worktrees, swept when done. Not a sandbox — only run in a repo you trust.</p>
         </div>
         <div id="br-preview" class="hidden">
           <div class="br-section-label">Synthesized tasks (read-only)</div>
@@ -247,7 +323,33 @@
         <p id="br-note" class="modal-sub hidden"></p>
         <label class="modal-sub"><input type="checkbox" id="br-autoplan" /> Eve mode — auto-plan the team's roles + agents cross-examine the merged diff on ship (off = normal orchestration)</label>
         <label id="br-auto-wrap" class="modal-sub br-auto hidden"><input type="checkbox" id="br-auto" checked /> Auto-synthesize when the agents finish</label>
-        <label class="modal-sub br-auto"><input type="checkbox" id="br-unify" /> Ship mode — after synthesis, offer to run the Flywheel on the PRD (opens one PR)</label>
+        <label class="modal-sub br-auto"><input type="checkbox" id="br-unify" /> Ship — open a PR (off = report only)</label>
+        <label class="modal-sub br-auto"><input type="checkbox" id="br-loop" /> Loop — save this as a loop and re-run it until it passes (manual trigger this phase)</label>
+        <div id="br-loop-config" class="hidden">
+          <p class="modal-sub br-loop-note">On primary, this SAVES a loop from the fields above and fires one immediate manual iteration. Manage saved loops from the topbar “Loops” panel.</p>
+          <label>Stop after
+            <select id="br-loop-stop" class="topbar-sel">
+              <option value="until_pass" selected>passes (Until Pass)</option>
+              <option value="max_iters">a fixed number (Max Iters)</option>
+              <option value="goal_met">the goal check passes (Goal Met)</option>
+            </select>
+          </label>
+          <label>Max iterations<input id="br-loop-maxiters" type="number" min="1" max="20" value="3" class="fw-model-text" /></label>
+          <label>Concurrency
+            <select id="br-loop-concurrency" class="topbar-sel">
+              <option value="serialized" selected>Serialized — one iteration at a time</option>
+              <option value="parallel">Parallel</option>
+            </select>
+          </label>
+          <label>Schedule
+            <select id="br-loop-schedule" class="topbar-sel">
+              <option value="manual" selected>Manual — fire on demand (this phase)</option>
+              <option value="interval" disabled>Interval (P4)</option>
+              <option value="cron" disabled>Cron (P4)</option>
+            </select>
+          </label>
+        </div>
+        <div id="br-hl-gate" class="dl-gate hidden"></div>
         <div class="modal-actions">
           <button id="br-cancel">Cancel</button>
           <button id="br-primary" class="primary">Plan tasks →</button>
@@ -310,6 +412,21 @@
         </div>
         <div class="modal-actions">
           <button id="hist-close">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="loops" class="hidden" role="dialog" aria-modal="true" aria-labelledby="loops-title">
+      <div class="modal-card">
+        <h2 id="loops-title"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Loops</h2>
+        <p class="modal-sub">Saved goals that re-run until they pass. Edit, pause, delete, or fire one manual iteration. Each loop's iterations land in <strong>Runs</strong>.</p>
+        <div class="dg-scroll">
+          <div id="loops-list"></div>
+          <p id="loops-empty" class="modal-sub">No loops yet. Turn on “Loop” in Orchestrate and press the primary to save one.</p>
+        </div>
+        <div id="loops-error" class="dl-gate hidden"></div>
+        <div class="modal-actions">
+          <button id="loops-close">Close</button>
         </div>
       </div>
     </div>

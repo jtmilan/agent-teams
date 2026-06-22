@@ -324,7 +324,7 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 }
 
 .hidden { display: none !important; }
-#modal, #bridge, #delegate, #speak, #flywheel, #history {
+#modal, #bridge, #delegate, #speak, #flywheel, #history, #loops {
   position: fixed; inset: 0; background: var(--scrim);
   display: flex; align-items: center; justify-content: center;
   z-index: var(--z-modal);
@@ -611,18 +611,23 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
    the top and the Stop/Close actions at the bottom, while ONLY the run list scrolls between them.
    Without this the card grows with history and spills past the top/bottom of the window. */
 #delegations .modal-card,
-#history .modal-card { width: 680px; max-width: 92vw; max-height: 88vh; display: flex; flex-direction: column; }
+#history .modal-card,
+#loops .modal-card { width: 680px; max-width: 92vw; max-height: 88vh; display: flex; flex-direction: column; }
 #delegations .modal-card > h2,
 #delegations .modal-card > .modal-sub,
 #delegations .modal-card > .modal-actions,
 #history .modal-card > h2,
 #history .modal-card > .modal-sub,
 #history .modal-card > .hist-ws-row,
-#history .modal-card > .modal-actions { flex: 0 0 auto; }
+#history .modal-card > .modal-actions,
+#loops .modal-card > h2,
+#loops .modal-card > .modal-sub,
+#loops .modal-card > #loops-error,
+#loops .modal-card > .modal-actions { flex: 0 0 auto; }
 /* the single internal scroll region. min-height:0 lets a flex child scroll. */
 .dg-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 0 calc(-1 * var(--s-2)); padding: 0 var(--s-2); }
-#delegations .modal-card h2, #history .modal-card h2 { display: inline-flex; align-items: center; gap: var(--s-2); }
-#delegations .modal-card h2 .icon, #history .modal-card h2 .icon { width: 15px; height: 15px; }
+#delegations .modal-card h2, #history .modal-card h2, #loops .modal-card h2 { display: inline-flex; align-items: center; gap: var(--s-2); }
+#delegations .modal-card h2 .icon, #history .modal-card h2 .icon, #loops .modal-card h2 .icon { width: 15px; height: 15px; }
 /* the workspace scope picker pinned above the history list. */
 .hist-ws-row { display: flex; align-items: center; gap: var(--s-2); margin: 0 0 var(--s-3); font-size: 12px; color: var(--muted); }
 .hist-ws-row select { flex: 1 1 auto; }
@@ -1923,3 +1928,37 @@ body.pane-dragging { user-select: none; -webkit-user-select: none; }
 .ph-color-sw { width: 16px; height: 16px; border-radius: 50%; border: 1px solid color-mix(in srgb, #fff 18%, transparent); cursor: pointer; padding: 0; transition: transform var(--dur-fast) var(--ease-standard); }
 .ph-color-sw:hover { transform: scale(1.18); }
 .ph-color-sw.active { box-shadow: 0 0 0 2px var(--overlay), 0 0 0 3px var(--fg); }
+
+/* ── Background headless-run HUD (persistent progress chip) ──────────────────────
+   A detached delegate/flywheel controller is invisible once the modal closes; this
+   chip (bottom-right, app-wide) shows it is alive (phase + live elapsed + animated
+   bar). On a stuck run (no heartbeat past the backend threshold) it flips to a warn
+   state with a human Force-clear — recovery without restarting the app. */
+.dl-hud {
+  position: fixed; right: var(--s-6); bottom: var(--s-6); z-index: 55;
+  width: 252px; padding: var(--s-3) var(--s-4);
+  background: var(--overlay); color: var(--fg);
+  border: 1px solid var(--line); border-top-color: var(--hairline-hi);
+  border-radius: var(--r-3); box-shadow: var(--shadow-toast);
+  font-size: 12px; line-height: 1.45;
+  display: flex; flex-direction: column; gap: 6px;
+  transition: opacity var(--dur-base) var(--ease-standard), transform var(--dur-base) var(--ease-standard);
+}
+.dl-hud.hidden { opacity: 0; transform: translateY(8px); pointer-events: none; }
+.dl-hud-bar { position: relative; height: 3px; border-radius: 2px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.dl-hud-fill {
+  position: absolute; top: 0; left: -42%; height: 100%; width: 40%; border-radius: 2px;
+  background: var(--accent); animation: dlHudSlide 1.3s var(--ease-standard) infinite;
+}
+@keyframes dlHudSlide { 0% { left: -42%; } 100% { left: 102%; } }
+.dl-hud-label { font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dl-hud-meta { font-family: var(--font-mono); font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dl-hud.stale { border-color: var(--warning); }
+.dl-hud.stale .dl-hud-fill { animation: none; left: 0; width: 100%; background: var(--warning); opacity: 0.45; }
+.dl-hud.stale .dl-hud-label { color: var(--warning); }
+.dl-hud-clear {
+  margin-top: 2px; align-self: flex-start; cursor: pointer;
+  background: var(--warning); color: #1a1205; border: 0; border-radius: var(--r-2);
+  padding: 4px 10px; font-size: 11px; font-weight: 600;
+}
+.dl-hud-clear:hover { filter: brightness(1.08); }

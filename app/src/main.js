@@ -3478,6 +3478,17 @@ let bridgePrdPath = null; // abs path of the last synthesized PRD (carried into 
 let bridgeSpawnHarnesses = ["claude"]; // multi-select team harnesses for auto-spawn (round-robin)
 let bridgeSpawnCount = 3;              // auto-spawn team size
 
+// ---- P2 unified entry: runner / loop axes (ship = existing bridgeUnify) ----
+// runner: 'panes' (default = today's Orchestrate, byte-identical) | 'headless' (delegate/flywheel).
+// loop:   off (default) | on (STUB this phase — routes to "coming soon (P3)", no execution).
+// Both persisted file-local; defaults keep the modal behaviorally identical to today's Orchestrate.
+let bridgeRunner = (localStorage.getItem("at_orch_runner") === "headless") ? "headless" : "panes";
+let bridgeLoop   = (localStorage.getItem("at_orch_loop") === "1");
+// Headless sub-block state (mirrors the #fw-* / #dl-* widgets the old Delegate/Flywheel modals used).
+let brHlWorkers = 3;          // worker count (== old dlWorkers / fwWorkers default)
+let brHlHarness = "claude";   // worker harness (validated against FW_HARNESSES, == old fwHarness)
+function brHlModelTextEl() { return document.getElementById("br-hl-model-text"); }
+
 // ---- Bridge DOCKED CHAT PANE (bc-*) — the non-blocking "Hermes" Bridge ----
 // The phase machine stays the SSOT; the dock is a PROJECTOR: wrappers at the existing
 // choke points (setBridgePhase / setPaneState / #br-note / #br-error) emit events into
@@ -3955,6 +3966,44 @@ function toggleBridgeDock() {
 function openBridge() {
   const err = document.getElementById("br-error");
   if (err) err.textContent = "";
+  // P2: restore the runner/loop axes from disk + sync their widgets. setBridgeRunner swaps the
+  // panes/headless sub-blocks; for the DEFAULT (panes) it just re-asserts today's view and hands
+  // the label back to the phase machine — the rest of openBridge below is the UNCHANGED panes path.
+  bridgeRunner = (localStorage.getItem("at_orch_runner") === "headless") ? "headless" : "panes";
+  bridgeLoop = (localStorage.getItem("at_orch_loop") === "1");
+  const brLoopChk = document.getElementById("br-loop");
+  if (brLoopChk) brLoopChk.checked = bridgeLoop;
+  document.getElementById("br-loop-config")?.classList.toggle("hidden", !bridgeLoop);
+  for (const t of document.querySelectorAll("#br-runner .count-tile")) t.classList.toggle("active", t.dataset.runner === bridgeRunner);
+  document.getElementById("br-panes-wrap")?.classList.toggle("hidden", bridgeRunner === "headless");
+  document.getElementById("br-headless")?.classList.toggle("hidden", bridgeRunner !== "headless");
+  if (bridgeRunner === "headless") {
+    // Headless runner: no panes required (ship-on auto-creates a workspace; ship-off errors at submit
+    // like the old Delegate). Open the modal with the headless widgets + gate; do NOT walk the
+    // pane phase machine. The old #delegate/#flywheel modals stay in-DOM as fallback.
+    document.getElementById("br-spawn")?.classList.add("hidden");
+    document.getElementById("br-note")?.classList.add("hidden");
+    document.getElementById("br-panes")?.replaceChildren();
+    {
+      let draft = "";
+      try { draft = localStorage.getItem("at_bridge_goal_draft") || ""; } catch (_) {}
+      const g = document.getElementById("br-goal"); if (g) g.value = draft;
+    }
+    initBrHeadless();
+    const noPane = !delegateParentId();
+    syncBrHeadlessRepoRow();
+    if (noPane && hasTauri()) {
+      const repoEl = document.getElementById("br-hl-repo");
+      if (repoEl && !repoEl.value) { invoke("default_folder").then((d) => { if (repoEl && !repoEl.value) repoEl.value = d; }).catch(() => {}); }
+    }
+    paintBridgePrimaryLabel();
+    refreshBridgeHeadlessGate();
+    bridgeEl.classList.remove("hidden");
+    requestAnimationFrame(() => document.getElementById("br-goal").focus());
+    return;
+  }
+  // ── runner = 'panes' (DEFAULT): the UNCHANGED pre-P2 Orchestrate open path ──
+  document.getElementById("br-hl-gate")?.classList.add("hidden");
   // UNIFY: distribute across every connected harness (all live workspaces on the active repo);
   // default Bridge stays scoped to the active workspace.
   const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
@@ -4546,6 +4595,271 @@ if (fwCountEl) fwCountEl.addEventListener("click", (e) => {
 });
 if (flywheelEl) flywheelEl.addEventListener("mousedown", (e) => { if (e.target === flywheelEl) closeFlywheel(); });
 
+// ─────────────────── P2 unified entry: headless sub-block (in #bridge) ───────────────────
+// Mirrors the #fw-* harness/model/count widgets that the old Flywheel modal owned, but rendered
+// into the #br-hl-* ids inside the unified Orchestrate modal. Reuses FW_HARNESSES / FW_MODELS /
+// FW_HARNESS_LABEL / ensureModelsLoaded (the model cache is keyed by harness → shared). No new
+// backend; these only collect the {workers, harness, model} the unified submit forwards.
+function renderBrHlHarness() {
+  const row = document.getElementById("br-hl-harness");
+  if (!row) return;
+  row.replaceChildren();
+  for (const h of FW_HARNESSES) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "count-tile" + (h === brHlHarness ? " active" : "");
+    b.textContent = FW_HARNESS_LABEL[h] || h;
+    b.onclick = () => {
+      if (brHlHarness === h) return;
+      brHlHarness = h;
+      try { localStorage.setItem("at_fw_harness", h); } catch (_) {} // shared key with Flywheel — last pick sticks
+      const txt = brHlModelTextEl(); if (txt) txt.value = ""; // a model id is harness-specific
+      renderBrHlHarness();
+      renderBrHlModels();
+      paintBrHlHarnessNote();
+      ensureModelsLoaded(h);
+    };
+    row.appendChild(b);
+  }
+}
+function renderBrHlModels() {
+  const row = document.getElementById("br-hl-model");
+  if (!row) return;
+  const txt = brHlModelTextEl();
+  const cur = txt ? txt.value.trim() : "";
+  row.replaceChildren();
+  const mk = (id, label) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "count-tile" + ((id === "" ? cur === "" : cur === id) ? " active" : "");
+    b.textContent = label;
+    b.onclick = () => { if (txt) txt.value = id; renderBrHlModels(); };
+    return b;
+  };
+  row.appendChild(mk("", "default"));
+  for (const m of (FW_MODELS[brHlHarness] || [])) row.appendChild(mk(m, m));
+  const entry = fwModelCache[brHlHarness];
+  const dl = document.getElementById("br-hl-model-list");
+  if (dl) {
+    dl.replaceChildren();
+    const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[brHlHarness] || []);
+    for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
+  }
+  const src = document.getElementById("br-hl-model-src");
+  if (src) {
+    if (entry && entry.source === "dynamic" && entry.models.length) src.textContent = `· ${entry.models.length} live models — type to search`;
+    else if (entry && entry.source === "fallback") src.textContent = "· curated (this harness can't list models) — type any id";
+    else src.textContent = "";
+  }
+}
+function paintBrHlHarnessNote() {
+  const note = document.getElementById("br-hl-harness-note");
+  if (!note) return;
+  if (brHlHarness === "claude") {
+    note.textContent = "— token/cost meter on · commit ✓ / push ✗";
+    note.className = "fw-note";
+  } else {
+    note.textContent = `— experimental · runs on your ${FW_HARNESS_LABEL[brHlHarness]} subscription (no per-token meter) · broader commit grant`;
+    note.className = "fw-note fw-note-warn";
+  }
+}
+// Initialize the headless harness/model widgets (called from openBridge). Restores the last-picked
+// harness (shared key with Flywheel), renders tiles, kicks the live-model fetch.
+function initBrHeadless() {
+  try { brHlHarness = localStorage.getItem("at_fw_harness") || "claude"; } catch (_) { brHlHarness = "claude"; }
+  if (!FW_HARNESSES.includes(brHlHarness)) brHlHarness = "claude";
+  brHlWorkers = 3;
+  for (const t of document.querySelectorAll("#br-hl-count .count-tile")) t.classList.toggle("active", t.dataset.n === String(brHlWorkers));
+  const mt = brHlModelTextEl(); if (mt) mt.value = "";
+  renderBrHlHarness();
+  renderBrHlModels();
+  paintBrHlHarnessNote();
+  ensureModelsLoaded(brHlHarness);
+}
+// Headless count tiles.
+const brHlCountEl = document.getElementById("br-hl-count");
+if (brHlCountEl) brHlCountEl.addEventListener("click", (e) => {
+  const tile = e.target.closest(".count-tile");
+  if (!tile) return;
+  brHlWorkers = parseInt(tile.dataset.n, 10) || 3;
+  for (const t of brHlCountEl.querySelectorAll(".count-tile")) t.classList.toggle("active", t === tile);
+});
+
+// Paint #br-hl-gate + gate #br-primary (headless runner only) from the SAME delegate triple-gate.
+// Mirrors refreshFlywheelGate; only runs when the headless block is showing.
+async function refreshBridgeHeadlessGate() {
+  const strip = document.getElementById("br-hl-gate");
+  if (bridgeRunner !== "headless") { if (strip) strip.classList.add("hidden"); return; }
+  if (!hasTauri()) return;
+  let g;
+  try { g = await invoke("delegate_gate_status"); } catch (_) { return; }
+  const mut = !!(g && g.allow_mutations);
+  const live = !!(g && g.delegate_live);
+  const armed = !!(g && Number(g.autonomy_ceiling) >= 1);
+  const inFlight = !!(g && g.in_flight);
+  const ready = mut && live && armed && !inFlight;
+  if (strip) {
+    strip.classList.remove("hidden");
+    let msg;
+    if (ready) msg = "✓ Ready — headless workers will run.";
+    else if (inFlight) msg = "A run is already going — wait for it to finish (one at a time).";
+    else if (!live) msg = "This build can't run headless workers yet (it needs the delegate-live build).";
+    else if (!mut) msg = "Agent actions are off — set \"allow_mutations\": true in mcp-config.json, then reopen.";
+    else msg = "Not armed yet — turn on “Autonomous delegation” in Settings to enable this.";
+    strip.textContent = msg;
+    strip.classList.toggle("ready", ready);
+  }
+}
+
+// ─────────────────── P2 unified submit (collapses submitDelegate + submitFlywheel) ───────────────────
+// ONE parameterized headless submit. Builds the SAME invoke('delegate', {...}) arg objects the old
+// two functions built, parameterized by {runner, ship, loop, workers, harness, model, critique}.
+//   ship=false → report-only = OLD submitDelegate arg shape (NO harness/model field), requires a live pane.
+//   ship=true  → flywheel armed = OLD submitFlywheel arg shape (adds harness + model||null), auto-creates a
+//                1-pane workspace from #br-hl-repo when no pane is live (the Flywheel P3 bootstrap).
+// critique:bridgeAutoPlan in BOTH — byte-identical to the old code. depth:1 + workspaceId:paneOwner||"" in both.
+async function submitUnifiedHeadless() {
+  const err = document.getElementById("br-error");
+  if (err) err.textContent = "";
+  const goal = (document.getElementById("br-goal")?.value || "").trim();
+  if (!goal) { if (err) err.textContent = "Enter a goal first."; return; }
+  if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  const ship = !!bridgeUnify;
+  const btn = document.getElementById("br-primary");
+  // headless restore: repaint the ship-driven label (Delegate/Start cycle), NOT the panes phase label.
+  const restore = () => { if (btn) { btn.disabled = false; paintBridgePrimaryLabel(); } };
+
+  let parentId = delegateParentId();
+  if (ship) {
+    // Flywheel path: no live pane → auto-create a 1-pane workspace from the repo folder (P3 bootstrap).
+    if (!parentId) {
+      const repo = (document.getElementById("br-hl-repo")?.value || "").trim();
+      if (!repo) { if (err) err.textContent = "No live agent — enter a repo folder to auto-create a workspace, or open one first."; return; }
+      let ok = false;
+      try { ok = await invoke("path_is_dir", { path: repo }); } catch (_) { ok = false; }
+      if (!ok) { if (err) err.textContent = "Folder not found: " + repo; return; }
+      if (btn) { btn.disabled = true; btn.textContent = "Creating workspace…"; }
+      try {
+        const name = repo.split("/").filter(Boolean).pop() || "workspace";
+        const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+        const wsId = await createWorkspace({ name, color, repo, harness: brHlHarness, count: 1 });
+        parentId = workspaces[wsId] && workspaces[wsId].paneIds && workspaces[wsId].paneIds[0];
+        for (let i = 0; i < 40 && parentId && !sessions[parentId]; i++) { await new Promise((r) => setTimeout(r, 200)); }
+      } catch (e) {
+        if (err) err.textContent = "Couldn't create a workspace: " + e;
+        restore(); return;
+      }
+      if (!parentId || !sessions[parentId]) {
+        if (err) err.textContent = "The auto-created agent didn't come live (it may be queued — free a slot or open a 1-pane workspace manually).";
+        restore(); return;
+      }
+    }
+  } else {
+    // Report-only path = old Delegate: a live parent pane is REQUIRED (no auto-create).
+    if (!parentId) { if (err) err.textContent = "No live parent pane to delegate from."; return; }
+  }
+  if (!(await ensureRepoArmed(parentId, err))) { restore(); return; } // §9.3 arm-confirm (shared)
+  if (btn) { btn.disabled = true; btn.textContent = ship ? "Starting cycle…" : "Delegating…"; }
+  try {
+    // BUILD THE EXACT OLD ARG OBJECTS — field-for-field:
+    //   ship=false → submitDelegate's:  { parentId, goal, maxWorkers, depth:1, workspaceId, critique }
+    //   ship=true  → submitFlywheel's:  { parentId, goal, maxWorkers, depth:1, harness, model:model||null, workspaceId, critique }
+    let args;
+    if (ship) {
+      const model = (brHlModelTextEl()?.value || "").trim();
+      args = { parentId, goal, maxWorkers: brHlWorkers, depth: 1, harness: brHlHarness, model: model || null, workspaceId: paneOwner(parentId) || "", critique: bridgeAutoPlan };
+    } else {
+      args = { parentId, goal, maxWorkers: brHlWorkers, depth: 1, workspaceId: paneOwner(parentId) || "", critique: bridgeAutoPlan };
+    }
+    const res = await invoke("delegate", args);
+    const runId = res && res.run_id ? res.run_id : null;
+    const n = res && res.workers != null ? res.workers : brHlWorkers;
+    showToast(ship
+      ? `Flywheel cycle started — ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch it in Delegations; the result card lands when it settles.`
+      : `Delegated to ${n} worker${n === 1 ? "" : "s"}${runId ? ` · ${runId}` : ""}. Watch them in Delegations.`);
+    closeBridge();
+    openDelegations();
+  } catch (e) {
+    if (err) err.textContent = delegateRefusalCopy(String(e)); // same refusal taxonomy
+  } finally {
+    restore();
+  }
+}
+
+// ─────────────────── P3 LOOPS: save-from-modal + Run-Now ───────────────────
+// Build a LoopConfig from the current Orchestrate modal (goal / runner / ship / harness /
+// workers + the #br-loop-config widgets) and call loop_create (server mints the id), then
+// loop_run_now to enqueue ONE immediate manual iteration. Mirrors the SHARED CONTRACT shape
+// verbatim — every field optional backend-side (#[serde(default)]), so we only send what the
+// modal knows. Manual schedule only this phase.
+function readLoopStopFromModal() {
+  const kind = document.getElementById("br-loop-stop")?.value || "until_pass";
+  let n = parseInt(document.getElementById("br-loop-maxiters")?.value || "3", 10);
+  if (!Number.isFinite(n) || n < 1) n = 3;
+  if (n > 20) n = 20;
+  // EVERY StopCondition variant carries max_iters (CONTRACT §3.1).
+  if (kind === "max_iters") return { kind: "max_iters", max_iters: n };
+  if (kind === "goal_met") return { kind: "goal_met", check_goal: "", max_iters: n };
+  return { kind: "until_pass", max_iters: n };
+}
+function bridgeLoopConfigFromModal() {
+  const goal = (document.getElementById("br-goal")?.value || "").trim();
+  const runner = "delegate"; // P3: loops run headless (delegate); bridge-runner loops are P4+
+  const model = (brHlModelTextEl()?.value || "").trim();
+  const parentId = delegateParentId();
+  const wsId = paneOwner(parentId) || activeWs || "";
+  const repo = (workspaces[wsId] && workspaces[wsId].repo) || (document.getElementById("br-hl-repo")?.value || "").trim();
+  const concurrency = document.getElementById("br-loop-concurrency")?.value === "parallel" ? "parallel" : "serialized";
+  const name = goal ? (goal.length > 60 ? goal.slice(0, 57) + "…" : goal) : "Untitled loop";
+  return {
+    name,
+    goal,
+    repo,
+    workspace_id: wsId,
+    runner,                                  // "bridge" | "delegate"
+    ship: !!bridgeUnify,
+    harness: brHlHarness,
+    model: model || null,
+    workers: brHlWorkers,
+    concurrency,                             // "serialized" | "parallel"
+    preflight: { repo_map: true, serena: false },
+    merge_target: "loop-integration",
+    schedule: { kind: "manual" },            // P3: Manual only
+    stop: readLoopStopFromModal(),
+    gates_required: [],
+    enabled: true,
+  };
+}
+async function submitBridgeLoop() {
+  const err = document.getElementById("br-error");
+  if (err) err.textContent = "";
+  const goal = (document.getElementById("br-goal")?.value || "").trim();
+  if (!goal) { if (err) err.textContent = "Enter a goal first."; return; }
+  if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  const btn = document.getElementById("br-primary");
+  const cfg = bridgeLoopConfigFromModal();
+  if (btn) { btn.disabled = true; btn.textContent = "Saving loop…"; }
+  let id = null;
+  try {
+    id = await invoke("loop_create", { cfg });   // server mints + returns the id
+  } catch (e) {
+    if (err) err.textContent = "Couldn't save the loop: " + String(e);
+    if (btn) { btn.disabled = false; paintBridgePrimaryLabel(); }
+    return;
+  }
+  // Fire ONE immediate manual iteration. A run-now failure shouldn't lose the saved loop.
+  try {
+    await invoke("loop_run_now", { id });
+    showToast(`Loop “${cfg.name}” saved and started — watch iterations in Runs.`);
+  } catch (e) {
+    showToast(`Loop “${cfg.name}” saved, but Run-Now failed: ${String(e)}`);
+  } finally {
+    if (btn) { btn.disabled = false; paintBridgePrimaryLabel(); }
+  }
+  closeBridge();
+  if (loopsEl && !loopsEl.classList.contains("hidden")) renderLoops();
+}
+
 // P1.7: read the delegate triple-gate (C3) and paint BOTH the Delegate-modal strip and the Settings
 // arming readout. delegate_live is the compile-time cargo feature (cfg!), reported by the backend.
 async function refreshDelegateGate() {
@@ -4571,7 +4885,12 @@ async function refreshDelegateGate() {
     // Plain status — say what's READY or what's blocking, not "gates — mutations ✓ · …" jargon.
     let msg;
     if (mut && live && armed && !inFlight) msg = "✓ Ready to delegate.";
-    else if (inFlight) msg = "A delegation is already running — wait for it to finish (one at a time).";
+    else if (inFlight) {
+      const a = g && g.active;
+      if (a && a.stale) msg = `⚠ A run looks stuck (no progress ${Math.floor((a.idle_ms || 0) / 60000)}m) — clear it from the progress chip (bottom-right).`;
+      else if (a) msg = `A delegation is running — ${a.phase || "working"} · ${fmtElapsed(a.elapsed_ms)} (one at a time).`;
+      else msg = "A delegation is already running — wait for it to finish (one at a time).";
+    }
     else if (!live) msg = "This build can't delegate yet (it needs the delegate-live build).";
     else if (!mut) msg = "Agent actions are off — set \"allow_mutations\": true in mcp-config.json, then reopen.";
     else msg = "Not armed yet — turn on “Autonomous delegation” in Settings to enable this.";
@@ -4588,6 +4907,75 @@ async function refreshDelegateGate() {
       !mut ? "Mutations are disabled in mcp-config.json." :
       "Autonomous delegation is disarmed — arm it in Settings.";
   }
+}
+
+// ── Background headless-run HUD (persistent progress chip) ────────────────────────────────────────
+// A delegate/flywheel run is a DETACHED backend controller — once you close the modal there is no sign
+// it is still working. This chip (bottom-right, app-wide) shows it is alive: the current phase + a live
+// elapsed timer + an animated bar. CRITICALLY, it also surfaces a STUCK run: a hung controller never
+// runs its RAII release, so the single-flight lock would jam silently and every new run would bounce —
+// the chip flips to a "no progress for Nm" warning with a human Force-clear, so recovery no longer means
+// restarting the whole app. Polls `delegate_gate_status` (1.2s while live for the timer, 4s when idle).
+let _dlHudTimer = null;
+function dlHudEl() {
+  let h = document.getElementById("dl-hud");
+  if (!h) {
+    h = document.createElement("div");
+    h.id = "dl-hud";
+    h.className = "dl-hud hidden";
+    document.body.appendChild(h);
+  }
+  return h;
+}
+function fmtElapsed(ms) {
+  const s = Math.max(0, Math.floor((ms || 0) / 1000));
+  const m = Math.floor(s / 60);
+  return m > 0 ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
+}
+async function pollDelegateHud() {
+  let g = null;
+  if (hasTauri()) { try { g = await invoke("delegate_gate_status"); } catch (_) {} }
+  const a = g && g.active;
+  const h = dlHudEl();
+  if (a) {
+    const stale = !!a.stale;
+    h.classList.remove("hidden");
+    h.classList.toggle("stale", stale);
+    h.replaceChildren(); // clear (all content below is set via textContent / createElement — no HTML injection)
+    const bar = document.createElement("div"); bar.className = "dl-hud-bar";
+    const fill = document.createElement("div"); fill.className = "dl-hud-fill"; bar.appendChild(fill);
+    const label = document.createElement("div"); label.className = "dl-hud-label";
+    label.textContent = stale
+      ? `⚠ No progress for ${Math.floor((a.idle_ms || 0) / 60000)}m — run may be stuck`
+      : `⟳ ${(a.phase || "working").toString()}`;
+    const meta = document.createElement("div"); meta.className = "dl-hud-meta";
+    meta.textContent = `${(a.run_id || "").replace(/^delegate-/, "run ")} · ${fmtElapsed(a.elapsed_ms)}`;
+    h.appendChild(bar); h.appendChild(label); h.appendChild(meta);
+    if (stale) {
+      const btn = document.createElement("button");
+      btn.className = "dl-hud-clear";
+      btn.textContent = "Force clear";
+      btn.onclick = forceClearInFlight;
+      h.appendChild(btn);
+    }
+  } else {
+    h.classList.add("hidden");
+    h.classList.remove("stale");
+  }
+  clearTimeout(_dlHudTimer);
+  _dlHudTimer = setTimeout(pollDelegateHud, a ? 1200 : 4000);
+}
+// Operator escape hatch for a stuck single-flight lock. The backend REFUSES unless the run is provably
+// stale (no heartbeat past its threshold), so this can never clear a healthy live run.
+async function forceClearInFlight() {
+  if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
+  try {
+    const r = await invoke("delegate_force_clear_in_flight");
+    if (r && r.cleared) showToast("Cleared the stuck run lock — you can start a new run now.");
+    else showToast((r && r.detail) || "Nothing to clear.");
+  } catch (e) { showToast("Force-clear failed: " + String(e)); }
+  pollDelegateHud();
+  refreshDelegateGate();
 }
 
 // Two-step ARM (no window.confirm — wry/WKWebView may no-op it). Checking the box REVEALS an inline
@@ -5339,10 +5727,24 @@ if (brCancelEl) brCancelEl.onclick = () => {
   }
   closeBridge();
 };
-// ONE primary button — the click means whatever the current phase says it means.
-// (prd = the UNIFY seam: load the PRD into the gated Flywheel; the human still fires there.)
+// ONE primary button — THE single router. It reads three axes at click time:
+//   runner (at_orch_runner, default 'panes') · ship (bridgeUnify) · loop (at_orch_loop, default off).
+// DESIGN §2.3 matrix:
+//   panes    + ship off + loop off → today's orchestrate → bridge_synthesize  (DEFAULT — UNCHANGED)
+//   panes    + ship on  + loop off → orchestrate → synthesize → prd → Open PR (today's ship path)
+//   headless + ship off + loop off → delegate report-only (old submitDelegate)
+//   headless + ship on  + loop off → delegate + flywheel armed → PR (old submitFlywheel)
+//   any      + loop on             → STUB "loop: coming soon (P3)" — no execution
+// HARD INVARIANT: runner='panes' && loop=off falls through to the EXACT pre-P2 phase machine below
+// (byte-identical: same bridgePhase branches, same synthesizeBridge/dispatchBridge/synthesizeResults
+// /bridgeOpenPr/runFlywheelFromPrd calls). The ship-on PANES path was ALREADY this same chain.
 const brPrimaryEl = document.getElementById("br-primary");
 if (brPrimaryEl) brPrimaryEl.onclick = () => {
+  // Loop axis (any runner): SAVE a LoopConfig from the modal, then fire one manual iteration (P3).
+  if (bridgeLoop) { submitBridgeLoop(); return; }
+  // Headless runner (loop off): the unified submit (report-only when ship off, flywheel when ship on).
+  if (bridgeRunner === "headless") { submitUnifiedHeadless(); return; }
+  // Live-panes runner (loop off) — the UNCHANGED phase machine (ship on/off both ride this chain).
   if (bridgePhase === "idle") synthesizeBridge();
   else if (bridgePhase === "preview") dispatchBridge();
   else if (bridgePhase === "ready") synthesizeResults();
@@ -5383,9 +5785,73 @@ if (brUnifyEl) {
     try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {}
     // ship-mode turned OFF at the PRD checkpoint → there's nothing left to do here; reset.
     if (!bridgeUnify && bridgePhase === "prd") { bridgePrdPath = null; bridgeShipDir = null; setBridgePhase("idle"); }
+    // headless: the primary label is ship-driven (Delegate ↔ Start cycle) → repaint on toggle;
+    // and the repo-folder row is ship-on-only → re-sync its visibility.
+    if (bridgeRunner === "headless") { paintBridgePrimaryLabel(); syncBrHeadlessRepoRow(); }
   };
 }
 // 07-04 two-wave is auto-decided per run (orchestrator emits `two_wave`) — no toggle to wire.
+
+// ─────────────────── P2 unified entry: runner + loop toggle wiring ───────────────────
+// setBridgeRunner swaps the panes ↔ headless sub-blocks and repaints the primary label.
+//  - panes  : show #br-panes-wrap; restore the phase-driven label (the UNCHANGED phase machine).
+//  - headless: show #br-headless; set a static label by ship; init the headless widgets + gate.
+// The DEFAULT (panes) leaves the modal byte-identical to today — setBridgePhase keeps owning the label.
+// The repo-folder row is ONLY meaningful for the ship-on auto-create bootstrap (flywheel parity).
+// Report-only (ship-off) requires a live pane and ignores the repo input → hide it there to avoid
+// implying it does anything. Re-evaluated on open, runner switch, and ship toggle.
+function syncBrHeadlessRepoRow() {
+  const noPane = !delegateParentId();
+  document.getElementById("br-hl-repo-row")?.classList.toggle("hidden", !(noPane && bridgeUnify));
+}
+function paintBridgePrimaryLabel() {
+  const b = document.getElementById("br-primary");
+  if (!b) return;
+  if (bridgeRunner === "headless") {
+    b.classList.remove("hidden");
+    b.disabled = false;
+    b.textContent = bridgeUnify ? "Start cycle →" : "Delegate →";
+    b.title = "";
+    bcSyncAction();
+  } else {
+    // panes → hand the label back to the phase machine (idle → "Plan tasks →", etc.).
+    setBridgePhase(bridgePhase);
+  }
+}
+function setBridgeRunner(runner) {
+  bridgeRunner = (runner === "headless") ? "headless" : "panes";
+  try { localStorage.setItem("at_orch_runner", bridgeRunner); } catch (_) {}
+  for (const t of document.querySelectorAll("#br-runner .count-tile")) t.classList.toggle("active", t.dataset.runner === bridgeRunner);
+  const panesWrap = document.getElementById("br-panes-wrap");
+  const headless = document.getElementById("br-headless");
+  if (panesWrap) panesWrap.classList.toggle("hidden", bridgeRunner === "headless");
+  if (headless) headless.classList.toggle("hidden", bridgeRunner !== "headless");
+  if (bridgeRunner === "headless") {
+    initBrHeadless();
+    syncBrHeadlessRepoRow();
+    refreshBridgeHeadlessGate();
+  } else {
+    document.getElementById("br-hl-gate")?.classList.add("hidden");
+  }
+  paintBridgePrimaryLabel();
+}
+const brRunnerEl = document.getElementById("br-runner");
+if (brRunnerEl) brRunnerEl.addEventListener("click", (e) => {
+  const tile = e.target.closest(".count-tile");
+  if (!tile) return;
+  setBridgeRunner(tile.dataset.runner);
+});
+// Loop toggle (default OFF, persisted). ON reveals the #br-loop-config stub + repaints the primary
+// label note. The loop ROUTE is a STUB (P3) — wired in the #br-primary router as "coming soon".
+const brLoopEl = document.getElementById("br-loop");
+if (brLoopEl) {
+  brLoopEl.checked = bridgeLoop;
+  brLoopEl.onchange = () => {
+    bridgeLoop = brLoopEl.checked;
+    try { localStorage.setItem("at_orch_loop", bridgeLoop ? "1" : "0"); } catch (_) {}
+    document.getElementById("br-loop-config")?.classList.toggle("hidden", !bridgeLoop);
+  };
+}
 
 // ---- Speak & Send (Plan 05-03): human replies to the top who-needs-you agent ----
 // Voice + reply: speak the human's text aloud, THEN deliver it to the agent at the
@@ -6263,9 +6729,127 @@ function dgVerdictUx(v) {
   return {
     pass:     { pill: "✓ Verified",     mean: "A test passed and the findings were cross-checked against your code — trustworthy." },
     advisory: { pill: "✓ Report ready", mean: "An investigation run — nothing in your repo was changed. This is an advisory report; the findings aren't machine-tested, so read them as analysis to act on." },
-    hold:     { pill: "⚠ Unverified",   mean: "No test could confirm this (nothing to test, or none set up). Read the report on its own merits." },
+    hold:     { pill: "⚠ Held — needs a human", mean: "Not merged. A check or a cross-examination finding needs a human decision before this can ship — open the report; the top line says exactly why (a security/scope/quality finding, or no test to confirm)." },
     reject:   { pill: "✕ Needs review", mean: "The automated check didn't pass — often a setup issue (a test failed or couldn't build), not your task itself. Open the report; the top explains why." },
   }[v] || { pill: "Done", mean: "The run finished — open the report to read the findings." };
+}
+
+// P5 (unified-engine §3.6/§3.10): does THIS run carry a smart-PR-review verdict or a CRAP delta?
+// Advisory/old runs carry none → null (caller skips the whole block). Pure read of the record;
+// the gate-2 reviewer's APPROVE/REQUEST_CHANGES is LOGGED here but does NOT drive the verdict pill.
+function dgReviewData(run) {
+  if (!run) return null;
+  const dec = (run.review_decision || "").toLowerCase();
+  const findings = Array.isArray(run.review_findings) ? run.review_findings : [];
+  const crap = (run.crap_delta && typeof run.crap_delta === "object") ? run.crap_delta : null;
+  // Nothing to show: no decision word, no findings, no crap delta, and calibration unknown.
+  if (!dec && !findings.length && !crap && run.review_calibrated == null) return null;
+  return { dec, findings, crap, calibrated: run.review_calibrated };
+}
+
+// Render the READ-ONLY P5 review/CRAP block into `wrap` (an EXPANDED run detail). Display only —
+// the verdict pill above remains driven by the pure bridge/CRAP verdict; here we surface the
+// reviewer's decision, severity-colored findings ({severity,domain,why,cite}), the calibrated flag
+// (warn when UNTRUSTED), and the CRAP delta summary (gate_would_block + regressed/over-threshold
+// methods). Every model-derived string via textContent (reviewer output is untrusted).
+function dgRenderReview(wrap, data) {
+  const sec = document.createElement("div");
+  sec.className = "dg-review";
+
+  // ── decision + advisory note ──
+  const head = document.createElement("div");
+  head.className = "dg-review-head";
+  const known = data.dec === "approve" || data.dec === "request_changes";
+  const pill = document.createElement("span");
+  pill.className = "dg-review-decision " + (known ? data.dec : "unknown");
+  pill.textContent = data.dec === "approve" ? "✓ Reviewer: APPROVE"
+    : data.dec === "request_changes" ? "✕ Reviewer: REQUEST CHANGES"
+    : "Reviewer";
+  head.appendChild(pill);
+  const adv = document.createElement("span");
+  adv.className = "dg-review-advisory";
+  adv.textContent = "advisory — logged, not yet enforced";
+  adv.title = "P5: the smart PR-review gate records its verdict + findings but does NOT block or merge. The verdict badge above is the run's enforced outcome.";
+  head.appendChild(adv);
+  sec.appendChild(head);
+
+  // ── calibration (the ponytail self-test): UNTRUSTED → its APPROVE was coerced to REQUEST_CHANGES ──
+  if (data.calibrated != null) {
+    const cal = document.createElement("div");
+    cal.className = "dg-review-cal " + (data.calibrated ? "trusted" : "untrusted");
+    cal.textContent = data.calibrated
+      ? "✓ Reviewer calibrated — passed the known-bad / known-good self-test this run."
+      : "⚠ Reviewer UNTRUSTED — failed the calibration self-test this run; its verdict was coerced to REQUEST CHANGES (fail-closed). Treat the decision as unreliable.";
+    sec.appendChild(cal);
+  }
+
+  // ── findings: severity-colored {severity, domain, why, cite} ──
+  const findings = Array.isArray(data.findings) ? data.findings : [];
+  if (findings.length) {
+    const list = document.createElement("div");
+    list.className = "dg-review-findings";
+    for (const f of findings) {
+      if (!f || typeof f !== "object") continue;
+      const sev = (typeof f.severity === "string" ? f.severity : "").toLowerCase();
+      const sevCls = (sev === "block" || sev === "major" || sev === "minor" || sev === "info") ? sev : "info";
+      const fEl = document.createElement("div");
+      fEl.className = "dg-finding " + sevCls;
+      const sevEl = document.createElement("span");
+      sevEl.className = "dg-finding-sev " + sevCls;
+      sevEl.textContent = sev || "info";
+      const domEl = document.createElement("span");
+      domEl.className = "dg-finding-domain";
+      domEl.textContent = typeof f.domain === "string" && f.domain ? f.domain : "—";
+      const whyEl = document.createElement("span");
+      whyEl.className = "dg-finding-why";
+      whyEl.textContent = typeof f.why === "string" ? f.why : "";
+      fEl.append(sevEl, domEl, whyEl);
+      if (typeof f.cite === "string" && f.cite) {
+        const citeEl = document.createElement("span");
+        citeEl.className = "dg-finding-cite";
+        citeEl.textContent = f.cite;
+        fEl.appendChild(citeEl);
+      }
+      list.appendChild(fEl);
+    }
+    if (list.childElementCount) sec.appendChild(list);
+  }
+
+  // ── CRAP delta (§3.10): coverage-regression veto. gate_would_block + regressed / new-over-threshold. ──
+  if (data.crap && typeof data.crap === "object") {
+    const crapEl = document.createElement("div");
+    crapEl.className = "dg-crap";
+    const wouldBlock = data.crap.gate_would_block === true;
+    const ch = document.createElement("div");
+    ch.className = "dg-crap-head " + (wouldBlock ? "block" : "clear");
+    ch.textContent = wouldBlock
+      ? "⚠ CRAP gate would block — coverage regressed on touched methods."
+      : "✓ CRAP delta clean — no coverage regression on touched methods.";
+    crapEl.appendChild(ch);
+    const named = (arr, label) => {
+      if (!Array.isArray(arr) || !arr.length) return;
+      const cap = document.createElement("div");
+      cap.className = "dg-crap-head";
+      cap.textContent = label;
+      crapEl.appendChild(cap);
+      const ul = document.createElement("ul");
+      ul.className = "dg-crap-list";
+      for (const m of arr) {
+        const li = document.createElement("li");
+        // entries may be a bare method name or an object {method, crap, ...} — render readably.
+        li.textContent = (m && typeof m === "object")
+          ? [m.method || m.name || m.ref || "", m.crap != null ? `CRAP ${m.crap}` : ""].filter(Boolean).join(" — ")
+          : String(m);
+        ul.appendChild(li);
+      }
+      crapEl.appendChild(ul);
+    };
+    named(data.crap.regressions, "Regressed methods:");
+    named(data.crap.new_over_threshold, "New methods over threshold:");
+    sec.appendChild(crapEl);
+  }
+
+  wrap.appendChild(sec);
 }
 
 // Build the FULL detail block for an EXPANDED run row — created LAZILY (only for expanded rows) so a
@@ -6322,6 +6906,11 @@ function dgBuildDetail(runId, run) {
     costEl.title = "Run cost — orchestrator + workers + synthesizer (input/output = billed tokens; cached = cache-read).";
     wrap.appendChild(costEl);
   }
+
+  // P5 (unified-engine §3.6/§3.10): smart-PR-review verdict + CRAP delta, READ-ONLY. Rendered only
+  // when the run carries them (advisory/old runs → null → block skipped).
+  const reviewData = dgReviewData(run);
+  if (reviewData) dgRenderReview(wrap, reviewData);
 
   if (run.path || run.pr_url) {
     const foot = document.createElement("div");
@@ -6478,6 +7067,15 @@ function renderHistory() {
     const cost = run.usage && Number(run.usage.cost_usd);
     if (cost) metaStr += ` · $${cost.toFixed(cost < 1 ? 4 : 2)}`;
     if (run.pr_url) metaStr += " · 🔀 PR";
+    // P5: at-a-glance review markers on the collapsed row (full detail on expand). The reviewer is
+    // ADVISORY in P5, so these annotate — they don't replace the enforced verdict pill on the left.
+    const rd = dgReviewData(run);
+    if (rd) {
+      if (rd.calibrated === false) metaStr += " · ⚠ uncal";
+      else if (rd.dec === "request_changes") metaStr += " · ✕ review";
+      else if (rd.dec === "approve") metaStr += " · ✓ review";
+      if (rd.crap && rd.crap.gate_would_block === true) metaStr += " · ⚠ CRAP";
+    }
     meta.textContent = metaStr;
 
     row.append(chev, verd, when, harn, meta);
@@ -6669,6 +7267,12 @@ async function loadDelegateHistory() {
       initiator: r.initiator || "human",
       harness: r.harness || "",
       model: r.model || "",
+      // P5: persisted review/CRAP fields (DelegateRunRecord, serde-default → may be absent on
+      // old records → normalized to empty/null so the History detail degrades gracefully).
+      review_decision: typeof r.review_decision === "string" ? r.review_decision : "",
+      review_findings: Array.isArray(r.review_findings) ? r.review_findings : [],
+      review_calibrated: typeof r.review_calibrated === "boolean" ? r.review_calibrated : null,
+      crap_delta: (r.crap_delta && typeof r.crap_delta === "object") ? r.crap_delta : null,
       historic: true,
     });
     added = true;
@@ -6815,6 +7419,204 @@ if (historyEl) historyEl.addEventListener("click", (e) => { if (e.target === his
 const histWsEl = document.getElementById("hist-ws");
 if (histWsEl) histWsEl.addEventListener("change", () => { histWsFilter = histWsEl.value; dgShowAllHistory = false; dgExpandedId = dgNewestInScope(); renderHistory(); });
 
+// ─────────────────────────── P3 LOOPS surface ───────────────────────────
+// A sibling to the #history list: lists saved loops (loop_list) with create/edit/pause/delete/
+// Run-Now. CRUD maps 1:1 to the SHARED CONTRACT commands (loop_create/loop_update/loop_delete/
+// loop_set_enabled/loop_run_now). Loops are SAVED from the Orchestrate modal (submitBridgeLoop);
+// this panel manages the saved set. Per-loop iterations land in Runs (delegate-runs.jsonl, the
+// backend tags each record with loop_id).
+const loopsEl = document.getElementById("loops");
+let loopsCache = [];           // last loop_list() result
+let loopsExpandedId = null;    // accordion: which loop is open
+
+function loopsSetError(msg) {
+  const e = document.getElementById("loops-error");
+  if (!e) return;
+  e.textContent = msg || "";
+  e.classList.toggle("hidden", !msg);
+}
+function loopStopLabel(stop) {
+  if (!stop || typeof stop !== "object") return "—";
+  const k = stop.kind || "";
+  const n = stop.max_iters != null ? stop.max_iters : "?";
+  if (k === "max_iters") return `max ${n} iters`;
+  if (k === "goal_met") return `goal-met · ≤${n}`;
+  return `until pass · ≤${n}`;   // until_pass (default)
+}
+function loopScheduleLabel(sched) {
+  const k = sched && sched.kind ? sched.kind : "manual";
+  return k.charAt(0).toUpperCase() + k.slice(1);
+}
+async function loadLoops() {
+  if (!hasTauri()) { loopsCache = []; return; }
+  try { loopsCache = await invoke("loop_list") || []; }
+  catch (e) { loopsCache = []; loopsSetError("Couldn't load loops: " + String(e)); return; }
+  if (!Array.isArray(loopsCache)) loopsCache = [];
+}
+function renderLoops() {
+  const host = document.getElementById("loops-list");
+  if (!host) return;
+  host.replaceChildren();
+  const empty = document.getElementById("loops-empty");
+  if (empty) empty.classList.toggle("hidden", loopsCache.length > 0);
+  if (!loopsCache.length) return;
+
+  const rows = document.createElement("div");
+  rows.className = "dg-rows";
+  host.appendChild(rows);
+
+  for (const lp of loopsCache) {
+    const expanded = lp.id === loopsExpandedId;
+    const rcard = document.createElement("div");
+    rcard.className = "dg-result" + (expanded ? " expanded" : "");
+
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "dg-result-row";
+    row.setAttribute("aria-expanded", String(expanded));
+    row.title = lp.id || "";
+
+    const chev = document.createElement("span");
+    chev.className = "dg-row-chev";
+    chev.textContent = expanded ? "▾" : "▸";
+
+    const verd = document.createElement("span");
+    const lastV = (lp.last_run && lp.last_run.verdict || "").toLowerCase();
+    const knownV = lastV === "pass" || lastV === "hold" || lastV === "reject" || lastV === "advisory";
+    verd.className = "dg-verdict " + (knownV ? lastV : (lp.enabled ? "unknown" : "hold"));
+    verd.textContent = lp.enabled ? (knownV ? lastV : "loop") : "paused";
+
+    const name = document.createElement("span");
+    name.className = "dg-row-when";
+    name.textContent = lp.name || lp.goal || "(untitled)";
+
+    const harn = document.createElement("span");
+    harn.className = "dg-row-harness";
+    harn.textContent = lp.runner || "";
+    harn.title = `${lp.runner || "?"}${lp.ship ? " · ship" : ""} · ${lp.harness || "default"}`;
+
+    const meta = document.createElement("span");
+    meta.className = "dg-row-meta";
+    let metaStr = ` · ${loopScheduleLabel(lp.schedule)} · ${loopStopLabel(lp.stop)}`;
+    if (lp.ship) metaStr += " · ship";
+    if (lp.last_run && lp.last_run.pr_url) metaStr += " · 🔀 PR";
+    meta.textContent = metaStr;
+
+    row.append(chev, verd, name, harn, meta);
+    row.addEventListener("click", () => {
+      loopsExpandedId = (loopsExpandedId === lp.id) ? null : lp.id;
+      renderLoops();
+    });
+    rcard.appendChild(row);
+
+    if (expanded) rcard.appendChild(buildLoopDetail(lp));
+    rows.appendChild(rcard);
+  }
+}
+function buildLoopDetail(lp) {
+  const wrap = document.createElement("div");
+  wrap.className = "dg-result-detail";
+
+  const goal = document.createElement("p");
+  goal.className = "modal-sub";
+  goal.textContent = lp.goal || "(no goal)";
+  wrap.appendChild(goal);
+
+  const facts = document.createElement("p");
+  facts.className = "modal-sub";
+  facts.textContent =
+    `Runner ${lp.runner || "?"} · workers ${lp.workers != null ? lp.workers : "?"} · ` +
+    `concurrency ${lp.concurrency || "serialized"} · merge → ${lp.merge_target || "loop-integration"}` +
+    (lp.last_run && lp.last_run.verdict ? ` · last: ${lp.last_run.verdict}` : "");
+  wrap.appendChild(facts);
+
+  const actions = document.createElement("div");
+  actions.className = "modal-actions";
+
+  const runBtn = document.createElement("button");
+  runBtn.type = "button";
+  runBtn.className = "primary";
+  runBtn.textContent = "Run now";
+  runBtn.addEventListener("click", () => loopRunNow(lp.id));
+
+  const pauseBtn = document.createElement("button");
+  pauseBtn.type = "button";
+  pauseBtn.textContent = lp.enabled ? "Pause" : "Resume";
+  pauseBtn.addEventListener("click", () => loopSetEnabled(lp.id, !lp.enabled));
+
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.textContent = "Edit goal";
+  editBtn.addEventListener("click", () => loopEditGoal(lp));
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "dg-stop-btn";
+  delBtn.textContent = "Delete";
+  delBtn.addEventListener("click", () => loopDelete(lp.id));
+
+  actions.append(runBtn, pauseBtn, editBtn, delBtn);
+  wrap.appendChild(actions);
+  return wrap;
+}
+async function loopRunNow(id) {
+  if (!id || !hasTauri()) return;
+  loopsSetError("");
+  try { await invoke("loop_run_now", { id }); showToast("Loop iteration enqueued — watch it in Runs."); }
+  catch (e) { loopsSetError("Run-Now failed: " + String(e)); }
+}
+async function loopSetEnabled(id, enabled) {
+  if (!id || !hasTauri()) return;
+  loopsSetError("");
+  try { await invoke("loop_set_enabled", { id, enabled }); }
+  catch (e) { loopsSetError("Couldn't update: " + String(e)); }
+  await loadLoops();
+  renderLoops();
+}
+async function loopDelete(id) {
+  if (!id || !hasTauri()) return;
+  loopsSetError("");
+  try { await invoke("loop_delete", { id }); }
+  catch (e) { loopsSetError("Couldn't delete: " + String(e)); return; }
+  if (loopsExpandedId === id) loopsExpandedId = null;
+  await loadLoops();
+  renderLoops();
+}
+async function loopEditGoal(lp) {
+  if (!lp || !lp.id || !hasTauri()) return;
+  // Minimal in-place edit for P3: prompt for a new goal; full edit-form lives in the modal save path.
+  const next = window.prompt("Edit loop goal", lp.goal || "");
+  if (next == null) return;
+  const goal = next.trim();
+  if (!goal || goal === (lp.goal || "")) return;
+  loopsSetError("");
+  const name = goal.length > 60 ? goal.slice(0, 57) + "…" : goal;
+  try { await invoke("loop_update", { id: lp.id, patch: { goal, name } }); }
+  catch (e) { loopsSetError("Couldn't save edit: " + String(e)); return; }
+  await loadLoops();
+  renderLoops();
+}
+async function openLoops() {
+  if (!loopsEl) return;
+  loopsSetError("");
+  await loadLoops();
+  // default-expand the first loop (mirrors History's newest-expanded default)
+  loopsExpandedId = loopsCache.length ? loopsCache[0].id : null;
+  loopsEl.classList.remove("hidden");
+  document.getElementById("loops-btn")?.classList.add("active");
+  renderLoops();
+}
+function closeLoops() {
+  if (!loopsEl) return;
+  loopsEl.classList.add("hidden");
+  document.getElementById("loops-btn")?.classList.remove("active");
+}
+const loopsBtnEl = document.getElementById("loops-btn");
+if (loopsBtnEl) loopsBtnEl.onclick = () => openLoops();
+const loopsCloseEl = document.getElementById("loops-close");
+if (loopsCloseEl) loopsCloseEl.onclick = () => closeLoops();
+if (loopsEl) loopsEl.addEventListener("click", (e) => { if (e.target === loopsEl) closeLoops(); });
+
 // Register the two listeners at module load (NOT inside openDelegations) so the map fills
 // even when the panel is closed. Re-render only when the panel is open (cheap when closed).
 if (tauriEvent && tauriEvent.listen) {
@@ -6876,6 +7678,13 @@ if (tauriEvent && tauriEvent.listen) {
       initiator: typeof p.initiator === "string" ? p.initiator : "human",
       harness: typeof p.harness === "string" ? p.harness : "",
       model: typeof p.model === "string" ? p.model : "",
+      // P5 (unified-engine §3.6/§3.10): smart-PR-review verdict + CRAP delta. ADVISORY in P5
+      // (logged-only, does NOT drive `verdict` above) — absent on advisory/old runs → omitted,
+      // so dgReviewData() degrades to null and nothing is rendered. Normalized at READ time.
+      review_decision: typeof p.review_decision === "string" ? p.review_decision : "",
+      review_findings: Array.isArray(p.review_findings) ? p.review_findings : [],
+      review_calibrated: typeof p.review_calibrated === "boolean" ? p.review_calibrated : null,
+      crap_delta: (p.crap_delta && typeof p.crap_delta === "object") ? p.crap_delta : null,
     });
     // spoken completion (continuous-monitoring ask): the flywheel verdict, hands-free.
     announce(`Flywheel run finished — verdict ${p.verdict || "unknown"}${p.pr_url ? ". A pull request was opened." : "."}`);
@@ -7014,6 +7823,7 @@ if (Number.isFinite(parseInt(localStorage.getItem("at_max_concurrent2"), 10))) s
 else renderScheduler();
 pollOutput();
 pollQueue();
+pollDelegateHud(); // background headless-run progress chip (+ stuck-lock force-clear)
 restoreBridgeRun(); // resume an in-flight Bridge fan-in after a webview reload — else pollBridgeReady's guard (bridgeRunDir && bridgePaneIds.length) stays false and auto-synth is silently inert until the modal is reopened
 // dock: a reload during a run reopens the dock showing the resumed run (the restore
 // above already emitted its turns via the wrappers/observers).
