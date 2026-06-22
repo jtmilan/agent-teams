@@ -1,8 +1,14 @@
 ---
 effort: control-plane-integration — P10 InsForge run-history dashboard
 plan: PLAN-2026-06-21-p10-insforge-dashboard.md (Option C from 02-integration.md §7)
-completed: 2026-06-21 (integration + 3-part evidence pass; uncommitted)
-loop: APPLY ✓ (P10.0–P10.3) · P10.4 DEFERRED · branch feat/p10-insforge-dashboard (uncommitted)
+completed: 2026-06-21 (built + live-smoke-validated + committed; dashboard read deferred on InsForge outage)
+loop: APPLY ✓ (P10.0–P10.3) · UNIFY ✓ · P10.4 DEFERRED · committed 99ff3b7 · PR #219 (stacked on #218) · run-history flag OFF
+post-build:
+  - "Live write-path smoke (real Rust emitter, #[ignore] test) PROVED the running binary POSTs — the previously-unproven hop is now closed (loops+runs landed, verified via MCP)"
+  - "Real bug caught + fixed: acp_run_events bigserial PK needed sequence USAGE for project_admin; table INSERT alone 403'd 'permission denied for sequence' and curl -sS (no -f) masked it → EVERY event silently dropped. Granted sequence to project_admin (recorded in 001_acp_schema.sql)"
+  - "Emitter hardened: inspect %{http_code}, log non-2xx (closes the silent-failure gap). Full chain re-verified: run record + 5/5 events land"
+  - "Dashboard LIVE read could NOT be verified: InsForge sandbox backend went down mid-test — 'Application not found' across SDK + HTTP + MCP run-raw-sql + get-backend-metadata, despite the SAME code writing+reading rows ~30min earlier. InsForge-side outage, NOT our code"
+  - "run-history DISABLED (insforge_dashboard=false) — InsForge set low-priority, revisit later"
 key-decisions:
   - "Option C: ACP frontend repointed at InsForge, agent-teams Rust emitter sole writer — zero in-Tauri UI risk, no Bun/Neon second engine"
   - "acp_runs = one row per loop FIRE (delegate_controller), not ACP's per-agent rows; per-worker detail in worker_panes jsonb + acp_run_events"
@@ -23,6 +29,26 @@ dashboard reads them under RLS via the publishable anon key. Proven in three hon
 (a) emitter wire-format statically against the live schema, (b) DB write + realtime trigger
 dynamically via admin SQL, (c) the anon dashboard read path dynamically via the anon key.
 Frontend builds clean; the running app is byte-for-byte unchanged with the flag off.**
+
+## Live-validation reconciliation (UNIFY — what happened AFTER the build)
+
+The build-time evidence (below) proved the chain seam-by-seam but left one hop unproven:
+"does the running emitter binary actually POST?" That hop is now **closed**, and live testing
+surfaced one real bug + one InsForge-side outage.
+
+| Event | Outcome |
+|---|---|
+| **Live write-path smoke** (`#[ignore]` test driving the REAL emitter fns, isolated temp config + flag-on) | **The running binary POSTs to InsForge.** `acp_loops` + `acp_runs` INSERTs landed (verified via MCP). The previously-"unproven hop" is closed. |
+| **Bug caught by the smoke** | `acp_run_events` (bigserial PK) needed **sequence `USAGE`** for `project_admin`. Table INSERT alone 403'd `permission denied for sequence acp_run_events_id_seq`, and `curl -sS` without `-f` returns exit 0 on 4xx → **every event was silently dropped**. |
+| **Fix** | `grant usage, select on sequence acp_run_events_id_seq to project_admin` (write role only; recorded in `001_acp_schema.sql`). Re-verified full chain: run record + **5/5 events** land. Smoke rows cleaned up. |
+| **Hardening** | Emitter now appends `-w "%{http_code}"`, inspects the status, and **logs non-2xx** (with the InsForge error body; key never echoed). Closes the silent-failure gap that hid the 403. `cargo check --features delegate-live` green. |
+| **Commit / PR** | `99ff3b7` on `feat/p10-insforge-dashboard`; **PR #219** opened (stacked on #218 → auto-retargets to main when #218 merges). |
+| **Dashboard LIVE read** | **Could not be verified.** Dashboard renders (Tier A ✓), SDK configured right — but the **InsForge sandbox backend went down mid-test**: `404 "Application not found"` on EVERY path (dashboard SDK, HTTP curl, MCP `run-raw-sql`, `get-backend-metadata`, even `/` and `/api/health`), despite the same code writing+reading rows ~30 min earlier. Host responds in 85ms → up but its application registration is gone (ephemeral Railway sandbox reset). **InsForge-side outage, NOT our code.** |
+| **Disabled** | Per user: InsForge dashboard is **low-priority, revisit later**. Set `insforge_dashboard: false` in the dev `mcp-config.json` → emitter is a no-op (re-read per emit; no restart). Flywheel loop unaffected. |
+
+### Two findings to fix when InsForge is back (currently masked by the outage)
+1. **Anon-key mismatch** — the dashboard's `VITE_INSFORGE_ANON_KEY` (Agent 1's `get-anon-key`) is a **generic template** JWT (`anon@insforge.com`, `sub: 12345678-…`), which **differs** from the user's real `INSFORGE_ANON_KEY` in `~/Memory/.env`. Neither resolved during the outage, so the correct one is unconfirmed — swap + verify the app-scoped key once InsForge is back.
+2. **CORS unverified** — couldn't confirm browser-side CORS (the "Application not found" outage masked it). If the browser read fails once the backend is up (but server-side SDK works), add a Vite dev proxy (`/api` → InsForge) to sidestep CORS for local testing.
 
 ## What was built (by the 4 builders, integrated this pass)
 
@@ -119,11 +145,13 @@ event_count=1.
 
 Verified: (a) the emitter wire-format **statically** against the live schema, (b) DB writes +
 the realtime trigger **dynamically** via admin SQL, (c) the anon dashboard read path
-**dynamically** via the anon key. **NOT done:** the live Rust emitter was **not** run
-end-to-end (that needs the user's `INSFORGE_ADMIN_TOKEN` in env **and** the `insforge_dashboard`
-flag flipped — a human step), and **no** full flywheel fire was run. The chain is proven seam
-by seam; the only unproven hop is "the running emitter binary actually POSTs," which is gated
-on a human flipping the flag + supplying the service key.
+**dynamically** via the anon key. **NOT done at build time:** the live Rust emitter end-to-end
++ a full flywheel fire. **UPDATE (post-build):** the live write-path smoke (see the
+reconciliation table above) **closed the "running emitter binary actually POSTs" hop** — the
+real emitter fns wrote loops+runs+events to InsForge with the admin token. Still NOT run: a full
+armed flywheel fire end-to-end (the emit points are wired + the smoke exercises each fn, but a
+complete loop→PR fire with the flag on was not performed before InsForge went down). The
+dashboard's **live browser read** is also still unverified (blocked by the InsForge outage).
 
 ## Deviations from plan
 
@@ -141,10 +169,19 @@ on a human flipping the flag + supplying the service key.
   hosting / Railway / `here.now`). Not done.
 - **`INSFORGE_ADMIN_TOKEN`** — set the admin/service key in the app's env (the emitter's
   write credential; deliberately NOT in any file). Human step.
-- **Flag flip** — set `insforge_dashboard: true` in the live `mcp-config.json` *after trust*.
-  Until then the emitter is a no-op. Human step (classifier-gated; agent cannot flip).
+- **InsForge backend revival (BLOCKER for the dashboard)** — the sandbox returns
+  `Application not found` everywhere; the app must be re-registered/redeployed (and the
+  `acp_*` schema re-applied via `001`/`002` if the data was wiped) before any read works.
+  **Set low-priority by the user — revisit later.**
+- **Anon-key swap + CORS check** — once InsForge is back (the two findings above).
+- **Flag flip** — run-history is **OFF**. (Set to `false`, but the app's typed config writer
+  then rewrote `mcp-config.json` and **dropped the `insforge_dashboard` key** — it's not in the
+  app's `McpConfig` struct, the emitter reads it as raw JSON; **absent ⇒ OFF, fail-safe**, so
+  still disabled.) **Gotcha to fix when revisiting:** add `insforge_dashboard` to the app's
+  `McpConfig` struct so the toggle persists across the app's config rewrites. Re-enable by
+  adding `"insforge_dashboard": true` once InsForge is healthy (classifier-gated human step).
 - **P10.4** — graduate the history into an in-app tab next to `dl-hud` (pure-FE follow-on).
-- **Commit / PR** — branch `feat/p10-insforge-dashboard` is uncommitted (standing rule).
+- **Commit / PR** — ✅ DONE: committed `99ff3b7`, **PR #219** open (stacked on #218).
 
 ## Auth / cost note (from 02-integration.md §6)
 
@@ -158,4 +195,4 @@ Three separate credential domains, no model API key introduced:
 
 ---
 *Effort: control-plane-integration · P10 · Plan: PLAN-2026-06-21-p10-insforge-dashboard.md*
-*Completed: 2026-06-21 · branch feat/p10-insforge-dashboard (uncommitted)*
+*Built + live-smoke-validated + committed (99ff3b7, PR #219) 2026-06-21. APPLY ✓ UNIFY ✓. Dashboard live-read deferred on InsForge outage (low-priority); run-history flag OFF.*
