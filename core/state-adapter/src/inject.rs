@@ -61,15 +61,23 @@ impl InjectHarness {
 
 /// Inject the harness hooks into `cfg.repo_dir`. Returns the path written.
 ///
-/// NOTE (Phase 02): for claude this writes `.claude/settings.local.json` whole —
-/// if a workspace already has one, Phase 02 must MERGE rather than clobber.
-/// For a fresh worktree (the MVP model) clobber is fine.
-pub fn inject(cfg: &InjectConfig, harness: InjectHarness) -> io::Result<PathBuf> {
+/// `env_block` is a pre-rendered JSON fragment spliced into the claude template's
+/// `{{ENV_BLOCK}}` slot — the original Phase-02 "MERGE rather than clobber" gap. A
+/// fresh worktree never has its own `.claude/settings.local.json` (`.claude/` is
+/// gitignored, so it is never in the checkout), so any per-repo `env` the operator
+/// keeps in the SOURCE repo — e.g. the Bedrock switch (`CLAUDE_CODE_USE_BEDROCK` /
+/// `AWS_PROFILE` / `ANTHROPIC_DEFAULT_*`) — would otherwise be dropped and the pane
+/// would silently fall back to the account default. The CALLER computes the fragment
+/// (it needs a JSON parse; this crate stays std-only) and passes `""` to keep the
+/// prior clobber behavior. The cursor template has no `{{ENV_BLOCK}}` token, so a
+/// non-empty `env_block` is a harmless no-op there.
+pub fn inject(cfg: &InjectConfig, harness: InjectHarness, env_block: &str) -> io::Result<PathBuf> {
     let (tmpl_name, target_rel) = harness.template_and_target();
     let tmpl = fs::read_to_string(cfg.templates_dir.join(tmpl_name))?;
     let rendered = tmpl
         .replace("{{WSID}}", &cfg.workspace_id)
-        .replace("{{WRITER}}", &cfg.writer_path.to_string_lossy());
+        .replace("{{WRITER}}", &cfg.writer_path.to_string_lossy())
+        .replace("{{ENV_BLOCK}}", env_block);
 
     let out = cfg.repo_dir.join(target_rel);
     if let Some(parent) = out.parent() {

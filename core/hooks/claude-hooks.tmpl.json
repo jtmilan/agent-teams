@@ -7,5 +7,5 @@
     "PermissionRequest":[{ "matcher": "", "hooks": [{ "type": "command", "command": "\"{{WRITER}}\" claude PermissionRequest {{WSID}}" }] }],
     "Notification":     [{ "matcher": "", "hooks": [{ "type": "command", "command": "\"{{WRITER}}\" claude Notification {{WSID}}" }] }],
     "Stop":             [{ "matcher": "", "hooks": [{ "type": "command", "command": "\"{{WRITER}}\" claude Stop {{WSID}}" }] }]
-  }
+  }{{ENV_BLOCK}}
 }

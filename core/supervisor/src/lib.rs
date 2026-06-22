@@ -686,6 +686,64 @@ fn git_out(dir: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
     Command::new("git").current_dir(dir).args(args).output()
 }
 
+/// The `env` fragment to merge into a CLAUDE pane's injected `settings.local.json`.
+///
+/// `state_adapter::inject` writes the worktree's `.claude/settings.local.json` from a
+/// hooks-only template. A fresh worktree has no `.claude/` of its own (`.claude/` is
+/// gitignored → never in the checkout), so any per-repo `env` the operator keeps in the
+/// SOURCE repo's `.claude/settings.local.json` — the Bedrock switch
+/// (`CLAUDE_CODE_USE_BEDROCK` / `AWS_PROFILE` / `ANTHROPIC_DEFAULT_*`), proxies, etc. —
+/// would be dropped and the pane would silently fall back to the account default.
+///
+/// Resolve the source repo (the worktree's main working tree = the parent of the common
+/// git dir, via `git rev-parse --git-common-dir`), read its `settings.local.json`, and
+/// return ONLY its top-level `env` object as a `,\n  "env": { … }` fragment ready to
+/// splice into the template's `{{ENV_BLOCK}}` slot. Returns `""` (the prior clobber
+/// behavior) when there is no source file, no `env` key, an empty `env`, or anything
+/// unparseable — never an error: a missing env must not fail a spawn. Only the `env`
+/// block is merged; the operator's permissions / MCP toggles stay the pane's own (the
+/// app intentionally sets its own hooks + `disabledMcpjsonServers`).
+fn source_repo_claude_env_block(worktree: &Path) -> String {
+    let Ok(out) = git_out(worktree, &["rev-parse", "--git-common-dir"]) else {
+        return String::new();
+    };
+    if !out.status.success() {
+        return String::new();
+    }
+    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if common.is_empty() {
+        return String::new();
+    }
+    // `--git-common-dir` is relative to the worktree when not absolute.
+    let common_path = {
+        let p = PathBuf::from(&common);
+        if p.is_absolute() { p } else { worktree.join(p) }
+    };
+    // main repo root = parent of `<root>/.git`
+    let Some(main_root) = common_path.parent() else {
+        return String::new();
+    };
+    let settings = main_root.join(".claude").join("settings.local.json");
+    let Ok(body) = std::fs::read_to_string(&settings) else {
+        return String::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return String::new();
+    };
+    let Some(env) = v.get("env").and_then(|e| e.as_object()) else {
+        return String::new();
+    };
+    if env.is_empty() {
+        return String::new();
+    }
+    let Ok(env_json) = serde_json::to_string_pretty(env) else {
+        return String::new();
+    };
+    // indent nested lines two spaces so the object sits under the template's top level
+    let indented = env_json.replace('\n', "\n  ");
+    format!(",\n  \"env\": {indented}")
+}
+
 /// Create an isolated git worktree for `selected`, scoped to only that folder.
 ///
 /// If `selected` is a SUBDIRECTORY of a larger repo (git root != selected), the
@@ -1225,7 +1283,14 @@ impl Supervisor {
                 repo_key: ws_key.clone(),
                 task_scope: spec.id.clone(),
             };
-            inject(&cfg, ih)?;
+            // Merge the SOURCE repo's per-repo `env` (Bedrock etc.) into a CLAUDE pane's
+            // settings.local.json — the hooks template alone would clobber it (see the fn
+            // doc). Cursor's template has no {{ENV_BLOCK}} slot → "" is a no-op there.
+            let env_block = match ih {
+                InjectHarness::Claude => source_repo_claude_env_block(&spec.worktree),
+                _ => String::new(),
+            };
+            inject(&cfg, ih, &env_block)?;
             // Inject the read-only stdio MCP sidecar (16-01 / D56). SEPARATE from
             // hook injection. Claude → staged sibling path (used by --mcp-config);
             // cursor → in-worktree .cursor/mcp.json (+git-excluded) → None. A
@@ -2301,6 +2366,75 @@ mod tests {
 
     fn git(dir: &Path, args: &[&str]) -> std::process::Output {
         Command::new("git").current_dir(dir).args(args).output().expect("git")
+    }
+
+    fn test_nonce() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    }
+
+    // Fix-B: source_repo_claude_env_block lifts the SOURCE repo's `.claude/settings.local.json`
+    // `env` into a splice-ready fragment for a worktree pane — so Bedrock (and any per-repo env)
+    // survives worktree isolation instead of being clobbered by the hooks-only template.
+    #[test]
+    fn source_env_block_lifts_source_env_for_worktree() {
+        let repo = std::env::temp_dir().join(format!("at-envblk-{}", test_nonce()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("base.txt"), "v1").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+
+        // operator's per-repo env: written UNCOMMITTED (real `.claude/` is gitignored), so
+        // `git worktree add` — which materializes only tracked HEAD content — won't copy it.
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"permissions":{"allow":[]},"env":{"CLAUDE_CODE_USE_BEDROCK":"1","AWS_PROFILE":"staging"}}"#,
+        )
+        .unwrap();
+
+        let wt = add_worktree(&repo, "envblk1").expect("add_worktree");
+        // precondition that MOTIVATES the merge: the worktree has no settings.local.json of its own
+        assert!(
+            !wt.root.join(".claude/settings.local.json").exists(),
+            "worktree must NOT carry the source's untracked settings.local.json"
+        );
+
+        let frag = source_repo_claude_env_block(&wt.root);
+        assert!(frag.starts_with(",\n"), "leading comma to splice after hooks: {frag:?}");
+        assert!(frag.contains("CLAUDE_CODE_USE_BEDROCK"), "bedrock switch lifted: {frag:?}");
+        // splice into a minimal template stand-in → must be valid JSON carrying ONLY env (not perms)
+        let merged = format!("{{\n  \"hooks\": {{}}{frag}\n}}");
+        let v: serde_json::Value = serde_json::from_str(&merged).expect("merged is valid JSON");
+        assert_eq!(v["env"]["AWS_PROFILE"], "staging", "aws profile merged");
+        assert!(v.get("permissions").is_none(), "only env is lifted, not the whole file");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    // Fix-B: no source settings (or no `env` key) → empty fragment = prior clobber behavior, never err.
+    #[test]
+    fn source_env_block_empty_when_no_source_settings() {
+        let repo = std::env::temp_dir().join(format!("at-envblk-none-{}", test_nonce()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("base.txt"), "v1").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+
+        let wt = add_worktree(&repo, "envblk2").expect("add_worktree");
+        assert_eq!(source_repo_claude_env_block(&wt.root), "", "no source env → empty fragment");
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     // 07-03 / D41: freshen_worktree resets a diverged + dirty worktree back to the

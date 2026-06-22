@@ -66,7 +66,9 @@ fn cmd_inject(args: &[String]) {
         repo_key: wsid.clone(),
         task_scope: wsid,
     };
-    match inject(&cfg, harness) {
+    // "" → no env merge: this std-only dogfood CLI can't parse JSON (serde_json is a
+    // dev-dep). The real env-merge path is the supervisor (Bedrock etc.), not this tool.
+    match inject(&cfg, harness, "") {
         Ok(p) => println!("injected {} → {}", harness_str_inject(harness), p.display()),
         Err(e) => {
             eprintln!("inject failed: {e}");
