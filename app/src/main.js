@@ -3634,6 +3634,109 @@ function resetBridgePlan() {
   bridgePlannedRoles = {};
 }
 
+// ── Plan persistence ───────────────────────────────────────────────────────────────────
+// A synthesized plan is EXPENSIVE (a ~minute-long headless planner call — a PAID Bedrock call
+// on a Bedrock repo). Cancel/reopen used to DISCARD the previewed plan → the operator had to
+// re-synthesize from scratch (caught live: wasted tokens, no UI gate). Persist the previewed
+// plan keyed by workspace + goal + live team; openBridge re-offers it (phase "preview") with NO
+// re-synth. Editing the goal or synthesizing afresh supersedes it. Mirrors restoreBridgeRun.
+const BRIDGE_PLAN_KEY = "at_bridge_plan";
+const BRIDGE_PLAN_TTL = 86400000; // 24h (same freshness window as the PRD re-offer)
+
+// Paint the planner's per-task ROLE pill onto the matching pane rows (+ persist the overlay so
+// re-renders keep it). Shared by synthesizeBridge (fresh plan) and restoreBridgePlan (re-offer).
+function paintPlannedRolePills(preview) {
+  for (const d of preview) {
+    if (!d.role) continue;
+    bridgePlannedRoles[d.id] = d.role;
+    const inp = document.querySelector(`#br-panes .br-focus[data-id="${d.id}"]`);
+    if (inp) inp.dataset.role = d.role;
+    const paneRow = inp && inp.closest(".br-pane-row");
+    const pill = paneRow && paneRow.querySelector(".br-role-pill");
+    if (pill) { pill.textContent = d.role; pill.classList.remove("empty"); pill.title = `role: ${d.role}`; }
+  }
+}
+
+// Build the #br-preview task-list DOM + reveal it. Shared by fresh-synth and plan-restore so
+// the two paths can never drift in how a previewed plan looks.
+function renderBridgePreviewList(preview) {
+  const plist = document.getElementById("br-preview-list");
+  plist.replaceChildren();
+  for (const d of preview) {
+    const row = document.createElement("div");
+    row.className = "br-task-row";
+    const pid = document.createElement("div");
+    pid.className = "br-task-id";
+    pid.textContent = d.id;
+    const rolePill = document.createElement("span");
+    rolePill.className = "br-role-pill" + (d.role ? "" : " empty");
+    rolePill.textContent = d.role || "no role";
+    if (d.role) rolePill.title = `role: ${d.role}`;
+    const task = document.createElement("div");
+    task.className = "br-task-text";
+    task.textContent = d.task;
+    row.append(pid, rolePill, task);
+    plist.appendChild(row);
+  }
+  document.getElementById("br-preview").classList.remove("hidden");
+}
+
+// Persist the just-previewed plan (called after a successful synthesis). Keyed to the exact
+// goal + pane set it was synthesized for, so restore only re-offers it for the SAME request.
+function saveBridgePlan(goal, panes) {
+  try {
+    if (!activeWs || bridgePreview.length === 0) return;
+    const paneIds = panes.map((p) => p.id).filter(Boolean).sort();
+    localStorage.setItem(BRIDGE_PLAN_KEY, JSON.stringify({
+      wsid: activeWs,
+      goal: (goal || "").trim(),
+      paneIds,
+      tasks: bridgePreview,
+      twoWave: bridgeTwoWaveAuto,
+      roles: bridgePlannedRoles,
+      at: Date.now(),
+    }));
+  } catch (_) {}
+}
+
+function clearBridgePlan() {
+  try { localStorage.removeItem(BRIDGE_PLAN_KEY); } catch (_) {}
+}
+
+// Re-offer the last previewed plan on open — but ONLY when it still matches: same workspace,
+// same goal (the draft restored into #br-goal), same live team, and < TTL old. A mismatch (edited
+// goal, changed team, stale) returns false so the operator re-plans. Returns true when restored
+// (caller leaves phase at "preview"); never re-runs the costly planner.
+function restoreBridgePlan(panes) {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(BRIDGE_PLAN_KEY) || "null"); } catch (_) { saved = null; }
+  if (!saved || saved.wsid !== activeWs) return false;
+  if (Date.now() - (saved.at || 0) > BRIDGE_PLAN_TTL) { clearBridgePlan(); return false; }
+  const goalNow = (document.getElementById("br-goal")?.value || "").trim();
+  if (!saved.goal || saved.goal !== goalNow) return false; // edited/empty goal → stale, re-plan
+  const liveIds = panes.map((p) => p.id).sort();
+  const savedIds = Array.isArray(saved.paneIds) ? [...saved.paneIds].sort() : [];
+  if (liveIds.length !== savedIds.length || liveIds.some((id, i) => id !== savedIds[i])) return false; // team changed
+  const tasks = (saved.tasks || []).filter((d) => d && d.id && d.task);
+  if (tasks.length === 0) return false;
+  bridgePreview = tasks;
+  bridgeTwoWaveAuto = !!saved.twoWave;
+  bridgePlannedRoles = saved.roles || {};
+  paintPlannedRolePills(bridgePreview);
+  renderBridgePreviewList(bridgePreview);
+  bcEmit({ type: "plan", tasks: bridgePreview.map((d) => ({
+    id: d.id, task: d.task, wave: d.wave || "code",
+    ...(d.role != null && d.role !== "" ? { role: d.role } : {}),
+  })), twoWave: bridgeTwoWaveAuto });
+  const note = document.getElementById("br-note");
+  if (note) {
+    note.textContent = "Restored your previous plan — no re-synthesis. Send to dispatch, or edit the goal to re-plan.";
+    note.classList.remove("hidden");
+  }
+  setBridgePhase("preview");
+  return true;
+}
+
 // A dispatched fan-in run survives modal close (agents write for minutes while the
 // user watches the grid). Persist it so reopening the Bridge restores the
 // "Synthesize Results" affordance instead of silently losing the run.
@@ -4030,6 +4133,9 @@ function openBridge() {
   bridgeShipDir = null;
   resetBridgePreview();
   restoreBridgeRun(); // re-arms an in-flight run (phase "running") or discards a ghost
+  // Nothing running? Re-offer the last synthesized plan (same goal+team, <24h) so a
+  // Cancel/reopen restores the previewed tasks instead of re-running the costly planner.
+  if (bridgePhase === "idle") restoreBridgePlan(panes);
   // No live run? Re-offer the LAST PRD (≤24h) — auto-synth usually finishes with the modal
   // closed, and reopening must not lose the result of a finished run. A HELD/REJECT-named
   // doc is still the right Flywheel input on a recon goal (verdict = "bug confirmed, tree
@@ -5041,15 +5147,7 @@ async function synthesizeBridge() {
     // dataset.role) so the operator SEES the team the planner formed, and a re-synthesize
     // treats an accepted role as a PIN (orchestrate falls back to the frontend role when the
     // live pane has none). A user can still override by editing the focus input before Send.
-    for (const d of bridgePreview) {
-      if (!d.role) continue;
-      bridgePlannedRoles[d.id] = d.role; // persist so re-renders (Send / status repaint) keep the pill
-      const inp = document.querySelector(`#br-panes .br-focus[data-id="${d.id}"]`);
-      if (inp) inp.dataset.role = d.role;
-      const paneRow = inp && inp.closest(".br-pane-row");
-      const pill = paneRow && paneRow.querySelector(".br-role-pill");
-      if (pill) { pill.textContent = d.role; pill.classList.remove("empty"); pill.title = `role: ${d.role}`; }
-    }
+    paintPlannedRolePills(bridgePreview);
     // Carry the typed role + owns hint (omnigent Dispatch envelope) into the plan card
     // when the backend supplied them; absent → no-op, same {id,task,wave} shape.
     bcEmit({ type: "plan", tasks: bridgePreview.map((d) => ({
@@ -5057,27 +5155,8 @@ async function synthesizeBridge() {
       ...(d.role != null && d.role !== "" ? { role: d.role } : {}),
       ...(Array.isArray(d.owns) && d.owns.length ? { owns: d.owns } : {}),
     })), twoWave: bridgeTwoWaveAuto });
-    const plist = document.getElementById("br-preview-list");
-    plist.replaceChildren();
-    for (const d of bridgePreview) {
-      const row = document.createElement("div");
-      row.className = "br-task-row";
-      const pid = document.createElement("div");
-      pid.className = "br-task-id";
-      pid.textContent = d.id;
-      // 06-19: show the planner's auto-assigned ROLE per task (same pill style as the pane
-      // rows) so the operator SEES the team the planner formed before sending.
-      const rolePill = document.createElement("span");
-      rolePill.className = "br-role-pill" + (d.role ? "" : " empty");
-      rolePill.textContent = d.role || "no role";
-      if (d.role) rolePill.title = `role: ${d.role}`;
-      const task = document.createElement("div");
-      task.className = "br-task-text";
-      task.textContent = d.task;
-      row.append(pid, rolePill, task);
-      plist.appendChild(row);
-    }
-    document.getElementById("br-preview").classList.remove("hidden");
+    renderBridgePreviewList(bridgePreview);
+    saveBridgePlan(goal, panes); // persist so Cancel/reopen re-offers it (no costly re-synth)
     planned = true;
   } catch (e) {
     bridgePreview = [];
@@ -5756,6 +5835,7 @@ const brGoalEl = document.getElementById("br-goal");
 if (brGoalEl) brGoalEl.addEventListener("input", () => {
   try { localStorage.setItem("at_bridge_goal_draft", brGoalEl.value); } catch (_) {}
   if (bridgePhase === "preview") { resetBridgePreview(); setBridgePhase("idle"); }
+  clearBridgePlan(); // edited goal → any saved plan is for the OLD goal; drop it so reopen re-plans
 });
 // UNIFY auto-spawn wiring: team-size tiles + "Spawn team".
 const brSpawnGoEl = document.getElementById("br-spawn-go");
