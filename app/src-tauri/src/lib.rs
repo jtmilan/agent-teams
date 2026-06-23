@@ -696,6 +696,88 @@ fn read_manifest_panes(dir: &std::path::Path) -> Option<Vec<String>> {
         })
 }
 
+/// One persisted per-pane plan row: the EXACT prompt a pane was dispatched with (provenance,
+/// recorded at dispatch — never a self-report). Stored in `manifest.json`'s optional `plan`
+/// array alongside the back-compat `panes` id-set. `task` is the CLEAN planned prompt (the
+/// `<dir>/<id>.md` report-path instruction is appended at send time, not persisted here).
+#[derive(Serialize, Deserialize, Clone)]
+struct PlanEntry {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    task: String,
+}
+
+/// Read the per-pane plan persisted in `<dir>/manifest.json`'s `plan` array. `None` when
+/// absent/unparseable or the key is missing — i.e. an older `{panes:[…]}`-only manifest, a
+/// preview that was never dispatched, or a recon run. Back-compat: never errors a fan-in.
+fn read_manifest_plan(dir: &std::path::Path) -> Option<Vec<PlanEntry>> {
+    let body = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let arr = v.get("plan")?.as_array()?;
+    let plan: Vec<PlanEntry> = arr
+        .iter()
+        .filter_map(|e| serde_json::from_value::<PlanEntry>(e.clone()).ok())
+        .collect();
+    if plan.is_empty() {
+        None
+    } else {
+        Some(plan)
+    }
+}
+
+/// Read the top-level `goal` persisted in `<dir>/manifest.json` — the planning input that drove
+/// the whole split. `None` when absent/blank (older manifests / headless runs without a goal).
+fn read_manifest_goal(dir: &std::path::Path) -> Option<String> {
+    let body = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    v.get("goal")
+        .and_then(|g| g.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Prepend a deterministic, Rust-built `## Planned Assignments` provenance section to a
+/// synthesized PRD `doc`, gathering the exact prompt every pane was dispatched with (read
+/// from `<dir>/manifest.json`). Built from the on-disk manifest, NOT the LLM → the PRD's
+/// "what each agent was ASKED" record is non-forgeable and survives alongside its "what each
+/// agent DID" report. Inserted at the TOP so it can never disturb the rule-8 conflict
+/// manifest's last-line anchor. Returns `doc` UNCHANGED when no plan was persisted. → unit-tested.
+fn with_planned_assignments(dir: &std::path::Path, doc: String) -> String {
+    let plan = read_manifest_plan(dir);
+    let goal = read_manifest_goal(dir);
+    let has_plan_prompt = dir.join("plan-prompt.md").is_file();
+    // Nothing persisted → pass the doc through untouched (older runs / preview / recon).
+    if plan.is_none() && goal.is_none() && !has_plan_prompt {
+        return doc;
+    }
+    let mut s = String::from("## Planned Assignments\n\n");
+    if let Some(g) = &goal {
+        // Collapse to one line for the header.
+        let g1: String = g.split_whitespace().collect::<Vec<_>>().join(" ");
+        s.push_str(&format!("**Goal:** {g1}\n\n"));
+    }
+    if has_plan_prompt {
+        s.push_str("_The Team Planner's full prompt is recorded in `plan-prompt.md` (same run dir)._\n\n");
+    }
+    if let Some(plan) = &plan {
+        s.push_str(
+            "The exact task each agent was dispatched with at plan time (provenance — recorded \
+             at dispatch, not self-reported):\n\n",
+        );
+        for e in plan {
+            let role = e.role.as_deref().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("—");
+            // Collapse interior newlines so each prompt stays one readable block in the section.
+            let task: String = e.task.split_whitespace().collect::<Vec<_>>().join(" ");
+            s.push_str(&format!("- **{}** · _{}_\n\n  {}\n\n", e.id, role, task));
+        }
+    }
+    s.push_str("---\n\n");
+    s.push_str(&doc);
+    s
+}
+
 /// Run-log path — a SIBLING of state_root (mirrors `default_registry_path`) so the
 /// startup state-dir wipe (D7) never erases the history.
 fn default_runs_path() -> PathBuf {
@@ -1763,6 +1845,11 @@ struct Orchestration {
     /// controller folds it into the run total). Default zeros; Bridge ignores it.
     #[serde(default)]
     usage: ClaudeUsage,
+    /// The Team Planner's FULL prompt (provenance) — set only when `autoPlan` ran. The frontend
+    /// carries it to dispatch so it's persisted as `<run_dir>/plan-prompt.md`. None when the
+    /// planner was skipped (manual orchestration / headless delegate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_prompt: Option<String>,
 }
 
 /// Per-harness capability blurb for the orchestrator's routing legend. SSOT for "what each
@@ -2452,8 +2539,16 @@ async fn orchestrate(
             .collect()
     }; // lock dropped before the await — never held across spawn_blocking
     let do_plan = auto_plan.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || -> Result<Orchestration, String> {
         let repo_path = repo.as_deref().map(Path::new);
+        // PROVENANCE: when planning is on, record the planner's FULL prompt — the SAME pure
+        // `build_plan_prompt(goal, panes)` plan_team feeds the model, so the recorded text is
+        // byte-identical to what was sent. Captured before `enriched` is moved into the planner.
+        let plan_prompt = if do_plan {
+            Some(build_plan_prompt(&goal, &enriched))
+        } else {
+            None
+        };
         // Team Planner (eve-style auto-role-assignment), GATED by the feature toggle. ON: fill a
         // role on each UNPINNED pane so the operator no longer hand-fills "focus / role"; FAIL-SOFT
         // (a planner error/timeout passes the panes through unchanged); the human still previews +
@@ -2464,7 +2559,10 @@ async fn orchestrate(
         } else {
             enriched
         };
-        orchestrate_sync(&panes_final, &goal, repo_path, false) // live-panes orchestrate: map onto the user's OPEN panes (not disjoint-decompose)
+        // live-panes orchestrate: map onto the user's OPEN panes (not disjoint-decompose)
+        let mut orch = orchestrate_sync(&panes_final, &goal, repo_path, false)?;
+        orch.plan_prompt = plan_prompt;
+        Ok(orch)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -5540,11 +5638,42 @@ fn apply_conflict_escalation(doc: &str, goal: &str, evidence: &str) -> (String, 
 /// Write the run's `manifest.json` — the authoritative list of dispatched pane ids — so
 /// fan-in reads exactly these (P0-A id-set + P2-B: ignores off-convention/phantom `.md`).
 #[tauri::command]
-fn bridge_write_manifest(dir: String, panes: Vec<String>) -> Result<(), String> {
+fn bridge_write_manifest(
+    dir: String,
+    panes: Vec<String>,
+    plan: Option<Vec<PlanEntry>>,
+    goal: Option<String>,
+    plan_prompt: Option<String>,
+) -> Result<(), String> {
     let dirp = PathBuf::from(&dir);
     let path = dirp.join("manifest.json");
     let tmp = dirp.join("manifest.json.tmp");
-    let body = serde_json::json!({ "panes": panes }).to_string();
+    // PRESERVE a previously-persisted plan/goal when this write carries none — the two-wave
+    // verify-pane rewrite (main.js dispatchVerifyWave) re-writes only `panes`, and must not
+    // erase the code wave's planned prompts or the goal. A write that DOES carry one replaces it.
+    let effective_plan = plan
+        .filter(|p| !p.is_empty())
+        .or_else(|| read_manifest_plan(&dirp));
+    let effective_goal = goal
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .or_else(|| read_manifest_goal(&dirp));
+    // The planner's FULL prompt is large → its own companion file, not the manifest JSON.
+    // Written once, when provided (the dispatch write carries it; the verify rewrite doesn't).
+    if let Some(pp) = plan_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = std::fs::write(dirp.join("plan-prompt.md"), pp);
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("panes".into(), serde_json::json!(panes));
+    if let Some(ref p) = effective_plan {
+        if !p.is_empty() {
+            obj.insert("plan".into(), serde_json::to_value(p).unwrap_or(serde_json::Value::Null));
+        }
+    }
+    if let Some(ref g) = effective_goal {
+        obj.insert("goal".into(), serde_json::json!(g));
+    }
+    let body = serde_json::Value::Object(obj).to_string();
     // Atomic replace: a concurrent bridge_ready reader (2.5s poll) racing a two-wave
     // verify-pane manifest rewrite must never observe a truncated file. Write a temp
     // then rename over it (atomic on the same filesystem; one writer per run dir).
@@ -6769,8 +6898,15 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
         })
         .collect();
     let dispatched_ids: Vec<String> = with_report.iter().map(|d| d.id.clone()).collect();
+    // Persist the CLEAN planned prompts (from `to_write`, pre report-path-append) so the PRD
+    // fan-in can record what each pane was ASKED, not only what it reported back.
+    let plan: Vec<PlanEntry> = to_write
+        .iter()
+        .map(|d| PlanEntry { id: d.id.clone(), role: d.role.clone(), task: d.task.clone() })
+        .collect();
     // Manifest = the authoritative dispatched-id set `team_synthesize` fans in (atomic write).
-    let _ = bridge_write_manifest(run_dir_str.clone(), dispatched_ids);
+    // Persist the goal too; no planner prompt on the headless path (delegate doesn't plan roles).
+    let _ = bridge_write_manifest(run_dir_str.clone(), dispatched_ids, Some(plan), Some(goal.to_string()), None);
     // A task that fails normalize (interior newline / control char) is folded into `skipped`,
     // never silently dropped (send_to_panes' contract).
     let (targets, dropped) = partition_normalizable(&with_report);
@@ -6914,6 +7050,8 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
     // has no machine ground truth, so the adversary reasons from the conflicts + goal alone.
     // Already on a blocking socket thread; gated on conflicts-present (no extra LLM calls when none).
     let (doc, escalated) = apply_conflict_escalation(&doc, goal, "");
+    // Gather the dispatched per-pane prompts into the PRD (provenance, non-forgeable).
+    let doc = with_planned_assignments(&dirp, doc);
     let write_path = dirp.join("final.md");
     if let Err(e) = std::fs::write(&write_path, &doc) {
         return SocketResponse::err(response_code::BAD_REQUEST, format!("write final.md: {e}"));
@@ -10232,7 +10370,16 @@ fn delegate_controller(
         say_back("[delegate] no workers spawned (orchestrator produced no actionable subtasks, or worktree creation failed)");
         return;
     }
-    let _ = bridge_write_manifest(dir.clone(), dispatched_ids.clone());
+    // Persist the CLEAN planned prompts for the spawned workers so the PRD fan-in records what
+    // each worker was ASKED (the repo-map / write-mode wrapping is applied only to `wrapped`).
+    let plan: Vec<PlanEntry> = mapping
+        .tasks
+        .iter()
+        .filter(|d| dispatched_ids.contains(&d.id))
+        .map(|d| PlanEntry { id: d.id.clone(), role: d.role.clone(), task: d.task.clone() })
+        .collect();
+    // Persist the goal too; no planner prompt on the headless delegate path (it doesn't plan roles).
+    let _ = bridge_write_manifest(dir.clone(), dispatched_ids.clone(), Some(plan), Some(goal.to_string()), None);
 
     // P10.3 (§5 "Orchestration done"): record the decomposed subtasks + dispatched worker panes +
     // the orchestrator token spend; phase → 'dispatched'. Also append one worker_start event per
@@ -11612,6 +11759,8 @@ fn synthesize_core(
             "> [DELEGATE — advisory report] An investigation run — no worker change was applied to \
              your repo. The findings below are analysis to act on, NOT a machine-verified or tested result.\n\n{result}"
         );
+        // Gather the dispatched per-pane prompts into the PRD (provenance, non-forgeable).
+        let body = with_planned_assignments(dirp, body);
         let write_path = dirp.join("final.md");
         let _ = std::fs::remove_file(dirp.join("final.HELD.md")); // stale prior-run HELD doc
         std::fs::write(&write_path, &body).map_err(|e| e.to_string())?;
@@ -11816,6 +11965,9 @@ fn synthesize_core(
 
     // ⑩ route on the verdict + remove the stale opposite file + write.
     let (write_path, body) = route_synthesis(verdict, &result, &held_reason, dirp);
+    // Gather the dispatched per-pane prompts into the PRD — in BOTH the Pass (final.md) and
+    // the Hold (final.HELD.md) doc, so the provenance record survives a held verdict too.
+    let body = with_planned_assignments(dirp, body);
     if verdict != BridgeVerdict::Pass {
         let _ = std::fs::remove_file(dirp.join("final.md")); // stale prior-run final.md
     }
@@ -13316,6 +13468,77 @@ mod diff_viewer_tests {
         assert_eq!(rows[2].path, "added.rs");
         // a clean worktree (empty status) → no rows
         assert!(parse_porcelain("").is_empty());
+    }
+
+    // The planned-prompt provenance round-trip: bridge_write_manifest persists the per-pane
+    // plan, read_manifest_plan reads it back, a panes-only rewrite PRESERVES it (the two-wave
+    // verify rewrite must not erase it), and with_planned_assignments gathers it into the PRD.
+    #[test]
+    fn planned_assignments_persist_preserve_and_render() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("at-plan-prov-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ds = dir.to_string_lossy().to_string();
+
+        // no plan persisted yet → doc passes through untouched
+        assert_eq!(with_planned_assignments(&dir, "BODY".into()), "BODY");
+        assert!(read_manifest_plan(&dir).is_none());
+        assert!(read_manifest_goal(&dir).is_none());
+
+        // dispatch writes the plan + the goal + the planner's full prompt (companion file)
+        let plan = vec![
+            PlanEntry { id: "ws1-p0".into(), role: Some("builder".into()), task: "Add the aria-labels".into() },
+            PlanEntry { id: "ws1-p1".into(), role: None, task: "Write\nthe   vitest".into() },
+        ];
+        bridge_write_manifest(
+            ds.clone(),
+            vec!["ws1-p0".into(), "ws1-p1".into()],
+            Some(plan),
+            Some("  Improve a11y across the web app  ".into()), // trimmed on persist
+            Some("TEAM PLANNER PROMPT — assign roles…".into()),
+        )
+        .unwrap();
+
+        let got = read_manifest_plan(&dir).expect("plan persisted");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].id, "ws1-p0");
+        assert_eq!(got[0].role.as_deref(), Some("builder"));
+        assert_eq!(read_manifest_goal(&dir).as_deref(), Some("Improve a11y across the web app"));
+        // the planner's full prompt is a companion file, not inlined in the manifest JSON
+        let pp = std::fs::read_to_string(dir.join("plan-prompt.md")).expect("plan-prompt.md written");
+        assert!(pp.contains("TEAM PLANNER PROMPT"));
+        // back-compat: the `panes` id-set still parses for the legacy reader
+        assert_eq!(read_manifest_panes(&dir).unwrap().len(), 2);
+
+        // a panes-only rewrite (the two-wave verify path) must NOT drop the plan OR the goal
+        bridge_write_manifest(
+            ds.clone(),
+            vec!["ws1-p0".into(), "ws1-p1".into(), "ws1-v0".into()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let after = read_manifest_plan(&dir).expect("plan preserved across panes-only rewrite");
+        assert_eq!(after.len(), 2, "verify-wave rewrite preserved the code-wave plan");
+        assert_eq!(read_manifest_goal(&dir).as_deref(), Some("Improve a11y across the web app"), "goal preserved");
+        assert_eq!(read_manifest_panes(&dir).unwrap().len(), 3, "panes id-set updated to 3");
+
+        // the PRD gathers the goal header + each prompt + role; newlines collapse to one block
+        let prd = with_planned_assignments(&dir, "## Result\nbody".into());
+        assert!(prd.starts_with("## Planned Assignments"), "section leads the PRD");
+        assert!(prd.contains("**Goal:** Improve a11y across the web app"), "goal header rendered");
+        assert!(prd.contains("plan-prompt.md"), "planner prompt referenced");
+        assert!(prd.contains("**ws1-p0** · _builder_"));
+        assert!(prd.contains("Add the aria-labels"));
+        assert!(prd.contains("**ws1-p1** · _—_"), "missing role renders as em-dash");
+        assert!(prd.contains("Write the vitest"), "interior newlines collapsed");
+        assert!(prd.contains("## Result\nbody"), "original doc preserved after the section");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

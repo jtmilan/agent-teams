@@ -3474,6 +3474,9 @@ let bridgeUnify = (localStorage.getItem("at_bridge_unify") === "1");
 // Feature toggle (default OFF → orchestration stays byte-identical when off): the eve Team
 // Planner auto-assigns per-pane roles ONLY when this is on. Persisted; wired to #br-autoplan.
 let bridgeAutoPlan = (localStorage.getItem("at_bridge_autoplan") === "1");
+// Provenance: the Team Planner's FULL prompt from the last orchestrate (autoPlan only), carried
+// from synthesizeBridge into dispatchBridge so it's persisted as <run_dir>/plan-prompt.md.
+let bridgePlanPrompt = null;
 let bridgePrdPath = null; // abs path of the last synthesized PRD (carried into the seam)
 let bridgeSpawnHarnesses = ["claude"]; // multi-select team harnesses for auto-spawn (round-robin)
 let bridgeSpawnCount = 3;              // auto-spawn team size
@@ -3694,6 +3697,7 @@ function saveBridgePlan(goal, panes) {
       tasks: bridgePreview,
       twoWave: bridgeTwoWaveAuto,
       roles: bridgePlannedRoles,
+      planPrompt: bridgePlanPrompt, // provenance: carry the planner's full prompt through restore
       at: Date.now(),
     }));
   } catch (_) {}
@@ -3722,6 +3726,10 @@ function restoreBridgePlan(panes) {
   bridgePreview = tasks;
   bridgeTwoWaveAuto = !!saved.twoWave;
   bridgePlannedRoles = saved.roles || {};
+  // Provenance: a restored plan must still persist the goal + the planner's full prompt at
+  // dispatch (this run dispatched from a restore → plan-prompt.md was missing before this).
+  bridgeGoal = saved.goal || "";
+  bridgePlanPrompt = saved.planPrompt || null;
   paintPlannedRolePills(bridgePreview);
   renderBridgePreviewList(bridgePreview);
   bcEmit({ type: "plan", tasks: bridgePreview.map((d) => ({
@@ -5141,6 +5149,9 @@ async function synthesizeBridge() {
     // backend) → two_wave=false (single-wave). Capture the run-level flag for dispatchBridge.
     const tasks = Array.isArray(dispatch) ? dispatch : (dispatch && dispatch.tasks) || [];
     bridgeTwoWaveAuto = !Array.isArray(dispatch) && !!(dispatch && dispatch.two_wave);
+    // Provenance: stash the goal + the planner's full prompt so dispatchBridge persists them.
+    bridgeGoal = goal;
+    bridgePlanPrompt = (dispatch && dispatch.plan_prompt) || null;
     bridgePreview = tasks.filter((d) => d && d.id && d.task);
     if (bridgePreview.length === 0) { err.textContent = "Synthesis produced no tasks."; return; }
     // 06-19: surface the Team Planner's auto-assigned roles back onto the pane rows (pill +
@@ -5289,7 +5300,19 @@ async function dispatchBridge() {
   // two-wave mode this is the CODE wave only; the verify wave's ids are appended when it
   // dispatches (dispatchVerifyWave) so fan-in still synthesizes every report.
   if (bridgeRunDir && dispatchedIds.length) {
-    invoke("bridge_write_manifest", { dir: bridgeRunDir, panes: dispatchedIds }).catch(() => {});
+    // Persist the planned prompts (provenance) so the PRD fan-in records what each pane was
+    // ASKED, not only what it reported. Clean d.task — the report-path wrapper is added by buildTask.
+    // Also persist the goal + the planner's full prompt (companion plan-prompt.md).
+    const plan = bridgePreview
+      .filter((d) => dispatchedIds.includes(d.id))
+      .map((d) => ({ id: d.id, role: d.role || null, task: d.task }));
+    invoke("bridge_write_manifest", {
+      dir: bridgeRunDir,
+      panes: dispatchedIds,
+      plan,
+      goal: bridgeGoal || null,
+      planPrompt: bridgePlanPrompt || null,
+    }).catch(() => {});
   }
   // 07-02: arm the readiness monitor for these panes (pollBridgeReady auto-fires synthesis,
   // OR — in two-wave mode — assembly + the verify wave, then synthesis).
@@ -5444,13 +5467,17 @@ function announcePaneOnce(id, state, text) {
   announce(text);
 }
 
-const BRIDGE_STUCK_MS = 300000; // 5 min → stop auto-waiting, manual only
+const BRIDGE_STUCK_MS = 900000; // 15 min → surface the MANUAL "build from what's ready" escape.
+// Bumped 5m→15m (2026-06-22): a Bedrock verify-wave reviewer reading the whole assembled diff
+// legitimately runs well past 5m — the old window made the "looks stuck" nag fire prematurely.
 // Stall detector (live-fired 2026-06-10: a commandcode pane lost its task after a sandbox
 // "outside workspace" dance and sat idle forever — chip read "working…", auto-synth never
 // fired). A live pane with NO report and NO PTY output for this long gets ONE nudge
-// (re-sends the write protocol); still silent for another window after the nudge → the run
-// CONTINUES without it (counted settled-failed, like a dead pane) instead of blocking.
-const BRIDGE_QUIET_MS = 120000;
+// (re-sends the write protocol). A LIVE pane is then WAITED for — NEVER silently abandoned into
+// synthesis (see pollBridgeReady); only a DEAD pane auto-settles without a report. The operator's
+// manual "Build PRD from what's ready" (shown once `stuck`) is the deliberate escape. Bumped
+// 2m→10m for Bedrock (the nudge fires later; the pane is no longer abandoned a window after it).
+const BRIDGE_QUIET_MS = 600000;
 let bridgeNudged = {}; // id -> ts of the one-shot nudge this run (reset per dispatch)
 async function pollBridgeReady() {
   try {
@@ -5490,11 +5517,13 @@ async function pollBridgeReady() {
               );
               setPaneState(r.id, "nudged — write the report…");
             } else if (Date.now() - bridgeNudged[r.id] > BRIDGE_QUIET_MS) {
-              // nudged AND another full quiet window passed → give up on this pane:
-              // count it settled-failed (like a corpse) so the run can CONTINUE.
-              settled = true;
-              setPaneState(r.id, "✗ stalled — continuing without it", "bad");
-              announcePaneOnce(r.id, "stalled", `${paneHarnessName(r.id)} pane stalled after a nudge — continuing without it.`);
+              // 2026-06-22: a LIVE pane is NEVER auto-abandoned into synthesis. The verify-wave
+              // reviewer can be legitimately slow on Bedrock (reads the whole assembled diff); the
+              // old behavior counted it settled-failed and built the PRD WITHOUT it (final.HELD.md
+              // written before the reviewer's report — observed live). Keep it UNsettled so
+              // auto-synth WAITS; only a DEAD pane (handled above) settles without a report. The
+              // operator's manual "Build PRD from what's ready" (shown once `stuck`) is the escape.
+              setPaneState(r.id, "slow — still waiting (Build PRD from what's ready to proceed without it)");
             } else {
               setPaneState(r.id, "nudged — write the report…");
             }
@@ -5721,6 +5750,10 @@ async function paintBridgeFlywheelGate() {
   let g;
   try { g = await invoke("delegate_gate_status"); } catch (_) { return; }
   if (bridgePhase !== "prd") return; // only label the PRD checkpoint (the await may outlive the phase)
+  // A PASS+folded run owns the "Open PR →" label (the integ tree is built — there's nothing for the
+  // Flywheel to re-implement). Without this, paintBridgeFlywheelGate clobbered "Open PR →" back to
+  // "Run Flywheel →" right after openBridge restored it (note said "…Open PR" but the button didn't).
+  if (bridgeShipDir) return;
   const ready = !!(g && g.allow_mutations && g.delegate_live && Number(g.autonomy_ceiling) >= 1);
   btn.title = ready
     ? "Send this synthesized PRD to the Flywheel — it writes the code and opens one PR"
