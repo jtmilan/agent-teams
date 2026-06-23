@@ -243,8 +243,23 @@
           <button type="button" class="count-tile" data-r="scout">scout</button>
           <button type="button" class="count-tile" data-r="reviewer">reviewer</button>
           <button type="button" class="count-tile" data-r="tester">tester</button>
+          <button type="button" class="count-tile" data-r="performance">performance</button>
+          <button type="button" class="count-tile" data-r="security">security</button>
+          <button type="button" class="count-tile" data-r="db-migration">db-migration</button>
         </div>
         <label>How many terminals?</label>
+        <!-- shared role-library autocomplete for free-text role/focus inputs (Bridge spawn pane rows).
+             Option labels mirror build_plan_prompt's ROLE LIBRARY so the spelling + meaning are pickable. -->
+        <datalist id="dl-roles">
+          <option value="coordinator">decompose the goal into lanes; no production code</option>
+          <option value="scout">map the repo, surface conventions + risks; no code</option>
+          <option value="tester">write goal/contract-level tests (the spec, RED-first)</option>
+          <option value="builder">implement scoped files to satisfy the tests</option>
+          <option value="reviewer">check correctness / security / cross-file consistency on the diff</option>
+          <option value="performance">profile hot paths, flag N+1 / allocations (advisory)</option>
+          <option value="security">SAST-style review of injection / authz / secrets (advisory)</option>
+          <option value="db-migration">draft a schema/migration change as a proposal</option>
+        </datalist>
         <div id="f-count">
           <button type="button" class="count-tile active" data-n="1">1</button>
           <button type="button" class="count-tile" data-n="2">2</button>
