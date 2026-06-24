@@ -7928,6 +7928,11 @@ if (tauriEvent && tauriEvent.listen) {
 
 loadGridFr();  // restore per-workspace drag fractions (relayout's length-guard drops any that no longer fit)
 loadWorkspaces();
+// Restored workspaces are DORMANT (no live panes), so `sessions` is empty on launch but
+// relayout()/syncEmptyState() never ran — leaving the DOM in its HTML default (bare
+// #placeholder shown, rich #launcher hidden). Resolve the empty state once at startup so
+// an empty launch shows the centered landing menu, not the fallback hint line.
+syncEmptyState();
 loadPending(); // restore queued Scheduler rows so a webview reload doesn't orphan them
 // Push the cap at startup ONLY if the user explicitly set one (v2 key); otherwise just
 // render — the backend already booted with its core-scaled default, and pushing the
