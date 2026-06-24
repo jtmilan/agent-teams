@@ -6081,6 +6081,17 @@ async fn bridge_synthesize(
     // pr_url is None here — the PR is a separate human Open-PR click; bridge_open_pr backfills it.
     #[cfg(feature = "delegate-live")]
     {
+        // Overall wall-clock (dispatch→verdict): the run dir is minted at DISPATCH (bridge_new_run)
+        // and never re-created, so its birthtime is the dispatch instant; `now` is the verdict
+        // instant. created() is reliable on macOS/APFS, modified() the fallback. None → duration_ms 0
+        // → the JS falls back to the run_id parse.
+        let now = now_millis();
+        let started_ms = std::fs::metadata(&dirp)
+            .ok()
+            .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .filter(|&s| s > 0 && s <= now);
         let repo_root = dirp
             .parent()
             .and_then(|p| p.parent())
@@ -6113,7 +6124,7 @@ async fn bridge_synthesize(
         };
         let rec = DelegateRunRecord {
             run_id: label_for_record.clone(),
-            ts_ms: now_millis(),
+            ts_ms: now,
             repo: repo_root,
             goal: goal_for_record.clone(),
             verdict: verdict.as_str().to_string(),
@@ -6136,6 +6147,8 @@ async fn bridge_synthesize(
             review_calibrated: false,
             crap_delta: None,
             crap_gate_would_block: false,
+            // Overall wall-clock; 0 if the dir birthtime was unreadable (JS then falls back).
+            duration_ms: started_ms.map(|s| now.saturating_sub(s)).unwrap_or(0),
         };
         append_delegate_run_record(&state.state_root, &rec);
     }
@@ -8695,6 +8708,13 @@ struct DelegateRunRecord {
     /// False / absent when no CRAP was computed. (Convenience flag duplicating crap_delta's field.)
     #[serde(default)]
     crap_gate_would_block: bool,
+    /// Overall wall-clock run duration in ms (dispatch→verdict). Authoritative timing for the
+    /// History card + Model-benchmark AVG, replacing the fragile `ts_ms − parseInt(run_id)` heuristic
+    /// — which mis-parses the panes-runner's date-string run_id ("2026-06-23-234424" → parseInt 2026
+    /// → ts_ms-as-duration → "29784739m"). 0/absent on pre-this-build records → the JS falls back to
+    /// the run_id parse (still correct for the headless `delegate-<ms>` id). Byte-compat via default.
+    #[serde(default)]
+    duration_ms: u64,
 }
 
 /// serde default for `DelegateRunRecord::initiator` — a missing field (old record) reads as human.
@@ -11484,6 +11504,15 @@ fn flywheel_tail(
                     .as_ref()
                     .and_then(|c| c.get("gate_would_block").and_then(|b| b.as_bool()))
                     .unwrap_or(false),
+                // Overall wall-clock: the headless run_id is `delegate-<dispatch-ms>`, so duration is
+                // ts_ms − that start. Stored explicitly now that History/benchmark read this field
+                // (value is identical to the old run_id-parse, so existing rows are unchanged).
+                duration_ms: run_id
+                    .strip_prefix("delegate-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&start| ts_ms > start)
+                    .map(|start| ts_ms - start)
+                    .unwrap_or(0),
             };
             append_delegate_run_record(&app.state::<AppState>().state_root, &record);
 
