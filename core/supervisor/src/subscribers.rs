@@ -28,8 +28,26 @@
 //! error frame and the client re-`Attach`es for a fresh snapshot if it wants more.
 
 use crate::PaneBuffer;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+
+/// PROCESS-GLOBAL monotonic source of subscription keys.
+///
+/// A pane's [`SubscriberSet`] is SHARED across every daemon connection that attaches the
+/// same pane (the reader and each connection hold clones of the SAME `Arc<Mutex<_>>`). A
+/// key that is merely unique *within one connection* therefore COLLIDES across
+/// connections — two connections attaching the same pane would both mint `0`, and a
+/// `deregister(0)` by one ([`SubscriberSet::deregister`] removes EVERY entry with that
+/// key) would silently tear down the OTHER connection's still-live subscriber. Minting
+/// every key from this global counter makes each `Attach` across ALL connections unique,
+/// so a deregister removes exactly its own subscriber. Starts at 1 (0 is never a live key).
+static NEXT_SUB_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate the next globally-unique subscription key (see [`NEXT_SUB_KEY`]).
+fn next_sub_key() -> u64 {
+    NEXT_SUB_KEY.fetch_add(1, Ordering::Relaxed)
+}
 
 /// One push the reader fans out: the chunk just appended to the buffer, plus the
 /// buffer's absolute byte total BEFORE and AFTER the push. `new_total - prev_total ==
@@ -63,31 +81,56 @@ struct Subscriber {
 #[derive(Default)]
 pub struct SubscriberSet {
     subs: Vec<Subscriber>,
+    /// Set ONCE when the PTY reader thread exits ([`close_all`](SubscriberSet::close_all))
+    /// — the authoritative "the reader is gone" signal. A late [`subscribe_to`] that races
+    /// the reader's exit (the child may not be reaped yet, so liveness still reads `true`)
+    /// checks this UNDER the subscriber lock and refuses to register a subscriber that
+    /// nothing would ever push to or close again (the zombie-subscription race).
+    dead: bool,
 }
 
 impl SubscriberSet {
     /// A new, empty registry.
     pub fn new() -> Self {
-        Self { subs: Vec::new() }
+        Self { subs: Vec::new(), dead: false }
     }
 
-    /// Register a subscription's bounded sender under `key`. The caller mints `key`
-    /// (the daemon connection's monotonic counter). `pub(crate)` — only
-    /// [`subscribe_to`] registers, and it does so UNDER the buffer lock (atomicity).
+    /// Register a subscription's bounded sender under the globally-unique `key`
+    /// ([`next_sub_key`]). `pub(crate)` — only [`subscribe_to`] registers, and it does so
+    /// UNDER the buffer lock (atomicity) after checking [`is_dead`](SubscriberSet::is_dead).
     pub(crate) fn register(&mut self, key: u64, tx: SyncSender<OutputDelta>) {
         self.subs.push(Subscriber { key, tx });
     }
 
-    /// Remove a subscription by `key` (Detach / connection drop). No-op if absent.
+    /// Remove a subscription by `key` (Detach / connection drop). No-op if absent. Because
+    /// keys are process-globally unique ([`NEXT_SUB_KEY`]), this removes EXACTLY the one
+    /// subscriber that owns `key` — never a sibling connection's subscriber on the same pane.
     pub fn deregister(&mut self, key: u64) {
         self.subs.retain(|s| s.key != key);
     }
 
-    /// Drop EVERY subscriber's sender (pane death): the reader calls this when its PTY
-    /// read loop ends, so every subscription's receiver promptly sees `Disconnected`
-    /// and the connection can emit a `PANE_DIED` frame. Idempotent.
+    /// Drop EVERY subscriber's sender AND mark the set DEAD (pane death): the reader calls
+    /// this when its PTY read loop ends, so every subscription's receiver promptly sees
+    /// `Disconnected` and the connection can emit a `PANE_DIED` frame. Setting `dead` also
+    /// fences off a racing [`subscribe_to`] from registering a zombie. Idempotent.
     pub fn close_all(&mut self) {
         self.subs.clear();
+        self.dead = true;
+    }
+
+    /// Drop every subscriber's sender WITHOUT marking the set dead — models the reader
+    /// dropping all current subscribers on overflow (the per-sub [`fanout`] retain applied
+    /// to every entry at once). The pane is still ALIVE, so new `Attach`es may register and
+    /// each dropped receiver classifies as `OVERFLOW` (not `PANE_DIED`). Distinct from
+    /// [`close_all`](SubscriberSet::close_all), which signals death.
+    pub fn drop_all_overflow(&mut self) {
+        self.subs.clear();
+    }
+
+    /// `true` once the reader thread has exited ([`close_all`](SubscriberSet::close_all)).
+    /// Read under the subscriber lock by [`subscribe_to`] to fence off the zombie race.
+    pub fn is_dead(&self) -> bool {
+        self.dead
     }
 
     /// Current subscriber count (tests / diagnostics).
@@ -152,9 +195,17 @@ fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// `Attach`: ATOMICALLY snapshot the retained window + baseline and register a bounded
-/// subscriber. Takes the BUFFER lock first, then the SUBSCRIBER lock (the canonical
-/// order — §4) so no reader push can interleave between reading `baseline` and
-/// registering: the first delta the new subscriber sees has `prev_total == baseline`.
+/// subscriber under a process-globally-unique key ([`next_sub_key`]). Takes the BUFFER
+/// lock first, then the SUBSCRIBER lock (the canonical order — §4) so no reader push can
+/// interleave between reading `baseline` and registering: the first delta the new
+/// subscriber sees has `prev_total == baseline`.
+///
+/// Returns `None` when the set is already DEAD (the reader thread exited via
+/// [`close_subscribers`] between the caller's liveness gate and here — the child may not
+/// be reaped yet, so liveness still reads `true`). The dead-check and the register happen
+/// under the SAME subscriber lock, so this is race-free: a `None` means "nothing would
+/// ever push to or close this subscriber" and the caller must report `PANE_DIED` instead
+/// of leaking a silent, never-closing zombie subscription.
 ///
 /// `capacity` is clamped to `>= 1` (MF-B): a `sync_channel(0)` is a rendezvous channel
 /// on which `try_send` only succeeds when a receiver is blocked in `recv` — but the
@@ -162,18 +213,25 @@ fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub fn subscribe_to(
     buf: &Arc<Mutex<PaneBuffer>>,
     subs: &SubscriberHandle,
-    key: u64,
     capacity: usize,
-) -> Subscription {
+) -> Option<Subscription> {
     let capacity = capacity.max(1);
+    let key = next_sub_key();
     // BUFFER lock FIRST (held across the register below → atomic vs push_and_fanout).
     let o = lock_recover(buf);
     let baseline = o.end();
     let snapshot = o.retained().to_vec();
     let (tx, rx) = sync_channel(capacity);
-    // SUBSCRIBER lock SECOND, still UNDER the buffer lock — the §4 lock order.
-    lock_recover(subs).register(key, tx);
-    Subscription { baseline, snapshot, key, rx, registry: Arc::clone(subs) }
+    // SUBSCRIBER lock SECOND, still UNDER the buffer lock — the §4 lock order. The
+    // dead-check is under THIS lock too, so it cannot race the reader's close_all.
+    {
+        let mut set = lock_recover(subs);
+        if set.is_dead() {
+            return None; // reader already exited → don't register a zombie (→ PANE_DIED)
+        }
+        set.register(key, tx);
+    }
+    Some(Subscription { baseline, snapshot, key, rx, registry: Arc::clone(subs) })
     // both guards drop here
 }
 
@@ -199,6 +257,13 @@ pub fn close_subscribers(subs: &Mutex<SubscriberSet>) {
     lock_recover(subs).close_all();
 }
 
+/// Drop every subscriber's sender WITHOUT marking the pane dead (the reader overflowed and
+/// dropped all current subscribers, but the pane is still live). Each dropped receiver then
+/// classifies as `OVERFLOW` rather than `PANE_DIED`, and a fresh `Attach` may re-register.
+pub fn overflow_drop_subscribers(subs: &Mutex<SubscriberSet>) {
+    lock_recover(subs).drop_all_overflow();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,7 +281,7 @@ mod tests {
         let subs = new_subs();
         // pre-existing scrollback before the attach.
         push_and_fanout(&buf, &subs, b"hello ");
-        let sub = subscribe_to(&buf, &subs, 1, DEFAULT_SUB_CAPACITY);
+        let sub = subscribe_to(&buf, &subs, DEFAULT_SUB_CAPACITY).expect("live pane");
         assert_eq!(sub.snapshot, b"hello ", "snapshot == retained window at attach");
         assert_eq!(sub.baseline, 6, "baseline == total_pushed at attach");
 
@@ -241,7 +306,7 @@ mod tests {
         // time — it never blocks on the full queue.
         let buf = new_buf(1024);
         let subs = new_subs();
-        let sub = subscribe_to(&buf, &subs, 7, 2);
+        let sub = subscribe_to(&buf, &subs, 2).expect("live pane");
         assert_eq!(subs.lock().unwrap().len(), 1, "registered");
 
         push_and_fanout(&buf, &subs, b"a"); // queued (1/2)
@@ -271,8 +336,8 @@ mod tests {
         // other (large cap) keeps receiving every delta — isolation per subscription.
         let buf = new_buf(1024);
         let subs = new_subs();
-        let slow = subscribe_to(&buf, &subs, 1, 1);
-        let fast = subscribe_to(&buf, &subs, 2, 256);
+        let slow = subscribe_to(&buf, &subs, 1).expect("live pane");
+        let fast = subscribe_to(&buf, &subs, 256).expect("live pane");
         assert_eq!(subs.lock().unwrap().len(), 2);
 
         push_and_fanout(&buf, &subs, b"1"); // slow: queued(1/1 full); fast: queued
@@ -295,9 +360,10 @@ mod tests {
     fn detach_removes_one_subscription_others_persist() {
         let buf = new_buf(1024);
         let subs = new_subs();
-        let a = subscribe_to(&buf, &subs, 10, 256);
-        let _b = subscribe_to(&buf, &subs, 11, 256);
+        let a = subscribe_to(&buf, &subs, 256).expect("live pane");
+        let _b = subscribe_to(&buf, &subs, 256).expect("live pane");
         assert_eq!(subs.lock().unwrap().len(), 2);
+        assert_ne!(a.key, _b.key, "every subscription gets a globally-unique key");
 
         // Detach a (its key) — b persists.
         subs.lock().unwrap().deregister(a.key);
@@ -313,11 +379,59 @@ mod tests {
     }
 
     #[test]
+    fn two_subscriptions_same_pane_get_distinct_keys_and_deregister_in_isolation() {
+        // The cross-connection collision regression: two subscriptions on the SAME shared
+        // registry (as two daemon connections attaching one pane produce) must get DISTINCT
+        // keys, so deregistering one (Detach / connection close) leaves the other's live
+        // subscriber intact — NOT torn down by a shared key-0 retain.
+        let buf = new_buf(1024);
+        let subs = new_subs();
+        let a = subscribe_to(&buf, &subs, 256).expect("live pane"); // "connection A"
+        let b = subscribe_to(&buf, &subs, 256).expect("live pane"); // "connection B"
+        assert_ne!(a.key, b.key, "distinct keys across attaches on the same shared registry");
+        assert_eq!(subs.lock().unwrap().len(), 2);
+
+        // Connection A detaches/closes (deregister by A's key only).
+        subs.lock().unwrap().deregister(a.key);
+        assert_eq!(subs.lock().unwrap().len(), 1, "only A removed; B's subscriber survives");
+
+        // B still receives — it was NOT collaterally torn down.
+        push_and_fanout(&buf, &subs, b"to-B");
+        assert_eq!(b.rx.try_recv().unwrap().data, b"to-B");
+        assert!(matches!(a.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn subscribe_to_a_dead_set_returns_none_no_zombie() {
+        // The attach-vs-reader-death race: the reader exited (close_all → dead) but the
+        // caller's liveness gate still raced `true`. subscribe_to must REFUSE to register
+        // (→ None) so the connection reports PANE_DIED instead of a silent never-closing
+        // subscriber that nothing will ever push to or disconnect.
+        let buf = new_buf(1024);
+        let subs = new_subs();
+        close_subscribers(&subs); // reader exited
+        assert!(subscribe_to(&buf, &subs, 256).is_none(), "no zombie on a dead set");
+        assert_eq!(subs.lock().unwrap().len(), 0, "nothing registered");
+    }
+
+    #[test]
+    fn overflow_drop_keeps_the_set_alive_for_re_subscription() {
+        // Overflow-dropping all current subscribers (reader stayed alive) must NOT mark the
+        // set dead — a fresh Attach can still register, unlike after close_all (death).
+        let buf = new_buf(1024);
+        let subs = new_subs();
+        let _gone = subscribe_to(&buf, &subs, 1).expect("live pane");
+        overflow_drop_subscribers(&subs);
+        assert!(!subs.lock().unwrap().is_dead(), "overflow drop is not death");
+        assert!(subscribe_to(&buf, &subs, 256).is_some(), "re-attach allowed after overflow");
+    }
+
+    #[test]
     fn close_all_signals_pane_death_to_every_subscriber() {
         let buf = new_buf(1024);
         let subs = new_subs();
-        let a = subscribe_to(&buf, &subs, 1, 256);
-        let b = subscribe_to(&buf, &subs, 2, 256);
+        let a = subscribe_to(&buf, &subs, 256).expect("live pane");
+        let b = subscribe_to(&buf, &subs, 256).expect("live pane");
         push_and_fanout(&buf, &subs, b"tail");
 
         // Reader exit: close all senders.
@@ -336,7 +450,7 @@ mod tests {
         // every delta dropped. subscribe_to clamps to >= 1, so one delta survives.
         let buf = new_buf(1024);
         let subs = new_subs();
-        let sub = subscribe_to(&buf, &subs, 1, 0);
+        let sub = subscribe_to(&buf, &subs, 0).expect("live pane");
         push_and_fanout(&buf, &subs, b"z");
         assert_eq!(sub.rx.try_recv().unwrap().data, b"z", "cap clamped to >=1");
     }
@@ -379,10 +493,9 @@ mod tests {
         let churner = {
             let (buf, subs, stop) = (Arc::clone(&buf), Arc::clone(&subs), Arc::clone(&stop));
             thread::spawn(move || {
-                let mut key = 0u64;
                 while !stop.load(Ordering::Relaxed) {
-                    let s = subscribe_to(&buf, &subs, key, 4); // tiny cap → frequent overflow drops
-                    key += 1;
+                    // tiny cap → frequent overflow drops; key is globally minted internally.
+                    let s = subscribe_to(&buf, &subs, 4).expect("live pane");
                     // drain a little then drop/deregister
                     let _ = s.rx.try_recv();
                     subs.lock().unwrap().deregister(s.key);
