@@ -2694,7 +2694,22 @@ function renderScheduler(queue) {
 // Plan 04-02: each pane carries a stable conversation id. A fresh spawn mints one
 // (claude `--session-id`); a reopen reuses the persisted id (claude `--resume`) so
 // the prior conversation continues instead of starting blank.
-async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOverride, idxOverride, modelOverride) {
+// L4b: opt-in "fresh from main" toggle state (default OFF). When ON, Bridge auto-spawn
+// resets each pane's worktree to current main before starting, so runs never build on
+// a stale prior-run base (07-03 / D41 / RC-2). Persisted to localStorage; the toggle
+// lives in the Bridge spawn UI (#br-fresh-toggle). Normal create / reopen is UNAFFECTED
+// (the flag is only passed by spawnBridgeTeam — not by spawnPane itself).
+let freshFromMainEnabled = (localStorage.getItem("at_fresh_from_main") === "1");
+
+// spawnPane: optional freshFromMain param (L4b). Default undefined (= omitted from the
+// invoke), so all existing call sites are byte-identical. Only spawnBridgeTeam (via
+// createWorkspace) sets it when the operator's "Fresh from main" toggle is on.
+//
+// Uncommitted-work guard (L4b): when the backend returns "UNCOMMITTED_WORK:…", the
+// destructive reset would discard real work. Surface a confirm dialog; if the operator
+// confirms, re-invoke once with forceFresh=true. The guard only ever fires when
+// freshFromMain=true, so normal spawns are completely unaffected.
+async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOverride, idxOverride, modelOverride, freshFromMain) {
   const ws = workspaces[wsId];
   if (!ws) return null;
   // D63: reopen passes the pane's ORIGINAL counter-idx so it keeps its id/worktree and
@@ -2736,8 +2751,44 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
   }
   if (hasTauri()) {
     let res;
-    try { res = await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume, role, model }); }
-    catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); showToast("Spawn failed: " + String(e)); return null; }
+    // L4b: build the invoke args — fresh_from_main is only sent when true (omitting it
+    // keeps all existing call sites byte-identical: Tauri treats a missing optional as
+    // its default, which is `None` → `false` in the backend).
+    const spawnArgs = { id, harness, repo: ws.repo, sessionId, resume, role, model };
+    if (freshFromMain) spawnArgs.freshFromMain = true;
+    try { res = await invoke("spawn_workspace", spawnArgs); }
+    catch (e) {
+      const errStr = String(e);
+      // L4b: uncommitted-work guard — the backend refuses the destructive reset when
+      // the worktree has uncommitted changes and force_fresh was not set. The sentinel
+      // format is "UNCOMMITTED_WORK:<id>:<details>". Surface a confirm dialog; if the
+      // operator confirms, re-invoke once with forceFresh=true (bypass the guard).
+      if (errStr.startsWith("UNCOMMITTED_WORK:")) {
+        const detail = errStr.replace(/^UNCOMMITTED_WORK:[^:]*:/, "").trim();
+        const confirmed = window.confirm(
+          `Fresh-from-main reset: this worktree has uncommitted changes.\n\n${detail}\n\nReset to main and discard these changes?`
+        );
+        if (confirmed) {
+          try {
+            const forceArgs = { ...spawnArgs, forceFresh: true };
+            res = await invoke("spawn_workspace", forceArgs);
+          } catch (e2) {
+            const err = document.getElementById("f-error");
+            if (err) err.textContent = String(e2);
+            showToast("Spawn failed (after confirm): " + String(e2));
+            return null;
+          }
+        } else {
+          showToast("Spawn cancelled — worktree kept as-is.");
+          return null;
+        }
+      } else {
+        const err = document.getElementById("f-error");
+        if (err) err.textContent = errStr;
+        showToast("Spawn failed: " + errStr);
+        return null;
+      }
+    }
     // Scheduler (D33): over the concurrency cap the backend creates NO PTY and
     // returns { queued:true, position }. Park the pane in the Scheduler section
     // (no xterm, NOT in ws.paneIds — it isn't live); the `workspace-admitted`
@@ -2763,7 +2814,10 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
 // `ws.harness` (the workspace default used by reopen/add-agent) tracks pane 0.
 // `roles` (17-01, optional) is the per-pane role list from the wizard ("none" =
 // roleless); when absent the scalar `role` (the add-agent modal) applies to every pane.
-async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models }) {
+// L4b: freshFromMain is an optional opt-in (default undefined = omit). Only the Bridge
+// auto-spawn path passes it (when the "Fresh from main" toggle is on); all other create
+// paths are unaffected (the arg is absent → spawnPane omits it → backend gets default false).
+async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models, freshFromMain }) {
   const perPane = (Array.isArray(harnesses) && harnesses.length === count) ? harnesses : Array(count).fill(harness);
   // 17-01: per-pane roles (wizard) take precedence; map "none"/"" → undefined
   // (homogeneous). Fall back to the single `role` (add-agent) for every pane.
@@ -2779,7 +2833,8 @@ async function createWorkspace({ name, color, repo, harness, count, prompt, role
   workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], models: [], counter: 0, count, dormant: false };
   // Per-pane harness (wizard presets) + per-pane role compose: harness from perPane[i],
   // role from perRole[i]. spawnPane persists each into ws.harnesses[]/ws.roles[].
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, perRole[i], undefined, perModel[i]);
+  // L4b: freshFromMain is threaded per-pane — each Bridge worker gets the reset flag.
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, perRole[i], undefined, perModel[i], freshFromMain);
   gridMode = count > 1; // a multi-pane workspace opens in grid view (else relayout shows one pane)
   setActiveWs(wsId);
   persistWorkspaces();
@@ -4395,6 +4450,9 @@ async function showBridgeSpawn() {
   bridgeSpawnHarnesses = ["claude"];
   bridgeSpawnCount = 3;
   for (const t of spawn.querySelectorAll("#br-count .count-tile")) t.classList.toggle("active", t.dataset.n === String(bridgeSpawnCount));
+  // L4b: sync the "Fresh from main" checkbox to the current toggle state on every open.
+  const freshEl = document.getElementById("br-fresh-toggle");
+  if (freshEl) freshEl.checked = freshFromMainEnabled;
   renderBridgeHarness();
   spawn.classList.remove("hidden");
   bridgeEl.classList.remove("hidden");
@@ -4480,7 +4538,11 @@ async function spawnBridgeTeam() {
     const harnesses = expandHarnesses(bridgeSpawnHarnesses, count); // round-robin → length == count
     const mByH = bridgeSpawnModels(); // harness → model picks (model-at-spawn)
     const models = harnesses.map((h) => mByH[h] || undefined);
-    const wsId = await createWorkspace({ name, color, repo, harnesses, count, models }); // sets activeWs
+    // L4b: pass freshFromMain when the operator's "Fresh from main" toggle is on. This
+    // ensures every Bridge worker's worktree is reset to current main before spawning,
+    // eliminating the stale-base RC-2 saga. Default OFF → byte-identical behavior.
+    const freshFromMain = freshFromMainEnabled || undefined;
+    const wsId = await createWorkspace({ name, color, repo, harnesses, count, models, freshFromMain }); // sets activeWs
     const ids = (workspaces[wsId] && workspaces[wsId].paneIds) || [];
     for (let i = 0; i < 40 && !ids.some((id) => sessions[id]); i++) await new Promise((r) => setTimeout(r, 200));
     if (!ids.some((id) => sessions[id])) {
@@ -6167,6 +6229,17 @@ if (brUnifyEl) {
     // headless: the primary label is ship-driven (Delegate ↔ Start cycle) → repaint on toggle;
     // and the repo-folder row is ship-on-only → re-sync its visibility.
     if (bridgeRunner === "headless") { paintBridgePrimaryLabel(); syncBrHeadlessRepoRow(); }
+  };
+}
+// L4b: "Fresh from main" toggle — opt-in, default OFF. When ON, Bridge auto-spawn resets
+// every worker worktree to current main before spawning (07-03 / D41 freshen_worktree).
+// Wired to the #br-fresh-toggle checkbox in the Bridge spawn sub-block.
+const brFreshToggleEl = document.getElementById("br-fresh-toggle");
+if (brFreshToggleEl) {
+  brFreshToggleEl.checked = freshFromMainEnabled;
+  brFreshToggleEl.onchange = () => {
+    freshFromMainEnabled = brFreshToggleEl.checked;
+    try { localStorage.setItem("at_fresh_from_main", freshFromMainEnabled ? "1" : "0"); } catch (_) {}
   };
 }
 // 07-04 two-wave is auto-decided per run (orchestrator emits `two_wave`) — no toggle to wire.

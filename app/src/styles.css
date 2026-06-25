@@ -1619,6 +1619,9 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 }
 #br-spawn-go { width: 100%; margin-top: var(--s-2); }
 #br-spawn-go:hover, #bc-action:hover, #bc-send:hover { background: var(--accent-hover); border-color: var(--accent-hover); box-shadow: none; }
+/* L4b: "Fresh from main" opt-in toggle in the Bridge spawn sub-block. Sits above the
+   spawn button with a small top gap so it reads as a pre-spawn setting, not an action. */
+.br-fresh-row { margin-top: var(--s-3); }
 
 /* ════════════════════════════════════════════════════════════════════════════
    BridgeMind retheme — appended override layer (2026-06-18, 10-agent design pass)
