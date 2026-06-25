@@ -20,3 +20,5 @@ agent-teams-*.png
 # ARE tracked — only the rendered per-pane configs are ignored.
 core/hooks/*-claude-mcp.json
 .superdesign/
+
+.claude/worktrees/
