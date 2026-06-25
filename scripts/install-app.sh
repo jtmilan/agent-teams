@@ -12,6 +12,10 @@
 #   bash scripts/install-app.sh --build    # `bun tauri build` first, then install
 #   bash scripts/install-app.sh --live     # build WITH the `delegate-live` feature (autonomous
 #                                          #   workers + flywheel + §6-v2 remediation), then install
+#   bash scripts/install-app.sh --testing  # install a SEPARATE "Agent Teams Dev" app (own bundle id
+#                                          #   + isolated state dir) ALONGSIDE the stable one — a dev
+#                                          #   sandbox to bounce per-commit without touching the app
+#                                          #   you use. Implies --live. Quits/relaunches only the dev app.
 #   bash scripts/install-app.sh --no-open  # install only, don't relaunch
 #
 # ⚠️  --live compiles the autonomous-worker / flywheel controller INTO the binary. It is still inert
@@ -21,21 +25,36 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_NAME="Agent Teams"
+APP_NAME="Agent Teams"          # build-output bundle name (always — tauri.conf productName)
 SRC="$REPO/app/src-tauri/target/release/bundle/macos/$APP_NAME.app"
-DEST="/Applications/$APP_NAME.app"
 
 DO_BUILD=0
 DO_OPEN=1
 LIVE=0
+TESTING=0                       # --testing: install an ISOLATED dev app alongside the stable one
 for arg in "$@"; do
   case "$arg" in
     --build)   DO_BUILD=1 ;;
     --live)    DO_BUILD=1; LIVE=1 ;;
+    --testing) DO_BUILD=1; LIVE=1; TESTING=1 ;;  # dev sandbox: own bundle id + own state dir
     --no-open) DO_OPEN=0 ;;
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
 done
+
+# --testing installs a SEPARATE "Agent Teams Dev" app: a distinct bundle id (so it coexists with
+# AND runs alongside the stable app) + an isolated AGENT_TEAMS_STATE_DIR baked via Info.plist
+# LSEnvironment. Every sibling dir (runs, events, hooks, MCP socket, ephemeral HTTP port,
+# dev-source) derives from state_root, so this one var sandboxes the whole thing. Shared with the
+# stable app: ONLY mcp-config.json (arming lives at the Application-Support root, keyed off
+# state_root's PARENT — both resolve to the same file).
+DEST_NAME="$APP_NAME"
+if [[ "$TESTING" == "1" ]]; then
+  DEST_NAME="Agent Teams Dev"
+  DEV_BUNDLE_ID="com.jeffrymilan.agentteams.dev"
+  DEV_STATE_DIR="$HOME/Library/Application Support/agent-teams-dev"
+fi
+DEST="/Applications/$DEST_NAME.app"
 
 MODEL_SRC="$REPO/app/src-tauri/models/ggml-tiny.en.bin"
 
@@ -78,10 +97,12 @@ fi
 
 # Quit ALL running instances first — two instances would collide on the shared
 # app-support state_root + WKWebView localStorage (same bundle id).
-echo "==> quitting any running '$APP_NAME'…"
-osascript -e "quit app \"$APP_NAME\"" 2>/dev/null || true
+# Quit only the SAME app we're installing over ("Agent Teams" vs "Agent Teams Dev" are distinct
+# bundle ids with isolated state — a --testing install must NOT kill the stable app, and vice versa).
+echo "==> quitting any running '$DEST_NAME'…"
+osascript -e "quit app \"$DEST_NAME\"" 2>/dev/null || true
 sleep 1
-pkill -f "$APP_NAME.app/Contents/MacOS/app" 2>/dev/null || true
+pkill -f "$DEST_NAME.app/Contents/MacOS/app" 2>/dev/null || true
 sleep 1
 
 echo "==> installing -> $DEST"
@@ -90,6 +111,24 @@ ditto "$SRC" "$DEST"                       # bundle-correct copy (preserves perm
                                            # carries the model staged into $SRC above).
                                            # codesign --deep below covers the staged model
                                            # + the unsigned whisper-cli externalBin.
+
+# --testing: rebrand the installed copy into a SEPARATE app (own bundle id + display name) and bake
+# the isolated state dir via LSEnvironment. MUST run BEFORE the codesign below — a post-sign plist
+# edit invalidates the signature (TCC would then reset every install). LSEnvironment is honored by
+# LaunchServices for double-click launches, so the GUI app picks up AGENT_TEAMS_STATE_DIR with no
+# shell env. The bundle-id change gives it its own LaunchServices + TCC identity → coexists + runs
+# alongside the stable app.
+if [[ "$TESTING" == "1" ]]; then
+  PL="$DEST/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $DEV_BUNDLE_ID" "$PL"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleName Agent Teams Dev" "$PL" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Agent Teams Dev" "$PL" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Agent Teams Dev" "$PL"
+  /usr/libexec/PlistBuddy -c "Delete :LSEnvironment" "$PL" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :LSEnvironment dict" "$PL"
+  /usr/libexec/PlistBuddy -c "Add :LSEnvironment:AGENT_TEAMS_STATE_DIR string $DEV_STATE_DIR" "$PL"
+  echo "==> dev variant: bundle id $DEV_BUNDLE_ID · state $DEV_STATE_DIR"
+fi
 
 # Provision the stable "Agent Teams Dev" code-signing identity if it's absent, so
 # the preferred-identity branch below actually fires. This closes the c3 cert gap:
@@ -149,7 +188,12 @@ echo "==> installed v$VER"
 # wipe) naming the dev TARGET bundle. The running /Applications app reads this,
 # notices when a fresh `tauri build` lands, and offers a one-click in-app update
 # (no terminal needed) — without the rebuild ever killing the running app.
-STATE_DIR="${AGENT_TEAMS_STATE_DIR:-$HOME/Library/Application Support/agent-teams}"
+# --testing seeds the DEV app's own pointer (agent-teams-dev-dev-source), not the stable one's.
+if [[ "$TESTING" == "1" ]]; then
+  STATE_DIR="$DEV_STATE_DIR"
+else
+  STATE_DIR="${AGENT_TEAMS_STATE_DIR:-$HOME/Library/Application Support/agent-teams}"
+fi
 DEV_SOURCE="$(dirname "$STATE_DIR")/$(basename "$STATE_DIR")-dev-source"
 mkdir -p "$(dirname "$DEV_SOURCE")"
 printf '%s\n' "$SRC" > "$DEV_SOURCE"
