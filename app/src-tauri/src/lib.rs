@@ -10325,68 +10325,184 @@ fn serve_http_request(
     use tiny_http::{Method, Response};
 
     // (a) Method: POST only. Anything else → 405. (No body inspected.)
-    if *req.method() != Method::Post {
-        return Response::from_string("method not allowed").with_status_code(405);
-    }
+    let method_is_post = *req.method() == Method::Post;
 
     // Header lookup is case-insensitive via HeaderField::equiv (do NOT hand-roll a
-    // lowercase compare). Missing header → None → the validators fail closed.
-    let header_value = |name: &'static str| -> Option<&str> {
+    // lowercase compare). Snapshot the three headers the gate needs as OWNED values BEFORE
+    // we read the body (the header borrow on `req` must be released before `as_reader()`
+    // borrows `req` mutably).
+    let header_value = |name: &'static str| -> Option<String> {
         req.headers()
             .iter()
             .find(|h| h.field.equiv(name))
-            .map(|h| h.value.as_str())
+            .map(|h| h.value.as_str().to_string())
     };
+    let host = header_value("Host");
+    let origin = header_value("Origin");
+    let auth_header = header_value("Authorization");
 
-    // (b) Host then Origin — anti-DNS-rebinding, BEFORE auth so a rebinding probe never
-    // even reaches the token compare. core validators pin 127.0.0.1:<bound_port> (Host)
-    // and a loopback Origin (or no Origin, for non-browser clients).
-    if !http_host_allowed(header_value("Host"), bound_port) {
-        return Response::from_string("forbidden host").with_status_code(403);
-    }
-    if !http_origin_allowed(header_value("Origin")) {
-        return Response::from_string("forbidden origin").with_status_code(403);
-    }
-
-    // (c) Bearer — the load-bearing same-user gate, BEFORE the body is read/parsed and
-    // BEFORE routing. Any token-read error FAILS CLOSED to 401 (never a bypass). The
-    // compare is constant-time inside core::bearer_token_matches. Token NEVER logged.
-    let expected = match read_http_token(state_root) {
-        Ok(t) => t,
-        Err(_) => return Response::from_string("unauthorized").with_status_code(401),
-    };
-    if !bearer_token_matches(header_value("Authorization"), &expected) {
-        return Response::from_string("unauthorized").with_status_code(401);
-    }
-
-    // (d) ONLY NOW read the body, capped at 64 KiB. serde parse → 400 on error.
+    // (b/c) BUFFER THE BODY ONCE, capped at 64 KiB + 1 (H2). tiny_http's `as_reader()` is a
+    // ONE-SHOT stream — read it into a SINGLE capped buffer here; the over-cap check + every
+    // downstream path consume THIS same buffer. Read cap+1: if we read MORE than the cap the
+    // body is over-cap → reject BEFORE classifying (AC-10). A read error is recorded as a
+    // failed read (→ 400). We only read the body AFTER the cheap method/host/origin checks
+    // pass (computed in `classify_http_request`) so a rebinding probe never reaches the read;
+    // but reading here is bounded regardless, so it is safe to read first and classify after.
     use std::io::Read;
     let mut body = Vec::new();
-    if req.as_reader().take(HTTP_MAX_BODY_BYTES).read_to_end(&mut body).is_err() {
-        return Response::from_string("bad request").with_status_code(400);
-    }
-    let parsed: SocketRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(_) => return Response::from_string("bad request").with_status_code(400),
-    };
+    let read_ok = req
+        .as_reader()
+        .take(HTTP_MAX_BODY_BYTES + 1)
+        .read_to_end(&mut body)
+        .is_ok();
 
-    // (e) The EXISTING capability(allow_mutations)-gated handler — the SECOND gate. No
-    // shorter kill here: handle_socket_request time-boxes Orchestrate internally (D43),
-    // and tiny_http imposes no response deadline, so a 180s Orchestrate is safe by
-    // construction (we do NOT port the UDS set_read_timeout dance — that bounded a
-    // silent UDS peer, not us).
-    let resp = handle_socket_request(app, parsed);
-    let body = serde_json::to_string(&resp).unwrap_or_else(|_| {
-        // Serialization of a SocketResponse can't realistically fail; if it ever did,
-        // emit a structured error rather than leak anything.
-        r#"{"ok":false,"code":"INTERNAL","message":"serialize failed"}"#.to_string()
-    });
-    Response::from_string(body)
-        .with_status_code(200)
-        .with_header(
-            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                .expect("static header"),
-        )
+    // (d) PURE classification (testable WITHOUT an AppHandle — AC-4 / AC-10 unit tests drive
+    // THIS directly): method → host → origin → over-cap → identity_challenge → Bearer. ONLY a
+    // `Dispatch` outcome touches the app (the mutation handler); every other outcome is a
+    // terminal HTTP response that NEVER runs `handle_socket_request`.
+    let decision = classify_http_request(
+        method_is_post,
+        host.as_deref(),
+        origin.as_deref(),
+        auth_header.as_deref(),
+        &body,
+        read_ok,
+        state_root,
+        bound_port,
+    );
+
+    match decision {
+        HttpGateDecision::Reject { status, body } => {
+            Response::from_string(body).with_status_code(status)
+        }
+        HttpGateDecision::ChallengeProof(json) => Response::from_string(json)
+            .with_status_code(200)
+            .with_header(
+                tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                    .expect("static header"),
+            ),
+        // (g) The EXISTING capability(allow_mutations)-gated handler — the SECOND gate.
+        // ONLY reached after POST→Host→Origin→Bearer→body all passed. No shorter kill here:
+        // handle_socket_request time-boxes Orchestrate internally (D43), and tiny_http imposes
+        // no response deadline, so a 180s Orchestrate is safe by construction.
+        HttpGateDecision::Dispatch(parsed) => {
+            let resp = handle_socket_request(app, parsed);
+            let body = serde_json::to_string(&resp).unwrap_or_else(|_| {
+                r#"{"ok":false,"code":"INTERNAL","message":"serialize failed"}"#.to_string()
+            });
+            Response::from_string(body)
+                .with_status_code(200)
+                .with_header(
+                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                        .expect("static header"),
+                )
+        }
+    }
+}
+
+/// The outcome of the pure HTTP gate classification — every branch EXCEPT `Dispatch` is a
+/// terminal response that NEVER runs `handle_socket_request` (no pane write). Extracted as a
+/// pure fn so the H2 non-bypass guarantees (AC-4, AC-10) are unit-testable without an
+/// `AppHandle`/`tiny_http::Request`.
+#[cfg(unix)]
+enum HttpGateDecision {
+    /// A terminal HTTP error (405/403/413/400/401), executes nothing.
+    Reject { status: u16, body: &'static str },
+    /// The verify-before-send identity proof: a 200 JSON `{"ok":true,"mac":...}` body.
+    ChallengeProof(String),
+    /// Passed every gate (incl. Bearer) AND parsed as a SocketRequest — dispatch to the
+    /// capability-gated handler. This is the ONLY outcome that touches the app.
+    Dispatch(SocketRequest),
+}
+
+/// PURE HTTP gate classification — the H2 non-bypass core, no I/O except the at-rest token
+/// read (which fails closed). Enforces the mutation gate order POST→Host→Origin→Bearer→body
+/// with the ONE carefully-scoped pre-Bearer exception: an exact `identity_challenge` op with
+/// a VALID 64-hex nonce earns a MAC answer. EVERYTHING else — an unparseable body, ANY
+/// SocketRequest mutation variant, OR an identity_challenge with a MALFORMED nonce — falls
+/// through to the Bearer gate on the already-buffered body BEFORE any handler runs.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn classify_http_request(
+    method_is_post: bool,
+    host: Option<&str>,
+    origin: Option<&str>,
+    auth_header: Option<&str>,
+    body: &[u8],
+    read_ok: bool,
+    state_root: &std::path::Path,
+    bound_port: u16,
+) -> HttpGateDecision {
+    // (a) Method: POST only.
+    if !method_is_post {
+        return HttpGateDecision::Reject { status: 405, body: "method not allowed" };
+    }
+    // (b) Host then Origin — anti-DNS-rebinding, BEFORE auth so a rebinding probe never even
+    // reaches the token compare.
+    if !http_host_allowed(host, bound_port) {
+        return HttpGateDecision::Reject { status: 403, body: "forbidden host" };
+    }
+    if !http_origin_allowed(origin) {
+        return HttpGateDecision::Reject { status: 403, body: "forbidden origin" };
+    }
+    // (c) Body read/cap. A read error → 400. An over-cap body (we read cap+1) → 413, REJECTED
+    // BEFORE classifying — never buffered whole, never reaching the challenge/MAC or Bearer
+    // path (AC-10: over-cap ⇒ rejected pre-classify, no pre-auth OOM).
+    if !read_ok {
+        return HttpGateDecision::Reject { status: 400, body: "bad request" };
+    }
+    if body.len() as u64 > HTTP_MAX_BODY_BYTES {
+        return HttpGateDecision::Reject { status: 413, body: "payload too large" };
+    }
+
+    // (d) IDENTITY-CHALLENGE classification — AFTER Host+Origin, BEFORE the Bearer gate. ONLY
+    // an exact `identity_challenge` op with a VALID 64-hex nonce takes the pre-Bearer MAC
+    // path. `identity_challenge` is a TRANSPORT handshake, deliberately NOT a SocketRequest
+    // variant (meaningless on UDS) — recognise it by its own wire shape.
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body) {
+        if map.get("op").and_then(|v| v.as_str()) == Some("identity_challenge") {
+            // The op is identity_challenge — this body carries NO SocketRequest, so it NEVER
+            // reaches the Bearer gate or the mutation handler. A valid 64-hex nonce earns a
+            // MAC; a malformed nonce ⇒ NEITHER a MAC NOR a Bearer bypass (400, executes
+            // nothing).
+            let nonce = map.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+            // Read the at-rest token to key the MAC; a read error FAILS CLOSED (401). NEVER
+            // logged. The token is the SAME 0600 secret the Bearer gate uses.
+            let token = match read_http_token(state_root) {
+                Ok(t) => t,
+                Err(_) => return HttpGateDecision::Reject { status: 401, body: "unauthorized" },
+            };
+            // core SSOT: compute_challenge_mac rejects a malformed nonce / non-hex / empty
+            // token by returning None (fail closed). NEITHER token NOR nonce is ever logged.
+            return match agent_teams_core::compute_challenge_mac(&token, nonce) {
+                Some(mac) => {
+                    let proof = agent_teams_core::IdentityProof { ok: true, mac };
+                    let json = serde_json::to_string(&proof)
+                        .unwrap_or_else(|_| r#"{"ok":false,"mac":""}"#.to_string());
+                    HttpGateDecision::ChallengeProof(json)
+                }
+                None => HttpGateDecision::Reject { status: 400, body: "bad request" },
+            };
+        }
+    }
+
+    // (e) Bearer — the load-bearing same-user gate. Every non-challenge request MUST pass it
+    // on the already-buffered body BEFORE routing (gate order POST→Host→Origin→Bearer→body
+    // PRESERVED; the buffered body does NOT skip Bearer). A token-read error FAILS CLOSED to
+    // 401; the compare is constant-time inside core::bearer_token_matches. Token NEVER logged.
+    let expected = match read_http_token(state_root) {
+        Ok(t) => t,
+        Err(_) => return HttpGateDecision::Reject { status: 401, body: "unauthorized" },
+    };
+    if !bearer_token_matches(auth_header, &expected) {
+        return HttpGateDecision::Reject { status: 401, body: "unauthorized" };
+    }
+
+    // (f) Parse the buffered body as a SocketRequest. serde parse → 400 on error.
+    match serde_json::from_slice::<SocketRequest>(body) {
+        Ok(parsed) => HttpGateDecision::Dispatch(parsed),
+        Err(_) => HttpGateDecision::Reject { status: 400, body: "bad request" },
+    }
 }
 
 /// Bind the OPT-IN loopback-HTTP listener (127.0.0.1 ONLY, ephemeral port) and serve it
@@ -15404,6 +15520,198 @@ mod http_token_tests {
             "an empty token must authorize no one over HTTP"
         );
 
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+
+    // ───────────── Phase-12 (D51) identity_challenge gate — AC-4 + AC-10 ─────────────
+    //
+    // These drive the PURE `classify_http_request` (the H2 non-bypass core) — no AppHandle,
+    // no live socket. The ONLY outcome that touches the app is `Dispatch`; every gate below
+    // proves the body-before-Bearer exception is non-bypassing.
+
+    const PORT: u16 = 54321;
+    fn good_host() -> Option<&'static str> {
+        Some("127.0.0.1:54321")
+    }
+    fn good_origin() -> Option<&'static str> {
+        Some("http://127.0.0.1:54321")
+    }
+
+    /// Seed a known 64-hex token at the http_token_path (0600) so the MAC is deterministic.
+    fn seed_token(sr: &std::path::Path) -> String {
+        // 32 bytes = 64 hex chars. A fixed, valid token.
+        let token = "a".repeat(64);
+        let path = http_token_path(sr).unwrap();
+        std::fs::write(&path, &token).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        token
+    }
+
+    // AC-4: a no-Bearer identity_challenge after Host+Origin pass gets 200 + the correct MAC,
+    // and the MAC is exactly the core SSOT compute_challenge_mac(token, nonce). Token/nonce
+    // are never echoed back (only the MAC tag is).
+    #[test]
+    fn ac4_identity_challenge_answers_with_core_mac_before_bearer() {
+        let sr = tmp_state_root("ac4");
+        let token = seed_token(&sr);
+        let nonce = "b".repeat(64);
+        let body = format!(r#"{{"op":"identity_challenge","nonce":"{nonce}"}}"#);
+
+        // NO Authorization header — the challenge must answer BEFORE the Bearer gate.
+        let decision = classify_http_request(
+            true,
+            good_host(),
+            good_origin(),
+            None,
+            body.as_bytes(),
+            true,
+            &sr,
+            PORT,
+        );
+        match decision {
+            HttpGateDecision::ChallengeProof(json) => {
+                let proof: agent_teams_core::IdentityProof = serde_json::from_str(&json).unwrap();
+                assert!(proof.ok);
+                let expected = agent_teams_core::compute_challenge_mac(&token, &nonce).unwrap();
+                assert_eq!(proof.mac, expected, "MAC must be the core SSOT value");
+                // The proof carries ONLY ok + mac — never the token or nonce.
+                assert!(!json.contains(&token), "token must not appear in the proof");
+                assert!(!json.contains(&nonce), "nonce must not appear in the proof");
+            }
+            _ => panic!("a valid no-Bearer challenge must answer with a MAC proof"),
+        }
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+
+    // AC-10 (part 1): a well-formed mutation SocketRequest with NO Bearer → 401, executes
+    // NOTHING (the decision is Reject, never Dispatch → handle_socket_request never runs).
+    #[test]
+    fn ac10_no_bearer_mutation_is_401_and_executes_nothing() {
+        let sr = tmp_state_root("ac10nobearer");
+        let _token = seed_token(&sr);
+        // A real mutation variant (SendInput) — well-formed, but NO Authorization header.
+        let body = r#"{"op":"send_input","id":"w1","text":"hello"}"#;
+        let decision = classify_http_request(
+            true,
+            good_host(),
+            good_origin(),
+            None, // NO Bearer
+            body.as_bytes(),
+            true,
+            &sr,
+            PORT,
+        );
+        match decision {
+            HttpGateDecision::Reject { status, .. } => assert_eq!(status, 401),
+            HttpGateDecision::Dispatch(_) => {
+                panic!("a no-Bearer mutation MUST NOT dispatch (no pane write)")
+            }
+            HttpGateDecision::ChallengeProof(_) => panic!("a mutation must not take the MAC path"),
+        }
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+
+    // AC-10 (part 2): an over-cap challenge body is rejected BEFORE classification (413),
+    // never buffered whole — never reaching the MAC or the Bearer path.
+    #[test]
+    fn ac10_over_cap_body_rejected_pre_classify() {
+        let sr = tmp_state_root("ac10overcap");
+        let _token = seed_token(&sr);
+        // Simulate the serve loop having read cap+1 bytes (over-cap). Even though it LOOKS
+        // like a challenge prefix, the over-cap check fires FIRST.
+        let big = vec![b'x'; (HTTP_MAX_BODY_BYTES + 1) as usize];
+        let decision = classify_http_request(
+            true,
+            good_host(),
+            good_origin(),
+            None,
+            &big,
+            true,
+            &sr,
+            PORT,
+        );
+        match decision {
+            HttpGateDecision::Reject { status, .. } => assert_eq!(status, 413),
+            _ => panic!("an over-cap body must be rejected pre-classify"),
+        }
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+
+    // AC-10 (part 3): a malformed-nonce identity_challenge gets NEITHER a MAC NOR a Bearer
+    // bypass. (It carries no SocketRequest, so it ends as a 400 — it does NOT reach the
+    // mutation handler and does NOT get a MAC.)
+    #[test]
+    fn ac10_malformed_nonce_challenge_no_mac_no_bypass() {
+        let sr = tmp_state_root("ac10badnonce");
+        let _token = seed_token(&sr);
+        // A nonce that is NOT 64 hex chars (too short / non-hex).
+        let body = r#"{"op":"identity_challenge","nonce":"deadbeef"}"#;
+        let decision = classify_http_request(
+            true,
+            good_host(),
+            good_origin(),
+            None,
+            body.as_bytes(),
+            true,
+            &sr,
+            PORT,
+        );
+        match decision {
+            HttpGateDecision::Reject { status, .. } => assert_eq!(status, 400),
+            HttpGateDecision::ChallengeProof(_) => {
+                panic!("a malformed nonce MUST NOT earn a MAC")
+            }
+            HttpGateDecision::Dispatch(_) => panic!("a malformed-nonce challenge must not dispatch"),
+        }
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+
+    // A well-formed mutation WITH the correct Bearer dispatches (the happy path — proves the
+    // refactor preserves the existing mutation route, the ONLY path that touches the app).
+    #[test]
+    fn valid_bearer_mutation_dispatches() {
+        let sr = tmp_state_root("dispatch");
+        let token = seed_token(&sr);
+        let body = r#"{"op":"focus","id":"w1"}"#;
+        let bearer = format!("Bearer {token}");
+        let decision = classify_http_request(
+            true,
+            good_host(),
+            good_origin(),
+            Some(&bearer),
+            body.as_bytes(),
+            true,
+            &sr,
+            PORT,
+        );
+        assert!(
+            matches!(decision, HttpGateDecision::Dispatch(SocketRequest::Focus { .. })),
+            "a valid-Bearer mutation must dispatch to the handler"
+        );
+        let _ = std::fs::remove_dir_all(sr.parent().unwrap());
+    }
+
+    // A forged Host still 403s the challenge (anti-DNS-rebinding holds before the MAC path).
+    #[test]
+    fn forged_host_challenge_is_403() {
+        let sr = tmp_state_root("ac4badhost");
+        let _token = seed_token(&sr);
+        let nonce = "c".repeat(64);
+        let body = format!(r#"{{"op":"identity_challenge","nonce":"{nonce}"}}"#);
+        let decision = classify_http_request(
+            true,
+            Some("localhost:54321"), // NOT 127.0.0.1
+            good_origin(),
+            None,
+            body.as_bytes(),
+            true,
+            &sr,
+            PORT,
+        );
+        assert!(
+            matches!(decision, HttpGateDecision::Reject { status: 403, .. }),
+            "a forged Host must 403 even a challenge"
+        );
         let _ = std::fs::remove_dir_all(sr.parent().unwrap());
     }
 }

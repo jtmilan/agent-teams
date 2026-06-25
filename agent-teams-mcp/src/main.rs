@@ -501,11 +501,17 @@ impl TeamServer {
                 None,
             ));
         };
-        // (3) Dial on a blocking thread (std UnixStream; don't stall the async runtime).
-        //     `dial` selects the per-op timeout (06-03 GAP 2) — fast for these ops.
-        let reply = tokio::task::spawn_blocking(move || phase_b::socket::dial(&sock, &req))
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("dial task join: {e}"), None))?;
+        // (3) Dial on a blocking thread (don't stall the async runtime). Transport
+        //     selector: UDS PREFERRED (stronger euid gate, no Bearer on wire — the existing
+        //     `dial` path BYTE-FOR-BYTE unchanged), HTTP additive fallback (verify-before-
+        //     send) when the socket is absent AND http_enabled. The per-op timeout (06-03
+        //     GAP 2) is selected inside `dial`/`dial_http_op` (fast for these ops).
+        let state_dir = self.state_dir.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            phase_b::dial_selected(&sock, &state_dir, &req, false)
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("dial task join: {e}"), None))?;
         // (4) Map the app's structured reply.
         match map_reply(reply) {
             Ok(ack) => Ok(Json(ack)),
@@ -549,10 +555,14 @@ impl TeamServer {
                 None,
             ));
         };
-        // (3) Dial on a blocking thread (std UnixStream) with the PER-OP timeout.
-        let reply = tokio::task::spawn_blocking(move || phase_b::socket::dial_op(&sock, &req))
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("dial task join: {e}"), None))?;
+        // (3) Dial on a blocking thread with the PER-OP timeout. Same transport selector as
+        //     run_mutation: UDS preferred (`dial_op`, unchanged), HTTP additive fallback.
+        let state_dir = self.state_dir.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            phase_b::dial_selected(&sock, &state_dir, &req, true)
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("dial task join: {e}"), None))?;
         // (4) Map the app's structured reply (preserving the `data` payload).
         match map_router_reply(reply) {
             Ok(ack) => Ok(Json(ack)),

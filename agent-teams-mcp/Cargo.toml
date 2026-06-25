@@ -21,6 +21,10 @@ serde_json = "1"
 schemars = "1"
 anyhow = "1"
 agent-teams-core = { path = "../core/mcp", features = ["schema"] }
+# Phase 12 / D51: fresh CSPRNG nonce for the verify-before-send HTTP dial challenge.
+# Only used under `--features phase-b-mutations` (the http dial module). Optional so a
+# default (read-only) build never pulls it.
+getrandom = { version = "0.2", optional = true }
 # Phase 10 / Mem-1: OFF by default (inert-first). Enabled by `memory-notes`.
 agent-teams-memory = { path = "../core/memory", features = ["schema"], optional = true }
 # Phase 14 / item 4b: OFF by default (inert-first). Enabled by `task-tools`. No
@@ -36,7 +40,7 @@ agent-teams-task = { path = "../core/task", optional = true }
 # Keychain calls, NO HTTP. For type/skeleton review only — every behavioral entry
 # point returns `PhaseBError::Incomplete`. Default builds are read-only and do not
 # compile this module.
-phase-b-mutations = []
+phase-b-mutations = ["dep:getrandom"]
 
 # PHASE 10 / Mem-1 — BridgeMemory note tools. Inert-first: pulls core/memory + a
 # SEPARATE memory_tool_router merged in new() only under this feature, so default

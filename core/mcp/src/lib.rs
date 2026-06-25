@@ -952,6 +952,42 @@ pub fn verify_challenge_mac(token: &str, nonce_hex: &str, response_mac: &str) ->
     constant_time_eq(&expected_bytes, &response_bytes)
 }
 
+// ─────────────── Phase-12 (D51) identity-challenge wire types ───────────────
+//
+// TRANSPORT-LEVEL handshake types for the verify-before-send HTTP dial. These are
+// the on-wire JSON for the pre-Bearer `identity_challenge` exchange — NOT a
+// `SocketRequest` variant: the challenge terminates INSIDE `serve_http_request`
+// (it never reaches `handle_socket_request`) and is meaningless on the Unix socket
+// (which has a euid gate). Both the app server (answering) and the sidecar client
+// (verifying) import THESE one definitions so the wire form cannot drift.
+
+/// The sidecar's pre-Bearer challenge body: `{"op":"identity_challenge","nonce":"<64-hex>"}`.
+/// The app server parses this AFTER the Host+Origin checks and BEFORE the Bearer gate;
+/// only an exact `identity_challenge` op carrying a valid 64-hex `nonce` takes the
+/// MAC-answer path (everything else falls through to the Bearer gate). `nonce` is a
+/// 64-char ASCII-hex string (32 random bytes); a malformed nonce is rejected by
+/// [`decode_challenge_nonce`] and never reaches the MAC computation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityChallenge {
+    /// The fresh per-dial nonce, 64 ASCII-hex chars ([`CHALLENGE_HEX_LEN`]).
+    pub nonce: String,
+}
+
+/// The app server's challenge proof: `{"ok":true,"mac":"<64-hex>"}`. The client decides
+/// on the **MAC match, NEVER on `ok`** — `mac` is a NON-OPTIONAL `String` (never
+/// `Option`) ON PURPOSE: an absent `mac` must reach the strict 64-hex reject in
+/// [`verify_challenge_mac`], not default to a bypass. `mac = compute_challenge_mac(token,
+/// nonce)` (the pinned core SSOT). `ok` is advisory only — the client still recomputes
+/// and constant-time-compares the MAC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityProof {
+    /// Advisory success flag — NOT the decision (the client decides on the MAC match).
+    pub ok: bool,
+    /// The server's HMAC-SHA256 tag, 64 ASCII-hex chars. Non-optional so an absent
+    /// `mac` hits the strict reject rather than defaulting to a bypass.
+    pub mac: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
