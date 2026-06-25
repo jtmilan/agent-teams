@@ -3857,6 +3857,8 @@ function renderBridgePaneRows(panes) {
     input.dataset.harness = p.harness;
     input.dataset.role = effRole; // carry the typed/planned role to synthesizeBridge (→ orchestrate)
     input.placeholder = "focus / role (optional — auto-assigned)";
+    input.setAttribute("list", "dl-roles"); // autocomplete the 8 role-library tokens (still free-text for a focus line)
+    input.setAttribute("autocomplete", "off");
     input.value = ""; // 07-04: empty by default — the orchestrator infers role+task from the
                       // goal. A typed value is an optional PIN the prompt is told to honor
                       // (and never idle). The old harness-name pre-fill fed `focus=claude`, a
