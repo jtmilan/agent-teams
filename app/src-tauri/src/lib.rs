@@ -1429,15 +1429,10 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
 /// it, capped at 1200ms. Dispatch is not latency-sensitive, so a generous window is cheap
 /// insurance against a stuck task.
 fn split_settle_ms(h: Harness, payload_len: usize) -> u64 {
-    let base = match h {
-        Harness::Codex => 80,        // paste-burst detection flushes fast
-        Harness::Claude => 100,      // v2.1.181 glued-\r coalescing
-        Harness::Cursor => 150,      // Ink stdin batching
-        Harness::OpenCode => 180,    // joined the coalescing set (06-08)
-        Harness::CommandCode => 200, // Ink, slowest batching observed
-        Harness::Bash => return 0,   // never splits (harness_needs_split_submit=false)
-    };
-    (base + (payload_len as u64) / 3).min(1200)
+    // 08 Sub-build 3 / MF-E: LIFTED to `agent_teams_core` (keyed on the harness WIRE
+    // string) so the GUI and the daemon split-write share ONE settle table. The app maps
+    // its `Harness` → wire and delegates; the per-harness values are unchanged.
+    agent_teams_core::split_settle_ms(h.descriptor().wire, payload_len)
 }
 
 /// Paste-burst-coalescing TUIs misread a trailing `\r` GLUED to the text as a
@@ -1453,11 +1448,10 @@ fn split_settle_ms(h: Harness, payload_len: usize) -> u64 {
 /// it too (lone `\r` submitted the stuck buffer live). Only bash submits on the single concat
 /// write now. codex+commandcode proven via headless PTY probe; cursor/claude/opencode live.
 fn harness_needs_split_submit(h: Harness) -> bool {
-    // Every interactive agent TUI now coalesces a trailing `\r` GLUED to the text into a
-    // newline-insert (paste-burst for codex; Ink stdin batching for cursor/commandcode/opencode;
-    // claude Code v2.1.181 joined). The submit `\r` must be its OWN PTY event. Only bash (a raw
-    // shell, ICRNL maps CR→LF) submits on the single concat write.
-    !matches!(h, Harness::Bash)
+    // 08 Sub-build 3 / MF-E: LIFTED to `agent_teams_core` (keyed on the harness WIRE
+    // string) so the GUI and the daemon split-write share ONE coalescing-set decision.
+    // The app maps its `Harness` → wire and delegates; only bash is exempt (unchanged).
+    agent_teams_core::harness_needs_split_submit(h.descriptor().wire)
 }
 
 /// Send input bytes to a session's PTY (what the user types). Thin wrapper over the
@@ -4934,22 +4928,10 @@ fn speak(text: String) {
 /// trailing `\r` we append below is the ONLY control byte allowed to reach the PTY.
 /// Empty text is allowed (a bare Enter).
 fn normalize_input(text: &str) -> Result<String, &'static str> {
-    // Strip a single trailing newline the caller may have included, then forbid any
-    // remaining interior newline (CR or LF).
-    let trimmed = text.strip_suffix('\n').unwrap_or(text);
-    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-    if trimmed.contains('\n') || trimmed.contains('\r') {
-        return Err("interior newline rejected (input must be a single line)");
-    }
-    // Forbid every other control character — only literal text may reach the PTY.
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("control character rejected (input must be literal single-line text)");
-    }
-    // Submit with CR (`\r`), not LF (`\n`): raw-mode agent TUIs (claude/codex/opencode/
-    // commandcode) bind Enter to CR and ignore a bare LF, so `\n` left the text sitting
-    // unsubmitted in the input box. Cooked shells map CR→LF via the tty's ICRNL, so a
-    // trailing `\r` submits in BOTH raw and cooked panes. Still exactly one control byte.
-    Ok(format!("{trimmed}\r"))
+    // 08 Sub-build 3 / MF-E: this LIFTED to `agent_teams_core` so the GUI accept path
+    // and the daemon accept loop share ONE implementation and can never drift. The app
+    // now delegates; behavior is byte-identical (the core fn is the same code).
+    agent_teams_core::normalize_input(text)
 }
 
 /// Same-user peer-credential decision (pure → unit-tested). The connecting peer's
@@ -5423,6 +5405,18 @@ fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketRe
             // MCP/agent path: no workspace scope, initiator = "agent" (self-delegation → hidden from
             // the human History view).
             socket_delegate(app, &parent_id, &goal, max_workers, depth, Harness::Claude, None, String::new(), "agent")
+        }
+        // 08 Sub-build 3 role-inversion READ ops (ListLive/Attach/Detach). These are
+        // additive WIRE types served by the DAEMON's accept loop (slice 2/3), where the
+        // daemon owns the live PTY map and the streaming machinery. The app-side 06-02
+        // server does NOT serve them (it owns no role-inverted subscription state), so it
+        // rejects them as BAD_REQUEST rather than pretending to stream. The euid-gated-only
+        // MF-D gate for these lives in the daemon loop, not here.
+        SocketRequest::ListLive | SocketRequest::Attach { .. } | SocketRequest::Detach { .. } => {
+            SocketResponse::err(
+                response_code::BAD_REQUEST,
+                "role-inversion read op is served by the daemon, not the app socket",
+            )
         }
     }
 }
