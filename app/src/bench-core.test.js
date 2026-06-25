@@ -24,6 +24,15 @@ describe("runDurationMs", () => {
     expect(runDurationMs("delegate-1000", null)).toBe(0);
     expect(runDurationMs("not-a-run", { ts_ms: 9 })).toBe(0);
   });
+  it("prefers stored duration_ms over the run_id parse", () => {
+    // stored overall wall-clock wins outright
+    expect(runDurationMs("delegate-1000", { ts_ms: 999999, duration_ms: 5000 })).toBe(5000);
+    // a panes-runner date-string run_id would parseInt to a tiny year (ts_ms-as-duration bug);
+    // duration_ms rescues it
+    expect(runDurationMs("2026-06-23-234424", { ts_ms: 1787000000000, duration_ms: 360000 })).toBe(360000);
+    // duration_ms 0/absent → fall back to the legacy parse (headless + old records stay correct)
+    expect(runDurationMs("delegate-1000", { ts_ms: 46000, duration_ms: 0 })).toBe(45000);
+  });
 });
 
 describe("verdict classification", () => {
@@ -98,6 +107,27 @@ describe("benchmarkRows", () => {
     const r = benchmarkRows([["delegate-1", { ts_ms: 2 }]])[0];
     expect(r.harness).toBe("—");
     expect(r.model).toBe("default");
+  });
+
+  it("excludes multi-harness (joined) panes runs from the per-harness rollup", () => {
+    const entries = [
+      run(1000, 31000), // claude·opus single-harness — kept
+      [
+        "2026-06-23-234424",
+        {
+          ts_ms: 1787000000000,
+          duration_ms: 360000,
+          harness: "claude+cursor+commandcode", // joined → not attributable to one harness
+          model: "opus+auto+glm",
+          verdict: "pass",
+          workspace_id: "ws-1",
+        },
+      ],
+    ];
+    const rows = benchmarkRows(entries);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].harness).toBe("claude");
+    expect(rows.some((r) => String(r.harness).includes("+"))).toBe(false);
   });
 });
 

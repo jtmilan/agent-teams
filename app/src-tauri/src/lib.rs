@@ -5984,12 +5984,19 @@ async fn bridge_synthesize(
     let crap_on = mcp.flywheel_crap;
     let goal_for_core = goal.clone();
     let dirp_for_core = dirp.clone();
+    // Live-pane runs join the SAME Run history as headless/delegate (delegate-runs.jsonl). Snapshot
+    // the record inputs HERE — the move-closure below consumes pane_ids / run_label / goal.
+    #[cfg(feature = "delegate-live")]
+    let (pane_ids_for_record, label_for_record, goal_for_record) =
+        (pane_ids.clone(), run_label.clone(), goal.clone());
     // ONE spawn_blocking wrapping the WHOLE sync core (P1 §1.5 step 4 — collapse the prior THREE
     // spawn_blocking into one). Inside: gather machine git-truth per pane, do the synthesis-time
     // RE-FOLD (the late-commit-race fix — MUST stay, §1.6b), build `RepoTarget.refreshed_fold`, and
     // call `synthesize_core` (which owns test → verdict → critique → prompt → synth → escalate →
-    // route → write). The core is sync; this adapter handles Send-safety + maps to Result<String>.
-    let write_path = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+    // route → write). The core is sync; this adapter handles Send-safety + maps to Result. Returns
+    // (write_path, verdict, usage) so the post-await tail can write the history record.
+    let (write_path, verdict, usage) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(PathBuf, BridgeVerdict, ClaudeUsage), String> {
         let gr = git_root.unwrap_or_else(|| PathBuf::from("."));
         let truth: Vec<PaneTruth> = pane_wts
             .iter()
@@ -6061,10 +6068,90 @@ async fn bridge_synthesize(
             },
             &dirp_for_core,
         )?;
-        Ok(out.write_path)
+        Ok((out.write_path, out.verdict, out.usage))
     })
     .await
     .map_err(|e| e.to_string())??;
+    // Non-live build: the verdict/usage tuple members are otherwise unused (history is live-only).
+    #[cfg(not(feature = "delegate-live"))]
+    let _ = (&verdict, &usage);
+    // Live-pane runs join Run history (delegate-runs.jsonl), exactly like headless/delegate — so a
+    // panes-runner flywheel survives restart + shows in the History view. Cost is empty: interactive
+    // PTY panes aren't metered (unlike the headless `claude -p --output-format json` usage envelope).
+    // pr_url is None here — the PR is a separate human Open-PR click; bridge_open_pr backfills it.
+    #[cfg(feature = "delegate-live")]
+    {
+        // Overall wall-clock (dispatch→verdict): the run dir is minted at DISPATCH (bridge_new_run)
+        // and never re-created, so its birthtime is the dispatch instant; `now` is the verdict
+        // instant. created() is reliable on macOS/APFS, modified() the fallback. None → duration_ms 0
+        // → the JS falls back to the run_id parse.
+        let now = now_millis();
+        let started_ms = std::fs::metadata(&dirp)
+            .ok()
+            .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .filter(|&s| s > 0 && s <= now);
+        let repo_root = dirp
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let workspace_id = pane_ids_for_record
+            .first()
+            .and_then(|id| id.rsplit_once("-p"))
+            .map(|(owner, _)| owner.to_string())
+            .unwrap_or_default();
+        // Multi-harness team → join distinct harness/model wire names (the record fields are single-
+        // valued; "claude+cursor+commandcode" is the honest summary of a mixed live team).
+        let (harness, model) = {
+            let sups = state.sups.lock().unwrap();
+            let (mut hs, mut ms): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+            for id in &pane_ids_for_record {
+                if let Some(s) = sups.get(id) {
+                    let h = harness_wire_str(s.harness).to_string();
+                    if !hs.contains(&h) {
+                        hs.push(h);
+                    }
+                    if let Some(m) = s.model.clone() {
+                        if !m.is_empty() && !ms.contains(&m) {
+                            ms.push(m);
+                        }
+                    }
+                }
+            }
+            (hs.join("+"), ms.join("+"))
+        };
+        let rec = DelegateRunRecord {
+            run_id: label_for_record.clone(),
+            ts_ms: now,
+            repo: repo_root,
+            goal: goal_for_record.clone(),
+            verdict: verdict.as_str().to_string(),
+            label: label_for_record.clone(),
+            path: write_path.to_string_lossy().to_string(),
+            pr_url: None,
+            usage,
+            workspace_id,
+            initiator: "human".to_string(),
+            harness,
+            model,
+            remediated: false,
+            remediation_wave: 0,
+            loop_id: String::new(),
+            // P3/P5 provenance fields — not produced by the panes-runner synth path (no loop
+            // convergence, no review/CRAP gate here); defaults keep the record byte-compatible.
+            held_reason: String::new(),
+            review_decision: String::new(),
+            review_findings: Vec::new(),
+            review_calibrated: false,
+            crap_delta: None,
+            crap_gate_would_block: false,
+            // Overall wall-clock; 0 if the dir birthtime was unreadable (JS then falls back).
+            duration_ms: started_ms.map(|s| now.saturating_sub(s)).unwrap_or(0),
+        };
+        append_delegate_run_record(&state.state_root, &rec);
+    }
     Ok(write_path.to_string_lossy().to_string())
 }
 
@@ -8621,6 +8708,13 @@ struct DelegateRunRecord {
     /// False / absent when no CRAP was computed. (Convenience flag duplicating crap_delta's field.)
     #[serde(default)]
     crap_gate_would_block: bool,
+    /// Overall wall-clock run duration in ms (dispatch→verdict). Authoritative timing for the
+    /// History card + Model-benchmark AVG, replacing the fragile `ts_ms − parseInt(run_id)` heuristic
+    /// — which mis-parses the panes-runner's date-string run_id ("2026-06-23-234424" → parseInt 2026
+    /// → ts_ms-as-duration → "29784739m"). 0/absent on pre-this-build records → the JS falls back to
+    /// the run_id parse (still correct for the headless `delegate-<ms>` id). Byte-compat via default.
+    #[serde(default)]
+    duration_ms: u64,
 }
 
 /// serde default for `DelegateRunRecord::initiator` — a missing field (old record) reads as human.
@@ -8660,6 +8754,32 @@ fn append_delegate_run_record(state_root: &Path, rec: &DelegateRunRecord) {
                 let _ = std::fs::rename(&tmp, &path);
             }
         }
+    }
+}
+
+/// Backfill the PR url into a run's history record. The panes-runner writes its record at synthesis
+/// time with `pr_url: None` (the PR is a separate human Open-PR click), so when that click lands we
+/// set the url on the NEWEST record whose `run_id` matches. Read-modify-write the jsonl, atomic
+/// rename. Best-effort — never fails the PR. Malformed lines are passed through untouched.
+#[cfg(feature = "delegate-live")]
+fn backfill_pr_url(state_root: &Path, run_id: &str, url: &str) {
+    let path = state_sibling(state_root, "delegate-runs.jsonl");
+    let Ok(body) = std::fs::read_to_string(&path) else { return };
+    let mut lines: Vec<String> = body.lines().map(|l| l.to_string()).collect();
+    for line in lines.iter_mut().rev() {
+        if let Ok(mut rec) = serde_json::from_str::<DelegateRunRecord>(line) {
+            if rec.run_id == run_id {
+                rec.pr_url = Some(url.to_string());
+                if let Ok(s) = serde_json::to_string(&rec) {
+                    *line = s;
+                }
+                break;
+            }
+        }
+    }
+    let tmp = state_sibling(state_root, "delegate-runs.jsonl.tmp");
+    if std::fs::write(&tmp, format!("{}\n", lines.join("\n"))).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
     }
 }
 
@@ -9817,7 +9937,12 @@ fn bridge_open_pr(state: tauri::State<AppState>, dir: String) -> Result<String, 
         .ok_or("integration worktree has no branch checked out")?;
     let label = dirp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let title = format!("bridge: integrated team wave — review required ({label})");
-    flywheel_push_and_pr(&repo, &integ_wt, &branch, &final_md, &title)
+    let url = flywheel_push_and_pr(&repo, &integ_wt, &branch, &final_md, &title)?;
+    // Backfill the PR url into this run's Run-history record (written at synth time with pr_url:None).
+    // run_id is the sanitized run label — matches bridge_synthesize's record key.
+    #[cfg(feature = "delegate-live")]
+    backfill_pr_url(&state.state_root, &sanitize_run_label(&label), &url);
+    Ok(url)
 }
 
 /// Default concurrency cap, scaled from the host core count. Leaves one core for the UI/
@@ -11379,6 +11504,15 @@ fn flywheel_tail(
                     .as_ref()
                     .and_then(|c| c.get("gate_would_block").and_then(|b| b.as_bool()))
                     .unwrap_or(false),
+                // Overall wall-clock: the headless run_id is `delegate-<dispatch-ms>`, so duration is
+                // ts_ms − that start. Stored explicitly now that History/benchmark read this field
+                // (value is identical to the old run_id-parse, so existing rows are unchanged).
+                duration_ms: run_id
+                    .strip_prefix("delegate-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&start| ts_ms > start)
+                    .map(|start| ts_ms - start)
+                    .unwrap_or(0),
             };
             append_delegate_run_record(&app.state::<AppState>().state_root, &record);
 

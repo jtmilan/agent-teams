@@ -6787,6 +6787,10 @@ function dgRelTime(ts) {
 // Run DURATION = completion (ts_ms) − start (parsed from run_id "delegate-<ms>"). The full flywheel
 // time (orchestrate→spawn→fix→fold→test→synth→PR) — the per-run TIMING for model-speed benchmarking.
 function dgDurationMs(runId, run) {
+  // Prefer the backend's stored overall wall-clock; fall back to the legacy run_id parse for old
+  // records / live headless cards (correct only for the `delegate-<ms>` id — a panes date-string
+  // run_id parseInts to a tiny year → ts_ms-as-duration, the "29784739m" bug duration_ms fixes).
+  if (run && Number(run.duration_ms) > 0) return Number(run.duration_ms);
   const start = parseInt(String(runId).replace(/^delegate-/, ""), 10);
   const end = run && run.ts_ms;
   return (start && end && end > start) ? (end - start) : 0;
@@ -7410,6 +7414,7 @@ async function loadDelegateHistory() {
       usage: (r.usage && typeof r.usage === "object") ? r.usage : null,
       goal: r.goal || "",
       ts_ms: r.ts_ms || 0,
+      duration_ms: Number(r.duration_ms) || 0, // overall wall-clock (0 → fall back to run_id parse)
       workspace_id: r.workspace_id || "", // History scope
       initiator: r.initiator || "human",
       harness: r.harness || "",
