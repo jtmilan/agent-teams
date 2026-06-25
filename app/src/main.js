@@ -15,6 +15,7 @@ import { allLivePanes } from "./bridge-panes.js";
 import { initialChat, chatReduce, classifyInput, formatRoleBadge } from "./bridge-chat-core.js";
 import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
 import { isPaneSettled } from "./bridge-settle.js";
+import { layoutGraph, isEmptyGraph } from "./graph-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -2421,6 +2422,223 @@ function syncBoardToggle() {
   // own row between the rail head and the queue list (not squeezed into rail-head).
   rail.insertBefore(strip, queue);
 })();
+
+// ──────────────────── Phase 11 (L6) memory-graph view (read-only) ────────────────
+//
+// A third "Graph" segment in the Queue/Board toggle strip opens a read-only overlay
+// over #main rendering the memory note-link graph (the `memory_graph` Tauri command
+// → core/memory's build_graph projection). Mirrors the Board overlay pattern: built
+// once (lazily), toggled hidden, Queue stays the DEFAULT view (graph is opt-in).
+//
+// The projection is `{ nodes:[{id,title,degree,updated_at}], edges:[{from,to,kind}] }`
+// where edge `kind` is "link" (hard backlink, drawn SOLID) or "suggested" (heuristic,
+// drawn DASHED). An empty store returns `{nodes:[],edges:[]}` (NOT an error) → empty
+// state. Layout math lives in the pure, tested graph-core.js (layoutGraph). Node titles
+// are written with textContent only — never innerHTML.
+
+let graphOpen = false;
+let _graphLoading = false;
+
+const GRAPH_SVG_NS = "http://www.w3.org/2000/svg";
+
+// Build the graph overlay once (absolute over #main; the Queue rail stays visible →
+// Queue remains primary). Lazily created so it costs nothing until first opened.
+function ensureGraphOverlay() {
+  let overlay = document.getElementById("graph-overlay");
+  if (overlay) return overlay;
+  overlay = document.createElement("div");
+  overlay.id = "graph-overlay";
+  overlay.className = "hidden";
+  const head = document.createElement("div");
+  head.className = "graph-head";
+  const title = document.createElement("span");
+  title.className = "graph-title";
+  title.textContent = "Memory graph — notes & links (read-only)";
+  // Legend so the solid/dashed distinction is legible without hovering.
+  const legend = document.createElement("span");
+  legend.className = "graph-legend";
+  const lLink = document.createElement("span");
+  lLink.className = "graph-legend-item";
+  const lLinkSwatch = document.createElement("i");
+  lLinkSwatch.className = "graph-legend-swatch graph-legend-link";
+  lLink.append(lLinkSwatch, document.createTextNode("link"));
+  const lSug = document.createElement("span");
+  lSug.className = "graph-legend-item";
+  const lSugSwatch = document.createElement("i");
+  lSugSwatch.className = "graph-legend-swatch graph-legend-suggested";
+  lSug.append(lSugSwatch, document.createTextNode("suggested"));
+  legend.append(lLink, lSug);
+  const close = document.createElement("button");
+  close.className = "graph-close";
+  close.title = "Back to Queue";
+  close.setAttribute("aria-label", "Close graph");
+  close.appendChild(svgIcon("i-x"));
+  close.onclick = () => closeGraph();
+  head.append(title, legend, close);
+  const body = document.createElement("div");
+  body.className = "graph-body";
+  body.id = "graph-body";
+  overlay.append(head, body);
+  const main = document.getElementById("main");
+  if (main) main.appendChild(overlay);
+  return overlay;
+}
+
+function openGraph() {
+  // One overlay shows at a time — opening Graph closes the Board (and vice versa).
+  if (boardOpen) closeBoard();
+  ensureGraphOverlay().classList.remove("hidden");
+  graphOpen = true;
+  syncGraphToggle();
+  loadGraph();
+}
+function closeGraph() {
+  const o = document.getElementById("graph-overlay");
+  if (o) o.classList.add("hidden");
+  graphOpen = false;
+  syncGraphToggle();
+}
+
+// Queue / Graph segmented-toggle sync. Queue is active whenever NEITHER overlay is
+// open; Graph is active only while the graph overlay is showing. (We do NOT touch the
+// Board segment here — that is syncBoardToggle's job.)
+function syncGraphToggle() {
+  const g = document.getElementById("view-graph");
+  if (g) { g.classList.toggle("active", graphOpen); g.setAttribute("aria-pressed", String(graphOpen)); }
+  // Keep the Queue segment lit only when no overlay is open. Reading the board/graph
+  // flags here (not writing board state) is safe and avoids a stale "Queue" highlight
+  // when the graph is the active view.
+  const q = document.getElementById("view-queue");
+  if (q) { const queueActive = !boardOpen && !graphOpen; q.classList.toggle("active", queueActive); q.setAttribute("aria-pressed", String(queueActive)); }
+}
+
+// Pull the projection and (re)render. Tolerant of a missing Tauri API (dev webview)
+// and of the empty-graph result, which is a valid non-error state.
+function loadGraph() {
+  const body = document.getElementById("graph-body");
+  if (!body) return;
+  _graphLoading = true;
+  renderGraphMessage(body, "Loading graph…");
+  invoke("memory_graph")
+    .then((g) => { _graphLoading = false; if (graphOpen) renderGraph(g || { nodes: [], edges: [] }); })
+    .catch((e) => { _graphLoading = false; if (graphOpen) renderGraphMessage(body, "Graph unavailable — " + String(e && e.message ? e.message : e)); });
+}
+
+// Centered status / empty message inside the graph body (textContent only).
+function renderGraphMessage(body, msg) {
+  body.replaceChildren();
+  const wrap = document.createElement("div");
+  wrap.className = "graph-empty";
+  wrap.textContent = msg;
+  body.appendChild(wrap);
+}
+
+// Render the SVG node-link view from the `{nodes,edges}` projection. Edges first
+// (under the nodes), then node dots + labels. Solid for "link", dashed for the
+// "suggested" heuristic. Empty store → empty state (handled before layout).
+function renderGraph(graph) {
+  const body = document.getElementById("graph-body");
+  if (!body) return;
+  if (isEmptyGraph(graph)) {
+    renderGraphMessage(body, "No notes yet — the memory graph is empty.");
+    return;
+  }
+
+  // Size the viewBox to the body; clamp so a single note still gets a sane canvas.
+  const rect = body.getBoundingClientRect();
+  const width = Math.max(360, Math.round(rect.width) || 800);
+  const height = Math.max(280, Math.round(rect.height) || 600);
+  const laid = layoutGraph(graph, { width, height, pad: 56 });
+
+  const svg = document.createElementNS(GRAPH_SVG_NS, "svg");
+  svg.setAttribute("class", "graph-svg");
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+
+  // Edge layer.
+  const edgeLayer = document.createElementNS(GRAPH_SVG_NS, "g");
+  edgeLayer.setAttribute("class", "graph-edges");
+  for (const e of laid.edges) {
+    const line = document.createElementNS(GRAPH_SVG_NS, "line");
+    line.setAttribute("x1", String(e.x1));
+    line.setAttribute("y1", String(e.y1));
+    line.setAttribute("x2", String(e.x2));
+    line.setAttribute("y2", String(e.y2));
+    line.setAttribute("class", "graph-edge " + (e.suggested ? "graph-edge-suggested" : "graph-edge-link"));
+    edgeLayer.appendChild(line);
+  }
+  svg.appendChild(edgeLayer);
+
+  // Node layer (dots + labels). Label is the note title via textContent (never
+  // innerHTML); dot radius scales gently with degree so hubs read as larger.
+  const nodeLayer = document.createElementNS(GRAPH_SVG_NS, "g");
+  nodeLayer.setAttribute("class", "graph-nodes");
+  for (const nd of laid.nodes) {
+    const grp = document.createElementNS(GRAPH_SVG_NS, "g");
+    grp.setAttribute("class", "graph-node");
+    grp.setAttribute("transform", `translate(${nd.x},${nd.y})`);
+
+    const r = 4 + Math.min(8, nd.degree);
+    const dot = document.createElementNS(GRAPH_SVG_NS, "circle");
+    dot.setAttribute("r", String(r));
+    dot.setAttribute("class", "graph-node-dot");
+    grp.appendChild(dot);
+
+    const label = document.createElementNS(GRAPH_SVG_NS, "text");
+    label.setAttribute("class", "graph-node-label");
+    label.setAttribute("x", String(r + 4));
+    label.setAttribute("y", "4");
+    label.textContent = nd.title; // textContent only — never innerHTML
+    grp.appendChild(label);
+
+    // Native tooltip with the full title (helps when labels overlap on a busy ring).
+    const tip = document.createElementNS(GRAPH_SVG_NS, "title");
+    tip.textContent = nd.title;
+    grp.appendChild(tip);
+
+    nodeLayer.appendChild(grp);
+  }
+  svg.appendChild(nodeLayer);
+
+  body.replaceChildren(svg);
+}
+
+// Append a "Graph" segment to the existing Queue/Board toggle strip (additive; does
+// not modify the board's own segments or syncBoardToggle).
+(function mountGraphToggle() {
+  const seg = document.querySelector(".view-toggle");
+  if (!seg) return;
+  if (document.getElementById("view-graph")) return;
+  const g = document.createElement("button");
+  g.id = "view-graph";
+  g.className = "view-seg";
+  g.textContent = "Graph";
+  g.title = "Memory graph — notes & links (read-only)";
+  g.setAttribute("aria-pressed", "false");
+  g.onclick = () => { if (graphOpen) closeGraph(); else openGraph(); };
+  seg.appendChild(g);
+  // Switching to Queue or Board must also close the Graph overlay (one view at a
+  // time). We ATTACH a listener (additive) rather than editing the board's handlers.
+  const q = document.getElementById("view-queue");
+  const b = document.getElementById("view-board");
+  if (q) q.addEventListener("click", () => { if (graphOpen) closeGraph(); });
+  if (b) b.addEventListener("click", () => { if (graphOpen) closeGraph(); });
+})();
+
+// Re-render the open graph on window resize so the ring re-fits the body. Debounced
+// via rAF so a resize-drag does not thrash. No-op while closed.
+let _graphResizeRaf = 0;
+window.addEventListener("resize", () => {
+  if (!graphOpen || _graphLoading) return;
+  if (_graphResizeRaf) cancelAnimationFrame(_graphResizeRaf);
+  _graphResizeRaf = requestAnimationFrame(() => {
+    _graphResizeRaf = 0;
+    // Re-pull is cheap and keeps the view fresh; the command re-projects on each call.
+    loadGraph();
+  });
+});
 
 // ──────────────────── 09-04 Slice 1 read-only diff viewer (AC-5) ─────────────────
 //
@@ -7095,6 +7313,8 @@ document.addEventListener("keydown", (e) => {
     closeDiff();
   } else if (e.key === "Escape" && boardOpen) {
     closeBoard();
+  } else if (e.key === "Escape" && graphOpen) {
+    closeGraph();
   } else if (e.key === "Escape" && settingsEl && !settingsEl.classList.contains("hidden")) {
     closeSettings();
   } else if (e.key === "Escape" && !speakEl.classList.contains("hidden")) {

@@ -1212,6 +1212,61 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .board-card-id { font-family: var(--font-mono); font-size: 12px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .board-card-meta { grid-column: 2; font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* Graph overlay (Phase 11 / L6) — absolute over #main; read-only memory note-link
+   graph. Mirrors the Board overlay: the Queue rail stays visible (Queue primary). */
+#graph-overlay {
+  position: absolute; inset: 0; z-index: 5;
+  display: flex; flex-direction: column;
+  background: var(--bg);
+}
+#graph-overlay.hidden { display: none; }
+.graph-head {
+  display: flex; align-items: center; gap: var(--s-3);
+  padding: var(--s-3) var(--s-4); border-bottom: 1px solid var(--line);
+  font-size: 12px; font-weight: var(--fw-semibold); color: var(--fg-secondary);
+}
+.graph-title { letter-spacing: 0.02em; margin-right: auto; }
+.graph-legend { display: inline-flex; gap: var(--s-3); align-items: center; }
+.graph-legend-item {
+  display: inline-flex; align-items: center; gap: var(--s-1);
+  font-family: var(--font-mono); font-size: 10px; font-weight: var(--fw-medium);
+  text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+}
+.graph-legend-swatch { display: inline-block; width: 16px; height: 0; }
+.graph-legend-link { border-top: 2px solid var(--accent); }
+.graph-legend-suggested { border-top: 2px dashed var(--muted); }
+.graph-close {
+  background: transparent; color: var(--muted); border: 0; cursor: pointer;
+  display: inline-flex; align-items: center; padding: var(--s-1); border-radius: var(--r-1);
+  transition: color var(--dur-fast) var(--ease-standard);
+}
+.graph-close:hover { color: var(--fg); }
+.graph-body {
+  flex: 1; min-height: 0; position: relative;
+  overflow: hidden; background: var(--bg);
+}
+.graph-empty {
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  padding: var(--s-4); text-align: center;
+  font-size: 12px; color: var(--muted);
+}
+.graph-svg { display: block; width: 100%; height: 100%; }
+/* Edges: solid for hard "link", dashed for the "suggested" heuristic. */
+.graph-edge { stroke-width: 1.25px; }
+.graph-edge-link { stroke: var(--accent); opacity: 0.7; }
+.graph-edge-suggested { stroke: var(--muted); opacity: 0.5; stroke-dasharray: 4 4; }
+.graph-node-dot {
+  fill: var(--panel); stroke: var(--line-strong); stroke-width: 1.5px;
+  transition: fill var(--dur-fast) var(--ease-standard), stroke var(--dur-fast) var(--ease-standard);
+}
+.graph-node:hover .graph-node-dot { fill: var(--accent); stroke: var(--accent); }
+.graph-node-label {
+  fill: var(--fg-secondary); font-family: var(--font-mono); font-size: 11px;
+  pointer-events: none;
+}
+.graph-node:hover .graph-node-label { fill: var(--fg); }
+
 /* Diff overlay — absolute over #main; read-only unified diff for the active pane. */
 #diff-overlay {
   position: absolute; inset: 0; z-index: 6;
