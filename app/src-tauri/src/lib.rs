@@ -13617,6 +13617,53 @@ fn list_agents(state: tauri::State<AppState>) -> Vec<AgentRow> {
         .collect()
 }
 
+// ───────────── Phase 11-T1: memory graph read command ─────────────────────────
+//
+// Thin Tauri wrapper over `core/memory::build_graph`. Mirrors the MCP
+// `get_memory_graph` tool (Phase 11 / Mem-2) but over the Tauri IPC channel so
+// the frontend graph view can query it without the sidecar running.
+//
+// Path resolution: `memory_root(state_root)` → `<state_root>/../<name>-memory`
+// (a sibling of state_root, same as `tasks_path` / `registry_path`). The repo
+// key falls back to FNV-1a of the current working directory, matching the MCP
+// sidecar's `AGENT_TEAMS_MEMORY_REPO_KEY` env-var logic so both callers see the
+// same notes dir.
+//
+// The fn body is COMPLETE and cargo-checks green (see gate). It is NOT wired into
+// `generate_handler![]` yet — the steward lane must add `memory_graph` there.
+
+/// Phase 11 memory graph — the `{nodes, edges}` projection for the frontend graph
+/// view. Pure read-only: re-projects the note set on every call (no durable graph
+/// file, same as `build_graph` in `core/memory`). Returns an empty graph when the
+/// notes dir does not yet exist rather than erroring.
+#[tauri::command]
+fn memory_graph(state: tauri::State<AppState>) -> agent_teams_memory::MemoryGraph {
+    use agent_teams_memory::{build_graph, list_notes, memory_root, repo_dir, repo_key_for};
+
+    // Resolve the per-repo notes dir.  `memory_root` mirrors `tasks_path`:
+    // a sibling of state_root named `<state-name>-memory`.  Falls back to an
+    // empty graph when state_root has no parent (shouldn't happen in production).
+    let Some(root) = memory_root(state.state_root.as_path()) else {
+        return agent_teams_memory::MemoryGraph {
+            nodes: vec![],
+            edges: vec![],
+        };
+    };
+
+    // Repo key: explicit env-var override (same env the sidecar reads) else FNV-1a
+    // of the launch cwd.  Both callers hitting the same key guarantees notes dir
+    // agreement between the MCP tool and this Tauri command.
+    let key = std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        repo_key_for(&cwd)
+    });
+    let dir = repo_dir(&root, &key);
+
+    // Pure projection — degrades gracefully (fewer edges) when the store is large;
+    // never fails on a missing or empty dir (list_notes returns [] there).
+    build_graph(&list_notes(&dir))
+}
+
 #[cfg(test)]
 mod diff_viewer_tests {
     use super::*;
