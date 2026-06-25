@@ -61,6 +61,9 @@ struct OwnedWorker {
     git_root: PathBuf,
     worktree: PathBuf,
     pgid: u32,
+    /// The worker's stream log (if any), so a progress-aware settle can detect "still streaming"
+    /// from its mtime. `None` when no log was requested (mock workers / silent harnesses).
+    log_path: Option<PathBuf>,
 }
 
 /// Owns 100% of a delegate run's mutable state. Drop reaps every worker + worktree.
@@ -72,6 +75,23 @@ pub struct RunContext {
     manifest: PathBuf,
     emitter: Box<dyn DynEmitter>,
     repo_root: PathBuf,
+}
+
+/// Tunables for [`RunContext::settle_streaming`] — the progress-aware settle that mirrors the GUI
+/// delegate controller's deadline policy (base wait, extended while a worker is still streaming,
+/// bounded by an absolute backstop). All durations; `poll` is the loop cadence + kill-switch check.
+#[derive(Clone, Copy, Debug)]
+pub struct SettleStreaming {
+    /// Base wait before the first kill decision (a SILENT hang dies here).
+    pub base: Duration,
+    /// Granted per extension when a worker is still streaming at the deadline.
+    pub extend: Duration,
+    /// Absolute backstop — no settle waits past this, streaming or not.
+    pub hard_cap: Duration,
+    /// A worker counts as "streaming" if its log mtime is within this window.
+    pub stream_window: Duration,
+    /// Poll cadence (also the cancel-flag check interval).
+    pub poll: Duration,
 }
 
 impl RunContext {
@@ -180,6 +200,7 @@ impl RunContext {
                 });
             }
         };
+        let worker_log = log_path.clone();
         drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), log_path.clone(), "");
         drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), log_path, "[stderr] ");
 
@@ -203,6 +224,7 @@ impl RunContext {
             git_root: wt.git_root,
             worktree: wt.root,
             pgid,
+            log_path: worker_log,
         });
         Ok(())
     }
@@ -249,6 +271,95 @@ impl RunContext {
             std::thread::sleep(Duration::from_millis(150));
         }
         self.workers.iter().map(|w| (w.id.clone(), *done.get(&w.id).unwrap_or(&false))).collect()
+    }
+
+    /// Progress-aware settle (the GUI delegate-controller policy, faithfully): a worker is DONE when
+    /// `report_done(wid)` is true (its fan-in report carries the completion sentinel) OR its child
+    /// exits. Waits `opts.base`; while any not-yet-done worker is still STREAMING (its log mtime is
+    /// within `opts.stream_window`) the deadline is extended by `opts.extend`, bounded by the absolute
+    /// `opts.hard_cap` backstop — so a worker actively producing output is never killed mid-work, while
+    /// a SILENT hang still dies at `base`. Cancel → kill all. Returns (wid, settled?) — `false` only
+    /// for a straggler killed at the cap. `report_done` is a caller closure (RunContext is agnostic to
+    /// the fan-in report path convention, e.g. `<run_dir>/<wid>.md`).
+    pub fn settle_streaming(
+        &mut self,
+        opts: SettleStreaming,
+        report_done: impl Fn(&str) -> bool,
+    ) -> Vec<(String, bool)> {
+        let start = Instant::now();
+        let mut deadline = start + opts.base;
+        let cap = start + opts.hard_cap;
+        let mut done: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        loop {
+            if self.is_cancelled() {
+                self.emitter.log("[settle] cancelled — killing workers");
+                for w in &self.workers {
+                    kill_group(w.pgid);
+                }
+                break;
+            }
+            // A worker settles on its report sentinel OR a clean child exit.
+            for w in &mut self.workers {
+                if done.contains_key(&w.id) {
+                    continue;
+                }
+                if report_done(&w.id) {
+                    done.insert(w.id.clone(), true);
+                    continue;
+                }
+                match w.child.try_wait() {
+                    Ok(Some(st)) => {
+                        done.insert(w.id.clone(), st.success());
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        done.insert(w.id.clone(), false);
+                    }
+                }
+            }
+            let all_done = self.workers.iter().all(|w| done.contains_key(&w.id));
+            if all_done {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                // Progress-aware extension: any not-yet-done worker still streaming → grant more
+                // time, bounded by the hard cap. Else kill the stragglers and stop.
+                let streaming = self.workers.iter().any(|w| {
+                    !done.contains_key(&w.id) && Self::worker_streaming(w, opts.stream_window)
+                });
+                if streaming && now < cap {
+                    deadline = (now + opts.extend).min(cap);
+                    self.emitter.log("[settle] worker still streaming — extending deadline");
+                } else {
+                    if now >= cap {
+                        self.emitter.log("[settle] hard cap — killing stragglers");
+                    } else {
+                        self.emitter.log("[settle] deadline — killing stragglers");
+                    }
+                    for w in &self.workers {
+                        if !done.contains_key(&w.id) {
+                            kill_group(w.pgid);
+                            done.insert(w.id.clone(), false);
+                        }
+                    }
+                    break;
+                }
+            }
+            std::thread::sleep(opts.poll);
+        }
+        self.workers.iter().map(|w| (w.id.clone(), *done.get(&w.id).unwrap_or(&false))).collect()
+    }
+
+    /// A worker counts as "streaming" if its stream log was modified within `window`. Pure FS read.
+    fn worker_streaming(w: &OwnedWorker, window: Duration) -> bool {
+        let Some(lp) = w.log_path.as_ref() else { return false };
+        std::fs::metadata(lp)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+            .map(|age| age < window)
+            .unwrap_or(false)
     }
 
     /// The worktree path of worker `wid` (callers fold / read the diff from here).
@@ -397,6 +508,60 @@ mod tests {
             assert_eq!(res, vec![("w1".to_string(), false)], "cancelled worker did not exit cleanly");
         } // ← Drop reaps the (killed) worker + worktree
         assert!(!wt_path.exists(), "Drop removed the worktree even after cancel/kill");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    // settle_streaming: a worker whose fan-in report carries the sentinel settles IMMEDIATELY
+    // (true), before its (still-running) child exits — proves the report-done short-circuit.
+    #[test]
+    fn settle_streaming_settles_on_report_sentinel_before_child_exit() {
+        let repo = temp_git_repo();
+        {
+            let mut ctx = RunContext::new("runS1", &repo, Box::new(StderrEmitter));
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "sleep 30"]); // silent + long-running; would never exit within the test
+            ctx.spawn_worker("w0", |_wt| crate::worker::WorkerSpec { cmd, prompt_via_stdin: true }, None, None)
+                .expect("spawn");
+            let opts = SettleStreaming {
+                base: Duration::from_secs(20),
+                extend: Duration::from_secs(5),
+                hard_cap: Duration::from_secs(30),
+                stream_window: Duration::from_secs(5),
+                poll: Duration::from_millis(50),
+            };
+            // report "done" immediately → must NOT wait on the sleeping child.
+            let t0 = Instant::now();
+            let res = ctx.settle_streaming(opts, |_wid| true);
+            assert_eq!(res, vec![("w0".to_string(), true)], "settled true on the report sentinel");
+            assert!(t0.elapsed() < Duration::from_secs(5), "short-circuited, did not wait the base");
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    // settle_streaming: a SILENT worker (no report, no streaming log) is killed at the base deadline
+    // (false) — the progress-aware extension must NOT save a worker producing nothing.
+    #[test]
+    fn settle_streaming_kills_silent_worker_at_base() {
+        let repo = temp_git_repo();
+        let wt_path = repo.join(".agent-teams-worktrees").join("w1");
+        {
+            let mut ctx = RunContext::new("runS2", &repo, Box::new(StderrEmitter));
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "sleep 60"]);
+            // no log_path → worker_streaming() is false → no extension.
+            ctx.spawn_worker("w1", |_wt| crate::worker::WorkerSpec { cmd, prompt_via_stdin: true }, None, None)
+                .expect("spawn");
+            let opts = SettleStreaming {
+                base: Duration::from_millis(300),
+                extend: Duration::from_millis(300),
+                hard_cap: Duration::from_secs(2),
+                stream_window: Duration::from_millis(200),
+                poll: Duration::from_millis(50),
+            };
+            let res = ctx.settle_streaming(opts, |_wid| false);
+            assert_eq!(res, vec![("w1".to_string(), false)], "silent worker killed at base → false");
+        }
+        assert!(!wt_path.exists(), "Drop cleaned the worktree");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
