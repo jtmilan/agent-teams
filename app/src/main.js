@@ -4470,6 +4470,18 @@ function renderBridgePaneRows(panes) {
                       // goal. A typed value is an optional PIN the prompt is told to honor
                       // (and never idle). The old harness-name pre-fill fed `focus=claude`, a
                       // non-signal that biased the model to full-fill every pane.
+    // 06-25 fix: editing a focus AFTER a plan was previewed used to be SILENT — dispatchBridge
+    // sends the FROZEN bridgePreview, not the live inputs, so a focus typed once the preview is
+    // up never reached the team (root cause of "assigned builder, pane got no prompt"). An edit
+    // now INVALIDATES the stale plan → the button returns to "Plan tasks", forcing a re-synth that
+    // actually feeds the new focus to orchestrate. Fires once (the reset flips phase off "preview";
+    // resetBridgePreview keeps the typed value, so the re-plan picks it up).
+    input.addEventListener("input", () => {
+      if (bridgePhase !== "preview") return;
+      resetBridgePreview();
+      setBridgePhase("idle");
+      showToast("Focus changed — re-plan to apply it to the team.");
+    });
     // live per-pane status chip (sent → working → ✓ report / ✗ dead), painted by the
     // readiness poll so the modal answers "is it doing anything?" at a glance.
     const st = document.createElement("span");
