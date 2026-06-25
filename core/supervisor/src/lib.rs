@@ -27,6 +27,13 @@ pub use harness::{
     WorkerSpawn,
 };
 
+// 08 Sub-build 3 / slice 3: the per-pane output subscriber registry — the
+// PUSH-from-PTY-reader delta substrate the daemon's `Attach` streaming feeds on. The
+// reader fans each chunk out to subscribers UNDER the buffer lock and NEVER takes the
+// daemon map lock (design §4). Additive: the GUI's `output_handle()` + `PaneBuffer::delta`
+// read path is untouched; the fan-out is a no-op when a pane has no subscribers.
+pub mod subscribers;
+
 /// A usable PATH for spawning the harness CLIs (the canonical dev PATH — reused by
 /// the app backend for any headless harness spawn, e.g. the Bridge orchestrator).
 ///
@@ -562,6 +569,12 @@ pub struct Supervisor {
     child: Box<dyn Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
     output: Arc<Mutex<PaneBuffer>>,
+    /// 08 Sub-build 3 / slice 3: the per-pane output subscriber registry the reader
+    /// thread fans each chunk out to (`push_and_fanout`, UNDER the buffer lock). The
+    /// daemon's `Attach` clones this handle (via [`Self::stream_handles`]) to register a
+    /// bounded subscription. Empty by default → the fan-out is a no-op until something
+    /// attaches, so the steady-state GUI read path pays nothing.
+    subs: subscribers::SubscriberHandle,
 }
 
 /// Write a synthetic `SessionStart` event for a STATE-BLIND harness (codex /
@@ -1065,19 +1078,27 @@ impl Supervisor {
         let writer = pair.master.take_writer().map_err(io_err)?;
 
         let output = Arc::new(Mutex::new(PaneBuffer::new(RETAIN_CAP)));
+        // 08 Sub-build 3 / slice 3: per-pane subscriber registry. The reader thread holds
+        // its OWN clone so it can fan out WITHOUT the daemon map lock (design §4 crux).
+        let subs: subscribers::SubscriberHandle =
+            Arc::new(Mutex::new(subscribers::SubscriberSet::new()));
         let sink = output.clone();
+        let subs_sink = subs.clone();
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if let Ok(mut o) = sink.lock() {
-                            o.push(&buf[..n]);
-                        }
-                    }
+                    // ADDITIVE: append to the buffer (unchanged eviction semantics) AND
+                    // fan the SAME chunk out to subscribers — both UNDER the buffer lock,
+                    // fan-out NON-BLOCKING (try_send), NEVER the map lock. A no-op when the
+                    // pane has no subscribers, so the GUI delta path is unaffected.
+                    Ok(n) => subscribers::push_and_fanout(&sink, &subs_sink, &buf[..n]),
                 }
             }
+            // PTY EOF / read error = pane death: drop every subscriber's sender so each
+            // subscription's receiver sees `Disconnected` → the daemon emits PANE_DIED.
+            subscribers::close_subscribers(&subs_sink);
         });
 
         Ok(Supervisor {
@@ -1093,6 +1114,7 @@ impl Supervisor {
             child,
             writer,
             output,
+            subs,
         })
     }
 
@@ -1134,6 +1156,16 @@ impl Supervisor {
     /// typing (`send_input` → the same registry mutex) never queues behind a read.
     pub fn output_handle(&self) -> Arc<Mutex<PaneBuffer>> {
         self.output.clone()
+    }
+
+    /// 08 Sub-build 3 / slice 3: O(1) clones of the pane's (buffer, subscriber-registry)
+    /// handles for a LOCK-SHED `Attach`. The daemon clones these under the map lock, DROPS
+    /// the map lock, then `subscribe_to(&buf, &subs, ..)` snapshots+registers under the
+    /// buffer→subscriber lock only — the same lock-shedding `output_handle()` uses for
+    /// `read_output_delta`, so an attach's snapshot copy never blocks the map lock. The
+    /// reader thread fans out to this SAME registry without ever taking the map lock.
+    pub fn stream_handles(&self) -> (Arc<Mutex<PaneBuffer>>, subscribers::SubscriberHandle) {
+        (self.output.clone(), self.subs.clone())
     }
 
     pub fn is_alive(&mut self) -> bool {
