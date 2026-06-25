@@ -4139,14 +4139,52 @@ function setBridgePhase(phase, label) {
   const b = document.getElementById("br-primary");
   if (!b) return;
   if (phase === "spawn") { b.classList.add("hidden"); bcSyncAction(); return; }
+  // Leaving "planning" (success, abort, or any transition) stops the elapsed-seconds ticker so it
+  // can't keep overwriting the new label. Entering planning re-arms it from synthesizeBridge.
+  if (phase !== "planning") stopPlanTicker();
   b.classList.remove("hidden");
   b.textContent = label || BR_PHASE_LABEL[phase] || phase;
-  // disabled while in flight (planning/running/collecting) OR while any synthesis is busy — a
-  // restored/previewed plan sets phase "preview" (enabled) but an auto PRD synth may still be
-  // running; keep the button locked until the synthesizer finishes (re-synced in its finally).
-  b.disabled = phase === "planning" || phase === "running" || phase === "collecting" || bridgeSynthBusy;
+  // disabled while in flight (running/collecting) OR while any synthesis is busy — a restored/
+  // previewed plan sets phase "preview" (enabled) but an auto PRD synth may still be running; keep
+  // the button locked until the synthesizer finishes (re-synced in its finally). NOTE: "planning"
+  // is deliberately NOT disabled — the autoPlan Opus call + orchestrate split can run minutes, and
+  // a dead-disabled button forced the operator to Cancel (which CLOSES the modal) just to retry.
+  // The button stays live during planning as an in-place CANCEL (onclick → abortPlanning), so a
+  // re-press never needs the modal closed+reopened.
+  b.disabled = phase === "running" || phase === "collecting" || bridgeSynthBusy;
   if (phase !== "prd") b.title = "";
   bcSyncAction(); // the dock's action button mirrors #br-primary exactly (one dispatcher)
+}
+
+// Elapsed-seconds ticker for the planning button: the autoPlan Opus call + orchestrate split is
+// silent and can run minutes, so a static "Planning…" reads as FROZEN (operator-reported). The
+// ticker repaints "Cancel planning · Ns" once a second so the button proves it's alive AND that a
+// click cancels. Started by synthesizeBridge, stopped by setBridgePhase on any non-planning phase.
+let bridgePlanTimer = null;
+function stopPlanTicker() {
+  if (bridgePlanTimer) { clearInterval(bridgePlanTimer); bridgePlanTimer = null; }
+}
+function startPlanTicker() {
+  stopPlanTicker();
+  const t0 = Date.now();
+  const tick = () => {
+    if (bridgePhase !== "planning") { stopPlanTicker(); return; }
+    const b = document.getElementById("br-primary");
+    if (b) b.textContent = `Cancel planning · ${Math.round((Date.now() - t0) / 1000)}s`;
+    bcSyncAction();
+  };
+  tick();
+  bridgePlanTimer = setInterval(tick, 1000);
+}
+// In-place cancel for an in-flight plan: invalidate the running planner (token bump → its late
+// result is discarded by synthesizeBridge's guard), drop any preview, return to "Plan tasks". Does
+// NOT close the modal — the operator can immediately re-press Plan. The pre-existing #br-cancel
+// button still exists (it also closes the modal); this is the lighter "stop, I'll retry" path.
+function abortPlanning() {
+  stopPlanTicker();
+  bridgePlanToken++;
+  resetBridgePreview();
+  setBridgePhase("idle");
 }
 
 // Paste-then-Enter dispatch: a long multi-line task pasted into a TUI with a trailing "\n"
@@ -5768,6 +5806,17 @@ async function synthesizeBridge() {
   resetBridgePreview();
   resetBridgePlan(); // a fresh plan recomputes every role → drop the prior overlay first
   const myToken = ++bridgePlanToken; // Cancel/reopen invalidates this run → a late result is discarded
+  startPlanTicker(); // live "Cancel planning · Ns" so the wait never reads as frozen
+  // Watchdog: the backend self-kills at ~plan(90s)+orchestrate(300s); if the IPC itself never
+  // settles (lost reply, reaped-but-not-resolved), nothing would reset the phase. Bound it well
+  // ABOVE the backend ceiling so this only catches a dead IPC, never a slow-but-healthy plan.
+  const watchdog = setTimeout(() => {
+    if (myToken !== bridgePlanToken) return; // already settled/aborted → no-op
+    bridgePlanToken++; // invalidate the in-flight call so its late reply can't flip the UI
+    bridgePreview = [];
+    err.textContent = "Planning timed out — try again.";
+    setBridgePhase("idle");
+  }, 420000);
   let planned = false;
   try {
     // 17-01: pass the active workspace's repo so a Scout/Coordinator synthesis pass
@@ -5804,6 +5853,7 @@ async function synthesizeBridge() {
     bridgePreview = [];
     err.textContent = "Planning failed: " + String(e);
   } finally {
+    clearTimeout(watchdog); // the call settled (or was superseded) → disarm the IPC watchdog
     // next click: send the previewed tasks; a failed/empty plan returns to "Plan tasks".
     // Only the LATEST plan owns the phase — a cancelled/superseded run must NOT flip the UI
     // (otherwise a late planner result reopens a stale preview, or leaves a stuck "Planning…").
@@ -6558,7 +6608,8 @@ if (brPrimaryEl) brPrimaryEl.onclick = () => {
   // Headless runner (loop off): the unified submit (report-only when ship off, flywheel when ship on).
   if (bridgeRunner === "headless") { submitUnifiedHeadless(); return; }
   // Live-panes runner (loop off) — the UNCHANGED phase machine (ship on/off both ride this chain).
-  if (bridgePhase === "idle") synthesizeBridge();
+  if (bridgePhase === "planning") abortPlanning(); // in-place cancel: stop the plan, stay in the modal, re-press to retry
+  else if (bridgePhase === "idle") synthesizeBridge();
   else if (bridgePhase === "preview") dispatchBridge();
   else if (bridgePhase === "ready") synthesizeResults();
   else if (bridgePhase === "prd") { if (bridgeShipDir) bridgeOpenPr(); else runFlywheelFromPrd(); }
