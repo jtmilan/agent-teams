@@ -4119,8 +4119,11 @@ function openBridge() {
   // default Bridge stays scoped to the active workspace.
   const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
   if (panes.length === 0) {
-    // UNIFY: ideate-from-nothing — reveal the auto-spawn UI instead of bailing.
-    if (bridgeUnify && document.getElementById("br-spawn")) { showBridgeSpawn(); return; }
+    // ideate-from-nothing — reveal the auto-spawn UI instead of bailing. (Was gated on
+    // bridgeUnify, which silently broke Orchestrate-from-empty on a fresh webview store
+    // where at_bridge_unify is unset → false. showBridgeSpawn is unify-independent, so the
+    // guard withheld the spawn UI for no reason; this also fixes stable on first launch.)
+    if (document.getElementById("br-spawn")) { showBridgeSpawn(); return; }
     showToast("Open a workspace with at least one agent first");
     return;
   }
@@ -5677,12 +5680,41 @@ async function synthesizeResults(auto = false) {
 // the PRD-phase primary is "Open PR →" (push the integ branch) instead of "Run Flywheel →"
 // (re-implement from findings) — the team's code is already written, folded, and tested.
 let bridgeShipDir = null;
+// §9.3 arm-confirm state for the ship path (mirrors armPendingRepo for Delegate/Flywheel submit).
+let bridgeArmPendingDir = null;
+let bridgeArmTimer = null;
 
 async function bridgeOpenPr() {
   if (!bridgeShipDir || !hasTauri()) return;
   const err = document.getElementById("br-error");
   const note = document.getElementById("br-note");
   if (err) err.textContent = "";
+  // §9.3 arm-confirm for the panes-runner ship path. bridge_open_pr REFUSES an unarmed repo (the
+  // push runs under the human's credentials); unlike Delegate/Flywheel submit (ensureRepoArmed)
+  // this path had no in-app arm → the operator hit a dead-end "not armed" error with nowhere to
+  // arm. Two-click, same UX as ensureRepoArmed: first Open-PR click on an unarmed repo WARNS +
+  // primes; a second click within 6s arms it (delegate_trust_repo) then pushes. The repo is the
+  // run dir minus its trailing `/bridge/<run>` (matches the backend's dirp.parent().parent()).
+  const repo = bridgeShipDir.replace(/\/+$/, "").split("/").slice(0, -2).join("/");
+  let trusted = true;
+  try { trusted = await invoke("delegate_is_repo_trusted", { path: repo }); }
+  catch (_) { trusted = true; } // older backend without the command → don't block (backend still gates)
+  if (!trusted) {
+    if (bridgeArmPendingDir === bridgeShipDir) {
+      clearTimeout(bridgeArmTimer); bridgeArmPendingDir = null;
+      try { await invoke("delegate_trust_repo", { path: repo }); }
+      catch (e) { if (err) err.textContent = "Couldn't arm repo: " + e; return; }
+      // armed — fall through to the push below
+    } else {
+      bridgeArmPendingDir = bridgeShipDir;
+      clearTimeout(bridgeArmTimer);
+      bridgeArmTimer = setTimeout(() => { bridgeArmPendingDir = null; }, 6000);
+      if (err) err.textContent = `⚠ ${repo} isn't armed — the PR push runs under your git credentials. Click Open PR again within 6s to ARM this repo & push.`;
+      if (note) { note.textContent = "Arming a repo is a one-time trust decision; it's remembered for next time."; note.classList.remove("hidden"); }
+      setBridgePhase("prd", "Open PR → (arm & push)");
+      return;
+    }
+  }
   setBridgePhase("collecting", "Opening PR…");
   try {
     const url = await invoke("bridge_open_pr", { dir: bridgeShipDir });
