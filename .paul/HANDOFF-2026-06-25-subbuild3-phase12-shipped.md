@@ -45,7 +45,7 @@
 
 ## Open Questions
 
-- **STATE.md reconciliation owed.** A concurrent sibling session is doing the `core/flywheel` + `harness` extraction on main (#237, #239–#248). I did NOT edit `.paul/STATE.md` to avoid colliding with their churn — it needs a pass to record Phase 12 CLOSED + Sub-build 3 BUILT alongside their flywheel-stage entries.
+- **STATE.md + ROADMAP.md reconciliation — DONE (PR #251, awaiting merge).** Both reconciled: STATE prepends a current LATEST entry (Phase 12 CLOSED + Sub-build 3 BUILT, gated-OFF + the stale-base mishap); ROADMAP flips the Phase 12 row to BUILT+CLOSED and the Phase 08 row to Sub-builds 2+3 LANDED. The concurrent sibling `core/flywheel`/`harness` work (#237, #239–#248) is explicitly noted as NOT reconciled here (their flywheel-stage ledger, not ours). **Action: merge #251.**
 
 ---
 
@@ -66,7 +66,7 @@
 | Priority | Action | Owner |
 |----------|--------|-------|
 | 1 | GUI-verify the rebuilt app: spawn a pane · kanban drag · checkbox · graph | Operator |
-| 2 | Reconcile `.paul/STATE.md` (Phase 12 CLOSED + Sub-build 3 BUILT) once the sibling flywheel work settles | Either |
+| 2 | **Merge PR #251** (STATE.md + ROADMAP.md unify reconcile — done, awaiting merge; merge as jtmilan, two-click) | Operator |
 | 3 | 08-T9 packaged AC-1..6 verify (needs daemon bundled) — the gate to arm Sub-build 3 | Operator → then agents |
 | 4 | Q4 spawn/PTY-ownership-transfer sub-build (design + security review first) | Review → agents |
 | 5 | Remaining wall: 16-T1 arm · Phase 15 Apple creds · 16-T4 · 14-T5 | Operator / defer |
@@ -76,8 +76,8 @@
 ## State Summary
 
 **Current:** main has Phase 12 dial + Sub-build 3 (slices 1-3) + the sibling's flywheel/harness refactor. Apps rebuilt v0.9.0 (prod + dev), both launch clean, daemon gated-OFF. Session worktrees/branches all pruned.
-**Next:** operator GUI-verifies the rebuilt surfaces; then the arming gates (08-T9 verify, live-verify) and Q4 spawn-transfer.
-**Resume:** `/paul:resume` → read this handoff.
+**Next:** merge PR #251 (STATE+ROADMAP reconcile); operator GUI-verifies the rebuilt surfaces; then the arming gates (08-T9 verify, live-verify) and Q4 spawn-transfer.
+**Resume:** `/paul:resume` → read this handoff. (UNIFY complete: SUMMARYs on main #249 · STATE+ROADMAP in #251.)
 
 ---
 
