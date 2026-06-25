@@ -2166,6 +2166,59 @@ fn parse_orchestration(
     Ok(Orchestration { two_wave, tasks: kept, ..Default::default() })
 }
 
+/// Classify a re-injected pinned pane into a wave by its role/focus keyword — mirrors the
+/// prompt's own wave rule (review / coordinate / security / qa / audit → `Verify`; everything
+/// else, incl. builder and tester, → `Code`). Used only by the fallback path below.
+fn pinned_wave(hint: &str) -> Wave {
+    let h = hint.to_ascii_lowercase();
+    const VERIFY: [&str; 6] = ["review", "coordinat", "security", "audit", "qa", "verify"];
+    if VERIFY.iter().any(|k| h.contains(k)) {
+        Wave::Verify
+    } else {
+        Wave::Code
+    }
+}
+
+/// The weak ORCH_MODEL (haiku) sometimes IDLES a pane that carries a typed focus/role despite the
+/// prompt's explicit "NEVER idle a pane that carries a pinned role or focus" rule — e.g. right-
+/// sizing a pure review goal drops a "builder" pin. `parse_orchestration` then strips the empty
+/// task, so the operator's explicit pin vanishes with NO signal and the pane gets no prompt
+/// (root cause of "assigned my claude pane as builder, it received nothing"). Deterministically
+/// re-inject a self-contained task for any PINNED pane the model dropped, so a typed focus/role is
+/// ALWAYS honored regardless of whether the model obeyed. The task carries the goal VERBATIM (a
+/// pane sees only its own task string — same passthrough rule build_orchestration_prompt states).
+/// Pure → unit-testable. (Edge case: if the model idled EVERY pane, parse_orchestration already
+/// returned Err and we never reach here — acceptable; the reported failure is a partial map.)
+fn inject_pinned_fallbacks(orch: &mut Orchestration, panes: &[PaneCtx], goal: &str) {
+    let trimmed = |o: &Option<String>| -> Option<String> {
+        o.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    let assigned: std::collections::HashSet<&str> =
+        orch.tasks.iter().map(|d| d.id.as_str()).collect();
+    let missing: Vec<&PaneCtx> = panes
+        .iter()
+        .filter(|p| !assigned.contains(p.id.as_str()))
+        .filter(|p| trimmed(&p.role).is_some() || trimmed(&p.focus).is_some())
+        .collect();
+    for p in missing {
+        let role = trimmed(&p.role);
+        let focus = trimmed(&p.focus);
+        let mandate = match (role.as_deref(), focus.as_deref()) {
+            (Some(r), Some(f)) if r != f => format!("Act as the {r} for this team — your focus: {f}."),
+            (Some(r), _) => format!("Act as the {r} for this team."),
+            (_, Some(f)) => format!("Your focus: {f}."),
+            _ => String::new(), // unreachable: filtered to role|focus present above
+        };
+        let task = format!(
+            "{mandate} Contribute to the shared team goal below; own the slice your focus/role \
+             implies and do NOT duplicate the other panes' work. Goal (verbatim): <<<{}>>>",
+            goal.trim()
+        );
+        let wave = pinned_wave(role.as_deref().or(focus.as_deref()).unwrap_or(""));
+        orch.tasks.push(Dispatch { id: p.id.clone(), task, wave, role, ..Default::default() });
+    }
+}
+
 /// Test-only thin wrapper preserving the pre-07-04 `Vec<Dispatch>` shape so the existing
 /// parse tests read unchanged; production code calls `parse_orchestration` directly.
 #[cfg(test)]
@@ -2229,6 +2282,9 @@ fn orchestrate_sync(panes: &[PaneCtx], goal: &str, repo: Option<&Path>, decompos
         match run_claude_capture(&prompt, remaining, Some(ORCH_MODEL), repo, None) {
             Ok(raw) => match parse_orchestration(&raw, &known) {
                 Ok(mut orch) => {
+                    // Honor pins the weak ORCH_MODEL may have idled: re-inject a task for any
+                    // pane carrying a typed focus/role that the model dropped (see fn doc).
+                    inject_pinned_fallbacks(&mut orch, panes, goal);
                     // Carry the orchestrator's own token/cost so the flywheel run total includes
                     // the split call (the envelope usage is otherwise discarded once .result is
                     // extracted). Best-effort: a bad-parse envelope → zero usage, never an error.
@@ -14833,6 +14889,60 @@ mod orchestrate_tests {
         let panes = vec![ctx("ws-p0", "claude", Some("   "))];
         let p = build_orchestration_prompt("ship it", &panes, false);
         assert!(p.contains("(no specific focus)"), "blank focus → placeholder");
+    }
+
+    #[test]
+    fn pinned_pane_idled_by_model_is_reinjected() {
+        // The bug: haiku right-sizes a review goal and idles the pinned "builder" pane (emits
+        // task ""), parse drops it → the operator's pin gets no prompt. inject_pinned_fallbacks
+        // must put it back, carrying the goal verbatim, on the code wave.
+        let panes = vec![
+            ctx_role("ws-p0", "claude", None, "builder"), // pinned via role, model idled it
+            ctx_role("ws-p1", "cursor", None, "coordinator"),
+        ];
+        let env = envelope("[{\"id\":\"ws-p1\",\"task\":\"plan the review\",\"wave\":\"verify\"}]");
+        let mut orch = parse_orchestration(&env, &known(&["ws-p0", "ws-p1"])).unwrap();
+        assert_eq!(orch.tasks.len(), 1, "model only assigned the coordinator");
+        inject_pinned_fallbacks(&mut orch, &panes, "review the auth module");
+        assert_eq!(orch.tasks.len(), 2, "the idled builder is re-injected");
+        let p0 = orch.tasks.iter().find(|d| d.id == "ws-p0").expect("p0 present");
+        assert!(p0.task.contains("builder"), "fallback names the pinned role");
+        assert!(p0.task.contains("review the auth module"), "goal carried verbatim");
+        assert_eq!(p0.wave, Wave::Code, "a builder is a code-wave writer");
+        assert_eq!(p0.role.as_deref(), Some("builder"));
+    }
+
+    #[test]
+    fn unpinned_idled_pane_stays_dropped_and_focus_pin_classifies_wave() {
+        // A pane with NEITHER focus NOR role that the model idled must STAY idle (right-sizing is
+        // legitimate for surplus panes). And a focus-only pin whose text reads as review work
+        // lands on the verify wave.
+        let panes = vec![
+            ctx("ws-p0", "claude", None),                       // truly unpinned → stays dropped
+            ctx("ws-p1", "claude", Some("security audit")),     // focus pin, model idled it
+        ];
+        // seed a non-empty orch directly (the model assigned some OTHER pane this run).
+        let mut orch = Orchestration {
+            two_wave: false,
+            tasks: vec![Dispatch { id: "ws-keep".into(), task: "x".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        inject_pinned_fallbacks(&mut orch, &panes, "harden the API");
+        assert!(orch.tasks.iter().all(|d| d.id != "ws-p0"), "unpinned idle pane not re-injected");
+        let p1 = orch.tasks.iter().find(|d| d.id == "ws-p1").expect("focus-pinned p1 re-injected");
+        assert_eq!(p1.wave, Wave::Verify, "a 'security audit' focus → verify wave");
+        assert!(p1.task.contains("security audit") && p1.task.contains("harden the API"));
+    }
+
+    #[test]
+    fn pinned_pane_already_assigned_is_not_duplicated() {
+        // If the model DID assign the pinned pane, the fallback must be a no-op (no double task).
+        let panes = vec![ctx_role("ws-p0", "claude", Some("auth"), "builder")];
+        let env = envelope("[{\"id\":\"ws-p0\",\"task\":\"build auth\",\"wave\":\"code\"}]");
+        let mut orch = parse_orchestration(&env, &known(&["ws-p0"])).unwrap();
+        inject_pinned_fallbacks(&mut orch, &panes, "add login");
+        assert_eq!(orch.tasks.len(), 1, "already-assigned pinned pane is not duplicated");
+        assert_eq!(orch.tasks[0].task, "build auth", "model's task preserved, not overwritten");
     }
 
     #[test]
