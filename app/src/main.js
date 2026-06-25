@@ -2030,6 +2030,9 @@ function ensureBoardOverlay() {
   const cols = document.createElement("div");
   cols.className = "board-cols";
   overlay.append(head, cols);
+  // pointer-based card drag (WKWebView breaks native HTML5 dnd) — one delegated listener
+  // on the stable overlay covers every card across keyed-reconcile rebuilds.
+  overlay.addEventListener("mousedown", onBoardCardDown);
   const main = document.getElementById("main");
   if (main) main.appendChild(overlay);
   return overlay;
@@ -2093,14 +2096,7 @@ function ensureBoardShells(wrap) {
     col.appendChild(ch);
     const list = document.createElement("div");
     list.className = "board-card-list";
-    // column is a drop target; the drop computes the new order (intra-column only).
-    col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("drag-over"); });
-    col.addEventListener("dragleave", () => col.classList.remove("drag-over"));
-    col.addEventListener("drop", (e) => {
-      e.preventDefault();
-      col.classList.remove("drag-over");
-      onBoardDrop(colName, e);
-    });
+    // drop highlighting + the move are handled by the pointer-drag (boardColAtPoint / onBoardDragUp).
     col.appendChild(list);
     wrap.appendChild(col);
     boardColShells.set(colName, { list, count: cc });
@@ -2162,7 +2158,6 @@ function renderBoard(queue, all) {
 function renderBoardCard(row, colName) {
   const card = document.createElement("div");
   card.className = "board-card" + (row.id === activeId ? " active" : "") + (colName === "Needs you" ? " need" : "");
-  card.draggable = true;
   card.dataset.id = row.id;
   card.dataset.col = colName;
   const dot = document.createElement("span");
@@ -2177,17 +2172,8 @@ function renderBoardCard(row, colName) {
   meta.textContent = m;
   card.append(dot, id, meta);
   card.onclick = () => setActive(card.dataset.id);
-  // read id/col LIVE from the dataset — the node persists across reconcile ticks and can
-  // move columns (state change), so a captured colName would go stale for the drag source.
-  card.addEventListener("dragstart", (e) => {
-    card.classList.add("dragging");
-    try {
-      e.dataTransfer.setData("text/at-id", card.dataset.id);
-      e.dataTransfer.setData("text/at-col", card.dataset.col);
-      e.dataTransfer.effectAllowed = "move";
-    } catch (_) {}
-  });
-  card.addEventListener("dragend", () => card.classList.remove("dragging"));
+  // drag handled by the delegated pointer listener (onBoardCardDown); id/col read LIVE
+  // from the dataset at drag time so a reconciled column move never goes stale.
   return card;
 }
 
@@ -2208,7 +2194,6 @@ function updateBoardCard(el, row, colName) {
 function renderTaskCard(t) {
   const card = document.createElement("div");
   card.className = "board-card task";
-  card.draggable = true;
   card.dataset.id = t.id;
   card.dataset.col = t.status;
   card.dataset.task = "1";
@@ -2226,12 +2211,7 @@ function renderTaskCard(t) {
   del.onclick = (e) => { e.stopPropagation(); deleteBoardTask(t.id); renderBoard(_lastQueue, _lastAll); };
   card.append(dot, title, meta, del);
   title.addEventListener("dblclick", (e) => { e.stopPropagation(); beginTaskTitleEdit(t.id, card); });
-  // read id/col LIVE from the dataset — the persistent node moves columns on status change.
-  card.addEventListener("dragstart", (e) => {
-    card.classList.add("dragging");
-    try { e.dataTransfer.setData("text/at-id", card.dataset.id); e.dataTransfer.setData("text/at-col", card.dataset.col); e.dataTransfer.effectAllowed = "move"; } catch (_) {}
-  });
-  card.addEventListener("dragend", () => card.classList.remove("dragging"));
+  // drag handled by the delegated pointer listener (onBoardCardDown).
   return card;
 }
 
@@ -2262,7 +2242,6 @@ function updateTaskCard(el, t) {
 function renderMcpTaskCard(t) {
   const card = document.createElement("div");
   card.className = "board-card task mcp";
-  card.draggable = true;
   card.dataset.id = t.id;
   card.dataset.task = "1";
   card.dataset.mcp = "1";
@@ -2280,18 +2259,8 @@ function renderMcpTaskCard(t) {
   chip.textContent = t.lifecycle || "created";
   meta.appendChild(chip);
   card.append(dot, title, meta);
-  // Durable cross-column drag: read id/col LIVE from the dataset (the node persists
-  // across reconcile ticks and can move columns on a state change or operator drag).
-  card.addEventListener("dragstart", (e) => {
-    card.classList.add("dragging");
-    try {
-      e.dataTransfer.setData("text/at-id", card.dataset.id);
-      e.dataTransfer.setData("text/at-col", card.dataset.col);
-      e.dataTransfer.setData("text/at-mcp", "1"); // signal: this is a durable-drag MCP card
-      e.dataTransfer.effectAllowed = "move";
-    } catch (_) {}
-  });
-  card.addEventListener("dragend", () => card.classList.remove("dragging"));
+  // Durable cross-column drag handled by the delegated pointer listener; isMcp read from
+  // dataset.mcp, id/col read LIVE at drag time (node persists across reconcile ticks).
   return card;
 }
 
@@ -2340,14 +2309,8 @@ function beginTaskTitleEdit(id, card) {
 // • localStorage user-task cards (ids starting "t"): cross-column = localStorage update.
 // • MCP task-model cards (text/at-mcp == "1"): cross-column = durable column move via
 //   `update_task_kanban` / `create_task_kanban` (Tier B true-kanban, Phase-14-T2).
-function onBoardDrop(targetCol, e) {
-  let draggedId = "", sourceCol = "", isMcp = false;
-  try {
-    draggedId = e.dataTransfer.getData("text/at-id");
-    sourceCol = e.dataTransfer.getData("text/at-col");
-    isMcp = e.dataTransfer.getData("text/at-mcp") === "1";
-  } catch (_) {}
-  if (!draggedId) return;
+function boardMove(draggedId, sourceCol, targetCol, isMcp, overCardEl) {
+  if (!draggedId || !targetCol) return;
 
   // MCP task card: durable cross-column move (Tier B kanban).
   if (isMcp) {
@@ -2375,13 +2338,65 @@ function onBoardDrop(targetCol, e) {
   }
 
   // Queue-row card: intra-column reorder (session-only); cross-column = NO-OP (Model A).
-  const overCard = e.target && e.target.closest ? e.target.closest(".board-card") : null;
-  const beforeId = overCard && overCard.dataset.id !== draggedId ? overCard.dataset.id : null;
+  const beforeId = overCardEl && overCardEl.dataset.id !== draggedId ? overCardEl.dataset.id : null;
   const current = applyOrder(bucketByColumn(boardRows(_lastQueue, _lastAll), BOARD_COLS)[targetCol], boardOrder[targetCol]);
   const next = boardReorder(current, sourceCol, targetCol, draggedId, beforeId);
   if (next == null) return; // cross-column drop: no-op (Model A)
   boardOrder[targetCol] = next;
   renderBoard(_lastQueue, _lastAll);
+}
+
+// ── board card drag (pointer-based) ───────────────────────────────────────────
+// WKWebView intercepts native HTML5 drag-drop (see the pane-drag note ~L313), so the
+// board uses the same mouse-tracked drag: mousedown on a card → 6px threshold → release
+// over a column. One delegated listener on #board-overlay (onBoardCardDown) covers every
+// card across keyed-reconcile rebuilds; id/col/mcp are read LIVE from the dataset.
+let boardDrag = null; // { id, sourceCol, isMcp, sx, sy, active, card }
+function boardColAtPoint(x, y) {
+  const el = document.elementFromPoint(x, y);
+  const c = el && el.closest ? el.closest(".board-col") : null;
+  return c ? c.dataset.col : null;
+}
+function boardCardAtPoint(x, y) {
+  const el = document.elementFromPoint(x, y);
+  return el && el.closest ? el.closest(".board-card") : null;
+}
+function onBoardDragMove(e) {
+  if (!boardDrag) return;
+  if (!boardDrag.active) {
+    if (Math.abs(e.clientX - boardDrag.sx) + Math.abs(e.clientY - boardDrag.sy) < 6) return; // a click, not a drag
+    boardDrag.active = true;
+    document.body.classList.add("board-dragging");
+    if (boardDrag.card) boardDrag.card.classList.add("dragging");
+  }
+  const col = boardColAtPoint(e.clientX, e.clientY);
+  document.querySelectorAll("#board-overlay .board-col.drag-over").forEach((c) => { if (c.dataset.col !== col) c.classList.remove("drag-over"); });
+  if (col) {
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    const colEl = el && el.closest ? el.closest(".board-col") : null;
+    if (colEl) colEl.classList.add("drag-over");
+  }
+}
+function onBoardDragUp(e) {
+  document.removeEventListener("mousemove", onBoardDragMove, true);
+  document.removeEventListener("mouseup", onBoardDragUp, true);
+  const drag = boardDrag; boardDrag = null;
+  document.body.classList.remove("board-dragging");
+  document.querySelectorAll("#board-overlay .board-col.drag-over").forEach((c) => c.classList.remove("drag-over"));
+  if (drag && drag.card) drag.card.classList.remove("dragging");
+  if (!drag || !drag.active) return; // a click, not a drag — let the card's onclick fire
+  const targetCol = boardColAtPoint(e.clientX, e.clientY);
+  if (!targetCol) return;
+  boardMove(drag.id, drag.sourceCol, targetCol, drag.isMcp, boardCardAtPoint(e.clientX, e.clientY));
+}
+function onBoardCardDown(e) {
+  if (e.button !== 0) return;
+  const card = e.target.closest && e.target.closest(".board-card");
+  if (!card) return;
+  if (e.target.closest("button, input, .task-edit")) return; // delete / inline-edit, not a drag
+  boardDrag = { id: card.dataset.id, sourceCol: card.dataset.col, isMcp: card.dataset.mcp === "1", sx: e.clientX, sy: e.clientY, active: false, card };
+  document.addEventListener("mousemove", onBoardDragMove, true);
+  document.addEventListener("mouseup", onBoardDragUp, true);
 }
 
 // Queue/Board segmented toggle in the rail head. Queue is the DEFAULT active state;

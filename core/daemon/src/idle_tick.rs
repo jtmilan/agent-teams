@@ -94,9 +94,8 @@ impl IdleTicker {
     /// # Arguments
     ///
     /// * `live_pane_count` — called on every tick to get the current live-pane
-    ///   count.  In production this reads [`crate::sups::SupsPlaceholder::len`]
-    ///   (or the future `DaemonSups::count_live`).  Must be cheap and
-    ///   infallible.
+    ///   count.  In production this reads [`crate::sups::DaemonSups::count_live`].
+    ///   Must be cheap and infallible.
     ///
     /// * `gui_attached` — called on every tick to determine whether a GUI
     ///   process is currently connected.  Per AC-4, this does NOT influence the

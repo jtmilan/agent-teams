@@ -29,12 +29,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-teams-daemon"
+version = "0.1.0"
+dependencies = [
+ "agent-teams-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "supervisor",
+]
+
+[[package]]
 name = "agent-teams-memory"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "agent-teams-ringbuf"
+version = "0.1.0"
 
 [[package]]
 name = "agent-teams-task"
@@ -111,6 +126,7 @@ version = "0.9.0"
 dependencies = [
  "agent-teams-agent",
  "agent-teams-core",
+ "agent-teams-daemon",
  "agent-teams-memory",
  "agent-teams-task",
  "cpal",
@@ -3669,6 +3685,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "supervisor"
 version = "0.1.0"
 dependencies = [
+ "agent-teams-ringbuf",
  "portable-pty",
  "roles",
  "serde_json",
