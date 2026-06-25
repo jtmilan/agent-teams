@@ -1848,6 +1848,8 @@ use flywheel::synthesize::{
     HoldKind, Severity, CritiqueDomain, Finding, ReviewVerdict, ReviewFinding,
     synthesize_core, build_synthesis_prompt, run_authoritative_tests,
 };
+// Phase 2 Stage 3: the PR step is the SSOT in core/flywheel (gh-push, never merges).
+use flywheel::flywheel::flywheel_push_and_pr;
 
 /// Slice out the JSON array (first '[' … last ']'), tolerating ```json fences and
 /// leading prose. None if there's no array.
@@ -7982,65 +7984,6 @@ impl Drop for DelegateGuard {
 /// UNGATED (2026-06-10): also the tail of the DEFAULT-build `bridge_open_pr` human click —
 /// the delegate-live gate stays on the AUTONOMOUS caller (the controller's ship arm), not on
 /// this helper, whose invariants (explicit refspec, no force, no merge) hold for both.
-fn flywheel_push_and_pr(
-    repo: &Path,
-    integ_wt: &Path,
-    branch: &str,
-    body_path: &Path,
-    title: &str,
-) -> Result<String, String> {
-    // Trusted-repo / sanity: a real `origin` must exist, else there is nothing to push to.
-    git_capture(repo, &["remote", "get-url", "origin"])
-        .filter(|s| !s.is_empty())
-        .ok_or("no 'origin' remote — push/PR refused")?;
-    // Push ONLY the integration branch, explicit refspec, NEVER force. Push the worktree's HEAD to the
-    // NAMED remote branch via `HEAD:refs/heads/<branch>` — NOT `push origin <branch>`, which requires a
-    // LOCAL ref of that exact name. A LOOP run ships a `loop/<id>/<base>` branch name (PR-idempotency)
-    // while the integ worktree is checked out on `agent-teams/bridge-integ-<run>`; `push origin loop/…`
-    // then fails "src refspec … does not match any" and no PR opens. `HEAD:refs/heads/<branch>` creates
-    // the remote branch from HEAD regardless of the local branch name — correct for BOTH loop + manual.
-    let refspec = format!("HEAD:refs/heads/{branch}");
-    let push = std::process::Command::new("git")
-        .arg("-C")
-        .arg(integ_wt)
-        .args(["push", "origin", &refspec])
-        .env("PATH", supervisor::harness_path())
-        .output()
-        .map_err(|e| format!("git push spawn failed: {e}"))?;
-    if !push.status.success() {
-        return Err(format!("git push failed: {}", String::from_utf8_lossy(&push.stderr).trim()));
-    }
-    // Idempotency (within-run): an existing open PR for THIS branch → reuse it, never re-create.
-    if let Ok(list) = std::process::Command::new("gh")
-        .args(["pr", "list", "--head", branch, "--base", "main", "--state", "open", "--json", "url", "--jq", ".[0].url"])
-        .current_dir(repo)
-        .env_remove("GITHUB_TOKEN")
-        .env("PATH", supervisor::harness_path())
-        .output()
-    {
-        if list.status.success() {
-            let url = String::from_utf8_lossy(&list.stdout).trim().to_string();
-            if url.starts_with("http") {
-                return Ok(url);
-            }
-        }
-    }
-    // Create the PR — base main, head the integration branch, body = the synthesized report.
-    // NEVER merges; the human reviews + merges.
-    let create = std::process::Command::new("gh")
-        .args(["pr", "create", "--base", "main", "--head", branch, "--title", title, "--body-file"])
-        .arg(body_path)
-        .current_dir(repo)
-        .env_remove("GITHUB_TOKEN")
-        .env("PATH", supervisor::harness_path())
-        .output()
-        .map_err(|e| format!("gh pr create spawn failed: {e}"))?;
-    if !create.status.success() {
-        return Err(format!("gh pr create failed: {}", String::from_utf8_lossy(&create.stderr).trim()));
-    }
-    Ok(String::from_utf8_lossy(&create.stdout).trim().to_string())
-}
-
 /// Capture the run's consolidated CODE CHANGE as a durable, inspectable ARTIFACT beside the
 /// report (Goal 3): the merged integration tree's diff vs `main` (`consolidated.patch`) — exactly
 /// what the PR carries (`flywheel_push_and_pr` opens `--base main`) — plus an `artifact.json`
