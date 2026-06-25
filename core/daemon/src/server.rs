@@ -41,18 +41,27 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::handlers::{handle_send_input, PaneWrite};
 use crate::sups::DaemonSups;
 use agent_teams_core::{
-    op_requires_mutations, op_timeout, read_mcp_config, response_code, SocketData, SocketRequest,
-    SocketResponse, FAST_OP_TIMEOUT,
+    op_requires_mutations, op_served_by_app, op_timeout, read_mcp_config, response_code,
+    SocketData, SocketRequest, SocketResponse, FAST_OP_TIMEOUT,
 };
 
 /// Cap on a single request line so a same-user peer that never sends a newline can't
 /// grow daemon memory unbounded. Mirrors the app's `MAX_REQUEST_BYTES` (64 KiB).
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+
+/// Bounded cap on concurrently-served connections (MF-A). A same-user connection flood
+/// (or a buggy client) must not grow daemon handler threads without limit: once this many
+/// are in flight, further connections are refused with [`response_code::BUSY`] WITHOUT
+/// spawning a thread. Generous enough that a legitimate GUI (one app + a handful of
+/// re-attach probes) never approaches it; revisit alongside slice-3's long-lived `Attach`
+/// subscriptions (which PIN a thread for the connection's whole lifetime).
+const MAX_INFLIGHT_CONNS: usize = 128;
 
 /// The accept loop. ONE THREAD PER CONNECTION (MF-A) — mirrors the app's
 /// `spawn_socket_listener` accept-error handling, but spawns a connection thread per
@@ -67,14 +76,57 @@ pub fn serve<V>(listener: UnixListener, sups: Arc<DaemonSups<V>>, state_root: Pa
 where
     V: PaneWrite + Send + 'static,
 {
+    // In-flight handler-thread count for the bounded concurrency cap (MF-A).
+    let inflight = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         match conn {
-            Ok(stream) => {
+            Ok(mut stream) => {
+                // EUID GATE BEFORE SPAWN (MF-A): reject a foreign peer WITHOUT paying a
+                // thread spawn. `handle_conn` re-checks the euid once more (defense in
+                // depth + it stays unit-testable standalone over a socketpair), but a peer
+                // that will be rejected must never cost a thread here.
+                match socket_peer_euid(&stream) {
+                    Some(peer) if peer_allowed(peer, our_euid()) => {}
+                    _ => {
+                        write_response(
+                            &mut stream,
+                            &SocketResponse::err(
+                                response_code::FORBIDDEN,
+                                "peer euid does not match the daemon (same-user only)",
+                            ),
+                        );
+                        continue;
+                    }
+                }
+                // BOUNDED CONCURRENCY CAP (MF-A): a connection flood cannot grow threads
+                // without limit. At the cap, refuse with BUSY (no spawn). The count is
+                // decremented on ANY thread exit (clean/error/panic) via the RAII guard.
+                if inflight.load(Ordering::SeqCst) >= MAX_INFLIGHT_CONNS {
+                    write_response(
+                        &mut stream,
+                        &SocketResponse::err(
+                            response_code::BUSY,
+                            "daemon connection cap reached; retry shortly",
+                        ),
+                    );
+                    continue;
+                }
+                inflight.fetch_add(1, Ordering::SeqCst);
                 let s = Arc::clone(&sups);
                 let sr = state_root.clone();
+                let inflight_for_thread = Arc::clone(&inflight);
                 // ONE THREAD PER CONNECTION (MF-A): a slow/wedged peer wedges only its
                 // own thread; the listener returns to `accept()` immediately.
                 std::thread::spawn(move || {
+                    // Decrement the in-flight count on ANY exit (clean, read error, or a
+                    // handler panic that escaped the per-request catch_unwind).
+                    struct InflightGuard(Arc<AtomicUsize>);
+                    impl Drop for InflightGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _inflight_guard = InflightGuard(inflight_for_thread);
                     handle_conn(stream, &sr, |req| route_request(&s, req));
                 });
             }
@@ -143,9 +195,25 @@ where
                         let _ = stream.set_read_timeout(Some(to));
                         let _ = stream.set_write_timeout(Some(to));
 
+                        // MF-D routing FIRST (ahead of the mutation gate): the synthesis/
+                        // orchestration ops are NEVER served by the daemon — it owns no
+                        // synthesizer — so answer SERVED_BY_APP regardless of
+                        // `allow_mutations`. This is a routing fact, not a capability grant
+                        // (the daemon does no work either way). Doing it before the gate is
+                        // load-bearing: these ops are ALSO classified mutating, so on a
+                        // default install (mutations OFF) the gate would otherwise return
+                        // MUTATIONS_DISABLED, which the GUI cannot distinguish from "wrong
+                        // endpoint" → it would never re-route (e.g. an Orchestrate preview).
+                        if op_served_by_app(&req) {
+                            SocketResponse::err(
+                                response_code::SERVED_BY_APP,
+                                "synthesis/orchestration ops are served by the app, not the daemon",
+                            )
+                        }
                         // MF-C/MF-D: read `allow_mutations` FRESH per MUTATING request —
                         // never cached. Read ops (ListLive/Attach/Detach) skip this gate.
-                        if op_requires_mutations(&req) && !read_mcp_config(state_root).allow_mutations
+                        else if op_requires_mutations(&req)
+                            && !read_mcp_config(state_root).allow_mutations
                         {
                             SocketResponse::err(
                                 response_code::MUTATIONS_DISABLED,
@@ -486,6 +554,31 @@ mod tests {
         let resp = read_response(&client);
         assert!(!resp.ok);
         assert_eq!(resp.code, response_code::SERVED_BY_APP);
+        drop(client);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn synthesis_op_is_served_by_app_even_with_mutations_off() {
+        // MF-D routing on a DEFAULT install (mutations OFF): a synthesis op must STILL get
+        // SERVED_BY_APP — NOT MUTATIONS_DISABLED — so the GUI can tell "wrong endpoint" from
+        // "capability off" and re-route. This is the case the old mutations-ON test masked.
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
+        let s = Arc::clone(&sups);
+        let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
+
+        send_request(&mut client, &SocketRequest::Orchestrate {
+            goal: "preview only".into(),
+            dispatch: false,
+        });
+        let resp = read_response(&client);
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.code,
+            response_code::SERVED_BY_APP,
+            "synthesis op must route SERVED_BY_APP even with mutations OFF, got {resp:?}"
+        );
         drop(client);
         h.join().unwrap();
     }

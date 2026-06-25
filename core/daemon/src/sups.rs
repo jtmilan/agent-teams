@@ -82,6 +82,11 @@ impl<V> DaemonSups<V> {
     /// returned `Arc<Mutex<()>>` is what the caller holds across the settle sleep (the
     /// per-pane `Supervisor` map lock is taken only transiently inside each phase, never
     /// across the sleep), so the map lock is never pinned by a sleeping writer.
+    ///
+    /// MEMORY BOUND (MF-A): this lazily INSERTS an entry for `id`, so the caller
+    /// (`handle_split_write`) gates it behind a `contains(id)` existence check — an
+    /// arbitrary peer-supplied unknown id must never leave a permanent entry. The map is
+    /// therefore bounded by distinct REAL pane ids, not by attacker input.
     pub fn write_lock(&self, id: &str) -> Arc<Mutex<()>> {
         self.write_locks
             .lock()
@@ -89,6 +94,13 @@ impl<V> DaemonSups<V> {
             .entry(id.to_string())
             .or_default()
             .clone()
+    }
+
+    /// The number of per-pane write locks currently minted (MF-A memory-bound gauge).
+    /// Used by the handlers tests to assert an unknown id never leaves a permanent
+    /// `write_locks` entry; also a cheap operational count of distinct panes ever written.
+    pub fn write_lock_count(&self) -> usize {
+        self.write_locks.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Lock the inner map, recovering a poisoned lock rather than propagating the

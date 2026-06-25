@@ -527,6 +527,34 @@ pub fn op_requires_mutations(req: &SocketRequest) -> bool {
     }
 }
 
+/// MF-D ROUTING classifier (pure → unit-tested). `true` for the synthesis/orchestration
+/// ops (`Orchestrate`/`Broadcast`/`Handoff`/`Synthesize`/`Delegate`) that WRAP the in-app
+/// synthesizer (design §7) and are therefore NEVER served by the daemon — its accept loop
+/// answers [`response_code::SERVED_BY_APP`] so the GUI re-routes them to the app's own
+/// `handle_socket_request`.
+///
+/// This is a ROUTING FACT independent of `allow_mutations`: the daemon owns no synthesis
+/// machinery, so the served-by-app answer must be given EVEN on a default install
+/// (mutations OFF) and AHEAD of the mutation gate. Otherwise the gate (these ops are also
+/// classified mutating by [`op_requires_mutations`]) fires first and the GUI gets
+/// `MUTATIONS_DISABLED`, which it cannot distinguish from "wrong endpoint" → it never
+/// re-routes (e.g. a harmless `Orchestrate{dispatch:false}` preview). EXHAUSTIVE (no `_`)
+/// so a new `SocketRequest` variant forces an explicit served-vs-local decision here.
+pub fn op_served_by_app(req: &SocketRequest) -> bool {
+    match req {
+        SocketRequest::Orchestrate { .. }
+        | SocketRequest::Broadcast { .. }
+        | SocketRequest::Handoff { .. }
+        | SocketRequest::Synthesize { .. }
+        | SocketRequest::Delegate { .. } => true,
+        SocketRequest::ListLive
+        | SocketRequest::SendInput { .. }
+        | SocketRequest::Focus { .. }
+        | SocketRequest::Attach { .. }
+        | SocketRequest::Detach { .. } => false,
+    }
+}
+
 /// One `{id, task}` entry in an `Orchestrate{dispatch:false}` preview mapping. The
 /// core mirror of the app's private `Dispatch` row — defined HERE so the structured
 /// [`SocketResponse::data`] payload crosses the wire through the shared SSOT and the
@@ -688,6 +716,11 @@ pub mod response_code {
     /// KEPT ALIVE; the caller may issue other ops. Distinct from [`STREAMING`]
     /// (success) and [`PANE_DIED`] (a live-then-dead pane during setup).
     pub const STREAMING_UNAVAILABLE: &str = "STREAMING_UNAVAILABLE";
+    /// The daemon's bounded in-flight connection cap was hit (MF-A). The connection is
+    /// refused WITHOUT spawning a handler thread, so a same-user connection flood (or a
+    /// buggy client) cannot grow daemon threads without limit. The caller may retry once
+    /// existing connections drain.
+    pub const BUSY: &str = "BUSY";
 }
 
 /// MCP runtime config (SIBLING of `state_root`). SAFE defaults: every capability
@@ -1469,6 +1502,27 @@ mod tests {
         assert!(op_requires_mutations(&SocketRequest::Delegate {
             parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1
         }));
+    }
+
+    #[test]
+    fn op_served_by_app_true_only_for_synthesis_ops() {
+        // MF-D routing: the synthesis/orchestration ops are SERVED_BY_APP regardless of
+        // the mutation gate (a routing fact, not a capability grant).
+        assert!(op_served_by_app(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
+        assert!(op_served_by_app(&SocketRequest::Broadcast { text: "t".into() }));
+        assert!(op_served_by_app(&SocketRequest::Handoff {
+            from: "a".into(), to: "b".into(), instruction: "i".into()
+        }));
+        assert!(op_served_by_app(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
+        assert!(op_served_by_app(&SocketRequest::Delegate {
+            parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1
+        }));
+        // Daemon-local / read ops are NOT served by the app.
+        assert!(!op_served_by_app(&SocketRequest::ListLive));
+        assert!(!op_served_by_app(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(!op_served_by_app(&SocketRequest::Focus { id: "w".into() }));
+        assert!(!op_served_by_app(&SocketRequest::Attach { id: "w".into() }));
+        assert!(!op_served_by_app(&SocketRequest::Detach { id: "w".into() }));
     }
 
     #[test]
