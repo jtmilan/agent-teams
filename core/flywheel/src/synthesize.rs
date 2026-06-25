@@ -70,16 +70,16 @@ pub struct PaneTruth {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum TestVerdict {
+pub enum TestVerdict {
     Pass,
     Fail,
     Unverified,
 }
 
 /// The structured outcome of the authoritative test.
-struct TestOutcome {
-    verdict: TestVerdict,
-    body: String,
+pub struct TestOutcome {
+    pub verdict: TestVerdict,
+    pub body: String,
 }
 
 /// The deterministic, machine-derived Bridge verdict — computed BEFORE the LLM synthesizes.
@@ -92,7 +92,7 @@ pub enum BridgeVerdict {
 
 impl BridgeVerdict {
     /// The wire/string form surfaced in the synthesis prompt's MACHINE VERDICT header.
-    fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             BridgeVerdict::Pass => "pass",
             BridgeVerdict::Hold => "hold",
@@ -596,7 +596,7 @@ fn run_capture_cmd(
 }
 
 /// Run the authoritative test(s) for `target`. Verdict precedence is never-false-pass.
-fn run_authoritative_tests(target: &Path) -> TestOutcome {
+pub fn run_authoritative_tests(target: &Path) -> TestOutcome {
     let git_root = target;
     let (manifests, dropped) = resolve_test_suites(git_root);
     if manifests.is_empty() {
@@ -680,7 +680,7 @@ fn run_authoritative_tests(target: &Path) -> TestOutcome {
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[serde(rename_all = "lowercase")]
 #[allow(dead_code)]
-enum Severity {
+pub enum Severity {
     #[default]
     Info,
     Minor,
@@ -689,7 +689,7 @@ enum Severity {
 }
 
 impl Severity {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Severity::Info => "INFO",
             Severity::Minor => "MINOR",
@@ -698,7 +698,7 @@ impl Severity {
         }
     }
     #[allow(dead_code)]
-    fn forces_revision(self) -> bool {
+    pub fn forces_revision(self) -> bool {
         self >= Severity::Major
     }
 }
@@ -707,7 +707,7 @@ impl Severity {
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 #[allow(dead_code)]
-enum CritiqueDomain {
+pub enum CritiqueDomain {
     Security,
     #[serde(alias = "performance")]
     Perf,
@@ -722,7 +722,7 @@ enum CritiqueDomain {
 }
 
 impl CritiqueDomain {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             CritiqueDomain::Security => "security",
             CritiqueDomain::Perf => "perf",
@@ -739,18 +739,18 @@ impl CritiqueDomain {
 /// One cross-domain FINDING a critic posts about the ASSEMBLED diff.
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
 #[allow(dead_code)]
-struct Finding {
+pub struct Finding {
     #[serde(default)]
-    domain: CritiqueDomain,
+    pub domain: CritiqueDomain,
     #[serde(default)]
-    severity: Severity,
+    pub severity: Severity,
     #[serde(rename = "ref", default)]
-    loc: Option<String>,
-    claim: String,
+    pub loc: Option<String>,
+    pub claim: String,
     #[serde(default)]
-    remediation: Option<String>,
+    pub remediation: Option<String>,
     #[serde(default)]
-    in_domain: bool,
+    pub in_domain: bool,
 }
 
 /// Clamp a finding's severity by the POSTING role (the verdict-shaped-claim guard).
@@ -960,30 +960,30 @@ fn run_critique_pass(goal: &str, diff: &str, repo: Option<&Path>) -> Vec<Finding
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ReviewVerdict {
-    decision: String,
-    findings: Vec<ReviewFinding>,
-    calibrated: bool,
-    crap_delta: Option<serde_json::Value>,
+    pub decision: String,
+    pub findings: Vec<ReviewFinding>,
+    pub calibrated: bool,
+    pub crap_delta: Option<serde_json::Value>,
 }
 
 /// One finding in the UI wire shape.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-struct ReviewFinding {
+pub struct ReviewFinding {
     #[serde(default)]
-    severity: String,
+    pub severity: String,
     #[serde(default)]
-    domain: String,
+    pub domain: String,
     #[serde(default)]
-    why: String,
+    pub why: String,
     #[serde(default)]
-    cite: String,
+    pub cite: String,
 }
 
 impl ReviewFinding {
     /// Project the UI-shape finding back onto the internal `Finding`.
     #[allow(dead_code)]
-    fn to_internal(&self) -> Finding {
+    pub fn to_internal(&self) -> Finding {
         let severity = match self.severity.as_str() {
             "block" => Severity::Block,
             "major" => Severity::Major,
@@ -1524,7 +1524,7 @@ fn apply_conflict_escalation(doc: &str, goal: &str, evidence: &str) -> (String, 
 // ═══════════════════════════ prompt builder + routing + provenance ═══════════════════════════
 
 /// Build the fan-in synthesis prompt.
-fn build_synthesis_prompt(
+pub fn build_synthesis_prompt(
     goal: &str,
     docs: &[(String, String)],
     truth: &[PaneTruth],
