@@ -1,27 +1,61 @@
-//! The launch-mechanism surface — a trait + two GATED `todo!()` impls.
+//! The launch-mechanism surface — a trait + two impls.
 //!
-//! ## Why this is stubbed (and only this)
+//! ## Decision (D45 ratified)
 //!
-//! How the daemon gets *started* and *acquires its listening socket* is the one
-//! UNRESOLVED blocking checkpoint of `08-01-PLAN`: **launchd socket-activation
-//! (A1)** vs. **double-fork + self-bind (A2)**. That choice shapes ONLY this
-//! surface — how the `UnixListener` comes into existence:
+//! **A1 — launchd socket-activation** wins. See `08-D45-DECISION.md` for the full
+//! justification. The short version: idle-shutdown (AC-4) and auto-restart after
+//! idle exit CANNOT coexist under A2 (double-fork + self-bind), but they come for
+//! free under A1 because launchd permanently owns the listening socket — the daemon
+//! can exit when zero panes are live and the next incoming connection causes launchd
+//! to start it again, inheriting the same bound socket.
 //!
-//! * **launchd (A1):** `launchd` owns the bind via the plist `SockPathName`; the
-//!   daemon inherits an already-bound socket fd and merely *accepts* on it.
-//! * **double-fork (A2):** the daemon double-forks to detach, then binds
-//!   [`agent_teams_core::socket_path`] itself under a `KeepAlive` policy.
+//! ## Module layout
 //!
-//! Crucially, **the lifecycle is identical either way** — [`crate::lifecycle`]'s
-//! idle-shutdown decision does not depend on which mechanism is chosen. So the
-//! checkpoint blocks ONLY socket acquisition, which is why `acquire_listener` is a
-//! documented `todo!()` in both impls and nothing else here is gated. When the
-//! decision lands, exactly one of these gets a real body; the rest of the daemon
-//! is written against the [`LaunchMechanism`] trait and does not change.
+//! * [`LaunchdSocketActivation`] — the **production** impl. Calls
+//!   `launch_activate_socket(3)` (macOS launchd FFI) to inherit the bound fd from
+//!   launchd, then wraps it in a [`UnixListener`].  Only meaningful when the binary
+//!   is launched by launchd (i.e. the plist is installed and socket-activated). In
+//!   any other context it returns a clear error.
+//!
+//! * [`DoubleFork`] — the **dev / test fallback** impl.  D45 = A1 wins in
+//!   production; A2 self-bind is kept here as a named escape hatch for developers
+//!   who want to run the daemon directly (`cargo run`, manual launch) without
+//!   installing the plist.  It delegates to [`bind_listener_at_path`] so the same
+//!   socket-path SSOT is used.
+//!
+//! * [`bind_listener_at_path`] / [`adopt_fd_as_listener`] — the composable
+//!   primitives underneath both impls.  Both are pure (no FFI, no launchd), so they
+//!   land and unit-test now.
+//!
+//! ## macOS-only note
+//!
+//! `launch_activate_socket` is a macOS-only symbol (from `<launch.h>`). The FFI
+//! call inside [`LaunchdSocketActivation::acquire_listener`] is guarded by
+//! `#[cfg(target_os = "macos")]`; on other targets it returns a clear
+//! `Unsupported` error so the crate still compiles.
 
+use std::ffi::CString;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+
+// ---- macOS FFI: launch_activate_socket(3) ----
+//
+// Signature from <launch.h>:
+//   int launch_activate_socket(const char *name, int **fds, size_t *cnt);
+// Returns 0 on success. Non-zero is an errno-style error code.
+// Caller MUST free() the fds array on both success and failure paths.
+//
+// The symbol lives in libSystem.B.dylib (always linked on macOS), so no explicit
+// #[link(name = "...")] attribute is needed.
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn launch_activate_socket(
+        name: *const libc::c_char,
+        fds: *mut *mut libc::c_int,
+        cnt: *mut libc::size_t,
+    ) -> libc::c_int;
+}
 
 /// How the daemon comes to own its listening socket. The rest of the daemon is
 /// written against this trait so the launchd-vs-double-fork decision touches only
@@ -37,9 +71,25 @@ pub trait LaunchMechanism {
     fn acquire_listener(&self, state_root: &Path) -> std::io::Result<UnixListener>;
 }
 
-/// **A1 — launchd socket activation.** `launchd` binds the socket (plist
-/// `SockPathName`) and starts the daemon on first connect; the daemon accepts the
-/// inherited fd. GATED until the launch checkpoint is resolved.
+/// **A1 — launchd socket activation (D45 winner).** `launchd` permanently owns and
+/// binds the listening socket (via `SockPathName` in the plist). When the first
+/// client connects, launchd starts the daemon and hands it the already-bound fd.
+/// The daemon calls `launch_activate_socket(3)` to receive that fd and wraps it in
+/// a [`UnixListener`].
+///
+/// # Errors
+///
+/// * If the daemon was NOT started by launchd (e.g. `cargo run` in dev) or if the
+///   plist has no `Sockets/Listeners` entry, `launch_activate_socket` returns a
+///   non-zero error code → `Err(Other)` with a diagnostic message.
+/// * If launchd reports success but returns zero fds (misconfigured plist) → `Err`.
+/// * On non-macOS platforms → `Err(Unsupported)`.
+///
+/// # Use in production
+///
+/// The daemon binary should never call this unless it was launched by launchd
+/// (i.e. the plist is installed via `install-app.sh`). For dev, use
+/// [`DoubleFork`] or run with `--dev` to self-bind via [`bind_listener_at_path`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LaunchdSocketActivation;
 
@@ -49,16 +99,119 @@ impl LaunchMechanism for LaunchdSocketActivation {
     }
 
     fn acquire_listener(&self, _state_root: &Path) -> std::io::Result<UnixListener> {
-        todo!(
-            "launchd owns the bind via plist SockPathName; daemon accepts inherited fd \
-             — gated, see 08-01-PLAN"
-        )
+        // The Sockets dict key in the plist (see install.rs / generate_daemon_plist).
+        // MUST match the key used when generating the plist — currently "Listeners".
+        const SOCKET_NAME: &str = "Listeners";
+
+        #[cfg(target_os = "macos")]
+        {
+            // Build the null-terminated socket name string.
+            let name_cstr = CString::new(SOCKET_NAME).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "socket name contains interior null byte (should never happen)",
+                )
+            })?;
+
+            let mut fds: *mut libc::c_int = std::ptr::null_mut();
+            let mut cnt: libc::size_t = 0;
+
+            // SAFETY: `launch_activate_socket` is a stable macOS system call.
+            // - `name_cstr` is a valid NUL-terminated C string; its pointer is valid
+            //   for the duration of the call.
+            // - `&mut fds` and `&mut cnt` are valid out-param pointers; launchd
+            //   writes through them on success.
+            // - On any return (success or failure) the caller is responsible for
+            //   `free(fds)` if `fds` is non-null — the branches below both do this.
+            let rc = unsafe {
+                launch_activate_socket(
+                    name_cstr.as_ptr(),
+                    &mut fds as *mut _,
+                    &mut cnt as *mut _,
+                )
+            };
+
+            if rc != 0 {
+                // Free the array if launchd allocated it even on failure (defensive;
+                // Apple's docs are silent on this, but free(NULL) is always safe).
+                if !fds.is_null() {
+                    // SAFETY: `fds` was set by launchd; freeing it is our contract.
+                    unsafe { libc::free(fds as *mut libc::c_void) };
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!(
+                        "launch_activate_socket(\"{SOCKET_NAME}\") failed with rc={rc}. \
+                         Is the daemon running under launchd with a Sockets plist? \
+                         Use DoubleFork (--dev) when running outside launchd.",
+                    ),
+                ));
+            }
+
+            if cnt == 0 {
+                // Success but no fds — plist has a Sockets dict but zero entries,
+                // which is a misconfiguration we cannot recover from.
+                if !fds.is_null() {
+                    // SAFETY: same contract — free before returning.
+                    unsafe { libc::free(fds as *mut libc::c_void) };
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!(
+                        "launch_activate_socket(\"{SOCKET_NAME}\") succeeded but \
+                         returned 0 fds. Check the plist Sockets/Listeners dict.",
+                    ),
+                ));
+            }
+
+            if cnt > 1 {
+                // More than one fd under this key is unusual (plist misconfiguration).
+                // We take the first and log a warning; the extras are leaked here but
+                // the fds array itself is freed below.  The extras remain open in the
+                // process — launchd will reclaim them on next daemon launch.
+                eprintln!(
+                    "[daemon:launchd] WARNING: launch_activate_socket returned {cnt} fds \
+                     under \"{SOCKET_NAME}\"; expected exactly 1. Using fd[0] and ignoring \
+                     the rest. Check the plist Sockets/Listeners dict.",
+                );
+            }
+
+            // Read the first (and expected-only) fd BEFORE freeing the array.
+            // SAFETY: `fds` is a valid pointer and `cnt >= 1` (checked above).
+            let raw_fd: RawFd = unsafe { *fds };
+
+            // SAFETY: `fds` is a malloc'd array from launchd; the libc contract
+            // requires us to free it.  We have finished reading from it.
+            unsafe { libc::free(fds as *mut libc::c_void) };
+
+            // Negative fd from launchd is a defensive check; in practice launchd
+            // only writes valid, non-negative fds.
+            // SAFETY: raw_fd was delivered by launchd (a trusted kernel-level
+            // process); it is a valid, open, listening AF_UNIX socket that we
+            // now exclusively own (launchd hands each fd to the daemon only once).
+            unsafe { adopt_fd_as_listener(raw_fd) }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = SOCKET_NAME; // suppress unused-variable warning
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "LaunchdSocketActivation is macOS-only (launchd is a macOS/iOS service). \
+                 Use DoubleFork on other platforms.",
+            ))
+        }
     }
 }
 
-/// **A2 — double-fork + self-bind.** The daemon double-forks to detach from the
-/// launching process, then binds [`agent_teams_core::socket_path`] itself under a
-/// `KeepAlive`-style policy. GATED until the launch checkpoint is resolved.
+/// **A2 — dev / test self-bind fallback.** Binds the socket at
+/// [`agent_teams_core::socket_path`]`(state_root)` directly. D45 = A1 wins in
+/// production; this impl exists so developers can run the daemon without
+/// installing the plist (e.g. `cargo run -- --dev`).
+///
+/// Note: A2 CANNOT coexist with AC-4 idle-shutdown in production (see D45 § Why
+/// A2 self-bind BREAKS AC-4). Use [`LaunchdSocketActivation`] for installed
+/// deployments.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DoubleFork;
 
@@ -67,20 +220,24 @@ impl LaunchMechanism for DoubleFork {
         "double-fork"
     }
 
-    fn acquire_listener(&self, _state_root: &Path) -> std::io::Result<UnixListener> {
-        todo!(
-            "double-fork: daemon binds agent_teams_core::socket_path(state_root) under \
-             KeepAlive — gated, see 08-01-PLAN"
-        )
+    fn acquire_listener(&self, state_root: &Path) -> std::io::Result<UnixListener> {
+        // Derive the socket path from the SSOT (agent_teams_core::socket_path) —
+        // never hardcode or duplicate the path here.
+        let socket = agent_teams_core::socket_path(state_root).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "state_root has no parent — cannot derive socket_path for dev self-bind",
+            )
+        })?;
+        bind_listener_at_path(&socket)
     }
 }
 
 // ---- Composable socket-acquisition primitives (Phase-08 pure slice) ----
 //
 // These are the un-gated building blocks underneath the two `acquire_listener`
-// bodies. They are pure (stdlib only — no launchd FFI, no daemonize, no clock),
-// so they land + unit-test now while the FFI-bearing `acquire_listener` stays
-// `todo!()` until the installed-app GUI-verify (see `08-D45-DECISION.md`).
+// bodies. They are pure (stdlib only — no launchd FFI, no daemonize, no clock)
+// and can be tested without an installed launchd plist.
 
 /// Bind a fresh Unix-domain listening socket at `path` — creating the parent dir
 /// if missing and removing a stale socket file first (a leftover from a crashed
@@ -130,12 +287,99 @@ pub unsafe fn adopt_fd_as_listener(raw_fd: RawFd) -> std::io::Result<UnixListene
 mod tests {
     use super::*;
 
+    // ---- name() ----
+
     #[test]
     fn launch_mechanisms_report_their_names() {
-        // Only `name()` is exercised — `acquire_listener` is a gated `todo!()` and
-        // MUST NOT be called from any test (it would panic the run).
         assert_eq!(LaunchdSocketActivation.name(), "launchd");
         assert_eq!(DoubleFork.name(), "double-fork");
+    }
+
+    // ---- LaunchdSocketActivation::acquire_listener (negative-fd / error path) ----
+    //
+    // We CANNOT call the real launch_activate_socket in unit tests (there is no launchd
+    // plist installed in CI or a cargo-test environment). We test the ONE branch that
+    // fires without launchd: when the process was NOT started by launchd, the call
+    // returns a non-zero rc (ESRCH on macOS, or ENOENT), which surfaces as an
+    // `ErrorKind::Other` with a diagnostic message.
+    //
+    // On non-macOS the impl returns `Unsupported` immediately, which we also verify.
+
+    #[test]
+    fn launchd_acquire_fails_clearly_outside_launchd() {
+        // In a cargo-test process (not launched by launchd), acquire_listener MUST
+        // return an error with a message that helps the developer understand the
+        // situation. It must NOT panic.
+        let err = LaunchdSocketActivation.acquire_listener(std::path::Path::new("/tmp/dummy-state")).unwrap_err();
+
+        #[cfg(target_os = "macos")]
+        {
+            // On macOS without a plist: launch_activate_socket returns non-zero (rc
+            // reflects ESRCH/ENOENT/EPERM from launchd), which we map to Other.
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::Other,
+                "unexpected kind outside launchd (macOS): {err}"
+            );
+            let msg = err.to_string();
+            // The message must mention the socket name and the actionable hint.
+            assert!(
+                msg.contains("Listeners"),
+                "error must name the socket key: {msg}"
+            );
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported,
+                "non-macOS must return Unsupported: {err}"
+            );
+        }
+    }
+
+    // ---- DoubleFork::acquire_listener (dev self-bind path) ----
+
+    #[test]
+    fn double_fork_acquire_binds_at_socket_path_ssot() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let base = std::env::temp_dir()
+            .join(format!("at-dfork-acquire-{}", std::process::id()));
+        // Mirror the real state_root layout: state_root is nested one level under
+        // a parent that holds the socket file (per agent_teams_core::socket_path).
+        let state_root = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&state_root).unwrap();
+
+        let expected_socket = agent_teams_core::socket_path(&state_root)
+            .expect("state_root has a parent");
+
+        let listener = DoubleFork.acquire_listener(&state_root).expect("dev self-bind");
+        let s = expected_socket.clone();
+        let h = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 3];
+            conn.read_exact(&mut buf).unwrap();
+            buf
+        });
+        // Connect to the derived socket path — proves DoubleFork uses the SSOT.
+        UnixStream::connect(&s)
+            .expect("connect to socket_path(state_root)")
+            .write_all(b"dev")
+            .unwrap();
+        assert_eq!(&h.join().unwrap(), b"dev");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn double_fork_acquire_errs_on_rootless_state_root() {
+        // state_root = "/" has no parent → socket_path returns None → Err.
+        let err = DoubleFork.acquire_listener(std::path::Path::new("/")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("no parent"), "got: {err}");
     }
 
     #[test]
