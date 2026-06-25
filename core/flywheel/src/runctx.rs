@@ -84,6 +84,20 @@ impl RunContext {
         RunContext { run_id, cancel: Arc::new(AtomicBool::new(false)), workers: Vec::new(), manifest, emitter, repo_root }
     }
 
+    /// Like [`new`](Self::new) but adopts a CALLER-owned cancel flag instead of minting one — so a
+    /// host (e.g. the GUI's `AppState.delegate_cancel`, flipped by a `delegate_stop` command) and
+    /// this context share ONE kill-switch. `cancel_handle()` then returns a clone of that same Arc.
+    pub fn new_with_cancel(
+        run_id: impl Into<String>,
+        repo_root: impl Into<PathBuf>,
+        emitter: Box<dyn DynEmitter>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        let mut ctx = Self::new(run_id, repo_root, emitter);
+        ctx.cancel = cancel;
+        ctx
+    }
+
     /// A clone of the kill-switch the caller can flip (SIGINT handler, deadline watchdog).
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
@@ -133,7 +147,10 @@ impl RunContext {
         }
 
         cmd.current_dir(&wt.cwd)
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            // Resolve harness binaries via the parity'd PATH (login-shell + Homebrew/cargo/local-bin),
+            // NOT a bare inherited PATH — a GUI host launched from the macOS dock has a minimal launchd
+            // PATH that would not find claude/git/gh/cursor (the same fix synthesize's escalation needs).
+            .env("PATH", crate::gitutil::harness_path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
