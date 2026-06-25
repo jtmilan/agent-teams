@@ -26,13 +26,18 @@
 //!
 //! ## Module map
 //!
-//! * [`lifecycle`] — pure idle-shutdown decision (AC-4 core).
-//! * [`runstate`] — the daemon's durable run-state file (sibling of `state_root`).
-//! * [`launch`]    — the launch-mechanism trait + two GATED `todo!()` impls.
-//! * [`sups`]      — the live-pane map placeholder whose `len()` feeds [`lifecycle`].
-//! * [`reattach`] — the pure re-attach-vs-cold-resume partition (AC-2/AC-6).
-//! * [`install`]  — LaunchAgent plist generation for A1 socket-activation (D45).
+//! * [`lifecycle`]  — pure idle-shutdown decision (AC-4 core).
+//! * [`idle_tick`]  — real-time idle-tick driver: owns the clock, calls `lifecycle`
+//!                    on a configurable interval, fires `on_shutdown` when the grace
+//!                    elapses (08-T8).
+//! * [`runstate`]   — the daemon's durable run-state file (sibling of `state_root`).
+//! * [`launch`]     — the launch-mechanism trait + A1 launchd impl (real
+//!                    `launch_activate_socket` FFI, D45 / 08-T2) + A2 dev self-bind.
+//! * [`sups`]       — the live-pane map placeholder whose `len()` feeds [`lifecycle`].
+//! * [`reattach`]   — the pure re-attach-vs-cold-resume partition (AC-2/AC-6).
+//! * [`install`]    — LaunchAgent plist generation for A1 socket-activation (D45).
 
+pub mod idle_tick;
 pub mod install;
 pub mod launch;
 pub mod lifecycle;
