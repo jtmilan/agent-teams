@@ -5693,6 +5693,14 @@ struct PaneReady {
     /// writing its whole report, not just paused mid-output (07-02 completion sentinel).
     complete: bool,
     dead: bool,
+    /// 07-T3 commit-timing gate: true iff the pane's `agent-teams/<id>` branch carries
+    /// ≥1 commit past its fork-point with HEAD. A code-wave pane writes "## BOUNDARIES"
+    /// BEFORE completing its `git commit`, so `complete` alone is an insufficient settle
+    /// signal — the two-wave assembler would fire on an empty branch. The frontend uses
+    /// this flag to hold the settle until the commit is actually present. Verify-wave
+    /// panes do not commit, so the flag is `false` for them; the settle predicate
+    /// (`isCodeWavePaneSettled`) skips the commit check for non-code-wave panes.
+    committed: bool,
 }
 
 /// Self-healing fan-in (operator-hit, 2026-06-09): a pane still chewing on a PRIOR
@@ -5759,6 +5767,27 @@ fn compute_pane_ready(state: &AppState, dirp: &Path) -> Vec<PaneReady> {
             .map(|id| sups.get_mut(id).map(|s| !s.is_alive()).unwrap_or(true))
             .collect()
     }; // registry lock dropped here — ALL file work below is lock-free
+    // 07-T3 commit-timing gate: resolve git_root ONCE (lock-free; meta is already
+    // snapshotted at spawn — reading it here under a short lock is µs and safe outside
+    // the sups hold). Preferred source: the first pane's registered git_root from AppState.meta
+    // (exact repo, even in a detached worktree). Fallback: climb two levels from the run dir
+    // (<repo>/bridge/<label> → parent → parent == repo root). Used by `panes_with_commits`
+    // to check whether each pane's `agent-teams/<id>` branch has ≥1 commit past its fork-point.
+    let git_root: Option<PathBuf> = {
+        let m = state.meta.lock().unwrap();
+        panes
+            .iter()
+            .find_map(|id| m.get(id).and_then(|o| o.as_ref()).map(|(g, _)| g.clone()))
+    }
+    .or_else(|| dirp.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
+    // committed set: the pane ids whose `agent-teams/<id>` branch carries ≥1 commit past
+    // the fork-point with HEAD. Pure git reads, lock-free. Empty when git_root is absent
+    // (no repo, recon-only run) — the settle predicate then treats committed=false for all,
+    // which is correct: no code-wave commit barrier can fire without a git repo.
+    let committed_set: std::collections::HashSet<String> = git_root
+        .as_deref()
+        .map(|gr| panes_with_commits(gr, &panes).into_iter().collect())
+        .unwrap_or_default();
     panes
         .into_iter()
         .zip(dead)
@@ -5773,7 +5802,8 @@ fn compute_pane_ready(state: &AppState, dirp: &Path) -> Vec<PaneReady> {
                 std::fs::read_to_string(dirp.join(format!("{id}.md"))).unwrap_or_default();
             let bytes = content.len() as u64;
             let complete = content.contains("## BOUNDARIES");
-            PaneReady { id, bytes, complete, dead }
+            let committed = committed_set.contains(&id);
+            PaneReady { id, bytes, complete, dead, committed }
         })
         .collect()
 }
@@ -16572,11 +16602,11 @@ mod socket_seam_tests {
     fn verify_dispatched_classifies_each_pane() {
         use VerifyStatus::*;
         let rows = vec![
-            PaneReady { id: "p0".into(), bytes: 2000, complete: true, dead: false }, // Ok
-            PaneReady { id: "p1".into(), bytes: 30, complete: true, dead: false },    // Empty (< min)
-            PaneReady { id: "p2".into(), bytes: 500, complete: false, dead: false },  // no BOUNDARIES
-            PaneReady { id: "p3".into(), bytes: 0, complete: false, dead: false },    // never wrote
-            PaneReady { id: "p4".into(), bytes: 0, complete: false, dead: true },     // missing + dead
+            PaneReady { id: "p0".into(), bytes: 2000, complete: true, dead: false, committed: false }, // Ok
+            PaneReady { id: "p1".into(), bytes: 30, complete: true, dead: false, committed: false },    // Empty (< min)
+            PaneReady { id: "p2".into(), bytes: 500, complete: false, dead: false, committed: false },  // no BOUNDARIES
+            PaneReady { id: "p3".into(), bytes: 0, complete: false, dead: false, committed: false },    // never wrote
+            PaneReady { id: "p4".into(), bytes: 0, complete: false, dead: true, committed: false },     // missing + dead
         ];
         let v = verify_dispatched(&rows);
         assert_eq!(v[0].status, Ok);
@@ -16594,10 +16624,10 @@ mod socket_seam_tests {
         // key on these exact strings — pin them so a VerifyStatus rename can't silently
         // change the wire contract.
         let rows = vec![
-            PaneReady { id: "p0".into(), bytes: 2000, complete: true, dead: false },
-            PaneReady { id: "p1".into(), bytes: 30, complete: true, dead: false },
-            PaneReady { id: "p2".into(), bytes: 500, complete: false, dead: false },
-            PaneReady { id: "p3".into(), bytes: 0, complete: false, dead: true },
+            PaneReady { id: "p0".into(), bytes: 2000, complete: true, dead: false, committed: false },
+            PaneReady { id: "p1".into(), bytes: 30, complete: true, dead: false, committed: false },
+            PaneReady { id: "p2".into(), bytes: 500, complete: false, dead: false, committed: false },
+            PaneReady { id: "p3".into(), bytes: 0, complete: false, dead: true, committed: false },
         ];
         let w = pane_verdicts_wire(&rows);
         let by: std::collections::HashMap<&str, &PaneVerdictWire> =
