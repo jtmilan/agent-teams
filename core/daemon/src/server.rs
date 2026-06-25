@@ -62,11 +62,12 @@ use supervisor::subscribers::{subscribe_to, Subscription, DEFAULT_SUB_CAPACITY};
 /// (the slice-2 await window). Delta latency is bounded by one interval.
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Idle deadline while subscriptions are active (§6): if NO request arrives AND NO delta
-/// is produced for this long, the connection is closed (and all its subscriptions
-/// dropped). Distinct from [`FAST_OP_TIMEOUT`] (the await-a-request window). A pane that
-/// is actively streaming resets the deadline on every delta, so this only fires on a
-/// genuinely idle subscription.
+/// Idle window while subscriptions are active (§6): if NO request arrives AND NO delta is
+/// produced for this long, the connection emits a `keepalive` liveness probe (NOT a close)
+/// — a healthy connection to a merely-quiet pane must survive, so only a peer that has
+/// GONE (the probe write fails) is reaped. Distinct from [`FAST_OP_TIMEOUT`] (the
+/// await-a-request window). A pane that is actively streaming resets the window on every
+/// delta, so the probe only fires on a genuinely idle subscription.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Cap on a single request line so a same-user peer that never sends a newline can't
@@ -167,9 +168,10 @@ where
 trait ConnRouter {
     /// Route a one-shot op (everything EXCEPT `Attach`/`Detach`) to a response.
     fn one_shot(&self, req: SocketRequest) -> SocketResponse;
-    /// `Attach`: atomically snapshot + register pane `id` under `key`. Default
-    /// `Unavailable` (closure routers don't stream).
-    fn attach(&self, _id: &str, _key: u64) -> AttachResult {
+    /// `Attach`: atomically snapshot + register pane `id` (the subscription key is minted
+    /// process-globally inside the registry, not by the connection). Default `Unavailable`
+    /// (closure routers don't stream).
+    fn attach(&self, _id: &str) -> AttachResult {
         AttachResult::Unavailable
     }
     /// Is pane `id` still alive? Used to distinguish a `PANE_DIED` close from an
@@ -210,7 +212,7 @@ impl<V: PaneWrite + PaneStream> ConnRouter for SupRouter<V> {
         route_request(&self.sups, req)
     }
 
-    fn attach(&self, id: &str, key: u64) -> AttachResult {
+    fn attach(&self, id: &str) -> AttachResult {
         // LOCK SHEDDING (mirror `handle_read_output`): under the map lock, gate liveness
         // and clone the two O(1) per-pane handles, then DROP the map lock. The
         // snapshot-copy + register happens off the map lock, under buffer→subscriber only.
@@ -226,11 +228,15 @@ impl<V: PaneWrite + PaneStream> ConnRouter for SupRouter<V> {
             Some(None) | None => return AttachResult::PaneDied, // present-but-dead, or absent
         };
         // Map lock released. ATOMIC snapshot+register under buffer→subscriber (§4): the
-        // first delta is GUARANTEED contiguous with the snapshot baseline. A TOCTOU where
-        // the pane is removed between the gate and here self-heals — the reader's
-        // close-on-exit makes the subscription's channel disconnect → PANE_DIED frame.
-        let sub = subscribe_to(&buf, &subs, key, DEFAULT_SUB_CAPACITY);
-        AttachResult::Ok(sub)
+        // first delta is GUARANTEED contiguous with the snapshot baseline. The
+        // attach-vs-reader-death race (liveness gated `true` above but the reader thread
+        // exited before we register) is closed INSIDE `subscribe_to`: it checks the set's
+        // dead flag under the subscriber lock and returns `None` → PANE_DIED, never a
+        // silent never-closing zombie subscription.
+        match subscribe_to(&buf, &subs, DEFAULT_SUB_CAPACITY) {
+            Some(sub) => AttachResult::Ok(sub),
+            None => AttachResult::PaneDied,
+        }
     }
 
     fn pane_alive(&self, id: &str) -> bool {
@@ -294,7 +300,6 @@ fn handle_conn<R: ConnRouter>(mut stream: UnixStream, state_root: &Path, router:
     let mut read_stream = stream.try_clone().expect("clone unix stream for read");
     let mut pending: Vec<u8> = Vec::new();
     let mut active: Vec<ActiveSub> = Vec::new();
-    let mut next_key: u64 = 0;
     let mut last_activity = Instant::now();
 
     loop {
@@ -330,7 +335,6 @@ fn handle_conn<R: ConnRouter>(mut stream: UnixStream, state_root: &Path, router:
                         state_root,
                         &mut stream,
                         &mut active,
-                        &mut next_key,
                     ) {
                         return; // a write failed (peer gone) → reap connection + all subs
                     }
@@ -344,9 +348,17 @@ fn handle_conn<R: ConnRouter>(mut stream: UnixStream, state_root: &Path, router:
             return;
         }
 
-        // Idle deadline while streaming: no request AND no delta for the window → close.
+        // Idle deadline while streaming: no request AND no delta for the window. Do NOT
+        // reap a HEALTHY connection whose subscribed panes are merely quiet (agent panes sit
+        // idle far longer than the window — reaping them would churn re-attach + waste a
+        // snapshot copy every cycle). Instead emit a keepalive probe: a write FAILURE
+        // (peer gone, or a non-reading peer whose socket buffer filled → write timeout)
+        // reaps the connection; a SUCCESSFUL probe proves liveness and resets the deadline.
         if !active.is_empty() && last_activity.elapsed() >= STREAM_IDLE_TIMEOUT {
-            return;
+            if !write_frame(&mut stream, &StreamFrame::keepalive()) {
+                return;
+            }
+            last_activity = Instant::now();
         }
     }
 }
@@ -411,7 +423,6 @@ fn handle_request_line<R: ConnRouter>(
     state_root: &Path,
     stream: &mut UnixStream,
     active: &mut Vec<ActiveSub>,
-    next_key: &mut u64,
 ) -> bool {
     let req = match serde_json::from_str::<SocketRequest>(line.trim_end()) {
         Ok(r) => r,
@@ -448,7 +459,7 @@ fn handle_request_line<R: ConnRouter>(
     }
 
     match req {
-        SocketRequest::Attach { id } => handle_attach(&id, router, stream, active, next_key),
+        SocketRequest::Attach { id } => handle_attach(&id, router, stream, active),
         SocketRequest::Detach { id } => handle_detach(&id, stream, active),
         other => {
             // MF-A panic boundary: a one-shot handler panic is caught so it can never
@@ -477,16 +488,13 @@ fn handle_attach<R: ConnRouter>(
     router: &R,
     stream: &mut UnixStream,
     active: &mut Vec<ActiveSub>,
-    next_key: &mut u64,
 ) -> bool {
     // Re-attach: drop any existing subscription for this pane (Drop deregisters it) so the
     // client gets a single fresh snapshot rather than two overlapping subscriptions.
     if let Some(pos) = active.iter().position(|a| a.pane_id == id) {
         active.remove(pos);
     }
-    let key = *next_key;
-    *next_key += 1;
-    match router.attach(id, key) {
+    match router.attach(id) {
         AttachResult::Ok(sub) => {
             let Subscription { baseline, snapshot, key: sub_key, rx, registry } = sub;
             // TRACK the subscription FIRST: if a frame write below fails (peer gone), the
@@ -541,10 +549,16 @@ fn drain_subscriptions<R: ConnRouter>(
     router: &R,
     last_activity: &mut Instant,
 ) -> bool {
-    let mut i = 0;
-    while i < active.len() {
-        let mut removed = false;
-        loop {
+    // ROUND-ROBIN (fairness): each outer pass takes AT MOST ONE frame from every
+    // subscription before revisiting the first, then repeats until a whole pass yields
+    // nothing. A hot/backlogged sub can no longer monopolize the drain and delay a
+    // sibling's pending delta — or, worse, a sibling's OVERFLOW/PANE_DIED error frame —
+    // for the duration of its backlog. Terminates: each pass makes bounded progress, and a
+    // sub is either emptied (Empty) or removed (Disconnected) eventually.
+    loop {
+        let mut progressed = false;
+        let mut i = 0;
+        while i < active.len() {
             match active[i].rx.try_recv() {
                 Ok(delta) => {
                     let frame = StreamFrame::delta(
@@ -557,14 +571,24 @@ fn drain_subscriptions<R: ConnRouter>(
                         return false;
                     }
                     *last_activity = Instant::now();
+                    progressed = true;
+                    i += 1; // one frame this pass → move on to the next sub (round-robin)
                 }
-                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => i += 1,
                 Err(TryRecvError::Disconnected) => {
-                    // The sender(s) dropped: either the reader's close-on-death cleared the
-                    // registry (pane gone) or the reader dropped THIS sub on overflow (pane
-                    // still alive). Distinguish via liveness (the connection MAY take the
-                    // map lock; only the reader fan-out may not).
-                    let (c, detail) = if router.pane_alive(&active[i].pane_id) {
+                    // The sender(s) dropped: either the reader's close-on-death marked the
+                    // registry DEAD (pane gone) or the reader dropped THIS sub on overflow
+                    // (pane still alive). The AUTHORITATIVE death signal is the registry's
+                    // `dead` flag the reader sets the instant it exits — checked FIRST, since
+                    // `pane_alive` (child `try_wait`) LAGS PTY-EOF and would misclassify a
+                    // just-died pane as OVERFLOW. Fall back to liveness only when not dead
+                    // (the connection MAY take the map lock; only the reader fan-out may not).
+                    let reader_gone = active[i]
+                        .registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_dead();
+                    let (c, detail) = if !reader_gone && router.pane_alive(&active[i].pane_id) {
                         (
                             frame_code::OVERFLOW,
                             "subscription dropped (slow consumer); re-attach for a fresh snapshot",
@@ -578,13 +602,13 @@ fn drain_subscriptions<R: ConnRouter>(
                     if !write_frame(stream, &frame) {
                         return false;
                     }
-                    removed = true;
-                    break;
+                    progressed = true;
+                    // do NOT increment i: the Vec shifted, so index `i` now holds the next sub.
                 }
             }
         }
-        if !removed {
-            i += 1;
+        if !progressed {
+            break;
         }
     }
     true
@@ -732,7 +756,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::thread;
-    use supervisor::subscribers::{close_subscribers, push_and_fanout, SubscriberHandle, SubscriberSet};
+    use supervisor::subscribers::{
+        close_subscribers, overflow_drop_subscribers, push_and_fanout, SubscriberHandle,
+        SubscriberSet,
+    };
     use supervisor::PaneBuffer;
 
     /// A cheap pane stand-in (the slice-1 handlers' `FakePane`): records PTY writes in
@@ -849,10 +876,17 @@ mod tests {
             close_subscribers(&self.subs);
         }
         /// Mimic the reader DROPPING this slow subscription on overflow (MF-B): the sender
-        /// is dropped while the pane stays ALIVE — the connection should emit OVERFLOW, not
-        /// PANE_DIED.
+        /// is dropped while the pane stays ALIVE and the set is NOT marked dead — the
+        /// connection should emit OVERFLOW, not PANE_DIED.
         fn overflow_drop(&self) {
-            close_subscribers(&self.subs);
+            overflow_drop_subscribers(&self.subs);
+        }
+        /// Mimic the attach-vs-death RACE: the PTY reader thread has exited (close_all → the
+        /// registry is marked dead) but the child has not been reaped yet, so `is_alive()`
+        /// still races `true`. An `Attach` in this window must NOT register a zombie — it
+        /// must observe the dead set and return PANE_DIED.
+        fn reader_exited_child_lingers(&self) {
+            close_subscribers(&self.subs); // dead set, but `alive` stays true
         }
     }
     impl PaneWrite for StreamFakePane {
@@ -1204,6 +1238,38 @@ mod tests {
     }
 
     #[test]
+    fn midstream_death_classifies_pane_died_even_when_liveness_lags() {
+        // The split-brain misclassification fix: the reader exits (registry marked dead) but
+        // the child isn't reaped yet so `pane_alive()` still races TRUE. The dropped
+        // subscription must still close with PANE_DIED (the authoritative `dead` flag), NOT a
+        // spurious OVERFLOW ("re-attach for a fresh snapshot") on a genuinely dead pane.
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
+        let pane = StreamFakePane::new("claude");
+        sups.insert("ws", pane.clone());
+        let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
+        let mut lines = Lines::new(&client);
+
+        send_request(&mut client, &SocketRequest::Attach { id: "ws".into() });
+        assert_eq!(lines.next()["code"], response_code::STREAMING);
+        assert_eq!(lines.next()["frame"], "snapshot");
+
+        // Reader exits (dead registry) but liveness still reads true (child not reaped).
+        pane.reader_exited_child_lingers();
+        assert!(pane.clone().is_alive(), "precondition: liveness lags the reader exit");
+        let err = lines.next();
+        assert_eq!(err["frame"], "error");
+        assert_eq!(
+            err["code"],
+            crate::frames::code::PANE_DIED,
+            "dead registry → PANE_DIED even though pane_alive() still races true"
+        );
+        drop(lines);
+        drop(client);
+        h.join().unwrap();
+    }
+
+    #[test]
     fn multiplex_detach_removes_one_subscription_others_persist() {
         // Two subscriptions on ONE connection (§5 Q1). Detach ws1 → its feed produces no
         // frame; ws2 keeps streaming. Proven by feeding ws1 THEN ws2 and getting ws2's delta
@@ -1270,6 +1336,80 @@ mod tests {
         assert_eq!(d["frame"], "delta");
         assert_eq!(d["id"], "ws2");
         assert_eq!(frame_data(&d), b"still here");
+        drop(lines);
+        drop(client);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn two_connections_same_pane_one_closes_other_keeps_streaming() {
+        // The cross-connection key-collision regression (the slice's headline isolation
+        // guarantee). TWO independent connections attach the SAME pane (the AC-6 app-restart
+        // overlap: an old connection lingers while a new one re-attaches). The pane's
+        // SubscriberSet is SHARED across both. When connection A closes, its ActiveSub::drop
+        // deregisters ONLY A's globally-unique key — connection B's subscriber must survive
+        // and keep receiving deltas. (With the old per-connection key=0 both would collide
+        // and A's close would tear down B → a spurious OVERFLOW frame on B.)
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
+        let pane = StreamFakePane::new("claude");
+        sups.insert("ws", pane.clone());
+
+        let (mut client_a, ha) = spawn_stream_handler(state_root.clone(), Arc::clone(&sups));
+        let (mut client_b, hb) = spawn_stream_handler(state_root, Arc::clone(&sups));
+        let mut lines_b = Lines::new(&client_b);
+
+        // Both connections attach the same pane.
+        send_request(&mut client_a, &SocketRequest::Attach { id: "ws".into() });
+        let mut lines_a = Lines::new(&client_a);
+        assert_eq!(lines_a.next()["code"], response_code::STREAMING);
+        assert_eq!(lines_a.next()["frame"], "snapshot");
+        send_request(&mut client_b, &SocketRequest::Attach { id: "ws".into() });
+        assert_eq!(lines_b.next()["code"], response_code::STREAMING);
+        assert_eq!(lines_b.next()["frame"], "snapshot");
+
+        // Connection A fully closes; join its handler so the ActiveSub::drop deregister
+        // (key A only) has definitely run before we feed the pane.
+        drop(lines_a);
+        drop(client_a);
+        ha.join().unwrap();
+
+        // The pane is alive and B is still subscribed → B receives the delta. If A's close
+        // had collaterally torn down B, B would instead get an OVERFLOW error frame here.
+        pane.feed(b"to-B");
+        let d = lines_b.next();
+        assert_eq!(d["frame"], "delta", "B still streams after A closed: {d}");
+        assert_eq!(d["id"], "ws");
+        assert_eq!(frame_data(&d), b"to-B");
+
+        drop(lines_b);
+        drop(client_b);
+        hb.join().unwrap();
+    }
+
+    #[test]
+    fn attach_racing_reader_exit_is_pane_died_not_a_zombie() {
+        // The attach-vs-reader-death race: the registry is DEAD (reader thread exited) but
+        // the pane's `is_alive()` still races `true` (child not yet reaped). Attach's
+        // liveness gate passes, but subscribe_to observes the dead set under the subscriber
+        // lock and refuses → PANE_DIED, NOT a silent never-closing zombie subscription.
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
+        let pane = StreamFakePane::new("claude");
+        pane.reader_exited_child_lingers(); // dead registry, alive() still true
+        assert!(pane.clone().is_alive(), "the race precondition: liveness still reads true");
+        sups.insert("ws", pane);
+        let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
+        let mut lines = Lines::new(&client);
+
+        send_request(&mut client, &SocketRequest::Attach { id: "ws".into() });
+        let resp = lines.next();
+        assert_eq!(resp["ok"], false, "must not half-upgrade onto a dead registry: {resp}");
+        assert_eq!(resp["code"], response_code::PANE_DIED);
+
+        // Connection survives — a follow-up request still works.
+        send_request(&mut client, &SocketRequest::ListLive);
+        assert_eq!(lines.next()["ok"], true);
         drop(lines);
         drop(client);
         h.join().unwrap();

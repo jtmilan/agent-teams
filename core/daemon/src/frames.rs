@@ -45,6 +45,11 @@ pub enum StreamFrame {
         code: String,
         detail: String,
     },
+    /// A liveness probe the server emits on an idle streaming tick INSTEAD of closing a
+    /// connection whose subscribed panes are simply quiet (agent panes idle far longer than
+    /// the idle window). Carries no pane data; a client treats it as "still alive" and need
+    /// not act. A write failure on the probe reaps a genuinely gone/wedged peer.
+    Keepalive,
 }
 
 /// Frame `code` strings (distinct from the request/response `response_code`s).
@@ -87,6 +92,11 @@ impl StreamFrame {
             code: code.to_string(),
             detail: detail.to_string(),
         }
+    }
+
+    /// Build the idle-tick `keepalive` liveness probe.
+    pub fn keepalive() -> Self {
+        StreamFrame::Keepalive
     }
 }
 
