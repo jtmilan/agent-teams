@@ -31,6 +31,10 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use supervisor::{add_worktree, freshen_worktree, remove_worktree, Harness, Supervisor, WorkspaceSpec};
+// 08-T4: the daemon-owned live-pane map abstraction. `DaemonSups` (== `DaemonSups<Supervisor>`)
+// replaces the raw `Mutex<HashMap<String, Supervisor>>` as `AppState.sups`, running in-process in
+// this slice (the daemon is not yet the socket server — Sub-build 3).
+use agent_teams_daemon::sups::DaemonSups;
 use tauri::{Emitter, Manager};
 
 // P10.1/P10.3 — InsForge dashboard emitter (additive, default-OFF, fail-soft; the ONLY new
@@ -41,6 +45,11 @@ use tauri::{Emitter, Manager};
 // `emit_consolidated_artifact`.
 #[cfg(feature = "delegate-live")]
 mod insforge_emit;
+
+// 08-T4: the GUI's dial-the-daemon seam. STUBS in this slice (the daemon is not yet the
+// socket server — Sub-build 3); each fn errors so a caller falls back to the in-process
+// `DaemonSups`. Present now so Sub-build 3 fills the bodies, not the call sites.
+mod daemon_client;
 
 /// A delegation run is considered STALE (possibly a hung controller thread) when this many ms pass
 /// with NO heartbeat (no `say_back` progress line AND no worker-stdout flush). The HUD surfaces it and
@@ -65,7 +74,15 @@ struct InFlight {
 }
 
 struct AppState {
-    sups: Mutex<HashMap<String, Supervisor>>,
+    // 08-T4: the daemon-owned live-pane map (the relocated owner of the PTY master fds).
+    // `DaemonSups` wraps the same `Mutex<HashMap<String, Supervisor>>` internally and runs
+    // IN-PROCESS in this slice — the type move is what lets Sub-build 3's daemon socket
+    // server own it without re-touching every pane-resolution site. Its API preserves the
+    // exact lock discipline these commands relied on: `with_mut`/`with_snapshot` run a
+    // closure under ONE lock then release it (keystroke-ordering writes stay sync; the
+    // settle-sleeps never hold the lock), and `with_snapshot` returns a cheap `output_handle`
+    // so `read_output_delta` keeps shedding the registry lock before the per-pane delta copy.
+    sups: DaemonSups,
     // id -> Some((git_root, worktree_root)) for cleanup on close; None = ran in
     // the folder directly (not a git repo → no worktree to remove).
     meta: Mutex<HashMap<String, Option<(PathBuf, PathBuf)>>>,
@@ -983,7 +1000,7 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
     // Kill-on-replace (perf-review F1): commands left the main thread (async attr), so a
     // same-id insert can no longer assume the old Supervisor was closed first. Dropping
     // it without kill() would orphan a live harness process on a shared PTY/worktree.
-    if let Some(mut old) = state.sups.lock().unwrap().insert(ps.id.clone(), sup) {
+    if let Some(mut old) = state.sups.insert(ps.id.clone(), sup) {
         old.kill();
     }
     state.meta.lock().unwrap().insert(ps.id.clone(), wt_meta);
@@ -1054,7 +1071,7 @@ fn spawn_workspace(
     force_fresh: Option<bool>,
 ) -> Result<SpawnResult, String> {
     let is_reopen = resume.unwrap_or(false);
-    let already_live = state.sups.lock().unwrap().contains_key(&id);
+    let already_live = state.sups.contains(&id);
 
     // Admission gate (D33): only fresh creates (not reopen-of-live) are capped. At or
     // over the cap → enqueue and return the queue position instead of spawning. A
@@ -1071,7 +1088,7 @@ fn spawn_workspace(
             }
         }
         let live: std::collections::HashSet<String> =
-            state.sups.lock().unwrap().keys().cloned().collect();
+            state.sups.live_ids().into_iter().collect();
         let wc = working_count(&state.state_root, &live);
         let max = *state.max_concurrent.lock().unwrap();
         if !admit_decision(wc, max) {
@@ -1220,7 +1237,7 @@ fn mcp_http_reveal_token(state: tauri::State<AppState>) -> Result<String, String
 /// (async): `remove_worktree` is a git subprocess + `remove_dir_all` is disk I/O.
 #[tauri::command(async)]
 fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), String> {
-    if let Some(mut sup) = state.sups.lock().unwrap().remove(&id) {
+    if let Some(mut sup) = state.sups.remove(&id) {
         sup.kill();
     }
     if let Some(Some((git_root, wt_root))) = state.meta.lock().unwrap().remove(&id) {
@@ -1329,21 +1346,20 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
     // pane with no banner just gets an Esc on an empty input box (no-op). cursor/codex/etc.
     // are unaffected (their submit quirks are handled by the split-write below).
     let needs_prime = {
-        let is_claude = {
-            let m = state.sups.lock().unwrap();
-            matches!(m.get(id).map(|s| s.harness), Some(Harness::Claude))
-        };
+        let is_claude = matches!(
+            state.sups.with_snapshot(id, |s| s.harness),
+            Some(Harness::Claude)
+        );
         is_claude && state.claude_primed.lock().unwrap().insert(id.to_string())
     };
     if needs_prime {
-        {
-            let mut m = state.sups.lock().unwrap();
-            if let Some(sup) = m.get_mut(id) {
-                if sup.is_alive() {
-                    let _ = sup.write(b"\x1b"); // Esc — dismiss the startup banner (best-effort)
-                }
+        // `with_mut` runs the closure under the registry lock and RELEASES it on return,
+        // so the lock is dropped BEFORE the settle sleep below (never held across a sleep).
+        state.sups.with_mut(id, |sup| {
+            if sup.is_alive() {
+                let _ = sup.write(b"\x1b"); // Esc — dismiss the startup banner (best-effort)
             }
-        } // lock dropped before the settle sleep
+        });
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     // Phase 1 (under lock): the D30 alive gate + the body write. Paste-burst-coalescing
@@ -1355,26 +1371,31 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
     // write, so it takes the unchanged fast path.
     // Capture (harness, body_len) when we split, so the settle can scale to BOTH the harness
     // AND the payload size (a long orchestrate paste needs a wider window than a short reply).
-    let defer: Option<(Harness, usize)> = {
-        let mut m = state.sups.lock().unwrap();
-        let sup = m.get_mut(id).ok_or("no such workspace")?;
-        // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
-        // silently swallowing them — the caller surfaces the error rather than the input
-        // vanishing into a corpse.
-        if !sup.is_alive() {
-            return Err("workspace is no longer alive".into());
-        }
-        match data.strip_suffix(b"\r") {
-            Some(body) if harness_needs_split_submit(sup.harness) => {
-                sup.write(body).map_err(|e| e.to_string())?;
-                Some((sup.harness, body.len()))
+    // `with_mut` resolves the pane + runs the gate/write under ONE lock acquisition and
+    // releases it on return (the settle sleep below stays OUTSIDE the lock). The closure
+    // yields a `Result<Option<(Harness, usize)>, String>`; `None` from `with_mut` means the
+    // id is absent → "no such workspace".
+    let defer: Option<(Harness, usize)> = state
+        .sups
+        .with_mut(id, |sup| -> Result<Option<(Harness, usize)>, String> {
+            // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
+            // silently swallowing them — the caller surfaces the error rather than the input
+            // vanishing into a corpse.
+            if !sup.is_alive() {
+                return Err("workspace is no longer alive".into());
             }
-            _ => {
-                sup.write(data).map_err(|e| e.to_string())?;
-                None
+            match data.strip_suffix(b"\r") {
+                Some(body) if harness_needs_split_submit(sup.harness) => {
+                    sup.write(body).map_err(|e| e.to_string())?;
+                    Ok(Some((sup.harness, body.len())))
+                }
+                _ => {
+                    sup.write(data).map_err(|e| e.to_string())?;
+                    Ok(None)
+                }
             }
-        }
-    }; // lock released BEFORE the settle sleep — never hold the sups lock across a sleep
+        })
+        .ok_or("no such workspace")??; // lock released BEFORE the settle sleep below
     if let Some((harness, body_len)) = defer {
         // Per-harness, payload-scaled settle before the lone submit \r (see split_settle_ms):
         // the \r must land as a distinct PTY read event AFTER the harness's paste/Ink coalescer
@@ -1382,12 +1403,18 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
         // the \r gets folded in (observed: a ~600B orchestrate task stuck on commandcode/opencode
         // at 120ms). Blocks only the calling thread, not the lock.
         std::thread::sleep(std::time::Duration::from_millis(split_settle_ms(harness, body_len)));
-        let mut m = state.sups.lock().unwrap();
-        if let Some(sup) = m.get_mut(id) {
-            if sup.is_alive() {
-                sup.write(b"\r").map_err(|e| e.to_string())?;
-            }
-        }
+        // Absent id here is a no-op (the pane vanished during the settle) — matches the
+        // original `if let Some(sup)`; only a live-pane write error propagates.
+        state
+            .sups
+            .with_mut(id, |sup| {
+                if sup.is_alive() {
+                    sup.write(b"\r").map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_or(Ok(()))?;
     }
     Ok(())
 }
@@ -1451,25 +1478,28 @@ fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result
 /// role-aware. Best-effort → always `Ok`.
 #[tauri::command]
 fn set_pane_roles(state: tauri::State<AppState>, roles: Vec<(String, String)>) -> Result<(), String> {
-    let mut m = state.sups.lock().unwrap();
-    for (id, wire) in roles {
-        if let Some(sup) = m.get_mut(&id) {
-            if sup.role.is_none() {
-                if let Ok(r) = wire.parse::<roles::AgentRole>() {
-                    sup.role = Some(r);
+    state.sups.with_map_mut(|m| {
+        for (id, wire) in roles {
+            if let Some(sup) = m.get_mut(&id) {
+                if sup.role.is_none() {
+                    if let Ok(r) = wire.parse::<roles::AgentRole>() {
+                        sup.role = Some(r);
+                    }
                 }
             }
         }
-    }
+    });
     Ok(())
 }
 
 /// Resize a session's PTY to match the UI terminal (rows/cols).
 #[tauri::command]
 fn resize_pty(state: tauri::State<AppState>, id: String, rows: u16, cols: u16) -> Result<(), String> {
-    let m = state.sups.lock().unwrap();
-    let sup = m.get(&id).ok_or("no such workspace")?;
-    sup.resize(rows, cols);
+    // resize takes &self → an immutable snapshot borrow suffices; absent id → error.
+    state
+        .sups
+        .with_snapshot(&id, |sup| sup.resize(rows, cols))
+        .ok_or("no such workspace")?;
     Ok(())
 }
 
@@ -1504,10 +1534,13 @@ async fn read_output_delta(
     id: String,
     since: u64,
 ) -> Result<DeltaOut, String> {
-    let handle = {
-        let m = state.sups.lock().unwrap();
-        m.get(&id).ok_or("no such workspace")?.output_handle()
-    }; // registry lock dropped here — only this pane's buffer is locked below
+    // Clone the pane's buffer handle UNDER the registry lock (O(1)), then the lock is
+    // released when `with_snapshot` returns — so the per-pane delta copy below never holds
+    // the registry mutex (the A2 lock-shedding that keeps typing off the read path).
+    let handle = state
+        .sups
+        .with_snapshot(&id, |s| s.output_handle())
+        .ok_or("no such workspace")?;
     let (start, bytes) = handle.lock().unwrap().delta(since);
     Ok(delta_payload(since, start, &bytes))
 }
@@ -1549,15 +1582,14 @@ async fn read_output_delta_batch(
 ) -> Result<Vec<DeltaBatchOut>, String> {
     // snapshot (id, since, handle) under ONE registry lock (O(1) lookups), then DROP it.
     // compute the handle BEFORE moving r.id into the tuple (the borrow must outlive neither).
-    let work: Vec<_> = {
-        let m = state.sups.lock().unwrap();
+    let work: Vec<_> = state.sups.with_map(|m| {
         reqs.into_iter()
             .map(|r| {
                 let handle = m.get(&r.id).map(|s| s.output_handle());
                 (r.id, r.since, handle)
             })
             .collect()
-    }; // registry lock dropped — only individual pane buffers are touched below
+    }); // registry lock dropped — only individual pane buffers are touched below
     let mut out = Vec::with_capacity(work.len());
     for (id, since, handle) in work {
         let Some(h) = handle else { continue }; // pane gone → omit; cursor held, retried
@@ -1629,7 +1661,7 @@ fn incomplete_utf8_suffix_len(b: &[u8]) -> usize {
 /// main thread so it can never queue behind a long main-thread frame.
 #[tauri::command(async)]
 fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
-    state.sups.lock().unwrap().keys().cloned().collect()
+    state.sups.live_ids()
 }
 
 /// The ranked "who needs you" queue (frontend command). Thin wrapper over the
@@ -1644,7 +1676,7 @@ fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
 #[tauri::command(async)]
 fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
     let live: std::collections::HashSet<String> =
-        state.sups.lock().unwrap().keys().cloned().collect();
+        state.sups.live_ids().into_iter().collect();
     compute_queue(&state.state_root, Some(&live))
 }
 
@@ -1663,10 +1695,11 @@ fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
 /// per the perf-2026-06-10 async-command policy (only typing-order paths stay sync).
 #[tauri::command(async)]
 fn dead_pane_ids(state: tauri::State<AppState>) -> Vec<String> {
-    let mut m = state.sups.lock().unwrap();
-    m.iter_mut()
-        .filter_map(|(id, sup)| (!sup.is_alive()).then(|| id.clone()))
-        .collect()
+    state.sups.with_map_mut(|m| {
+        m.iter_mut()
+            .filter_map(|(id, sup)| (!sup.is_alive()).then(|| id.clone()))
+            .collect()
+    })
 }
 
 // ───────────────────────── live registry writer (Phase A→B seam, D37) ──────────
@@ -2562,8 +2595,9 @@ async fn orchestrate(
     // the frontend's index-keyed `roles[]`/`harnesses[]` (which DRIFT when a pane is
     // closed — `paneIds` is filtered but the parallel arrays are not). The frontend's
     // request-only `focus` is preserved. A pane no longer live is left as-sent.
-    let enriched: Vec<PaneCtx> = {
-        let sups = state.sups.lock().unwrap();
+    // `with_map` runs this under ONE registry lock and RELEASES it before returning, so the
+    // lock is never held across the spawn_blocking await below.
+    let enriched: Vec<PaneCtx> = state.sups.with_map(|sups| {
         panes
             .into_iter()
             .map(|p| match sups.get(&p.id) {
@@ -2579,7 +2613,7 @@ async fn orchestrate(
                 None => p,
             })
             .collect()
-    }; // lock dropped before the await — never held across spawn_blocking
+    }); // lock dropped before the await — never held across spawn_blocking
     let do_plan = auto_plan.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || -> Result<Orchestration, String> {
         let repo_path = repo.as_deref().map(Path::new);
@@ -4136,7 +4170,7 @@ fn build_synthesis_prompt(
 /// attributes each contribution by harness + model (06-11). Panes gone from `sups` (closed /
 /// dead) are skipped (the report just won't attribute them). `None` model → "account default".
 fn pane_contributors(state: &AppState, ids: &[String]) -> Vec<(String, String)> {
-    let sups = state.sups.lock().unwrap();
+    state.sups.with_map(|sups| {
     ids.iter()
         .filter_map(|id| {
             sups.get(id).map(|s| {
@@ -4155,6 +4189,7 @@ fn pane_contributors(state: &AppState, ids: &[String]) -> Vec<(String, String)> 
             })
         })
         .collect()
+    })
 }
 
 // ════════════════════ #1: INDEPENDENT two-pass conflict adversary ════════════════════
@@ -5800,15 +5835,14 @@ fn compute_pane_ready(state: &AppState, dirp: &Path) -> Vec<PaneReady> {
     // is_alive() is a µs waitpid poll, but the per-pane report reads below are disk
     // I/O — holding `sups` across them queued typing (`send_input` needs the same
     // mutex) behind file reads every 2.5s poll. Snapshot, RELEASE, then read files.
-    let dead: Vec<bool> = {
-        let mut sups = state.sups.lock().unwrap();
+    let dead: Vec<bool> = state.sups.with_map_mut(|sups| {
         panes
             .iter()
             // is_alive() polls the child (&mut self); absent from the registry ⇒
             // gone/never-live ⇒ treat as dead (it will never write).
             .map(|id| sups.get_mut(id).map(|s| !s.is_alive()).unwrap_or(true))
             .collect()
-    }; // registry lock dropped here — ALL file work below is lock-free
+    }); // registry lock dropped here — ALL file work below is lock-free
     // 07-T3 commit-timing gate: resolve git_root ONCE (lock-free; meta is already
     // snapshotted at spawn — reading it here under a short lock is µs and safe outside
     // the sups hold). Preferred source: the first pane's registered git_root from AppState.meta
@@ -6201,8 +6235,7 @@ async fn bridge_synthesize(
             .unwrap_or_default();
         // Multi-harness team → join distinct harness/model wire names (the record fields are single-
         // valued; "claude+cursor+commandcode" is the honest summary of a mixed live team).
-        let (harness, model) = {
-            let sups = state.sups.lock().unwrap();
+        let (harness, model) = state.sups.with_map(|sups| {
             let (mut hs, mut ms): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
             for id in &pane_ids_for_record {
                 if let Some(s) = sups.get(id) {
@@ -6218,7 +6251,7 @@ async fn bridge_synthesize(
                 }
             }
             (hs.join("+"), ms.join("+"))
-        };
+        });
         let rec = DelegateRunRecord {
             run_id: label_for_record.clone(),
             ts_ms: now,
@@ -6901,8 +6934,7 @@ fn our_euid() -> u32 {
 fn focus_workspace_by_id(app: &tauri::AppHandle, id: &str) -> Result<(), &'static str> {
     {
         let st = app.state::<AppState>();
-        let m = st.sups.lock().unwrap();
-        if !m.contains_key(id) {
+        if !st.sups.contains(id) {
             return Err(response_code::UNKNOWN_WORKSPACE);
         }
     }
@@ -6939,22 +6971,23 @@ fn harness_wire_str(h: Harness) -> &'static str {
 /// the in-app Bridge (never persisted), so it is `None` here — the prompt renders
 /// "(no specific focus)" and the synthesizer assigns from the goal alone.
 fn live_pane_ctxs(state: &AppState) -> Vec<PaneCtx> {
-    let m = state.sups.lock().unwrap();
-    m.iter()
-        // B5 (Phase-16): a delegate WORKER is mid-subtask and human-invisible — exclude it
-        // so a human's `team_orchestrate`/`team_broadcast` mid-delegation can't hijack it.
-        // No-op in the default build (no worker can be is_worker without `delegate-live`).
-        .filter(|(_, sup)| !sup.is_worker)
-        .map(|(id, sup)| PaneCtx {
-            id: id.clone(),
-            harness: harness_wire_str(sup.harness).to_string(),
-            focus: None,
-            // 17-01: role is captured on the live `Supervisor` at spawn (id-keyed),
-            // so the socket/MCP `team_orchestrate` path is role-aware too — the prompt
-            // renders a `role=` line for any pane spawned with a typed role.
-            role: sup.role.map(|r| r.as_str().to_string()),
-        })
-        .collect()
+    state.sups.with_map(|m| {
+        m.iter()
+            // B5 (Phase-16): a delegate WORKER is mid-subtask and human-invisible — exclude it
+            // so a human's `team_orchestrate`/`team_broadcast` mid-delegation can't hijack it.
+            // No-op in the default build (no worker can be is_worker without `delegate-live`).
+            .filter(|(_, sup)| !sup.is_worker)
+            .map(|(id, sup)| PaneCtx {
+                id: id.clone(),
+                harness: harness_wire_str(sup.harness).to_string(),
+                focus: None,
+                // 17-01: role is captured on the live `Supervisor` at spawn (id-keyed),
+                // so the socket/MCP `team_orchestrate` path is role-aware too — the prompt
+                // renders a `role=` line for any pane spawned with a typed role.
+                role: sup.role.map(|r| r.as_str().to_string()),
+            })
+            .collect()
+    })
 }
 
 /// Decide, from a parsed mapping + the `dispatch` flag, WHICH `{id,task}` rows to
@@ -7118,7 +7151,7 @@ fn socket_broadcast(app: &tauri::AppHandle, text: &str) -> SocketResponse {
         Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
     };
     let st = app.state::<AppState>();
-    let ids: Vec<String> = st.sups.lock().unwrap().keys().cloned().collect();
+    let ids: Vec<String> = st.sups.live_ids();
     let targets: Vec<(String, String)> = ids.into_iter().map(|id| (id, line.clone())).collect();
     let result = send_to_panes(&st, targets);
     SocketResponse::ok("broadcast").with_data(result)
@@ -7398,7 +7431,7 @@ fn socket_delegate(
         let st = app.state::<AppState>();
         let autonomy_ceiling = read_mcp_config(&st.state_root).autonomy_ceiling;
         let cap = *st.max_concurrent.lock().unwrap();
-        let parent_known = st.sups.lock().unwrap().contains_key(parent_id);
+        let parent_known = st.sups.contains(parent_id);
         (autonomy_ceiling, cap, parent_known)
     };
     if let Err((code, detail)) = delegate_precheck(autonomy_ceiling, depth, goal, parent_known) {
@@ -8441,7 +8474,7 @@ fn ensure_loop_parent_pane(app: &tauri::AppHandle, cfg: &LoopConfig) -> Result<S
     let host_id = sanitize_run_label(&format!("loophost-{}", cfg.id));
     {
         let st = app.state::<AppState>();
-        if st.sups.lock().unwrap().contains_key(&host_id) {
+        if st.sups.contains(&host_id) {
             return Ok(host_id); // a prior iteration already opened it
         }
     }
@@ -10484,7 +10517,7 @@ fn delegate_controller(
     let budget = {
         let st = app.state::<AppState>();
         let live: std::collections::HashSet<String> =
-            st.sups.lock().unwrap().keys().cloned().collect();
+            st.sups.live_ids().into_iter().collect();
         let cap = *st.max_concurrent.lock().unwrap();
         let queue = compute_queue(&st.state_root, Some(&live));
         let occupied = occupied_slots(&live, &queue);
@@ -13237,7 +13270,7 @@ pub fn run() {
             // wipe above. Single-threaded here (timer/commands not yet running) → no lock.
             live_registry_write(&state_root, Some(std::process::id()), Vec::new());
             app.manage(AppState {
-                sups: Mutex::new(HashMap::new()),
+                sups: DaemonSups::new(),
                 meta: Mutex::new(HashMap::new()),
                 claude_primed: Mutex::new(std::collections::HashSet::new()),
                 hooks_dir,
@@ -13378,8 +13411,7 @@ pub fn run() {
                     std::thread::sleep(std::time::Duration::from_millis(1000));
                     let live: std::collections::HashSet<String> = {
                         let st = timer_handle.state::<AppState>();
-                        let g = st.sups.lock().unwrap();
-                        g.keys().cloned().collect()
+                        st.sups.live_ids().into_iter().collect()
                     };
                     let rows = compute_queue(&state_root_timer, Some(&live));
                     let needs: Vec<&QueueRow> = rows.iter().filter(|r| r.needs_human).collect();

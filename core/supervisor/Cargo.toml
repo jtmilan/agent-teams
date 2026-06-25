@@ -7,6 +7,11 @@ description = "Agent Teams — PTY session supervisor + git-worktree isolation (
 [dependencies]
 portable-pty = "0.8"
 state-adapter = { path = "../state-adapter" }
+# 08-T4: the bounded recent-scrollback substrate behind `Supervisor::snapshot` (a
+# whole-window `ByteRing::recent` read). The delta byte-cursor protocol stays on
+# `PaneBuffer::delta` (this crate); `ByteRing` is the simple tail-bounded snapshot a
+# daemon-side cold re-attach repaints from.
+agent-teams-ringbuf = { path = "../ringbuf" }
 # 17-01: typed agent-role personas — injected as a system prompt at spawn
 # (claude --append-system-prompt; cursor .cursor/rules/agent-role.mdc).
 roles = { path = "../roles" }

@@ -956,6 +956,19 @@ impl PaneBuffer {
         &self.buf
     }
 
+    /// The retained window as a bounded [`ByteRing`] (08-T4): the `ByteRing::recent`
+    /// "recent scrollback" substrate behind [`Supervisor::snapshot`] / the daemon's
+    /// `handle_read_output`. This is the WHOLE-WINDOW snapshot read — NOT the delta
+    /// cursor (that stays on [`PaneBuffer::delta`], which the GUI `read_output_delta`
+    /// byte-cursor protocol depends on). The ring's capacity is exactly the retained
+    /// length, so `ring.recent()` returns the same bytes as [`retained`](Self::retained),
+    /// just through the bounded type a future daemon re-attach reads.
+    pub fn recent_ring(&self) -> agent_teams_ringbuf::ByteRing {
+        let mut ring = agent_teams_ringbuf::ByteRing::with_capacity(self.buf.len());
+        ring.push(&self.buf);
+        ring
+    }
+
     /// Raw bytes from absolute offset `since`, clamped to the retained window.
     /// Returns `(start, bytes)` — `start` is the absolute offset of `bytes[0]`.
     /// Clamping (perf-2026-06-10 CONTRACT seam 1):
@@ -1547,13 +1560,18 @@ impl Supervisor {
         });
     }
 
-    /// All RETAINED output (lossy UTF-8) — bounded by [`RETAIN_CAP`], so output
-    /// older than the window is gone. Kept for this crate's own PTY tests and the
-    /// probe example; the Tauri layer reads exact deltas via [`Self::output_handle`].
+    /// All RETAINED output (lossy UTF-8) — bounded by [`RETAIN_CAP`], so output older
+    /// than the window is gone. 08-T4: the read goes through the bounded
+    /// [`ByteRing::recent`](agent_teams_ringbuf::ByteRing::recent) substrate
+    /// ([`PaneBuffer::recent_ring`]) — the "recent scrollback" a daemon-side cold
+    /// re-attach repaints from. The GUI's steady-state reads stay on the exact
+    /// delta byte-cursor via [`Self::output_handle`] + [`PaneBuffer::delta`]; this
+    /// whole-window snapshot is for the daemon's `handle_read_output` + this crate's
+    /// own PTY tests / probe example.
     pub fn snapshot(&self) -> String {
         self.output
             .lock()
-            .map(|o| String::from_utf8_lossy(o.retained()).to_string())
+            .map(|o| String::from_utf8_lossy(&o.recent_ring().recent()).to_string())
             .unwrap_or_default()
     }
 
@@ -1840,6 +1858,40 @@ mod tests {
         assert_eq!(b.delta(13), (13, Vec::new()));
         // since > end → stale cursor (respawn/reload desync) → full window replay
         assert_eq!(b.delta(99), (5, b"fghijklm".to_vec()));
+    }
+
+    /// 08-T4: the `ByteRing::recent` snapshot substrate behind `Supervisor::snapshot`.
+    /// `recent_ring()` mirrors the retained window into a bounded ring whose capacity is
+    /// exactly the retained length, so `ring.recent()` byte-for-byte equals `retained()`
+    /// at the snapshot boundaries: empty buffer, under-cap (no eviction), and after a
+    /// compaction has dropped the front (recent reflects the TAIL, not the lost history).
+    #[test]
+    fn pane_buffer_recent_ring_matches_retained_at_boundaries() {
+        // empty buffer → empty ring (with_capacity(0) retains nothing)
+        let b = PaneBuffer::new(8);
+        assert_eq!(b.recent_ring().recent(), b.retained());
+        assert!(b.recent_ring().recent().is_empty());
+
+        // under cap → ring holds the whole window, recent() == retained()
+        let mut b = PaneBuffer::new(8);
+        b.push(b"abcdef"); // 6 < threshold → no compaction
+        let ring = b.recent_ring();
+        assert_eq!(ring.capacity(), b.retained().len(), "cap == retained len");
+        assert_eq!(ring.recent(), b.retained());
+        assert_eq!(ring.recent(), b"abcdef");
+
+        // after a compaction dropped the front → recent() is the retained TAIL only
+        let mut b = PaneBuffer::new(8);
+        b.push(b"abcdefghijklm"); // compacts → retained "fghijklm" (base 5)
+        assert_eq!(b.retained(), b"fghijklm");
+        let ring = b.recent_ring();
+        assert_eq!(ring.recent(), b"fghijklm", "recent reflects the bounded tail");
+        assert_eq!(ring.len(), 8);
+        // and that is exactly what snapshot() reads (lossy UTF-8 of the recent window)
+        assert_eq!(
+            String::from_utf8_lossy(&ring.recent()).to_string(),
+            "fghijklm"
+        );
     }
 
     /// The compaction cut never lands mid-codepoint: it advances over UTF-8
