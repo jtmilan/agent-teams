@@ -19,3 +19,4 @@ agent-teams-*.png
 # dev checkout's `git status` clean. The *templates* (claude/cursor-mcp.tmpl.json)
 # ARE tracked — only the rendered per-pane configs are ignored.
 core/hooks/*-claude-mcp.json
+.superdesign/
