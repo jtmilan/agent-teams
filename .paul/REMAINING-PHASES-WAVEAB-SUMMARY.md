@@ -42,4 +42,12 @@ NONE of the six phases can be fully *closed* by agents — each ends in an opera
 ## Provenance
 Deep review: `wf_fa02bb10-f24`. Wave A impl: `wf_913ed8d0-14b` (9 worktree-isolated lanes → `agent-teams/wA-*` branches, folded sequentially; same-anchor lib.rs conflicts resolved keep-both). Wave B L6: in-place agent. Steward + fold + gates: orchestrator (main session).
 
+## Post-verification fixes (dev GUI smoke, 2026-06-25)
+Rebuilt the isolated **"Agent Teams Dev"** app (`install-app.sh --testing`, release + delegate-live, bundle `com.jeffrymilan.agentteams.dev`, prod untouched) from `feat/08-t4-sups-migration` so the operator could exercise the new surfaces. Two real defects found + fixed (commit `0053a36`, in PR #233):
+- **Kanban drag did nothing** — the Tier-B cards (14-T2) used native HTML5 `draggable`/`dragstart`/`drop`, which WKWebView intercepts (the same reason the pane-drag is pointer-based, main.js ~L313). Ported to the mouse-tracked pattern: one delegated `mousedown` on `#board-overlay`, 6px click/drag threshold, release over a column; `onBoardDrop` → `boardMove(id, sourceCol, targetCol, isMcp, overCardEl)`; all native dnd removed from the 3 card renderers + columns; `user-select` guard during drag.
+- **Checkbox tick off-center** — `:checked::after` was absolute-positioned (`left:4px top:1px`) → top-left. Now `display:grid; place-content:center` + opacity-toggled tick (box 16px, top-aligned to the label's first line).
+- **Graph seeded** — 3 connected dev notes (Agent Teams · Bridge · Flywheel) written to the live dev memory dir (`agent-teams-dev-memory/repo_af63a24c860189fe/`, repo_key = `repo_key_for("/")`); `build_graph` verified → 3 nodes / 6 link edges. Survives the state-root startup wipe (sibling of state_root).
+
+Gates: vitest **192 pass**, `node --check` clean. **Still operator-owed (GUI eyeball):** the live drag feel + checkbox render + graph nodes — confirm in the rebuilt dev app before merging #232/#233.
+
 *Recorded 2026-06-25.*
