@@ -678,6 +678,16 @@ pub mod response_code {
     /// `Attach` failed: the pane was live at `ListLive` time but died during setup
     /// (08 Sub-build 3, §3.3) — the subscription is not established.
     pub const PANE_DIED: &str = "PANE_DIED";
+    /// The op is a synthesis/orchestration op (`Orchestrate`/`Broadcast`/`Handoff`/
+    /// `Synthesize`/`Delegate`) that WRAPS the in-APP synthesizer (design §7). The
+    /// DAEMON does not own that machinery, so its accept loop refuses these with this
+    /// sentinel; the GUI routes them to the app's own `handle_socket_request` instead.
+    pub const SERVED_BY_APP: &str = "SERVED_BY_APP";
+    /// `Attach`/`Detach` reached the daemon before the streaming machinery exists
+    /// (08 Sub-build 3 slice 2 — subscriptions land in slice 3). The connection is
+    /// KEPT ALIVE; the caller may issue other ops. Distinct from [`STREAMING`]
+    /// (success) and [`PANE_DIED`] (a live-then-dead pane during setup).
+    pub const STREAMING_UNAVAILABLE: &str = "STREAMING_UNAVAILABLE";
 }
 
 /// MCP runtime config (SIBLING of `state_root`). SAFE defaults: every capability
