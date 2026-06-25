@@ -139,11 +139,6 @@ struct AppState {
     // the concurrency cap (review Q1 re-entrancy). Inert unless `delegate-live` is built.
     #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
     delegation_in_flight: Mutex<Option<InFlight>>,
-    // B5 cleanup manifest: run_id → the worker pane ids that delegation spawned. The RAII
-    // guard reads this to retire (close_workspace) every worker it owns on exit — so no
-    // PTY/worktree leaks on an early-return or panic (review Q5). NOT just a marker.
-    #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
-    worker_registry: Mutex<HashMap<String, Vec<String>>>,
     // B4 kill-switch: the detached controller checks this (OR autonomy_ceiling dropping
     // back to L0) at each phase boundary and aborts+retires if set. Shared Arc so a future
     // kill command (or the ceiling→0 poll) can signal an in-flight run (FR-14).
@@ -161,26 +156,6 @@ struct AppState {
     // never leaks. Inert unless delegate-live.
     #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
     delegate_loop_id: Mutex<String>,
-    // Phase-16: live HEADLESS delegate workers (`claude -p`), keyed by worker id. NOT in
-    // `sups` (they aren't PTY Supervisors) → invisible to the rail/queue/orchestrate (so no
-    // stale empty tab); the guard kills the child + sweeps the worktree on retire.
-    // Observability is the streamed stdout (per-worker log + `delegate-worker-log` events),
-    // NOT a PTY tile. Inert unless `delegate-live`.
-    #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
-    headless_workers: Mutex<HashMap<String, HeadlessWorker>>,
-}
-
-/// One live headless delegate worker: the `claude -p` child + its worktree (for kill + sweep).
-#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
-struct HeadlessWorker {
-    child: std::process::Child,
-    git_root: PathBuf,
-    worktree: PathBuf,
-    /// §9.4: the worker's process-GROUP id (== its pid; the worker is spawned as a group leader via
-    /// `process_group(0)`). Retire/kill targets the whole group (`kill -9 -<pgid>`) so a harness
-    /// that forks (codex/cursor/commandcode/opencode) can't leave grandchildren orphaned past the
-    /// kill-switch — the direct-child-only kill was a lie for those harnesses.
-    pgid: u32,
 }
 
 /// Control handle for an in-flight push-to-talk capture. Holds only `Send` things —
@@ -5524,8 +5499,8 @@ fn socket_delegate(
                 phase: "starting".to_string(),
                 last_tick_ms: t,
             });
-            // seed the cleanup manifest + clear any stale kill signal under the same claim.
-            st.worker_registry.lock().unwrap().insert(run_id.clone(), Vec::new());
+            // clear any stale kill signal under the same claim (the per-run worker list is now owned
+            // by the controller's RunContext + the thin DelegateGuard, not a shared registry).
             st.delegate_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         let app2 = app.clone();
@@ -7434,22 +7409,6 @@ const DELEGATE_PRD_DEADLINE_SECS: u64 = 90;
 #[cfg(feature = "delegate-live")]
 const DELEGATE_PRD_HARD_CAP_SECS: u64 = 180;
 
-/// True when ANY dispatched worker's stream log (`<dir>/<id>.log`) was modified within
-/// `window` — i.e. at least one worker is still actively streaming output. Pure FS reads
-/// → unit-testable with backdated mtimes.
-#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
-fn any_worker_streaming(dir: &Path, ids: &[String], window: std::time::Duration) -> bool {
-    let now = std::time::SystemTime::now();
-    ids.iter().any(|id| {
-        std::fs::metadata(dir.join(format!("{id}.log")))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| now.duration_since(t).ok().or(Some(std::time::Duration::ZERO)))
-            .map(|age| age < window)
-            .unwrap_or(false)
-    })
-}
-
 // ───────────────── delegate-worker-log batching (perf-2026-06-10 seam 2) ─────────────────
 // Each Tauri emit is ONE `WKWebView evaluateJavaScript` on the webview MAIN thread with the
 // payload inlined as JS source (tauri 2.x event emit_js_script → webview eval) — a per-LINE
@@ -7689,268 +7648,42 @@ fn preflight_worktree(wt_root: &Path, serena_on: bool) {
     }
 }
 
-/// Spawn ONE delegate worker HEADLESS: `claude -p --output-format stream-json <task>` in a
-/// fresh isolated worktree, with the worker permission flags (dontAsk + tight allowlist +
-/// `--add-dir <run_dir>`). The task is the LAUNCH ARG — there is no interactive TUI, so none
-/// of the failure modes that stalled the PTY worker apply (no trust/plan-mode dialog to
-/// dismiss, no `\n`-submit). stdout (the stream-json event log) + stderr are drained on reader
-/// threads → appended to `<run_dir>/<id>.log` AND emitted as `delegate-worker-log` events so
-/// the UI can watch the worker live (it is NOT a visible PTY tile — that was the point of the
-/// PTY model that failed). The live `Child` is stored in `headless_workers` for kill/cleanup.
-#[cfg(feature = "delegate-live")]
-fn spawn_headless_worker(
-    app: &tauri::AppHandle,
-    run_id: &str,
-    wid: &str,
-    repo: &str,
-    run_dir: &str,
-    wrapped_task: &str,
-    harness: Harness,
-    model: Option<&str>,
-    write_mode: bool,
-) -> Result<(), String> {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
-    // isolated worktree off the parent repo — fail loud (a worker must never share the repo root).
-    let wt = add_worktree(Path::new(repo), wid).map_err(|e| format!("worktree create failed: {e}"))?;
-    let log_path = PathBuf::from(run_dir).join(format!("{wid}.log"));
-
-    // P5 (§3.8/§3.9-B): per-worktree pre-flight wiring — link the global skills dir into the
-    // worktree (so the headless `claude -p` worker can REACH FOR cavecrew-builder/-reviewer/
-    // code-review/verify/ponytail) and, when `serena` is armed (default OFF), warm + register a
-    // project-pinned serena LSP-MCP server. BOTH are FAIL-SOFT: any error is logged + skipped, never
-    // fatal. The symlink + the per-worktree serena subprocess die with the worktree/session (the
-    // existing remove_worktree on spawn failure + DelegateGuard RAII sweep handle cleanup).
-    preflight_worktree(&wt.root, read_mcp_config(&app.state::<AppState>().state_root).serena);
-
-    // Per-harness headless invocation + model (supervisor::worker_spawn is the pure SSOT). For
-    // claude the prompt goes via STDIN — its variadic `--allowedTools` would swallow a trailing
-    // positional (verified) — so the prompt CANNOT be an arg; every other harness takes it as the
-    // trailing positional arg here. write_mode adds the harness's autonomous-commit posture.
-    let spec = supervisor::worker_spawn(harness, model, write_mode, &[PathBuf::from(run_dir)], &wt.cwd);
-    let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args);
-    if !spec.prompt_via_stdin {
-        // `--` ends option parsing BEFORE the positional prompt: a task that begins with `-`/`--`
-        // is otherwise misparsed as a flag by the commander.js / clap-based non-claude CLIs → the
-        // worker gets NO task → no commit (a silent hollow-pass the deep-verify reproduced for
-        // cursor + opencode). `--` was verified NOT to empty the message for cursor + opencode and
-        // is clap-standard for codex; commandcode is unverified (zero-credit) but the guard catches
-        // any non-commit. claude (prompt_via_stdin) is unaffected — its prompt never touches argv.
-        cmd.arg("--");
-        cmd.arg(wrapped_task);
-    }
-    cmd.current_dir(&wt.cwd)
-        .env("PATH", supervisor::harness_path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // §9.2 structural push-denial: layer the credential-strip + synthetic-identity env onto EVERY
-    // worker (every harness) so it can `git commit` locally but cannot authenticate a `git push` —
-    // the control the coarse per-harness auto-approve flags (cursor --force / opencode
-    // --dangerously-skip-permissions / commandcode --yolo) can't provide. The controller's
-    // flywheel_push_and_pr (app env) stays the one legitimate push path.
-    let (git_sets, git_removes) = supervisor::worker_git_deny_env();
-    for (k, v) in git_sets {
-        cmd.env(k, v);
-    }
-    for k in git_removes {
-        cmd.env_remove(k);
-    }
-    // §9.4: make the worker a process-GROUP leader (pgid == its pid) so the kill-switch can reap
-    // its whole tree, not just the direct child — codex/cursor/commandcode/opencode may fork.
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = remove_worktree(&wt.git_root, wid, &wt.root);
-            return Err(format!("{} spawn failed: {e}", spec.program));
-        }
-    };
-    let pgid = child.id(); // process_group(0) → the child IS the group leader, so pgid == pid
-    // Drain stdout + stderr on reader threads FIRST — BEFORE writing stdin — so claude's output
-    // is always being consumed; otherwise a large prompt plus a filling stdout pipe could
-    // deadlock (main thread blocked writing stdin while the child blocks writing stdout). The
-    // wrapped task is small today, but readers-first is the correct, deadlock-proof order.
-    //
-    // UI events go through the per-worker batch PUMP (perf-2026-06-10 seam 2): both readers
-    // send into one channel; the pump emits ONE `delegate-worker-log` per flush window. The
-    // per-line log-FILE writes stay (the file is the durable, untruncated record). Merging
-    // stdout+stderr into one channel preserves arrival order at least as well as the two
-    // racing per-line emit threads it replaces. `wlog_tx` drops at the end of this fn, so the
-    // readers' clones are the pump's only senders → child exit → readers EOF → senders drop
-    // → pump final-flushes and exits.
-    let wlog_tx = spawn_worker_log_pump(app.clone(), run_id.to_string(), wid.to_string());
-    // drain stdout → log file + batched UI events (one stream-json object per line).
-    if let Some(out) = child.stdout.take() {
-        let tx = wlog_tx.clone();
-        let lp = log_path.clone();
-        std::thread::spawn(move || {
-            let mut logf = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Some(f) = logf.as_mut() {
-                    let _ = writeln!(f, "{line}");
-                }
-                // the frontend ingest discards empties anyway — skip the event traffic
-                if line.is_empty() {
-                    continue;
-                }
-                let _ = tx.send(line);
-            }
-        });
-    }
-    // stderr → log file AND batched events (prefixed "[stderr]" — the frontend keys its
-    // error styling on it). It used to be log-only, which made a FAILED worker (e.g. a
-    // transient "Service temporarily unavailable" from the harness backend) look like a
-    // silent "waiting for first output" freeze — the error never reached the UI. Surface
-    // it so the panel shows WHY a worker retired.
-    if let Some(err) = child.stderr.take() {
-        let tx_err = wlog_tx.clone();
-        let lp = log_path.clone();
-        std::thread::spawn(move || {
-            let mut logf = std::fs::OpenOptions::new().create(true).append(true).open(&lp).ok();
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                if let Some(f) = logf.as_mut() {
-                    let _ = writeln!(f, "[stderr] {line}");
-                }
-                if line.is_empty() {
-                    continue;
-                }
-                let _ = tx_err.send(format!("[stderr] {line}"));
-            }
-        });
-    }
-    // Prompt delivery: claude reads it on stdin (its variadic --allowedTools precludes a trailing
-    // positional); every other harness already received it as a positional arg above. Either way
-    // close stdin (EOF) so a headless child that waits on stdin can't hang. Readers above are
-    // already draining stdout/stderr → no deadlock.
-    if let Some(mut stdin) = child.stdin.take() {
-        if spec.prompt_via_stdin {
-            let _ = stdin.write_all(wrapped_task.as_bytes());
-            let _ = stdin.flush();
-        }
-        // stdin dropped here → EOF.
-    }
-
-    app.state::<AppState>().headless_workers.lock().unwrap().insert(
-        wid.to_string(),
-        HeadlessWorker { child, git_root: wt.git_root.clone(), worktree: wt.root.clone(), pgid },
-    );
-    // Register for guard cleanup ATOMICALLY with the live-child insert (co-located here, not in
-    // the controller after return) — closes the split window where the child is live but
-    // unregistered and an early return/panic would leak it past the DelegateGuard.
-    app.state::<AppState>()
-        .worker_registry
-        .lock()
-        .unwrap()
-        .entry(run_id.to_string())
-        .or_default()
-        .push(wid.to_string());
-    // ALSO record the worktree in the PERSISTENT on-disk registry (P1 security review Q4/Q5 HIGH):
-    // `worker_registry` above is in-memory only, so the RAII DelegateGuard reclaims worktrees on a
-    // NORMAL exit but an ABNORMAL exit (SIGKILL / power-loss / crash) would leak the worker worktree
-    // — the startup `sweep_orphan_worktrees` could never see it. Mirror the human-pane path
-    // (`do_spawn` → registry_add; close → registry_remove): record now, drop in retire. Worker ids
-    // (`<run>-w<i>`) never collide with human pane ids (`<ws>-p<N>`), so registry_remove-by-id is exact.
-    {
-        let st = app.state::<AppState>();
-        let _g = st.worktree_registry_lock.lock().unwrap();
-        registry_add(&st.worktree_registry, wid, &wt.git_root, &wt.root);
-    }
-    let _ = app.emit(
-        "delegate-worker-status",
-        // carry the harness so the UI can say "running — {harness} streams at completion" for the
-        // non-claude harnesses that BUFFER stdout (no live feed) instead of a stuck "waiting…".
-        serde_json::json!({ "run_id": run_id, "worker": wid, "status": "running", "repo": repo, "harness": harness.descriptor().wire }),
-    );
-    Ok(())
-}
-
-/// Retire ONE headless worker: kill its child (if still running), reap it, remove its worktree
-/// (+ the `agent-teams/<id>` branch), and drop its per-pane state dir. Idempotent (a missing
-/// entry is a no-op). Emits a `delegate-worker-status` "retired" event so the UI can finalize.
-#[cfg(feature = "delegate-live")]
-fn retire_headless_worker(app: &tauri::AppHandle, wid: &str) {
-    let st = app.state::<AppState>();
-    // Snapshot the worker OUT of the map, releasing the lock BEFORE the git subprocess
-    // (remove_worktree shells out) — never hold headless_workers across a subprocess (it would
-    // block headless_run_settled / a concurrent retire on the git call).
-    let hw = st.headless_workers.lock().unwrap().remove(wid);
-    if let Some(mut hw) = hw {
-        // §9.4: kill the whole process GROUP first (kill -9 -<pgid>) so forked grandchildren are
-        // reaped, not just the direct child — `/bin/kill` accepts a negative pid for the group
-        // (avoids a libc dep). Then kill+reap the direct child as belt-and-suspenders.
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-9", &format!("-{}", hw.pgid)])
-            .output();
-        let _ = hw.child.kill();
-        let _ = hw.child.wait();
-        let _ = remove_worktree(&hw.git_root, wid, &hw.worktree);
-    }
-    // Drop the persistent worktree-registry entry recorded at spawn (mirrors the human close path)
-    // so a normal retire leaves no stale entry for the next startup sweep. Idempotent. Under the
-    // RMW lock so a concurrent human do_spawn append isn't clobbered by this rewrite.
-    {
-        let _g = st.worktree_registry_lock.lock().unwrap();
-        registry_remove(&st.worktree_registry, wid);
-    }
-    let _ = std::fs::remove_dir_all(st.state_root.join(wid));
-    let _ = app.emit(
-        "delegate-worker-status",
-        serde_json::json!({ "worker": wid, "status": "retired" }),
-    );
-}
-
-/// Settle check: a run is settled when EVERY dispatched worker is "done" — its report file has
-/// the `## BOUNDARIES` completion sentinel, OR its child process has exited (with or without a
-/// report — an early exit means it finished or abandoned; either way stop waiting on it), OR it
-/// is no longer tracked (already retired). The report-file sentinel is the definitive contract;
-/// child-exit is the secondary signal (a headless `-p` child exits when the task completes).
-#[cfg(feature = "delegate-live")]
-fn headless_run_settled(app: &tauri::AppHandle, dirp: &Path, ids: &[String]) -> bool {
-    let st = app.state::<AppState>();
-    let mut hw = st.headless_workers.lock().unwrap();
-    ids.iter().all(|id| {
-        let report = std::fs::read_to_string(dirp.join(format!("{id}.md"))).unwrap_or_default();
-        if report.contains("## BOUNDARIES") {
-            return true;
-        }
-        match hw.get_mut(id) {
-            Some(w) => matches!(w.child.try_wait(), Ok(Some(_))),
-            None => true,
-        }
-    })
-}
-
-/// RAII cleanup for a live delegation (review Q5: NO worker/worktree leak on ANY exit path —
-/// an early `return`, a `?`, or a panic). On drop it RETIRES every headless worker still
-/// recorded in `worker_registry[run_id]` (`retire_headless_worker` → kill the `claude -p`
-/// child + remove its worktree + drop its state dir), drops the registry entry, RELEASES the
-/// global in-flight slot (iff still ours), and clears the kill flag. The controller constructs
-/// this as its FIRST statement so the guard owns cleanup for the entire run. Retirement is done
-/// WITHOUT holding the `worker_registry` lock (it takes `headless_workers`) — scopes disjoint.
+/// THIN RAII cleanup for the APP-ONLY side-effects of a live delegation (review Q5: no leak on ANY
+/// exit path — an early `return`, a `?`, or a panic). The WORKER lifecycle (kill the child + remove
+/// the worktree + branch) is now owned by `flywheel::runctx::RunContext`'s own `Drop`; this guard
+/// only undoes the GUI/persistence state the controller created PER dispatched worker:
+///   • emit a `delegate-worker-status` "retired" event so the UI finalizes the panel,
+///   • drop the per-worker state dir (`state_root/<wid>`),
+///   • drop the PERSISTENT worktree-registry entry recorded at spawn (the abnormal-exit orphan
+///     sweep at startup; mirrors the human close path),
+/// then RELEASES the global in-flight slot (iff still ours) + clears the one-shot kill flag.
+/// The controller constructs this as its FIRST local so it drops LAST — AFTER the later-declared
+/// `RunContext` has already reaped every worktree. `dispatched` is pushed as each worker spawns
+/// (RunContext owns the workers, so the guard can't read them back — it tracks the ids itself).
 #[cfg(feature = "delegate-live")]
 struct DelegateGuard {
     app: tauri::AppHandle,
     run_id: String,
+    dispatched: Vec<String>,
 }
 
 #[cfg(feature = "delegate-live")]
 impl Drop for DelegateGuard {
     fn drop(&mut self) {
         let st = self.app.state::<AppState>();
-        // snapshot + remove the worker list under the lock, then retire WITHOUT holding it.
-        let workers = st
-            .worker_registry
-            .lock()
-            .unwrap()
-            .remove(&self.run_id)
-            .unwrap_or_default();
-        for wid in workers {
-            retire_headless_worker(&self.app, &wid);
+        // App-only per-worker teardown (the child + worktree are already reaped by RunContext::drop).
+        for wid in &self.dispatched {
+            {
+                // Drop the persistent worktree-registry entry recorded at spawn, under the RMW lock so
+                // a concurrent human do_spawn append isn't clobbered. Idempotent.
+                let _g = st.worktree_registry_lock.lock().unwrap();
+                registry_remove(&st.worktree_registry, wid);
+            }
+            let _ = std::fs::remove_dir_all(st.state_root.join(wid));
+            let _ = self.app.emit(
+                "delegate-worker-status",
+                serde_json::json!({ "worker": wid, "status": "retired" }),
+            );
         }
         {
             let mut slot = st.delegation_in_flight.lock().unwrap();
@@ -7965,6 +7698,96 @@ impl Drop for DelegateGuard {
             }
         }
     }
+}
+
+/// App-side [`flywheel::runctx::DynEmitter`] — routes `RunContext`'s run/worker progress onto the
+/// Tauri webview, preserving the events the inline controller used to emit:
+///   • `emit_phase` → `beat_in_flight` (the HUD liveness/phase heartbeat say_back also fires),
+///   • `emit_worker` → the rich `delegate-worker-status` payload (run_id/worker/status/repo/harness)
+///     that `spawn_headless_worker` emitted as "running"; the UI keys on the event's presence,
+///   • `log` → stderr only (the controller's own `say_back` owns the parent-PTY lines, so emitting
+///     here too would double-write the PTY).
+#[cfg(feature = "delegate-live")]
+struct TauriEmitter {
+    app: tauri::AppHandle,
+    // run_id + parent_id are carried for parity with the inline controller's emit payloads; the
+    // DynEmitter methods receive the run_id from RunContext (same value), so these aren't read.
+    #[allow(dead_code)]
+    run_id: String,
+    #[allow(dead_code)]
+    parent_id: String,
+    repo: String,
+    harness_wire: String,
+}
+
+#[cfg(feature = "delegate-live")]
+impl flywheel::runctx::DynEmitter for TauriEmitter {
+    fn emit_phase(&mut self, run_id: &str, phase: &str) {
+        beat_in_flight(&self.app, run_id, phase);
+    }
+    fn emit_worker(&mut self, run_id: &str, wid: &str, event: &str) {
+        let _ = self.app.emit(
+            "delegate-worker-status",
+            serde_json::json!({
+                "run_id": run_id,
+                "worker": wid,
+                "status": event,
+                "repo": self.repo,
+                "harness": self.harness_wire,
+            }),
+        );
+    }
+    fn log(&mut self, msg: &str) {
+        eprintln!("[delegate] {msg}");
+    }
+}
+
+/// Follow a worker's on-disk stream log (`<run_dir>/<wid>.log`) and feed each COMPLETE line into the
+/// per-worker batch pump (`spawn_worker_log_pump` → coalesced `delegate-worker-log` events) so the
+/// live UI panel keeps streaming even though `RunContext` now drains stdout/stderr to the FILE only.
+/// Tails only whole (newline-terminated) lines — a partial trailing write is re-read next poll, so a
+/// stream-json object is never split. Terminates when `stop` is set (the controller flips it once
+/// `settle_streaming` returns): a final drain pass captures the tail, then `tx` drops → the pump
+/// EOFs + flushes + exits (no thread leak). The on-disk file remains the full, untruncated record.
+#[cfg(feature = "delegate-live")]
+fn tail_worker_log_to_pump(
+    log_path: PathBuf,
+    tx: std::sync::mpsc::Sender<String>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    let mut pos: u64 = 0;
+    let drain = |pos: &mut u64| {
+        let Ok(f) = std::fs::File::open(&log_path) else { return };
+        let mut r = BufReader::new(f);
+        if r.seek(SeekFrom::Start(*pos)).is_err() {
+            return;
+        }
+        loop {
+            let mut line = String::new();
+            match r.read_line(&mut line) {
+                Ok(0) => break,                  // EOF (nothing new)
+                Ok(n) if line.ends_with('\n') => {
+                    *pos += n as u64;
+                    let t = line.trim_end_matches('\n');
+                    if !t.is_empty() {
+                        let _ = tx.send(t.to_string());
+                    }
+                }
+                Ok(_) => break,                  // partial trailing line — re-read from *pos next poll
+                Err(_) => break,
+            }
+        }
+    };
+    loop {
+        drain(&mut pos);
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            drain(&mut pos); // final catch-up pass after the worker settled
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    // tx drops here → the pump's senders are gone → EOF → final flush + exit.
 }
 
 /// Phase 3 SHIP tail (gated by `flywheel_ship` + a CLEAN Pass): push the integration branch to
@@ -8382,9 +8205,11 @@ fn delegate_controller(
     initiator: &str,    // "human" (UI) | "agent" (MCP self-delegation) — History shows human only
 ) {
     use std::sync::atomic::Ordering;
-    // FIRST line — cleanup owns the whole run (Q5): kills+sweeps workers + releases the slot on
-    // every return path below and on a panic.
-    let _guard = DelegateGuard { app: app.clone(), run_id: run_id.to_string() };
+    // FIRST local — the THIN app-only guard drops LAST (after the later-declared `RunContext`, which
+    // reaps the worktrees). It emits per-worker `retired`, drops each state dir + persistent registry
+    // entry, releases the in-flight slot + clears the kill flag — on every return path + on a panic.
+    // `dispatched` is filled as each worker spawns (RunContext owns the workers, not this guard).
+    let mut _guard = DelegateGuard { app: app.clone(), run_id: run_id.to_string(), dispatched: Vec::new() };
     // depth==1 is enforced at the gate (delegate_depth_ok); the MVP does not recurse.
     let _ = depth;
 
@@ -8606,6 +8431,32 @@ fn delegate_controller(
     if !repo_map.is_empty() {
         say_back("[delegate] pre-flight repo-map attached to worker prompts");
     }
+    // ─────────── RunContext: owned run state (replaces headless_workers + worker_registry) ───────────
+    // ONE context owns the whole run: it creates each isolated worktree, builds the per-harness spec
+    // via the `build` closure, sets cwd/PATH/stdio/process-group, appends the prompt, drains stdout/
+    // stderr to the per-worker log, settles progress-aware, and on Drop reaps every worker (kill the
+    // process GROUP → wait → remove_worktree + branch) + emits the run "done" phase. It ADOPTS the
+    // shared `delegate_cancel` kill-switch so a `delegate_stop` flips both this context and the
+    // controller's `cancelled()` poll at once. Created HERE (after every gate) so it drops BEFORE the
+    // first-declared `_guard` — worktrees are reaped by ctx, then the guard does app-only cleanup.
+    let serena_on = read_mcp_config(&app.state::<AppState>().state_root).serena;
+    let mut ctx = flywheel::runctx::RunContext::new_with_cancel(
+        run_id,
+        &repo,
+        Box::new(TauriEmitter {
+            app: app.clone(),
+            run_id: run_id.to_string(),
+            parent_id: parent_id.to_string(),
+            repo: repo.clone(),
+            harness_wire: harness_wire.clone(),
+        }),
+        app.state::<AppState>().delegate_cancel.clone(),
+    );
+    // Live-log tailers run until settle returns (the workers are done); flipping this drops their
+    // pump senders → the per-worker `delegate-worker-log` pump EOFs + exits (no thread leak).
+    let tail_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let model_ref = model.as_deref();
+
     let mut dispatched_ids: Vec<String> = Vec::new();
     for d in &mapping.tasks {
         if d.task.trim().is_empty() || !planned.contains(&d.id) {
@@ -8616,10 +8467,69 @@ fn delegate_controller(
             return;
         }
         let wrapped = prepend_repo_map(&repo_map, &delegate_wrap_task(&d.task, &dir, &d.id, write_mode));
-        match spawn_headless_worker(&app, run_id, &d.id, &repo, &dir, &wrapped, harness, model.as_deref(), write_mode) {
-            // spawn_headless_worker registers the worker in worker_registry itself (atomic with
-            // the live-child insert) — the controller only tracks dispatched_ids for the manifest.
-            Ok(()) => dispatched_ids.push(d.id.clone()),
+        let log_path = PathBuf::from(&dir).join(format!("{}.log", d.id));
+        let run_dir_for_closure = PathBuf::from(&dir);
+        // Reproduce spawn_headless_worker's Command build EXACTLY (per-harness invocation + the §9.2
+        // push-denial env), AGAINST the real worktree cwd. RunContext sets cwd/PATH/stdio/process-
+        // group + appends the prompt (so we end non-claude args with `--` and DON'T append it here).
+        let build = move |wt_cwd: &Path| -> flywheel::worker::WorkerSpec {
+            // preflight wants the worktree ROOT; RunContext hands us the cwd (== root unless the parent
+            // repo is a subdir of its git toplevel). Resolve the root from the worktree's own toplevel
+            // so preflight (link-skills / git-exclude / serena) targets the right dir either way.
+            let wt_root = std::process::Command::new("git")
+                .current_dir(wt_cwd)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()))
+                .unwrap_or_else(|| wt_cwd.to_path_buf());
+            preflight_worktree(&wt_root, serena_on);
+            // Per-harness headless invocation + model (supervisor::worker_spawn is the pure SSOT),
+            // built against the real worktree cwd (opencode's `--dir <cwd>` bakes here). `--add-dir
+            // <run_dir>` via extra_dirs, exactly as before.
+            let spec = supervisor::worker_spawn(harness, model_ref, write_mode, &[run_dir_for_closure.clone()], wt_cwd);
+            let mut cmd = std::process::Command::new(&spec.program);
+            cmd.args(&spec.args);
+            if !spec.prompt_via_stdin {
+                // `--` ends option parsing BEFORE RunContext appends the trailing positional prompt (a
+                // task that begins with `-`/`--` would otherwise be misparsed as a flag by the
+                // commander.js/clap non-claude CLIs → no task). claude (prompt_via_stdin) is unaffected.
+                cmd.arg("--");
+            }
+            // §9.2 structural push-denial — applied VERBATIM (ssh/askpass forced false + synthetic
+            // identity + the GITHUB_TOKEN/GH_TOKEN/SSH_AUTH_SOCK scrub). PATH is owned by RunContext.
+            let (git_sets, git_removes) = supervisor::worker_git_deny_env();
+            for (k, v) in git_sets {
+                cmd.env(k, v);
+            }
+            for k in git_removes {
+                cmd.env_remove(k);
+            }
+            flywheel::worker::WorkerSpec { cmd, prompt_via_stdin: spec.prompt_via_stdin }
+        };
+        match ctx.spawn_worker(&d.id, build, Some(&wrapped), Some(log_path.clone())) {
+            Ok(()) => {
+                // PERSISTENT on-disk registry (P1 review Q4/Q5): RunContext's Drop reclaims the worktree
+                // on a NORMAL exit, but an ABNORMAL exit (SIGKILL/power-loss) needs the startup
+                // `sweep_orphan_worktrees` to find it. git_root == repo (the resolved git toplevel).
+                if let Some(root) = ctx.worktree_of(&d.id) {
+                    let st = app.state::<AppState>();
+                    let _g = st.worktree_registry_lock.lock().unwrap();
+                    registry_add(&st.worktree_registry, &d.id, Path::new(&repo), root);
+                }
+                dispatched_ids.push(d.id.clone());
+                // The guard owns app-only teardown (retired event + state-dir + registry_remove); it
+                // can't read RunContext's workers back, so track the id here as we spawn.
+                _guard.dispatched.push(d.id.clone());
+                // Live UI panel: RunContext drains stdout/stderr to the FILE only, so spawn a tailer
+                // that follows the log into the per-worker batch pump (`delegate-worker-log` events).
+                // The rich "spawned" `delegate-worker-status` payload (repo/harness) is emitted by the
+                // TauriEmitter inside spawn_worker — no separate emit needed here.
+                let tx = spawn_worker_log_pump(app.clone(), run_id.to_string(), d.id.clone());
+                let stop = tail_stop.clone();
+                std::thread::spawn(move || tail_worker_log_to_pump(log_path, tx, stop));
+            }
             Err(e) => eprintln!("[delegate] worker {} spawn failed: {e}", d.id),
         }
     }
@@ -8664,56 +8574,36 @@ fn delegate_controller(
         }
     }
 
-    // Settle loop: wait until every dispatched worker's report has `## BOUNDARIES` OR its child
-    // exited OR the deadline elapses. Re-check the kill-switch each tick. PROGRESS-AWARE: at
-    // the deadline, a worker still STREAMING (log grew within the window) earns an extension
-    // up to the hard cap — a silent hang still dies at the base deadline.
-    // PRD-FAST (mcp-config `flywheel_prd_fast`): tighten the base + hard cap so a small-task PRD
-    // pass settles in 1-2 min instead of the 15/45-min default. Pure timing — the progress-aware
-    // extension below still protects a worker that is actively streaming at the deadline.
-    let (base_secs, cap_secs) =
-        if read_mcp_config(&app.state::<AppState>().state_root).flywheel_prd_fast {
-            (DELEGATE_PRD_DEADLINE_SECS, DELEGATE_PRD_HARD_CAP_SECS)
-        } else {
-            (DELEGATE_WORKER_DEADLINE_SECS, DELEGATE_WORKER_HARD_CAP_SECS)
-        };
-    let mut deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(base_secs);
-    let hard_cap =
-        std::time::Instant::now() + std::time::Duration::from_secs(cap_secs);
-    let mut said_extending = false;
-    loop {
-        if cancelled() {
-            say_back("[delegate] cancelled — workers stopped");
-            return;
-        }
-        if headless_run_settled(&app, &dirp, &dispatched_ids) {
-            break;
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            if now < hard_cap
-                && any_worker_streaming(
-                    &dirp,
-                    &dispatched_ids,
-                    std::time::Duration::from_secs(DELEGATE_STREAM_WINDOW_SECS),
-                )
-            {
-                deadline = now + std::time::Duration::from_secs(DELEGATE_EXTEND_SECS);
-                if !said_extending {
-                    said_extending = true;
-                    say_back(&format!(
-                        "[delegate] {}m deadline reached but worker(s) are still streaming — extending while progress continues (hard cap {}m)",
-                        base_secs / 60,
-                        cap_secs / 60
-                    ));
-                }
-            } else {
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_secs(DELEGATE_POLL_SECS));
+    // Settle loop, now owned by `RunContext::settle_streaming`: a worker is DONE when its report
+    // carries the `## BOUNDARIES` sentinel OR its child exits; a worker still STREAMING at the
+    // deadline (log mtime within the window) earns an extension up to the hard cap; a SILENT hang
+    // dies at the base; cancel → kill all. The autonomy-halt half of `cancelled()` (autonomy_ceiling
+    // → L0) is covered by the pre/post checks here; RunContext's own settle tracks `delegate_cancel`
+    // mid-loop (the shared kill-switch it adopted). PRD-FAST (`flywheel_prd_fast`) tightens base+cap.
+    if cancelled() {
+        say_back("[delegate] cancelled — workers stopped");
+        return;
     }
+    let prd = read_mcp_config(&app.state::<AppState>().state_root).flywheel_prd_fast;
+    let (base_s, cap_s) = if prd {
+        (DELEGATE_PRD_DEADLINE_SECS, DELEGATE_PRD_HARD_CAP_SECS)
+    } else {
+        (DELEGATE_WORKER_DEADLINE_SECS, DELEGATE_WORKER_HARD_CAP_SECS)
+    };
+    let opts = flywheel::runctx::SettleStreaming {
+        base: std::time::Duration::from_secs(base_s),
+        extend: std::time::Duration::from_secs(DELEGATE_EXTEND_SECS),
+        hard_cap: std::time::Duration::from_secs(cap_s),
+        stream_window: std::time::Duration::from_secs(DELEGATE_STREAM_WINDOW_SECS),
+        poll: std::time::Duration::from_secs(DELEGATE_POLL_SECS),
+    };
+    let _ = ctx.settle_streaming(opts, |wid| {
+        std::fs::read_to_string(dirp.join(format!("{wid}.md")))
+            .unwrap_or_default()
+            .contains("## BOUNDARIES")
+    });
+    // Stop the live-log tailers (workers are done) → their pump senders drop → pumps flush + exit.
+    tail_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     if cancelled() {
         say_back("[delegate] cancelled before synthesis");
         return;
@@ -8725,6 +8615,7 @@ fn delegate_controller(
     // integ_clean gate, and the single PR action. Pure code-motion — behavior byte-identical.
     flywheel_tail(
         &app,
+        &ctx,
         &repo,
         run_id,
         &dirp,
@@ -8741,7 +8632,9 @@ fn delegate_controller(
         &cancelled,
         &say_back,
     );
-    // `_guard` drops here → kills+sweeps the workers + releases the in-flight slot.
+    // `ctx` drops here (FIRST) → kills+sweeps every worker + worktree + emits the run "done" phase;
+    // then `_guard` drops (LAST) → app-only teardown (retired events + state dirs + registry) +
+    // releases the in-flight slot.
 }
 
 // ───────────────────── §6 v2: the OUTER re-coordinate (autonomous remediation) ─────────────────────
@@ -8832,21 +8725,19 @@ fn rebase_worktree_onto(wt: &Path, target: &str) -> bool {
 /// Rebase each dispatched worker's committed branch onto `target` IN ITS OWN WORKTREE (via
 /// `rebase_worktree_onto` — keep-the-commit, abort-on-conflict). Returns true iff EVERY worktree
 /// rebased cleanly; any conflict/missing-worktree → HELD. Workers run under `worker_git_deny_env`
-/// and cannot push; this only moves LOCAL branch tips the DelegateGuard sweeps anyway.
+/// and cannot push; this only moves LOCAL branch tips RunContext sweeps anyway. Worktrees are
+/// resolved from the owning `RunContext` (`worktree_of`), not the deleted `headless_workers` map.
 #[cfg(feature = "delegate-live")]
 fn remediate_stale_base(
-    state: &AppState,
+    ctx: &flywheel::runctx::RunContext,
     dispatched_ids: &[String],
     target: &str,
     say_back: &dyn Fn(&str),
 ) -> bool {
-    let worktrees: Vec<(String, Option<PathBuf>)> = {
-        let hw = state.headless_workers.lock().unwrap();
-        dispatched_ids
-            .iter()
-            .map(|id| (id.clone(), hw.get(id).map(|w| w.worktree.clone())))
-            .collect()
-    };
+    let worktrees: Vec<(String, Option<PathBuf>)> = dispatched_ids
+        .iter()
+        .map(|id| (id.clone(), ctx.worktree_of(id).map(|p| p.to_path_buf())))
+        .collect();
     for (id, wt) in &worktrees {
         let Some(wt) = wt else {
             say_back(&format!("[flywheel] remediation: worker '{id}' has no live worktree — cannot rebase; HELD"));
@@ -8993,7 +8884,7 @@ fn provision_uncollected_evidence(integ_wt: &Path, say_back: &dyn Fn(&str)) -> b
 /// the tree that would ship.
 #[cfg(feature = "delegate-live")]
 fn flywheel_remediate_wave(
-    app: &tauri::AppHandle,
+    ctx: &flywheel::runctx::RunContext,
     repo: &Path,
     dirp: &Path,
     dispatched_ids: &[String],
@@ -9032,7 +8923,7 @@ fn flywheel_remediate_wave(
     }
     match res.held_kind {
         HoldKind::StaleBase => {
-            if remediate_stale_base(app.state::<AppState>().inner(), dispatched_ids, &target, say_back) {
+            if remediate_stale_base(ctx, dispatched_ids, &target, say_back) {
                 Remediation::Rebased(target)
             } else {
                 Remediation::Failed
@@ -9264,6 +9155,7 @@ fn flywheel_review_fix_wave(
 #[allow(clippy::too_many_arguments)]
 fn flywheel_tail(
     app: &tauri::AppHandle,
+    ctx: &flywheel::runctx::RunContext,
     repo: &str,
     run_id: &str,
     dirp: &Path,
@@ -9414,7 +9306,7 @@ fn flywheel_tail(
 
         // Fan-in through the SAME ground-truthed synthesizer the Bridge uses (SYNC — the controller
         // thread is already blocking, so no async/spawn_blocking re-entry).
-        let r = delegate_synthesize(app.state::<AppState>().inner(), &dirp, goal);
+        let r = delegate_synthesize(ctx, app.state::<AppState>().inner(), &dirp, goal);
         // Decide WITHOUT holding a borrow of `r` across a `break r` (move): the immutable borrow
         // ends when this `action` expression completes; only then may we move `r` out of the loop.
         let action = match r.as_ref() {
@@ -9456,7 +9348,7 @@ fn flywheel_tail(
                             "[flywheel] HOLD ({:?}) is fixable — running remediation wave {}/{}…",
                             res.held_kind, remediation_wave, FLYWHEEL_REMEDIATE_CAP
                         ));
-                        flywheel_remediate_wave(app, Path::new(&repo), &dirp, &dispatched_ids, res, say_back)
+                        flywheel_remediate_wave(ctx, Path::new(&repo), &dirp, &dispatched_ids, res, say_back)
                     } else {
                         say_back(&format!(
                             "[flywheel] HOLD [REQUIRES-REVIEW-FIX] carries blocking review finding(s) — running auto-revision wave {}/{}…",
@@ -9939,13 +9831,15 @@ fn run_synthesis_one_pass(prompt: &str) -> Result<(String, ClaudeUsage), String>
 
 
 
-/// THIN ADAPTER (DESIGN §1.4): resolve docs/truth from `headless_workers` + `integration.json`
-/// (NO re-fold — delegate's commit-before-settle makes the late-commit re-fold unnecessary), call
-/// the shared `synthesize_core`, and PROJECT `CoreOutcome` → `DelegateResult` preserving every
-/// current field. opts: `report_only_allowed=true`, `retry_inadequate=true` (track_usage is the
-/// projection — delegate keeps `usage`). `critique_on` = `state.delegate_critique || mcp.flywheel_critique`.
+/// THIN ADAPTER (DESIGN §1.4): resolve docs/truth from the owning `RunContext` (`worktree_of`) +
+/// `integration.json` (NO re-fold — delegate's commit-before-settle makes the late-commit re-fold
+/// unnecessary), call the shared `synthesize_core`, and PROJECT `CoreOutcome` → `DelegateResult`
+/// preserving every current field. opts: `report_only_allowed=true`, `retry_inadequate=true`
+/// (track_usage is the projection — delegate keeps `usage`). `critique_on` =
+/// `state.delegate_critique || mcp.flywheel_critique`.
 #[cfg(feature = "delegate-live")]
 fn delegate_synthesize(
+    ctx: &flywheel::runctx::RunContext,
     state: &AppState,
     dirp: &Path,
     goal: &str,
@@ -9962,21 +9856,19 @@ fn delegate_synthesize(
     if docs.is_empty() {
         return Err("no worker outputs to synthesize (all timed out / empty)".into());
     }
-    // Resolve each worker's worktree + git_root from `headless_workers` (NOT `state.meta` — a
-    // headless delegate worker is NOT a PTY Supervisor, so it never lands in meta; its worktree
-    // lives in the HeadlessWorker entry, still present here because the DelegateGuard sweeps only
-    // AFTER synthesis returns). Without this the synthesizer can't find the worktrees → every
-    // pane reads "no live worktree → UNVERIFIABLE" → a false HOLD on work that actually passed.
+    // Resolve each worker's worktree from the owning `RunContext` (NOT `state.meta` — a headless
+    // delegate worker is NOT a PTY Supervisor, so it never lands in meta; RunContext owns its
+    // worktree, still live here because both ctx + its workers outlive this synthesis call). Without
+    // this the synthesizer can't find the worktrees → every pane reads "no live worktree →
+    // UNVERIFIABLE" → a false HOLD on work that actually passed. git_root := the repo (the run dir is
+    // `<repo>/bridge/<run_id>`, so `dirp.parent().parent()` is the git toplevel == each worker's
+    // git_root); identical to the value the old per-worker lookup returned.
     let (pane_wts, git_root): (Vec<(String, Option<PathBuf>)>, Option<PathBuf>) = {
-        let hw = state.headless_workers.lock().unwrap();
         let wts = docs
             .iter()
-            .map(|(id, _)| (id.clone(), hw.get(id).map(|w| w.worktree.clone())))
+            .map(|(id, _)| (id.clone(), ctx.worktree_of(id).map(|p| p.to_path_buf())))
             .collect();
-        let gr = docs
-            .iter()
-            .find_map(|(id, _)| hw.get(id).map(|w| w.git_root.clone()))
-            .or_else(|| dirp.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
+        let gr = dirp.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         (wts, gr)
     };
     let integ_target = read_integration_target(dirp);
@@ -11094,12 +10986,10 @@ pub fn run() {
                 // Phase-16 autonomous workers: no delegation in flight at launch; empty
                 // worker registry; cancel flag clear. All inert unless `delegate-live`.
                 delegation_in_flight: Mutex::new(None),
-                worker_registry: Mutex::new(HashMap::new()),
                 delegate_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 delegate_critique: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 // P3 LOOP: no loop tag at launch (loop_iteration stamps it per-fire).
                 delegate_loop_id: Mutex::new(String::new()),
-                headless_workers: Mutex::new(HashMap::new()),
             });
 
             // 05-04: pre-warm whisper once at launch (off-thread, best-effort) so the
@@ -14596,25 +14486,6 @@ mod synth_timeout_tests {
 
 
 
-
-    // Progress-aware settle: a worker whose log was JUST written counts as streaming; a
-    // log older than the window (backdated mtime) does not; a missing log never does.
-    #[test]
-    fn any_worker_streaming_keys_on_log_freshness() {
-        let dir = fresh_dir("streaming");
-        let ids = vec!["w0".to_string(), "w1".to_string()];
-        let win = std::time::Duration::from_secs(120);
-        // no logs at all → not streaming
-        assert!(!any_worker_streaming(&dir, &ids, win));
-        // fresh log → streaming
-        std::fs::write(dir.join("w0.log"), "line").unwrap();
-        assert!(any_worker_streaming(&dir, &ids, win));
-        // backdate it past the window → not streaming
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
-        let f = std::fs::OpenOptions::new().write(true).open(dir.join("w0.log")).unwrap();
-        f.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
-        assert!(!any_worker_streaming(&dir, &ids, win));
-    }
 
 
     // AC-5: IntegrationResult.pass == ok && conflicts.is_empty(). A degraded (ok=false) path
