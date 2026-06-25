@@ -19,5 +19,12 @@ path = "src/main.rs"
 # `agent_teams_core::registry_path`.
 [dependencies]
 agent-teams-core = { path = "../mcp" }
+# Sub-build 2 (08-T4): `DaemonSups` is the relocated owner of real `Supervisor`s
+# (the PTY master fds), so it depends on the supervisor crate. Adding this dep does
+# NOT touch any file under core/supervisor; it only lets the daemon HOLD a Supervisor.
+supervisor = { path = "../supervisor" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# FFI for launch_activate_socket (macOS launchd socket-activation, D45 / 08-T2).
+# Only used in `launch.rs` under `#[cfg(target_os = "macos")]`.
+libc = "0.2"

@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "agent-teams-agent"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agent-teams-core"
 version = "0.1.0"
 dependencies = [
@@ -20,8 +28,10 @@ name = "agent-teams-daemon"
 version = "0.1.0"
 dependencies = [
  "agent-teams-core",
+ "libc",
  "serde",
  "serde_json",
+ "supervisor",
 ]
 
 [[package]]
@@ -790,6 +800,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "supervisor"
 version = "0.1.0"
 dependencies = [
+ "agent-teams-ringbuf",
  "portable-pty",
  "roles",
  "serde_json",

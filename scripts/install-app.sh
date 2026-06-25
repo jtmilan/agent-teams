@@ -184,6 +184,96 @@ xattr -dr com.apple.quarantine "$DEST"     # clear Gatekeeper quarantine (recurs
 VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$DEST/Contents/Info.plist" 2>/dev/null || echo '?')"
 echo "==> installed v$VER"
 
+# ── Phase 08: daemon LaunchAgent plist install (A1 socket-activation, D45) ──
+#
+# Generates and loads ~/Library/LaunchAgents/com.agent-teams.daemon.plist so the
+# daemon binary is start-on-demand (launchd socket-activation). Key invariants:
+#   RunAtLoad=false  → daemon ONLY starts when a connection arrives on the socket.
+#   KeepAlive=false  → launchd does NOT restart on exit; idle-exit = intentional.
+#   SockPathName     → MUST match agent_teams_core::socket_path(state_root), i.e.
+#                      <state_root-parent>/agent-teams-mcp.sock, the shared UDS.
+#   StandardErrorPath → stable log sink at ~/Library/Logs/agent-teams/daemon.log.
+#
+# This section is idempotent: bootout (unload) is best-effort (no-op if absent),
+# then bootstrap (re)loads from the newly-generated plist. A stale plist is
+# therefore never left pointing at an old binary.
+#
+# Skip for --testing: the Dev app has an isolated AGENT_TEAMS_STATE_DIR baked
+# into its Info.plist; the daemon plist must derive its SockPathName from the
+# SAME state dir. Generating a daemon plist for the dev variant here would
+# conflict if the prod plist is already loaded. A separate dev-daemon plist is
+# out of scope (daemon is a prod-path feature; dev smoke-testing uses the stub
+# main.rs which exits immediately).
+if [[ "$TESTING" != "1" ]]; then
+  _DAEMON_BINARY="$DEST/Contents/MacOS/agent-teams-daemon"
+  _DAEMON_STATE_DIR="${AGENT_TEAMS_STATE_DIR:-$HOME/Library/Application Support/agent-teams}"
+  # Socket path mirrors agent_teams_core::socket_path: state_root-sibling named
+  # agent-teams-mcp.sock. state_root itself is state_dir/agent-teams (the nested dir
+  # the app creates); the socket sits one level up, beside it.
+  _DAEMON_STATE_ROOT="$_DAEMON_STATE_DIR/agent-teams"
+  _DAEMON_SOCK_PATH="$(dirname "$_DAEMON_STATE_ROOT")/agent-teams-mcp.sock"
+  _DAEMON_LABEL="com.agent-teams.daemon"
+  _DAEMON_PLIST_DIR="$HOME/Library/LaunchAgents"
+  _DAEMON_PLIST="$_DAEMON_PLIST_DIR/$_DAEMON_LABEL.plist"
+  _DAEMON_LOG_DIR="$HOME/Library/Logs/agent-teams"
+  _DAEMON_LOG="$_DAEMON_LOG_DIR/daemon.log"
+
+  mkdir -p "$_DAEMON_PLIST_DIR" "$_DAEMON_LOG_DIR"
+
+  echo "==> installing daemon LaunchAgent plist (D45 A1 socket-activation)…"
+  cat > "$_DAEMON_PLIST" <<DAEMON_PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$_DAEMON_LABEL</string>
+  <key>Program</key>
+  <string>$_DAEMON_BINARY</string>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>Sockets</key>
+  <dict>
+    <key>Listeners</key>
+    <dict>
+      <key>SockPathName</key>
+      <string>$_DAEMON_SOCK_PATH</string>
+      <key>SockPathMode</key>
+      <integer>384</integer>
+    </dict>
+  </dict>
+  <key>StandardErrorPath</key>
+  <string>$_DAEMON_LOG</string>
+</dict>
+</plist>
+DAEMON_PLIST_EOF
+
+  # Verify the plist is well-formed before registering it. plutil exits non-zero
+  # and prints an error to stderr on malformed XML; -lint is the fastest check mode.
+  if ! plutil -lint "$_DAEMON_PLIST" >/dev/null 2>&1; then
+    echo "ERROR: generated daemon plist is malformed — launchd registration skipped." >&2
+    echo "       Check $_DAEMON_PLIST for XML errors." >&2
+  else
+    # Unload any previous job (safe no-op if not loaded — launchd returns an error
+    # we intentionally suppress). Then bootstrap the new plist so a stale label is
+    # never left pointing at an old binary.
+    launchctl bootout "gui/$(id -u)" "$_DAEMON_PLIST" 2>/dev/null || true
+    if launchctl bootstrap "gui/$(id -u)" "$_DAEMON_PLIST"; then
+      echo "==> daemon LaunchAgent registered: $_DAEMON_LABEL"
+      echo "    binary:  $_DAEMON_BINARY"
+      echo "    socket:  $_DAEMON_SOCK_PATH"
+      echo "    log:     $_DAEMON_LOG"
+      echo "    (daemon starts on-demand when a connection arrives; idle-exits after)"
+    else
+      echo "WARN: launchctl bootstrap failed for $_DAEMON_LABEL." >&2
+      echo "      The plist is saved at $_DAEMON_PLIST — load manually:" >&2
+      echo "        launchctl bootstrap gui/\$(id -u) \"$_DAEMON_PLIST\"" >&2
+    fi
+  fi
+fi
+
 # Seed the dev-updater pointer: a sibling of state_root (survives the startup
 # wipe) naming the dev TARGET bundle. The running /Applications app reads this,
 # notices when a fresh `tauri build` lands, and offers a one-click in-app update

@@ -14,6 +14,8 @@ import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench
 import { allLivePanes } from "./bridge-panes.js";
 import { initialChat, chatReduce, classifyInput, formatRoleBadge } from "./bridge-chat-core.js";
 import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
+import { isPaneSettled } from "./bridge-settle.js";
+import { layoutGraph, isEmptyGraph } from "./graph-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -1883,14 +1885,24 @@ function findBoardTask(id) { return tasksForScope().find((t) => t && t.id === id
 function updateBoardTask(id, patch) { const t = findBoardTask(id); if (!t) return; Object.assign(t, patch); saveBoardTasks(); }
 function deleteBoardTask(id) { const k = taskScope(); if (Array.isArray(boardTasks[k])) boardTasks[k] = boardTasks[k].filter((t) => t.id !== id); saveBoardTasks(); }
 
-// ---- MCP task-model projection (Phase-14 durable log/store) — read-only board cards ----
+// ---- MCP task-model projection (Phase-14 durable log/store) — board cards ----
 // Distinct from the localStorage `boardTasks` above: these come from the backend
 // `list_mcp_tasks` (folds the append-only `agent-teams-tasks-log.jsonl`), are GLOBAL
-// (no workspace scope — shown in every workspace), and are READ-ONLY here (the log is
-// agent/operator-owned; lifecycle advances via the MCP `task_transition`, not the GUI).
+// (no workspace scope), and are RENDERED here. Lifecycle-based column placement is the
+// default; an operator can drag a card to a new column, which calls `update_task_kanban`
+// to persist the column override in the durable operator store (Tier B true-kanban).
 let _mcpTasks = [];
 let _mcpSig = ""; // change-gate so an unchanged poll doesn't rebuild the board
-// lifecycle (created|assigned|doing|review|done) → board column.
+
+// ---- Tier B operator task store (Phase-14-T2 durable kanban) ----
+// `_operatorTasks` holds the result of `list_tasks_kanban`: tasks whose columns the
+// human has explicitly set via drag. Index by id for O(1) column lookup.
+// A task in _operatorTasksById overrides the lifecycle-derived column for the MCP card.
+let _operatorTasks = [];
+let _operatorTasksById = {}; // id → TaskRow (from list_tasks_kanban)
+
+// lifecycle (created|assigned|doing|review|done) → default board column.
+// When a task has a durable operator-store column, that wins over this.
 function mcpTaskCol(lifecycle) {
   switch (lifecycle) {
     case "assigned":
@@ -1900,9 +1912,65 @@ function mcpTaskCol(lifecycle) {
     default: return "Backlog"; // created + any unknown stage
   }
 }
+
+// Effective column for an MCP task: operator-store column wins; lifecycle column is the fallback.
+function mcpEffectiveCol(t) {
+  const override = _operatorTasksById[t.id];
+  if (override && override.column) {
+    // Map the wire form (backlog/doing/review/done) to the display column.
+    switch (override.column) {
+      case "backlog": return "Backlog";
+      case "doing": return "Working";
+      case "review": return "Needs you";
+      case "done": return "Done";
+    }
+  }
+  return mcpTaskCol(t.lifecycle);
+}
+
 async function refreshMcpTasks() {
   if (!hasTauri()) return;
   try { _mcpTasks = (await invoke("list_mcp_tasks")) || []; } catch (_) { _mcpTasks = []; }
+  // Also refresh the operator task store so column overrides are current.
+  try {
+    _operatorTasks = (await invoke("list_tasks_kanban")) || [];
+    _operatorTasksById = {};
+    for (const t of _operatorTasks) { if (t && t.id) _operatorTasksById[t.id] = t; }
+  } catch (_) {
+    _operatorTasks = [];
+    _operatorTasksById = {};
+  }
+}
+
+// Persist a durable column move for an MCP task via the Tauri CRUD commands.
+// If the task already exists in the operator store, update its column; otherwise
+// create it (minting an operator-store entry from the MCP log task). Fire-and-forget:
+// the board re-renders optimistically from the local cache and the next refreshMcpTasks
+// poll confirms the persisted state. Never throws (fail-soft on IPC error).
+async function persistMcpTaskColumnMove(mcpTask, newColumn) {
+  if (!hasTauri()) return;
+  // Map display column back to wire form.
+  const colWire = { "Backlog": "backlog", "Working": "doing", "Needs you": "review", "Done": "done" }[newColumn] || "backlog";
+  const existing = _operatorTasksById[mcpTask.id];
+  try {
+    if (existing) {
+      await invoke("update_task_kanban", { payload: { id: mcpTask.id, column: colWire } });
+    } else {
+      await invoke("create_task_kanban", {
+        payload: {
+          id: mcpTask.id,
+          title: mcpTask.title || "",
+          column: colWire,
+          order: null,
+        },
+      });
+    }
+    // Update local cache immediately so the next renderBoard reflects the change
+    // before the next full poll tick.
+    _operatorTasksById[mcpTask.id] = { ...existing, id: mcpTask.id, column: colWire };
+  } catch (_) {
+    // Fail-soft: the column move was optimistic; the next poll will show the true state.
+  }
 }
 
 let boardOpen = false;
@@ -1962,6 +2030,9 @@ function ensureBoardOverlay() {
   const cols = document.createElement("div");
   cols.className = "board-cols";
   overlay.append(head, cols);
+  // pointer-based card drag (WKWebView breaks native HTML5 dnd) — one delegated listener
+  // on the stable overlay covers every card across keyed-reconcile rebuilds.
+  overlay.addEventListener("mousedown", onBoardCardDown);
   const main = document.getElementById("main");
   if (main) main.appendChild(overlay);
   return overlay;
@@ -2025,14 +2096,7 @@ function ensureBoardShells(wrap) {
     col.appendChild(ch);
     const list = document.createElement("div");
     list.className = "board-card-list";
-    // column is a drop target; the drop computes the new order (intra-column only).
-    col.addEventListener("dragover", (e) => { e.preventDefault(); col.classList.add("drag-over"); });
-    col.addEventListener("dragleave", () => col.classList.remove("drag-over"));
-    col.addEventListener("drop", (e) => {
-      e.preventDefault();
-      col.classList.remove("drag-over");
-      onBoardDrop(colName, e);
-    });
+    // drop highlighting + the move are handled by the pointer-drag (boardColAtPoint / onBoardDragUp).
     col.appendChild(list);
     wrap.appendChild(col);
     boardColShells.set(colName, { list, count: cc });
@@ -2059,8 +2123,9 @@ function renderBoard(queue, all) {
     const ordered = [];
     for (const id of ids) ordered.push({ id, type: "row" });
     for (const t of tasks) { if (t && t.status === colName) ordered.push({ id: t.id, type: "task", t }); }
-    // MCP task-model cards (global, read-only) folded into their lifecycle's column.
-    for (const t of _mcpTasks) { if (t && mcpTaskCol(t.lifecycle) === colName) ordered.push({ id: t.id, type: "mcp", t }); }
+    // MCP task-model cards (global): placed by effective column — operator-store override
+    // wins over the lifecycle-derived default (Tier B durable kanban, Phase-14-T2).
+    for (const t of _mcpTasks) { if (t && mcpEffectiveCol(t) === colName) ordered.push({ id: t.id, type: "mcp", t }); }
     for (const item of ordered) {
       want.add(item.id);
       let rec = boardCardNodes.get(item.id);
@@ -2093,7 +2158,6 @@ function renderBoard(queue, all) {
 function renderBoardCard(row, colName) {
   const card = document.createElement("div");
   card.className = "board-card" + (row.id === activeId ? " active" : "") + (colName === "Needs you" ? " need" : "");
-  card.draggable = true;
   card.dataset.id = row.id;
   card.dataset.col = colName;
   const dot = document.createElement("span");
@@ -2108,17 +2172,8 @@ function renderBoardCard(row, colName) {
   meta.textContent = m;
   card.append(dot, id, meta);
   card.onclick = () => setActive(card.dataset.id);
-  // read id/col LIVE from the dataset — the node persists across reconcile ticks and can
-  // move columns (state change), so a captured colName would go stale for the drag source.
-  card.addEventListener("dragstart", (e) => {
-    card.classList.add("dragging");
-    try {
-      e.dataTransfer.setData("text/at-id", card.dataset.id);
-      e.dataTransfer.setData("text/at-col", card.dataset.col);
-      e.dataTransfer.effectAllowed = "move";
-    } catch (_) {}
-  });
-  card.addEventListener("dragend", () => card.classList.remove("dragging"));
+  // drag handled by the delegated pointer listener (onBoardCardDown); id/col read LIVE
+  // from the dataset at drag time so a reconciled column move never goes stale.
   return card;
 }
 
@@ -2139,7 +2194,6 @@ function updateBoardCard(el, row, colName) {
 function renderTaskCard(t) {
   const card = document.createElement("div");
   card.className = "board-card task";
-  card.draggable = true;
   card.dataset.id = t.id;
   card.dataset.col = t.status;
   card.dataset.task = "1";
@@ -2157,12 +2211,7 @@ function renderTaskCard(t) {
   del.onclick = (e) => { e.stopPropagation(); deleteBoardTask(t.id); renderBoard(_lastQueue, _lastAll); };
   card.append(dot, title, meta, del);
   title.addEventListener("dblclick", (e) => { e.stopPropagation(); beginTaskTitleEdit(t.id, card); });
-  // read id/col LIVE from the dataset — the persistent node moves columns on status change.
-  card.addEventListener("dragstart", (e) => {
-    card.classList.add("dragging");
-    try { e.dataTransfer.setData("text/at-id", card.dataset.id); e.dataTransfer.setData("text/at-col", card.dataset.col); e.dataTransfer.effectAllowed = "move"; } catch (_) {}
-  });
-  card.addEventListener("dragend", () => card.classList.remove("dragging"));
+  // drag handled by the delegated pointer listener (onBoardCardDown).
   return card;
 }
 
@@ -2185,17 +2234,20 @@ function updateTaskCard(el, t) {
   }
 }
 
-// Render an MCP task-model card (.board-card.task.mcp) — READ-ONLY: the durable log is
-// agent/operator-owned, so no inline edit / delete / drag here (lifecycle advances via the
-// MCP `task_transition`). Carries the server-minted `task_…` id + a lifecycle chip.
+// Render an MCP task-model card (.board-card.task.mcp) — the durable log drives
+// lifecycle, but the operator can drag cross-column to set a durable column override
+// via the Tier B kanban CRUD commands (Phase-14-T2). The lifecycle chip shows the
+// agent-owned lifecycle stage; the column placement reflects any operator override.
+// No inline title edit / delete: the MCP log is append-only (title set at genesis).
 function renderMcpTaskCard(t) {
   const card = document.createElement("div");
   card.className = "board-card task mcp";
   card.dataset.id = t.id;
   card.dataset.task = "1";
   card.dataset.mcp = "1";
+  card.dataset.col = mcpEffectiveCol(t);
   const dot = document.createElement("span");
-  dot.className = "board-card-dot task-dot";
+  dot.className = "board-card-dot task-dot mcp-dot";
   const title = document.createElement("span");
   title.className = "board-card-id task-title";
   title.textContent = t.title || "Untitled task";
@@ -2207,11 +2259,17 @@ function renderMcpTaskCard(t) {
   chip.textContent = t.lifecycle || "created";
   meta.appendChild(chip);
   card.append(dot, title, meta);
+  // Durable cross-column drag handled by the delegated pointer listener; isMcp read from
+  // dataset.mcp, id/col read LIVE at drag time (node persists across reconcile ticks).
   return card;
 }
 
-// Mutate an MCP task card IN PLACE (reconcile path). Title + lifecycle chip vary.
+// Mutate an MCP task card IN PLACE (reconcile path). Title + lifecycle chip + column vary.
 function updateMcpTaskCard(el, t) {
+  const dragging = el.classList.contains("dragging");
+  el.className = "board-card task mcp" + (dragging ? " dragging" : "");
+  // Keep dataset.col in sync so the next dragstart reads the current column.
+  el.dataset.col = mcpEffectiveCol(t);
   const title = el.querySelector(".task-title");
   if (title) { const txt = t.title || "Untitled task"; if (title.textContent !== txt) { title.textContent = txt; title.title = t.title || ""; } }
   const chip = el.querySelector(".task-cat");
@@ -2244,28 +2302,101 @@ function beginTaskTitleEdit(id, card) {
   [input, cat].forEach((el) => { el.addEventListener("click", (e) => e.stopPropagation()); el.addEventListener("mousedown", (e) => e.stopPropagation()); });
 }
 
-// Handle a drop on a column: cross-column = NO-OP (boardReorder returns null → no
-// backend call, no column change). Intra-column = recompute + persist the session-only
-// override, then re-render. The drop target id is the card the pointer is over.
-function onBoardDrop(targetCol, e) {
-  let draggedId = "", sourceCol = "";
-  try {
-    draggedId = e.dataTransfer.getData("text/at-id");
-    sourceCol = e.dataTransfer.getData("text/at-col");
-  } catch (_) {}
-  if (!draggedId) return;
-  // user task (id starts "t"): cross-column allowed → update status; same-column → no-op.
+// Handle a drop on a column: routes by card type.
+//
+// • Queue-row cards (pane ids): intra-column reorder = session-only override;
+//   cross-column = NO-OP (Model A — the board reflects machine state, never sets it).
+// • localStorage user-task cards (ids starting "t"): cross-column = localStorage update.
+// • MCP task-model cards (text/at-mcp == "1"): cross-column = durable column move via
+//   `update_task_kanban` / `create_task_kanban` (Tier B true-kanban, Phase-14-T2).
+function boardMove(draggedId, sourceCol, targetCol, isMcp, overCardEl) {
+  if (!draggedId || !targetCol) return;
+
+  // MCP task card: durable cross-column move (Tier B kanban).
+  if (isMcp) {
+    if (sourceCol !== targetCol) {
+      const mcpTask = _mcpTasks.find((t) => t && t.id === draggedId);
+      if (mcpTask) {
+        // Optimistic local update so the board reflects the new column immediately,
+        // before the async IPC call completes (avoids a visible flash-back on fast polls).
+        _operatorTasksById[draggedId] = {
+          ...(_operatorTasksById[draggedId] || {}),
+          id: draggedId,
+          column: { "Backlog": "backlog", "Working": "doing", "Needs you": "review", "Done": "done" }[targetCol] || "backlog",
+        };
+        persistMcpTaskColumnMove(mcpTask, targetCol);
+      }
+      renderBoard(_lastQueue, _lastAll);
+    }
+    return;
+  }
+
+  // localStorage user task (id starts "t"): cross-column allowed → update status.
   if (draggedId.charAt(0) === "t" && findBoardTask(draggedId)) {
     if (sourceCol !== targetCol) { updateBoardTask(draggedId, { status: targetCol }); renderBoard(_lastQueue, _lastAll); }
     return;
   }
-  const overCard = e.target && e.target.closest ? e.target.closest(".board-card") : null;
-  const beforeId = overCard && overCard.dataset.id !== draggedId ? overCard.dataset.id : null;
+
+  // Queue-row card: intra-column reorder (session-only); cross-column = NO-OP (Model A).
+  const beforeId = overCardEl && overCardEl.dataset.id !== draggedId ? overCardEl.dataset.id : null;
   const current = applyOrder(bucketByColumn(boardRows(_lastQueue, _lastAll), BOARD_COLS)[targetCol], boardOrder[targetCol]);
   const next = boardReorder(current, sourceCol, targetCol, draggedId, beforeId);
   if (next == null) return; // cross-column drop: no-op (Model A)
   boardOrder[targetCol] = next;
   renderBoard(_lastQueue, _lastAll);
+}
+
+// ── board card drag (pointer-based) ───────────────────────────────────────────
+// WKWebView intercepts native HTML5 drag-drop (see the pane-drag note ~L313), so the
+// board uses the same mouse-tracked drag: mousedown on a card → 6px threshold → release
+// over a column. One delegated listener on #board-overlay (onBoardCardDown) covers every
+// card across keyed-reconcile rebuilds; id/col/mcp are read LIVE from the dataset.
+let boardDrag = null; // { id, sourceCol, isMcp, sx, sy, active, card }
+function boardColAtPoint(x, y) {
+  const el = document.elementFromPoint(x, y);
+  const c = el && el.closest ? el.closest(".board-col") : null;
+  return c ? c.dataset.col : null;
+}
+function boardCardAtPoint(x, y) {
+  const el = document.elementFromPoint(x, y);
+  return el && el.closest ? el.closest(".board-card") : null;
+}
+function onBoardDragMove(e) {
+  if (!boardDrag) return;
+  if (!boardDrag.active) {
+    if (Math.abs(e.clientX - boardDrag.sx) + Math.abs(e.clientY - boardDrag.sy) < 6) return; // a click, not a drag
+    boardDrag.active = true;
+    document.body.classList.add("board-dragging");
+    if (boardDrag.card) boardDrag.card.classList.add("dragging");
+  }
+  const col = boardColAtPoint(e.clientX, e.clientY);
+  document.querySelectorAll("#board-overlay .board-col.drag-over").forEach((c) => { if (c.dataset.col !== col) c.classList.remove("drag-over"); });
+  if (col) {
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    const colEl = el && el.closest ? el.closest(".board-col") : null;
+    if (colEl) colEl.classList.add("drag-over");
+  }
+}
+function onBoardDragUp(e) {
+  document.removeEventListener("mousemove", onBoardDragMove, true);
+  document.removeEventListener("mouseup", onBoardDragUp, true);
+  const drag = boardDrag; boardDrag = null;
+  document.body.classList.remove("board-dragging");
+  document.querySelectorAll("#board-overlay .board-col.drag-over").forEach((c) => c.classList.remove("drag-over"));
+  if (drag && drag.card) drag.card.classList.remove("dragging");
+  if (!drag || !drag.active) return; // a click, not a drag — let the card's onclick fire
+  const targetCol = boardColAtPoint(e.clientX, e.clientY);
+  if (!targetCol) return;
+  boardMove(drag.id, drag.sourceCol, targetCol, drag.isMcp, boardCardAtPoint(e.clientX, e.clientY));
+}
+function onBoardCardDown(e) {
+  if (e.button !== 0) return;
+  const card = e.target.closest && e.target.closest(".board-card");
+  if (!card) return;
+  if (e.target.closest("button, input, .task-edit")) return; // delete / inline-edit, not a drag
+  boardDrag = { id: card.dataset.id, sourceCol: card.dataset.col, isMcp: card.dataset.mcp === "1", sx: e.clientX, sy: e.clientY, active: false, card };
+  document.addEventListener("mousemove", onBoardDragMove, true);
+  document.addEventListener("mouseup", onBoardDragUp, true);
 }
 
 // Queue/Board segmented toggle in the rail head. Queue is the DEFAULT active state;
@@ -2306,6 +2437,223 @@ function syncBoardToggle() {
   // own row between the rail head and the queue list (not squeezed into rail-head).
   rail.insertBefore(strip, queue);
 })();
+
+// ──────────────────── Phase 11 (L6) memory-graph view (read-only) ────────────────
+//
+// A third "Graph" segment in the Queue/Board toggle strip opens a read-only overlay
+// over #main rendering the memory note-link graph (the `memory_graph` Tauri command
+// → core/memory's build_graph projection). Mirrors the Board overlay pattern: built
+// once (lazily), toggled hidden, Queue stays the DEFAULT view (graph is opt-in).
+//
+// The projection is `{ nodes:[{id,title,degree,updated_at}], edges:[{from,to,kind}] }`
+// where edge `kind` is "link" (hard backlink, drawn SOLID) or "suggested" (heuristic,
+// drawn DASHED). An empty store returns `{nodes:[],edges:[]}` (NOT an error) → empty
+// state. Layout math lives in the pure, tested graph-core.js (layoutGraph). Node titles
+// are written with textContent only — never innerHTML.
+
+let graphOpen = false;
+let _graphLoading = false;
+
+const GRAPH_SVG_NS = "http://www.w3.org/2000/svg";
+
+// Build the graph overlay once (absolute over #main; the Queue rail stays visible →
+// Queue remains primary). Lazily created so it costs nothing until first opened.
+function ensureGraphOverlay() {
+  let overlay = document.getElementById("graph-overlay");
+  if (overlay) return overlay;
+  overlay = document.createElement("div");
+  overlay.id = "graph-overlay";
+  overlay.className = "hidden";
+  const head = document.createElement("div");
+  head.className = "graph-head";
+  const title = document.createElement("span");
+  title.className = "graph-title";
+  title.textContent = "Memory graph — notes & links (read-only)";
+  // Legend so the solid/dashed distinction is legible without hovering.
+  const legend = document.createElement("span");
+  legend.className = "graph-legend";
+  const lLink = document.createElement("span");
+  lLink.className = "graph-legend-item";
+  const lLinkSwatch = document.createElement("i");
+  lLinkSwatch.className = "graph-legend-swatch graph-legend-link";
+  lLink.append(lLinkSwatch, document.createTextNode("link"));
+  const lSug = document.createElement("span");
+  lSug.className = "graph-legend-item";
+  const lSugSwatch = document.createElement("i");
+  lSugSwatch.className = "graph-legend-swatch graph-legend-suggested";
+  lSug.append(lSugSwatch, document.createTextNode("suggested"));
+  legend.append(lLink, lSug);
+  const close = document.createElement("button");
+  close.className = "graph-close";
+  close.title = "Back to Queue";
+  close.setAttribute("aria-label", "Close graph");
+  close.appendChild(svgIcon("i-x"));
+  close.onclick = () => closeGraph();
+  head.append(title, legend, close);
+  const body = document.createElement("div");
+  body.className = "graph-body";
+  body.id = "graph-body";
+  overlay.append(head, body);
+  const main = document.getElementById("main");
+  if (main) main.appendChild(overlay);
+  return overlay;
+}
+
+function openGraph() {
+  // One overlay shows at a time — opening Graph closes the Board (and vice versa).
+  if (boardOpen) closeBoard();
+  ensureGraphOverlay().classList.remove("hidden");
+  graphOpen = true;
+  syncGraphToggle();
+  loadGraph();
+}
+function closeGraph() {
+  const o = document.getElementById("graph-overlay");
+  if (o) o.classList.add("hidden");
+  graphOpen = false;
+  syncGraphToggle();
+}
+
+// Queue / Graph segmented-toggle sync. Queue is active whenever NEITHER overlay is
+// open; Graph is active only while the graph overlay is showing. (We do NOT touch the
+// Board segment here — that is syncBoardToggle's job.)
+function syncGraphToggle() {
+  const g = document.getElementById("view-graph");
+  if (g) { g.classList.toggle("active", graphOpen); g.setAttribute("aria-pressed", String(graphOpen)); }
+  // Keep the Queue segment lit only when no overlay is open. Reading the board/graph
+  // flags here (not writing board state) is safe and avoids a stale "Queue" highlight
+  // when the graph is the active view.
+  const q = document.getElementById("view-queue");
+  if (q) { const queueActive = !boardOpen && !graphOpen; q.classList.toggle("active", queueActive); q.setAttribute("aria-pressed", String(queueActive)); }
+}
+
+// Pull the projection and (re)render. Tolerant of a missing Tauri API (dev webview)
+// and of the empty-graph result, which is a valid non-error state.
+function loadGraph() {
+  const body = document.getElementById("graph-body");
+  if (!body) return;
+  _graphLoading = true;
+  renderGraphMessage(body, "Loading graph…");
+  invoke("memory_graph")
+    .then((g) => { _graphLoading = false; if (graphOpen) renderGraph(g || { nodes: [], edges: [] }); })
+    .catch((e) => { _graphLoading = false; if (graphOpen) renderGraphMessage(body, "Graph unavailable — " + String(e && e.message ? e.message : e)); });
+}
+
+// Centered status / empty message inside the graph body (textContent only).
+function renderGraphMessage(body, msg) {
+  body.replaceChildren();
+  const wrap = document.createElement("div");
+  wrap.className = "graph-empty";
+  wrap.textContent = msg;
+  body.appendChild(wrap);
+}
+
+// Render the SVG node-link view from the `{nodes,edges}` projection. Edges first
+// (under the nodes), then node dots + labels. Solid for "link", dashed for the
+// "suggested" heuristic. Empty store → empty state (handled before layout).
+function renderGraph(graph) {
+  const body = document.getElementById("graph-body");
+  if (!body) return;
+  if (isEmptyGraph(graph)) {
+    renderGraphMessage(body, "No notes yet — the memory graph is empty.");
+    return;
+  }
+
+  // Size the viewBox to the body; clamp so a single note still gets a sane canvas.
+  const rect = body.getBoundingClientRect();
+  const width = Math.max(360, Math.round(rect.width) || 800);
+  const height = Math.max(280, Math.round(rect.height) || 600);
+  const laid = layoutGraph(graph, { width, height, pad: 56 });
+
+  const svg = document.createElementNS(GRAPH_SVG_NS, "svg");
+  svg.setAttribute("class", "graph-svg");
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+
+  // Edge layer.
+  const edgeLayer = document.createElementNS(GRAPH_SVG_NS, "g");
+  edgeLayer.setAttribute("class", "graph-edges");
+  for (const e of laid.edges) {
+    const line = document.createElementNS(GRAPH_SVG_NS, "line");
+    line.setAttribute("x1", String(e.x1));
+    line.setAttribute("y1", String(e.y1));
+    line.setAttribute("x2", String(e.x2));
+    line.setAttribute("y2", String(e.y2));
+    line.setAttribute("class", "graph-edge " + (e.suggested ? "graph-edge-suggested" : "graph-edge-link"));
+    edgeLayer.appendChild(line);
+  }
+  svg.appendChild(edgeLayer);
+
+  // Node layer (dots + labels). Label is the note title via textContent (never
+  // innerHTML); dot radius scales gently with degree so hubs read as larger.
+  const nodeLayer = document.createElementNS(GRAPH_SVG_NS, "g");
+  nodeLayer.setAttribute("class", "graph-nodes");
+  for (const nd of laid.nodes) {
+    const grp = document.createElementNS(GRAPH_SVG_NS, "g");
+    grp.setAttribute("class", "graph-node");
+    grp.setAttribute("transform", `translate(${nd.x},${nd.y})`);
+
+    const r = 4 + Math.min(8, nd.degree);
+    const dot = document.createElementNS(GRAPH_SVG_NS, "circle");
+    dot.setAttribute("r", String(r));
+    dot.setAttribute("class", "graph-node-dot");
+    grp.appendChild(dot);
+
+    const label = document.createElementNS(GRAPH_SVG_NS, "text");
+    label.setAttribute("class", "graph-node-label");
+    label.setAttribute("x", String(r + 4));
+    label.setAttribute("y", "4");
+    label.textContent = nd.title; // textContent only — never innerHTML
+    grp.appendChild(label);
+
+    // Native tooltip with the full title (helps when labels overlap on a busy ring).
+    const tip = document.createElementNS(GRAPH_SVG_NS, "title");
+    tip.textContent = nd.title;
+    grp.appendChild(tip);
+
+    nodeLayer.appendChild(grp);
+  }
+  svg.appendChild(nodeLayer);
+
+  body.replaceChildren(svg);
+}
+
+// Append a "Graph" segment to the existing Queue/Board toggle strip (additive; does
+// not modify the board's own segments or syncBoardToggle).
+(function mountGraphToggle() {
+  const seg = document.querySelector(".view-toggle");
+  if (!seg) return;
+  if (document.getElementById("view-graph")) return;
+  const g = document.createElement("button");
+  g.id = "view-graph";
+  g.className = "view-seg";
+  g.textContent = "Graph";
+  g.title = "Memory graph — notes & links (read-only)";
+  g.setAttribute("aria-pressed", "false");
+  g.onclick = () => { if (graphOpen) closeGraph(); else openGraph(); };
+  seg.appendChild(g);
+  // Switching to Queue or Board must also close the Graph overlay (one view at a
+  // time). We ATTACH a listener (additive) rather than editing the board's handlers.
+  const q = document.getElementById("view-queue");
+  const b = document.getElementById("view-board");
+  if (q) q.addEventListener("click", () => { if (graphOpen) closeGraph(); });
+  if (b) b.addEventListener("click", () => { if (graphOpen) closeGraph(); });
+})();
+
+// Re-render the open graph on window resize so the ring re-fits the body. Debounced
+// via rAF so a resize-drag does not thrash. No-op while closed.
+let _graphResizeRaf = 0;
+window.addEventListener("resize", () => {
+  if (!graphOpen || _graphLoading) return;
+  if (_graphResizeRaf) cancelAnimationFrame(_graphResizeRaf);
+  _graphResizeRaf = requestAnimationFrame(() => {
+    _graphResizeRaf = 0;
+    // Re-pull is cheap and keeps the view fresh; the command re-projects on each call.
+    loadGraph();
+  });
+});
 
 // ──────────────────── 09-04 Slice 1 read-only diff viewer (AC-5) ─────────────────
 //
@@ -2694,7 +3042,22 @@ function renderScheduler(queue) {
 // Plan 04-02: each pane carries a stable conversation id. A fresh spawn mints one
 // (claude `--session-id`); a reopen reuses the persisted id (claude `--resume`) so
 // the prior conversation continues instead of starting blank.
-async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOverride, idxOverride, modelOverride) {
+// L4b: opt-in "fresh from main" toggle state (default OFF). When ON, Bridge auto-spawn
+// resets each pane's worktree to current main before starting, so runs never build on
+// a stale prior-run base (07-03 / D41 / RC-2). Persisted to localStorage; the toggle
+// lives in the Bridge spawn UI (#br-fresh-toggle). Normal create / reopen is UNAFFECTED
+// (the flag is only passed by spawnBridgeTeam — not by spawnPane itself).
+let freshFromMainEnabled = (localStorage.getItem("at_fresh_from_main") === "1");
+
+// spawnPane: optional freshFromMain param (L4b). Default undefined (= omitted from the
+// invoke), so all existing call sites are byte-identical. Only spawnBridgeTeam (via
+// createWorkspace) sets it when the operator's "Fresh from main" toggle is on.
+//
+// Uncommitted-work guard (L4b): when the backend returns "UNCOMMITTED_WORK:…", the
+// destructive reset would discard real work. Surface a confirm dialog; if the operator
+// confirms, re-invoke once with forceFresh=true. The guard only ever fires when
+// freshFromMain=true, so normal spawns are completely unaffected.
+async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOverride, idxOverride, modelOverride, freshFromMain) {
   const ws = workspaces[wsId];
   if (!ws) return null;
   // D63: reopen passes the pane's ORIGINAL counter-idx so it keeps its id/worktree and
@@ -2736,8 +3099,44 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
   }
   if (hasTauri()) {
     let res;
-    try { res = await invoke("spawn_workspace", { id, harness, repo: ws.repo, sessionId, resume, role, model }); }
-    catch (e) { const err = document.getElementById("f-error"); if (err) err.textContent = String(e); showToast("Spawn failed: " + String(e)); return null; }
+    // L4b: build the invoke args — fresh_from_main is only sent when true (omitting it
+    // keeps all existing call sites byte-identical: Tauri treats a missing optional as
+    // its default, which is `None` → `false` in the backend).
+    const spawnArgs = { id, harness, repo: ws.repo, sessionId, resume, role, model };
+    if (freshFromMain) spawnArgs.freshFromMain = true;
+    try { res = await invoke("spawn_workspace", spawnArgs); }
+    catch (e) {
+      const errStr = String(e);
+      // L4b: uncommitted-work guard — the backend refuses the destructive reset when
+      // the worktree has uncommitted changes and force_fresh was not set. The sentinel
+      // format is "UNCOMMITTED_WORK:<id>:<details>". Surface a confirm dialog; if the
+      // operator confirms, re-invoke once with forceFresh=true (bypass the guard).
+      if (errStr.startsWith("UNCOMMITTED_WORK:")) {
+        const detail = errStr.replace(/^UNCOMMITTED_WORK:[^:]*:/, "").trim();
+        const confirmed = window.confirm(
+          `Fresh-from-main reset: this worktree has uncommitted changes.\n\n${detail}\n\nReset to main and discard these changes?`
+        );
+        if (confirmed) {
+          try {
+            const forceArgs = { ...spawnArgs, forceFresh: true };
+            res = await invoke("spawn_workspace", forceArgs);
+          } catch (e2) {
+            const err = document.getElementById("f-error");
+            if (err) err.textContent = String(e2);
+            showToast("Spawn failed (after confirm): " + String(e2));
+            return null;
+          }
+        } else {
+          showToast("Spawn cancelled — worktree kept as-is.");
+          return null;
+        }
+      } else {
+        const err = document.getElementById("f-error");
+        if (err) err.textContent = errStr;
+        showToast("Spawn failed: " + errStr);
+        return null;
+      }
+    }
     // Scheduler (D33): over the concurrency cap the backend creates NO PTY and
     // returns { queued:true, position }. Park the pane in the Scheduler section
     // (no xterm, NOT in ws.paneIds — it isn't live); the `workspace-admitted`
@@ -2763,7 +3162,10 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
 // `ws.harness` (the workspace default used by reopen/add-agent) tracks pane 0.
 // `roles` (17-01, optional) is the per-pane role list from the wizard ("none" =
 // roleless); when absent the scalar `role` (the add-agent modal) applies to every pane.
-async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models }) {
+// L4b: freshFromMain is an optional opt-in (default undefined = omit). Only the Bridge
+// auto-spawn path passes it (when the "Fresh from main" toggle is on); all other create
+// paths are unaffected (the arg is absent → spawnPane omits it → backend gets default false).
+async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models, freshFromMain }) {
   const perPane = (Array.isArray(harnesses) && harnesses.length === count) ? harnesses : Array(count).fill(harness);
   // 17-01: per-pane roles (wizard) take precedence; map "none"/"" → undefined
   // (homogeneous). Fall back to the single `role` (add-agent) for every pane.
@@ -2779,7 +3181,8 @@ async function createWorkspace({ name, color, repo, harness, count, prompt, role
   workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], models: [], counter: 0, count, dormant: false };
   // Per-pane harness (wizard presets) + per-pane role compose: harness from perPane[i],
   // role from perRole[i]. spawnPane persists each into ws.harnesses[]/ws.roles[].
-  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, perRole[i], undefined, perModel[i]);
+  // L4b: freshFromMain is threaded per-pane — each Bridge worker gets the reset flag.
+  for (let i = 0; i < count; i++) await spawnPane(wsId, prompt, perPane[i], false, perRole[i], undefined, perModel[i], freshFromMain);
   gridMode = count > 1; // a multi-pane workspace opens in grid view (else relayout shows one pane)
   setActiveWs(wsId);
   persistWorkspaces();
@@ -4395,6 +4798,9 @@ async function showBridgeSpawn() {
   bridgeSpawnHarnesses = ["claude"];
   bridgeSpawnCount = 3;
   for (const t of spawn.querySelectorAll("#br-count .count-tile")) t.classList.toggle("active", t.dataset.n === String(bridgeSpawnCount));
+  // L4b: sync the "Fresh from main" checkbox to the current toggle state on every open.
+  const freshEl = document.getElementById("br-fresh-toggle");
+  if (freshEl) freshEl.checked = freshFromMainEnabled;
   renderBridgeHarness();
   spawn.classList.remove("hidden");
   bridgeEl.classList.remove("hidden");
@@ -4480,7 +4886,11 @@ async function spawnBridgeTeam() {
     const harnesses = expandHarnesses(bridgeSpawnHarnesses, count); // round-robin → length == count
     const mByH = bridgeSpawnModels(); // harness → model picks (model-at-spawn)
     const models = harnesses.map((h) => mByH[h] || undefined);
-    const wsId = await createWorkspace({ name, color, repo, harnesses, count, models }); // sets activeWs
+    // L4b: pass freshFromMain when the operator's "Fresh from main" toggle is on. This
+    // ensures every Bridge worker's worktree is reset to current main before spawning,
+    // eliminating the stale-base RC-2 saga. Default OFF → byte-identical behavior.
+    const freshFromMain = freshFromMainEnabled || undefined;
+    const wsId = await createWorkspace({ name, color, repo, harnesses, count, models, freshFromMain }); // sets activeWs
     const ids = (workspaces[wsId] && workspaces[wsId].paneIds) || [];
     for (let i = 0; i < 40 && !ids.some((id) => sessions[id]); i++) await new Promise((r) => setTimeout(r, 200));
     if (!ids.some((id) => sessions[id])) {
@@ -5700,12 +6110,21 @@ async function pollBridgeReady() {
       let settledCount = 0;
       let allSettled = rows.length > 0;
       let anyOutput = false;
+      // 07-T3: build the code-wave set once per poll tick; a pane is code-wave when
+      // bridgeCodePaneIds is non-empty AND the pane id is in that set. This is false for
+      // single-wave runs (bridgeCodePaneIds is []) and for verify-wave panes (not in the
+      // set). The commit gate in isPaneSettled is only enforced for code-wave panes.
+      const codeWaveSet = bridgeCodePaneIds.length
+        ? new Set(bridgeCodePaneIds)
+        : null;
       for (const r of rows) {
-        const stable = r.bytes > 0 && bridgeReadyPrev[r.id] === r.bytes;
         if (r.bytes > 0) anyOutput = true;
-        let settled = r.dead
-          ? (r.bytes === 0 || stable)               // corpse: nothing, or a stable (non-truncating) doc
-          : (r.bytes > 0 && r.complete && stable);   // live: complete report + size-stable
+        // 07-T3: use the shared pure predicate (bridge-settle.js). For code-wave panes in
+        // a two-wave run this additionally requires r.committed (≥1 commit on the branch),
+        // preventing premature assembly when the agent writes "## BOUNDARIES" before
+        // completing its `git commit`.
+        const isCodeWave = codeWaveSet !== null && codeWaveSet.has(r.id);
+        const settled = isPaneSettled(r, bridgeReadyPrev[r.id] ?? 0, isCodeWave);
         // live per-pane chip (open modal only — setPaneState no-ops when the row is absent)
         if (r.dead) {
           setPaneState(r.id, r.bytes > 0 ? "✗ died (partial report)" : "✗ dead", "bad");
@@ -5715,6 +6134,10 @@ async function pollBridgeReady() {
           setPaneState(r.id, "✓ report", "ok");
           announcePaneOnce(r.id, "done", `${paneHarnessName(r.id)} finished its report.`);
         }
+        // 07-T3: code-wave pane wrote its report (complete + stable) but the commit has
+        // not landed yet — surface "committing…" so the operator doesn't see a stale
+        // "writing report…" chip when the agent is actually running `git commit`.
+        else if (isCodeWave && r.complete && r.bytes > 0 && bridgeReadyPrev[r.id] === r.bytes && !r.committed) setPaneState(r.id, "committing…");
         else if (r.bytes > 0) setPaneState(r.id, "writing report…");
         else {
           // No report bytes at all: stall detection. quiet = time since the pane last
@@ -6167,6 +6590,17 @@ if (brUnifyEl) {
     // headless: the primary label is ship-driven (Delegate ↔ Start cycle) → repaint on toggle;
     // and the repo-folder row is ship-on-only → re-sync its visibility.
     if (bridgeRunner === "headless") { paintBridgePrimaryLabel(); syncBrHeadlessRepoRow(); }
+  };
+}
+// L4b: "Fresh from main" toggle — opt-in, default OFF. When ON, Bridge auto-spawn resets
+// every worker worktree to current main before spawning (07-03 / D41 freshen_worktree).
+// Wired to the #br-fresh-toggle checkbox in the Bridge spawn sub-block.
+const brFreshToggleEl = document.getElementById("br-fresh-toggle");
+if (brFreshToggleEl) {
+  brFreshToggleEl.checked = freshFromMainEnabled;
+  brFreshToggleEl.onchange = () => {
+    freshFromMainEnabled = brFreshToggleEl.checked;
+    try { localStorage.setItem("at_fresh_from_main", freshFromMainEnabled ? "1" : "0"); } catch (_) {}
   };
 }
 // 07-04 two-wave is auto-decided per run (orchestrator emits `two_wave`) — no toggle to wire.
@@ -6894,6 +7328,8 @@ document.addEventListener("keydown", (e) => {
     closeDiff();
   } else if (e.key === "Escape" && boardOpen) {
     closeBoard();
+  } else if (e.key === "Escape" && graphOpen) {
+    closeGraph();
   } else if (e.key === "Escape" && settingsEl && !settingsEl.classList.contains("hidden")) {
     closeSettings();
   } else if (e.key === "Escape" && !speakEl.classList.contains("hidden")) {
@@ -7693,6 +8129,93 @@ function renderWorkers() {
   // layout PER CARD; batching all appends first costs a single layout flush total.
   for (const f of feeds) f.scrollTop = f.scrollHeight;
   dgUpdateStop(); // P1.6: keep the Stop button's enabled state in sync
+
+  // 16-T3: COMPLETION DIGEST — surface the most recent run's outcome here in the
+  // Delegations panel instead of typing it into the parent pane's PTY input.
+  // A run completion is a RARE event (once per delegation), not a per-tick stream,
+  // so this is rendered as a static card below the live workers section.
+  // We pick the newest completed run that has a non-empty digest; if there's none
+  // (no run has finished yet, or history is cleared) the block is silently omitted.
+  dgRenderCompletionDigest(host);
+}
+
+// 16-T3: build and append a completion digest card into `host` for the most recently
+// finished run (newest by ts, must have a digest). Called at the tail of renderWorkers
+// so it appears below the live workers feed — visible without leaving the Delegations
+// panel — after each delegation run finishes.
+function dgRenderCompletionDigest(host) {
+  if (!dgRuns.size) return;
+  // Sort descending by run timestamp; take the first entry that carries a digest.
+  const sorted = [...dgRuns.entries()].sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]));
+  const entry = sorted.find(([, r]) => typeof r.digest === "string" && r.digest);
+  if (!entry) return;
+  const [runId, run] = entry;
+
+  const ux = dgVerdictUx((run.verdict || "").toLowerCase());
+  const v = (run.verdict || "").toLowerCase();
+  const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory";
+
+  const sec = document.createElement("div");
+  sec.className = "dg-section";
+  sec.textContent = "Last run — completion digest";
+  host.appendChild(sec);
+
+  const card = document.createElement("div");
+  card.className = "dg-result" + (known ? " " + v : "");
+  card.title = runId; // run id on hover for the operator
+
+  // verdict pill + relative time on one head row
+  const cardHead = document.createElement("div");
+  cardHead.className = "dg-result-head";
+  const verd = document.createElement("span");
+  verd.className = "dg-verdict " + (known ? v : "unknown");
+  verd.textContent = ux.pill;
+  cardHead.appendChild(verd);
+  if (run.ts_ms) {
+    const when = document.createElement("span");
+    when.className = "dg-row-when";
+    when.textContent = dgRelTime(run.ts_ms);
+    cardHead.appendChild(when);
+  }
+  card.appendChild(cardHead);
+
+  // the full digest line (monospace, pre-wrap) — the exact text the backend composed,
+  // surfaced HERE instead of being typed into the parent PTY. Never innerHTML.
+  const dig = document.createElement("div");
+  dig.className = "dg-result-digest";
+  dig.textContent = run.digest;
+  card.appendChild(dig);
+
+  // plain-language verdict meaning — same text the History panel shows on expand
+  const mean = document.createElement("div");
+  mean.className = "dg-result-mean";
+  mean.textContent = ux.mean;
+  card.appendChild(mean);
+
+  // action row: Open report / Open PR (same helpers the History panel uses)
+  if (run.path || run.pr_url) {
+    const foot = document.createElement("div");
+    foot.className = "dg-result-foot";
+    if (run.path) {
+      const openBtn = document.createElement("button");
+      openBtn.className = "dg-open";
+      openBtn.type = "button";
+      openBtn.textContent = "Open report ↗";
+      openBtn.addEventListener("click", () => dgOpenResult(run.path));
+      foot.appendChild(openBtn);
+    }
+    if (run.pr_url) {
+      const prBtn = document.createElement("button");
+      prBtn.className = "dg-open";
+      prBtn.type = "button";
+      prBtn.textContent = "Open PR ↗";
+      prBtn.addEventListener("click", () => dgOpenPR(run.pr_url));
+      foot.appendChild(prBtn);
+    }
+    card.appendChild(foot);
+  }
+
+  host.appendChild(card);
 }
 
 // #dg-empty shows only when there are NO live workers (Delegations is workers-only now; past runs
@@ -8161,7 +8684,8 @@ if (tauriEvent && tauriEvent.listen) {
   });
   // P0.2: run-level completion — ONE event per delegation after synthesis. Carries the verdict
   // (lowercase pass|hold|reject), the REAL written path (final.md | final.HELD.md), and the
-  // parent-pane digest → drives the completion card. Inert in a default build (the backend only
+  // completion digest → drives the Delegations completion card (16-T3: digest is shown HERE,
+  // never typed into the parent pane's PTY). Inert in a default build (the backend only
   // emits this behind cfg(feature="delegate-live")).
   tauriEvent.listen("delegate-run-result", (e) => {
     const p = e && e.payload;
@@ -8170,6 +8694,10 @@ if (tauriEvent && tauriEvent.listen) {
     dgRuns.set(p.run_id, {
       verdict: typeof p.verdict === "string" ? p.verdict : "",
       path: typeof p.path === "string" ? p.path : "",
+      // 16-T3: digest is now DISPLAYED IN THE DELEGATIONS PANEL by dgRenderCompletionDigest.
+      // It was previously written to the parent pane's PTY input (say_back in lib.rs) which
+      // caused it to be submitted as an agent prompt. The backend no longer calls say_back for
+      // the completion digest; the payload field here is the sole consumer.
       digest: typeof p.digest === "string" ? p.digest : "",
       // Phase 3: present only when a shipped run opened a PR (null/absent otherwise).
       pr_url: typeof p.pr_url === "string" ? p.pr_url : "",
@@ -8195,10 +8723,20 @@ if (tauriEvent && tauriEvent.listen) {
     // spoken completion (continuous-monitoring ask): the flywheel verdict, hands-free.
     announce(`Flywheel run finished — verdict ${p.verdict || "unknown"}${p.pr_url ? ". A pull request was opened." : "."}`);
     // A run completed → accordion-expand THIS run (newest), collapsing the rest. Re-render the
-    // History panel (new row) if open, and the Delegations panel (finishing worker → done) if open.
+    // History panel (new row) if open.
     dgExpandedId = p.run_id;
     if (historyEl && !historyEl.classList.contains("hidden")) renderHistory();
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
+    // 16-T3: surface the completion digest in the Delegations panel. If it is already open,
+    // re-render it (dgRenderCompletionDigest runs at the tail of renderWorkers). If it is
+    // CLOSED, open it — the operator fired this delegation and deserves to see the outcome
+    // without having to hunt for the toolbar button (same logic as dgMaybeAutoOpen at run START).
+    if (delegationsEl) {
+      if (delegationsEl.classList.contains("hidden")) {
+        openDelegations(); // opens + calls renderDelegations which calls renderWorkers
+      } else {
+        renderWorkers();   // already open — refresh to paint the completion card
+      }
+    }
     dgUpdateBadge();
   });
 }

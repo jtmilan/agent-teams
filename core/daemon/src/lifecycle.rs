@@ -12,7 +12,7 @@
 //!
 //! No internal clock: every input is an argument, so the decision is deterministic
 //! and unit-testable. A real driver computes `elapsed_idle` from a monotonic timer
-//! and `live_panes` from [`crate::sups::SupsPlaceholder::len`], then acts on the
+//! and `live_panes` from [`crate::sups::DaemonSups::count_live`], then acts on the
 //! returned [`ShutdownDecision`].
 
 use std::time::Duration;

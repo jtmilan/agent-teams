@@ -1208,9 +1208,66 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .board-card.active { border-color: var(--accent); }
 .board-card.need { border-left: 2px solid var(--need); }
 .board-card.dragging { opacity: 0.5; cursor: grabbing; }
+/* pointer-drag in progress: suppress text selection + show the grab cursor app-wide */
+body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-select: none; cursor: grabbing !important; }
 .board-card-dot { grid-row: 1 / span 2; width: 8px; height: 8px; border-radius: 50%; }
 .board-card-id { font-family: var(--font-mono); font-size: 12px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .board-card-meta { grid-column: 2; font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Graph overlay (Phase 11 / L6) — absolute over #main; read-only memory note-link
+   graph. Mirrors the Board overlay: the Queue rail stays visible (Queue primary). */
+#graph-overlay {
+  position: absolute; inset: 0; z-index: 5;
+  display: flex; flex-direction: column;
+  background: var(--bg);
+}
+#graph-overlay.hidden { display: none; }
+.graph-head {
+  display: flex; align-items: center; gap: var(--s-3);
+  padding: var(--s-3) var(--s-4); border-bottom: 1px solid var(--line);
+  font-size: 12px; font-weight: var(--fw-semibold); color: var(--fg-secondary);
+}
+.graph-title { letter-spacing: 0.02em; margin-right: auto; }
+.graph-legend { display: inline-flex; gap: var(--s-3); align-items: center; }
+.graph-legend-item {
+  display: inline-flex; align-items: center; gap: var(--s-1);
+  font-family: var(--font-mono); font-size: 10px; font-weight: var(--fw-medium);
+  text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+}
+.graph-legend-swatch { display: inline-block; width: 16px; height: 0; }
+.graph-legend-link { border-top: 2px solid var(--accent); }
+.graph-legend-suggested { border-top: 2px dashed var(--muted); }
+.graph-close {
+  background: transparent; color: var(--muted); border: 0; cursor: pointer;
+  display: inline-flex; align-items: center; padding: var(--s-1); border-radius: var(--r-1);
+  transition: color var(--dur-fast) var(--ease-standard);
+}
+.graph-close:hover { color: var(--fg); }
+.graph-body {
+  flex: 1; min-height: 0; position: relative;
+  overflow: hidden; background: var(--bg);
+}
+.graph-empty {
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  padding: var(--s-4); text-align: center;
+  font-size: 12px; color: var(--muted);
+}
+.graph-svg { display: block; width: 100%; height: 100%; }
+/* Edges: solid for hard "link", dashed for the "suggested" heuristic. */
+.graph-edge { stroke-width: 1.25px; }
+.graph-edge-link { stroke: var(--accent); opacity: 0.7; }
+.graph-edge-suggested { stroke: var(--muted); opacity: 0.5; stroke-dasharray: 4 4; }
+.graph-node-dot {
+  fill: var(--panel); stroke: var(--line-strong); stroke-width: 1.5px;
+  transition: fill var(--dur-fast) var(--ease-standard), stroke var(--dur-fast) var(--ease-standard);
+}
+.graph-node:hover .graph-node-dot { fill: var(--accent); stroke: var(--accent); }
+.graph-node-label {
+  fill: var(--fg-secondary); font-family: var(--font-mono); font-size: 11px;
+  pointer-events: none;
+}
+.graph-node:hover .graph-node-label { fill: var(--fg); }
 
 /* Diff overlay — absolute over #main; read-only unified diff for the active pane. */
 #diff-overlay {
@@ -1619,6 +1676,9 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 }
 #br-spawn-go { width: 100%; margin-top: var(--s-2); }
 #br-spawn-go:hover, #bc-action:hover, #bc-send:hover { background: var(--accent-hover); border-color: var(--accent-hover); box-shadow: none; }
+/* L4b: "Fresh from main" opt-in toggle in the Bridge spawn sub-block. Sits above the
+   spawn button with a small top gap so it reads as a pre-spawn setting, not an action. */
+.br-fresh-row { margin-top: var(--s-3); }
 
 /* ════════════════════════════════════════════════════════════════════════════
    BridgeMind retheme — appended override layer (2026-06-18, 10-agent design pass)
@@ -2073,6 +2133,29 @@ input.task-edit {
 }
 input.task-edit:focus { outline: none; border-color: var(--display); }
 input.task-edit-cat { flex: 0 0 84px; }
+
+/* ──────── Phase-14-T2 Tier B true-kanban: durable MCP task cards ──────── */
+/* MCP task cards share the .board-card.task base but use the info color to
+   signal "agent-created, durable column". The dot uses a distinct color from
+   the localStorage task dot so the operator can tell the two card flavors apart
+   at a glance. Draggable (cursor:grab) unlike the pre-14-T2 read-only MCP cards. */
+.board-card.task.mcp {
+  border-left: 2px solid color-mix(in srgb, var(--info) 60%, var(--line));
+  cursor: grab;
+}
+.board-card.task.mcp:hover { border-left-color: var(--info); }
+.board-card.task.mcp .mcp-dot {
+  background: var(--info); opacity: 0.75;
+  width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
+}
+/* Lifecycle chip on MCP cards: info tint (distinct from the gray localStorage chip). */
+.board-card.task.mcp .task-cat {
+  color: var(--info); border-color: color-mix(in srgb, var(--info) 50%, var(--line));
+}
+/* While a MCP card is dragging to a new column, dim it (same as queue-row dragging). */
+.board-card.task.mcp.dragging { opacity: 0.5; cursor: grabbing; }
+/* Drag-over highlight on the target column is already covered by .board-col.drag-over
+   (border-color: var(--accent)); no additional rule needed. */
 
 /* ════════ topbar dedupe / IA — one labeled .tbtn system + groups + overflow ════════ */
 .topbar-actions { gap: var(--s-1); align-items: center; }
@@ -2940,14 +3023,16 @@ label.modal-sub input[type="checkbox"] {
   appearance: none;
   -webkit-appearance: none;
   flex: 0 0 auto;
-  width: 14px;
-  height: 14px;
-  margin: 1px 0 0;            /* optical align to first text line */
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;           /* top-align the box to the first text line (labels wrap) */
+  /* grid centers the tick reliably regardless of box size (no hardcoded offsets) */
+  display: grid;
+  place-content: center;
   background: var(--bg);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-1);
   cursor: pointer;
-  position: relative;
   transition: border-color var(--dur-fast) var(--ease-standard),
               background var(--dur-fast) var(--ease-standard);
 }
@@ -2957,15 +3042,18 @@ label.modal-sub input[type="checkbox"]:checked {
   background: var(--display);
   border-color: var(--display);
 }
-label.modal-sub input[type="checkbox"]:checked::after {
+/* the tick is a centered grid child (opacity-toggled) — translateY optically
+   re-centers the tilted checkmark, whose visual mass sits low-right. */
+label.modal-sub input[type="checkbox"]::after {
   content: "";
-  position: absolute;
-  left: 4px; top: 1px;
-  width: 3px; height: 7px;
+  width: 3.5px; height: 8px;
   border: solid var(--bg);
-  border-width: 0 1.5px 1.5px 0;
-  transform: rotate(45deg);
+  border-width: 0 1.6px 1.6px 0;
+  transform: translateY(-1px) rotate(45deg);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-standard);
 }
+label.modal-sub input[type="checkbox"]:checked::after { opacity: 1; }
 label.modal-sub input[type="checkbox"]:focus-visible {
   outline: 2px solid var(--display);
   outline-offset: 2px;

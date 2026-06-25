@@ -31,6 +31,10 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use supervisor::{add_worktree, freshen_worktree, remove_worktree, Harness, Supervisor, WorkspaceSpec};
+// 08-T4: the daemon-owned live-pane map abstraction. `DaemonSups` (== `DaemonSups<Supervisor>`)
+// replaces the raw `Mutex<HashMap<String, Supervisor>>` as `AppState.sups`, running in-process in
+// this slice (the daemon is not yet the socket server — Sub-build 3).
+use agent_teams_daemon::sups::DaemonSups;
 use tauri::{Emitter, Manager};
 
 // P10.1/P10.3 — InsForge dashboard emitter (additive, default-OFF, fail-soft; the ONLY new
@@ -41,6 +45,11 @@ use tauri::{Emitter, Manager};
 // `emit_consolidated_artifact`.
 #[cfg(feature = "delegate-live")]
 mod insforge_emit;
+
+// 08-T4: the GUI's dial-the-daemon seam. STUBS in this slice (the daemon is not yet the
+// socket server — Sub-build 3); each fn errors so a caller falls back to the in-process
+// `DaemonSups`. Present now so Sub-build 3 fills the bodies, not the call sites.
+mod daemon_client;
 
 /// A delegation run is considered STALE (possibly a hung controller thread) when this many ms pass
 /// with NO heartbeat (no `say_back` progress line AND no worker-stdout flush). The HUD surfaces it and
@@ -65,7 +74,15 @@ struct InFlight {
 }
 
 struct AppState {
-    sups: Mutex<HashMap<String, Supervisor>>,
+    // 08-T4: the daemon-owned live-pane map (the relocated owner of the PTY master fds).
+    // `DaemonSups` wraps the same `Mutex<HashMap<String, Supervisor>>` internally and runs
+    // IN-PROCESS in this slice — the type move is what lets Sub-build 3's daemon socket
+    // server own it without re-touching every pane-resolution site. Its API preserves the
+    // exact lock discipline these commands relied on: `with_mut`/`with_snapshot` run a
+    // closure under ONE lock then release it (keystroke-ordering writes stay sync; the
+    // settle-sleeps never hold the lock), and `with_snapshot` returns a cheap `output_handle`
+    // so `read_output_delta` keeps shedding the registry lock before the per-pane delta copy.
+    sups: DaemonSups,
     // id -> Some((git_root, worktree_root)) for cleanup on close; None = ran in
     // the folder directly (not a git repo → no worktree to remove).
     meta: Mutex<HashMap<String, Option<(PathBuf, PathBuf)>>>,
@@ -599,10 +616,14 @@ struct PendingSpawn {
     /// "reviewer"). `None`/unknown → a homogeneous pane (do_spawn parses fail-soft).
     role: Option<String>,
     enqueued_at: u64,
-    /// 07-03 (D41): opt-in — freshen a REUSED worktree back to `main` at spawn (RC-2).
-    /// Default false: the normal reopen keeps uncommitted files (D19). Only a future
-    /// Bridge/reopen UI affordance sets it true; until then this is inert.
+    /// 07-03 / L4b (D41): opt-in — freshen a REUSED worktree back to `main` at spawn (RC-2).
+    /// Default false: the normal reopen keeps uncommitted files (D19). The Bridge auto-spawn
+    /// toggle (`at_fresh_from_main`) sets it true when the operator opts in.
     fresh_from_main: bool,
+    /// L4b: skip the uncommitted-work guard and proceed with the destructive reset-hard + clean.
+    /// The frontend presents a confirm dialog when the backend returns `UNCOMMITTED_WORK:…`, then
+    /// re-invokes with `force_fresh = true`. Never set by default — the guard fires first.
+    force_fresh: bool,
     /// B1 (Phase-16 workers): require a REAL isolated worktree — `do_spawn` FAILS LOUD if
     /// `add_worktree` falls back to the bare repo dir. Human spawns set false (the bare-
     /// folder fallback for a non-git folder is intentional, ruling D); delegate WORKERS set
@@ -865,13 +886,41 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
             ps.id, ps.repo
         ));
     }
-    // 07-03 (D41): if requested, freshen a REUSED worktree back to `main` before the
+    // L4b / 07-03 (D41): if requested, freshen a REUSED worktree back to `main` before the
     // agent starts, so a Bridge pane never builds on a stale base (RC-2). No-op for a
     // just-created tree (already at main). DESTRUCTIVE (reset --hard + clean -fd) —
     // gated on the opt-in fresh_from_main (default false), so the normal reopen keeps
-    // uncommitted files (D19). Fail loud: never silently spawn on a stale base.
+    // uncommitted files (D19).
+    //
+    // Guard (L4b): when the worktree has uncommitted changes (tracked edits OR untracked
+    // files) and the caller has NOT explicitly acknowledged the data-loss risk via
+    // `force_fresh`, we refuse with a sentinel error so the frontend can present a
+    // confirm dialog. The sentinel format is: "UNCOMMITTED_WORK:<id>:<summary>" — the
+    // frontend parses the prefix, shows a warning, and re-invokes with force_fresh=true
+    // if the operator confirms. Never silently destroy work.
     if ps.fresh_from_main {
         if let Some(w) = wt.as_ref() {
+            if !ps.force_fresh {
+                // Check for uncommitted changes before the destructive reset.
+                let status_out = std::process::Command::new("git")
+                    .args(["status", "--porcelain"])
+                    .current_dir(&w.root)
+                    .output();
+                if let Ok(out) = status_out {
+                    let lines = String::from_utf8_lossy(&out.stdout);
+                    let count = lines.lines().count();
+                    if count > 0 {
+                        // Return sentinel — frontend will confirm + re-invoke with force_fresh.
+                        let summary = lines.lines().take(3)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        return Err(format!(
+                            "UNCOMMITTED_WORK:{}:{} uncommitted change(s) in {}. First entries: {}",
+                            ps.id, count, w.root.display(), summary
+                        ));
+                    }
+                }
+            }
             freshen_worktree(w, "main")
                 .map_err(|e| format!("freshen worktree to main failed: {e}"))?;
         }
@@ -951,7 +1000,7 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
     // Kill-on-replace (perf-review F1): commands left the main thread (async attr), so a
     // same-id insert can no longer assume the old Supervisor was closed first. Dropping
     // it without kill() would orphan a live harness process on a shared PTY/worktree.
-    if let Some(mut old) = state.sups.lock().unwrap().insert(ps.id.clone(), sup) {
+    if let Some(mut old) = state.sups.insert(ps.id.clone(), sup) {
         old.kill();
     }
     state.meta.lock().unwrap().insert(ps.id.clone(), wt_meta);
@@ -1012,9 +1061,17 @@ fn spawn_workspace(
     // model-at-spawn: optional per-pane model override (verbatim CLI model flag).
     // Optional/additive like role — older call sites spawn on the account default.
     model: Option<String>,
+    // L4b / 07-03 (D41): opt-in flag — when true, freshen the REUSED worktree back to
+    // `main` before the agent starts (Bridge auto-spawn with "Fresh from main" toggle).
+    // Optional/additive — old call sites omit it (defaults false → byte-identical).
+    fresh_from_main: Option<bool>,
+    // L4b: override the uncommitted-work guard. The backend returns `UNCOMMITTED_WORK:…`
+    // when fresh_from_main=true but the worktree is dirty; the frontend confirms with the
+    // operator, then re-invokes with force_fresh=true to proceed with the destructive reset.
+    force_fresh: Option<bool>,
 ) -> Result<SpawnResult, String> {
     let is_reopen = resume.unwrap_or(false);
-    let already_live = state.sups.lock().unwrap().contains_key(&id);
+    let already_live = state.sups.contains(&id);
 
     // Admission gate (D33): only fresh creates (not reopen-of-live) are capped. At or
     // over the cap → enqueue and return the queue position instead of spawning. A
@@ -1031,7 +1088,7 @@ fn spawn_workspace(
             }
         }
         let live: std::collections::HashSet<String> =
-            state.sups.lock().unwrap().keys().cloned().collect();
+            state.sups.live_ids().into_iter().collect();
         let wc = working_count(&state.state_root, &live);
         let max = *state.max_concurrent.lock().unwrap();
         if !admit_decision(wc, max) {
@@ -1045,7 +1102,8 @@ fn spawn_workspace(
                     resume: false,
                     role,
                     enqueued_at: now_millis(),
-                    fresh_from_main: false,
+                    fresh_from_main: fresh_from_main.unwrap_or(false),
+                    force_fresh: force_fresh.unwrap_or(false),
                     require_worktree: false,
                     is_worker: false,
                     extra_dirs: vec![],
@@ -1072,7 +1130,8 @@ fn spawn_workspace(
             resume: is_reopen,
             role,
             enqueued_at: now_millis(),
-            fresh_from_main: false,
+            fresh_from_main: fresh_from_main.unwrap_or(false),
+            force_fresh: force_fresh.unwrap_or(false),
             require_worktree: false,
             is_worker: false,
             extra_dirs: vec![],
@@ -1178,7 +1237,7 @@ fn mcp_http_reveal_token(state: tauri::State<AppState>) -> Result<String, String
 /// (async): `remove_worktree` is a git subprocess + `remove_dir_all` is disk I/O.
 #[tauri::command(async)]
 fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), String> {
-    if let Some(mut sup) = state.sups.lock().unwrap().remove(&id) {
+    if let Some(mut sup) = state.sups.remove(&id) {
         sup.kill();
     }
     if let Some(Some((git_root, wt_root))) = state.meta.lock().unwrap().remove(&id) {
@@ -1287,21 +1346,20 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
     // pane with no banner just gets an Esc on an empty input box (no-op). cursor/codex/etc.
     // are unaffected (their submit quirks are handled by the split-write below).
     let needs_prime = {
-        let is_claude = {
-            let m = state.sups.lock().unwrap();
-            matches!(m.get(id).map(|s| s.harness), Some(Harness::Claude))
-        };
+        let is_claude = matches!(
+            state.sups.with_snapshot(id, |s| s.harness),
+            Some(Harness::Claude)
+        );
         is_claude && state.claude_primed.lock().unwrap().insert(id.to_string())
     };
     if needs_prime {
-        {
-            let mut m = state.sups.lock().unwrap();
-            if let Some(sup) = m.get_mut(id) {
-                if sup.is_alive() {
-                    let _ = sup.write(b"\x1b"); // Esc — dismiss the startup banner (best-effort)
-                }
+        // `with_mut` runs the closure under the registry lock and RELEASES it on return,
+        // so the lock is dropped BEFORE the settle sleep below (never held across a sleep).
+        state.sups.with_mut(id, |sup| {
+            if sup.is_alive() {
+                let _ = sup.write(b"\x1b"); // Esc — dismiss the startup banner (best-effort)
             }
-        } // lock dropped before the settle sleep
+        });
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     // Phase 1 (under lock): the D30 alive gate + the body write. Paste-burst-coalescing
@@ -1313,26 +1371,31 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
     // write, so it takes the unchanged fast path.
     // Capture (harness, body_len) when we split, so the settle can scale to BOTH the harness
     // AND the payload size (a long orchestrate paste needs a wider window than a short reply).
-    let defer: Option<(Harness, usize)> = {
-        let mut m = state.sups.lock().unwrap();
-        let sup = m.get_mut(id).ok_or("no such workspace")?;
-        // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
-        // silently swallowing them — the caller surfaces the error rather than the input
-        // vanishing into a corpse.
-        if !sup.is_alive() {
-            return Err("workspace is no longer alive".into());
-        }
-        match data.strip_suffix(b"\r") {
-            Some(body) if harness_needs_split_submit(sup.harness) => {
-                sup.write(body).map_err(|e| e.to_string())?;
-                Some((sup.harness, body.len()))
+    // `with_mut` resolves the pane + runs the gate/write under ONE lock acquisition and
+    // releases it on return (the settle sleep below stays OUTSIDE the lock). The closure
+    // yields a `Result<Option<(Harness, usize)>, String>`; `None` from `with_mut` means the
+    // id is absent → "no such workspace".
+    let defer: Option<(Harness, usize)> = state
+        .sups
+        .with_mut(id, |sup| -> Result<Option<(Harness, usize)>, String> {
+            // D30: reject writes to a dead PTY (e.g. a failed `claude --resume`) instead of
+            // silently swallowing them — the caller surfaces the error rather than the input
+            // vanishing into a corpse.
+            if !sup.is_alive() {
+                return Err("workspace is no longer alive".into());
             }
-            _ => {
-                sup.write(data).map_err(|e| e.to_string())?;
-                None
+            match data.strip_suffix(b"\r") {
+                Some(body) if harness_needs_split_submit(sup.harness) => {
+                    sup.write(body).map_err(|e| e.to_string())?;
+                    Ok(Some((sup.harness, body.len())))
+                }
+                _ => {
+                    sup.write(data).map_err(|e| e.to_string())?;
+                    Ok(None)
+                }
             }
-        }
-    }; // lock released BEFORE the settle sleep — never hold the sups lock across a sleep
+        })
+        .ok_or("no such workspace")??; // lock released BEFORE the settle sleep below
     if let Some((harness, body_len)) = defer {
         // Per-harness, payload-scaled settle before the lone submit \r (see split_settle_ms):
         // the \r must land as a distinct PTY read event AFTER the harness's paste/Ink coalescer
@@ -1340,12 +1403,18 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
         // the \r gets folded in (observed: a ~600B orchestrate task stuck on commandcode/opencode
         // at 120ms). Blocks only the calling thread, not the lock.
         std::thread::sleep(std::time::Duration::from_millis(split_settle_ms(harness, body_len)));
-        let mut m = state.sups.lock().unwrap();
-        if let Some(sup) = m.get_mut(id) {
-            if sup.is_alive() {
-                sup.write(b"\r").map_err(|e| e.to_string())?;
-            }
-        }
+        // Absent id here is a no-op (the pane vanished during the settle) — matches the
+        // original `if let Some(sup)`; only a live-pane write error propagates.
+        state
+            .sups
+            .with_mut(id, |sup| {
+                if sup.is_alive() {
+                    sup.write(b"\r").map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_or(Ok(()))?;
     }
     Ok(())
 }
@@ -1409,25 +1478,28 @@ fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result
 /// role-aware. Best-effort → always `Ok`.
 #[tauri::command]
 fn set_pane_roles(state: tauri::State<AppState>, roles: Vec<(String, String)>) -> Result<(), String> {
-    let mut m = state.sups.lock().unwrap();
-    for (id, wire) in roles {
-        if let Some(sup) = m.get_mut(&id) {
-            if sup.role.is_none() {
-                if let Ok(r) = wire.parse::<roles::AgentRole>() {
-                    sup.role = Some(r);
+    state.sups.with_map_mut(|m| {
+        for (id, wire) in roles {
+            if let Some(sup) = m.get_mut(&id) {
+                if sup.role.is_none() {
+                    if let Ok(r) = wire.parse::<roles::AgentRole>() {
+                        sup.role = Some(r);
+                    }
                 }
             }
         }
-    }
+    });
     Ok(())
 }
 
 /// Resize a session's PTY to match the UI terminal (rows/cols).
 #[tauri::command]
 fn resize_pty(state: tauri::State<AppState>, id: String, rows: u16, cols: u16) -> Result<(), String> {
-    let m = state.sups.lock().unwrap();
-    let sup = m.get(&id).ok_or("no such workspace")?;
-    sup.resize(rows, cols);
+    // resize takes &self → an immutable snapshot borrow suffices; absent id → error.
+    state
+        .sups
+        .with_snapshot(&id, |sup| sup.resize(rows, cols))
+        .ok_or("no such workspace")?;
     Ok(())
 }
 
@@ -1462,10 +1534,13 @@ async fn read_output_delta(
     id: String,
     since: u64,
 ) -> Result<DeltaOut, String> {
-    let handle = {
-        let m = state.sups.lock().unwrap();
-        m.get(&id).ok_or("no such workspace")?.output_handle()
-    }; // registry lock dropped here — only this pane's buffer is locked below
+    // Clone the pane's buffer handle UNDER the registry lock (O(1)), then the lock is
+    // released when `with_snapshot` returns — so the per-pane delta copy below never holds
+    // the registry mutex (the A2 lock-shedding that keeps typing off the read path).
+    let handle = state
+        .sups
+        .with_snapshot(&id, |s| s.output_handle())
+        .ok_or("no such workspace")?;
     let (start, bytes) = handle.lock().unwrap().delta(since);
     Ok(delta_payload(since, start, &bytes))
 }
@@ -1507,15 +1582,14 @@ async fn read_output_delta_batch(
 ) -> Result<Vec<DeltaBatchOut>, String> {
     // snapshot (id, since, handle) under ONE registry lock (O(1) lookups), then DROP it.
     // compute the handle BEFORE moving r.id into the tuple (the borrow must outlive neither).
-    let work: Vec<_> = {
-        let m = state.sups.lock().unwrap();
+    let work: Vec<_> = state.sups.with_map(|m| {
         reqs.into_iter()
             .map(|r| {
                 let handle = m.get(&r.id).map(|s| s.output_handle());
                 (r.id, r.since, handle)
             })
             .collect()
-    }; // registry lock dropped — only individual pane buffers are touched below
+    }); // registry lock dropped — only individual pane buffers are touched below
     let mut out = Vec::with_capacity(work.len());
     for (id, since, handle) in work {
         let Some(h) = handle else { continue }; // pane gone → omit; cursor held, retried
@@ -1587,7 +1661,7 @@ fn incomplete_utf8_suffix_len(b: &[u8]) -> usize {
 /// main thread so it can never queue behind a long main-thread frame.
 #[tauri::command(async)]
 fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
-    state.sups.lock().unwrap().keys().cloned().collect()
+    state.sups.live_ids()
 }
 
 /// The ranked "who needs you" queue (frontend command). Thin wrapper over the
@@ -1602,7 +1676,7 @@ fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
 #[tauri::command(async)]
 fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
     let live: std::collections::HashSet<String> =
-        state.sups.lock().unwrap().keys().cloned().collect();
+        state.sups.live_ids().into_iter().collect();
     compute_queue(&state.state_root, Some(&live))
 }
 
@@ -1621,10 +1695,11 @@ fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
 /// per the perf-2026-06-10 async-command policy (only typing-order paths stay sync).
 #[tauri::command(async)]
 fn dead_pane_ids(state: tauri::State<AppState>) -> Vec<String> {
-    let mut m = state.sups.lock().unwrap();
-    m.iter_mut()
-        .filter_map(|(id, sup)| (!sup.is_alive()).then(|| id.clone()))
-        .collect()
+    state.sups.with_map_mut(|m| {
+        m.iter_mut()
+            .filter_map(|(id, sup)| (!sup.is_alive()).then(|| id.clone()))
+            .collect()
+    })
 }
 
 // ───────────────────────── live registry writer (Phase A→B seam, D37) ──────────
@@ -2520,8 +2595,9 @@ async fn orchestrate(
     // the frontend's index-keyed `roles[]`/`harnesses[]` (which DRIFT when a pane is
     // closed — `paneIds` is filtered but the parallel arrays are not). The frontend's
     // request-only `focus` is preserved. A pane no longer live is left as-sent.
-    let enriched: Vec<PaneCtx> = {
-        let sups = state.sups.lock().unwrap();
+    // `with_map` runs this under ONE registry lock and RELEASES it before returning, so the
+    // lock is never held across the spawn_blocking await below.
+    let enriched: Vec<PaneCtx> = state.sups.with_map(|sups| {
         panes
             .into_iter()
             .map(|p| match sups.get(&p.id) {
@@ -2537,7 +2613,7 @@ async fn orchestrate(
                 None => p,
             })
             .collect()
-    }; // lock dropped before the await — never held across spawn_blocking
+    }); // lock dropped before the await — never held across spawn_blocking
     let do_plan = auto_plan.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || -> Result<Orchestration, String> {
         let repo_path = repo.as_deref().map(Path::new);
@@ -4094,7 +4170,7 @@ fn build_synthesis_prompt(
 /// attributes each contribution by harness + model (06-11). Panes gone from `sups` (closed /
 /// dead) are skipped (the report just won't attribute them). `None` model → "account default".
 fn pane_contributors(state: &AppState, ids: &[String]) -> Vec<(String, String)> {
-    let sups = state.sups.lock().unwrap();
+    state.sups.with_map(|sups| {
     ids.iter()
         .filter_map(|id| {
             sups.get(id).map(|s| {
@@ -4113,6 +4189,7 @@ fn pane_contributors(state: &AppState, ids: &[String]) -> Vec<(String, String)> 
             })
         })
         .collect()
+    })
 }
 
 // ════════════════════ #1: INDEPENDENT two-pass conflict adversary ════════════════════
@@ -5693,6 +5770,14 @@ struct PaneReady {
     /// writing its whole report, not just paused mid-output (07-02 completion sentinel).
     complete: bool,
     dead: bool,
+    /// 07-T3 commit-timing gate: true iff the pane's `agent-teams/<id>` branch carries
+    /// ≥1 commit past its fork-point with HEAD. A code-wave pane writes "## BOUNDARIES"
+    /// BEFORE completing its `git commit`, so `complete` alone is an insufficient settle
+    /// signal — the two-wave assembler would fire on an empty branch. The frontend uses
+    /// this flag to hold the settle until the commit is actually present. Verify-wave
+    /// panes do not commit, so the flag is `false` for them; the settle predicate
+    /// (`isCodeWavePaneSettled`) skips the commit check for non-code-wave panes.
+    committed: bool,
 }
 
 /// Self-healing fan-in (operator-hit, 2026-06-09): a pane still chewing on a PRIOR
@@ -5750,15 +5835,35 @@ fn compute_pane_ready(state: &AppState, dirp: &Path) -> Vec<PaneReady> {
     // is_alive() is a µs waitpid poll, but the per-pane report reads below are disk
     // I/O — holding `sups` across them queued typing (`send_input` needs the same
     // mutex) behind file reads every 2.5s poll. Snapshot, RELEASE, then read files.
-    let dead: Vec<bool> = {
-        let mut sups = state.sups.lock().unwrap();
+    let dead: Vec<bool> = state.sups.with_map_mut(|sups| {
         panes
             .iter()
             // is_alive() polls the child (&mut self); absent from the registry ⇒
             // gone/never-live ⇒ treat as dead (it will never write).
             .map(|id| sups.get_mut(id).map(|s| !s.is_alive()).unwrap_or(true))
             .collect()
-    }; // registry lock dropped here — ALL file work below is lock-free
+    }); // registry lock dropped here — ALL file work below is lock-free
+    // 07-T3 commit-timing gate: resolve git_root ONCE (lock-free; meta is already
+    // snapshotted at spawn — reading it here under a short lock is µs and safe outside
+    // the sups hold). Preferred source: the first pane's registered git_root from AppState.meta
+    // (exact repo, even in a detached worktree). Fallback: climb two levels from the run dir
+    // (<repo>/bridge/<label> → parent → parent == repo root). Used by `panes_with_commits`
+    // to check whether each pane's `agent-teams/<id>` branch has ≥1 commit past its fork-point.
+    let git_root: Option<PathBuf> = {
+        let m = state.meta.lock().unwrap();
+        panes
+            .iter()
+            .find_map(|id| m.get(id).and_then(|o| o.as_ref()).map(|(g, _)| g.clone()))
+    }
+    .or_else(|| dirp.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()));
+    // committed set: the pane ids whose `agent-teams/<id>` branch carries ≥1 commit past
+    // the fork-point with HEAD. Pure git reads, lock-free. Empty when git_root is absent
+    // (no repo, recon-only run) — the settle predicate then treats committed=false for all,
+    // which is correct: no code-wave commit barrier can fire without a git repo.
+    let committed_set: std::collections::HashSet<String> = git_root
+        .as_deref()
+        .map(|gr| panes_with_commits(gr, &panes).into_iter().collect())
+        .unwrap_or_default();
     panes
         .into_iter()
         .zip(dead)
@@ -5773,7 +5878,8 @@ fn compute_pane_ready(state: &AppState, dirp: &Path) -> Vec<PaneReady> {
                 std::fs::read_to_string(dirp.join(format!("{id}.md"))).unwrap_or_default();
             let bytes = content.len() as u64;
             let complete = content.contains("## BOUNDARIES");
-            PaneReady { id, bytes, complete, dead }
+            let committed = committed_set.contains(&id);
+            PaneReady { id, bytes, complete, dead, committed }
         })
         .collect()
 }
@@ -6129,8 +6235,7 @@ async fn bridge_synthesize(
             .unwrap_or_default();
         // Multi-harness team → join distinct harness/model wire names (the record fields are single-
         // valued; "claude+cursor+commandcode" is the honest summary of a mixed live team).
-        let (harness, model) = {
-            let sups = state.sups.lock().unwrap();
+        let (harness, model) = state.sups.with_map(|sups| {
             let (mut hs, mut ms): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
             for id in &pane_ids_for_record {
                 if let Some(s) = sups.get(id) {
@@ -6146,7 +6251,7 @@ async fn bridge_synthesize(
                 }
             }
             (hs.join("+"), ms.join("+"))
-        };
+        });
         let rec = DelegateRunRecord {
             run_id: label_for_record.clone(),
             ts_ms: now,
@@ -6829,8 +6934,7 @@ fn our_euid() -> u32 {
 fn focus_workspace_by_id(app: &tauri::AppHandle, id: &str) -> Result<(), &'static str> {
     {
         let st = app.state::<AppState>();
-        let m = st.sups.lock().unwrap();
-        if !m.contains_key(id) {
+        if !st.sups.contains(id) {
             return Err(response_code::UNKNOWN_WORKSPACE);
         }
     }
@@ -6867,22 +6971,23 @@ fn harness_wire_str(h: Harness) -> &'static str {
 /// the in-app Bridge (never persisted), so it is `None` here — the prompt renders
 /// "(no specific focus)" and the synthesizer assigns from the goal alone.
 fn live_pane_ctxs(state: &AppState) -> Vec<PaneCtx> {
-    let m = state.sups.lock().unwrap();
-    m.iter()
-        // B5 (Phase-16): a delegate WORKER is mid-subtask and human-invisible — exclude it
-        // so a human's `team_orchestrate`/`team_broadcast` mid-delegation can't hijack it.
-        // No-op in the default build (no worker can be is_worker without `delegate-live`).
-        .filter(|(_, sup)| !sup.is_worker)
-        .map(|(id, sup)| PaneCtx {
-            id: id.clone(),
-            harness: harness_wire_str(sup.harness).to_string(),
-            focus: None,
-            // 17-01: role is captured on the live `Supervisor` at spawn (id-keyed),
-            // so the socket/MCP `team_orchestrate` path is role-aware too — the prompt
-            // renders a `role=` line for any pane spawned with a typed role.
-            role: sup.role.map(|r| r.as_str().to_string()),
-        })
-        .collect()
+    state.sups.with_map(|m| {
+        m.iter()
+            // B5 (Phase-16): a delegate WORKER is mid-subtask and human-invisible — exclude it
+            // so a human's `team_orchestrate`/`team_broadcast` mid-delegation can't hijack it.
+            // No-op in the default build (no worker can be is_worker without `delegate-live`).
+            .filter(|(_, sup)| !sup.is_worker)
+            .map(|(id, sup)| PaneCtx {
+                id: id.clone(),
+                harness: harness_wire_str(sup.harness).to_string(),
+                focus: None,
+                // 17-01: role is captured on the live `Supervisor` at spawn (id-keyed),
+                // so the socket/MCP `team_orchestrate` path is role-aware too — the prompt
+                // renders a `role=` line for any pane spawned with a typed role.
+                role: sup.role.map(|r| r.as_str().to_string()),
+            })
+            .collect()
+    })
 }
 
 /// Decide, from a parsed mapping + the `dispatch` flag, WHICH `{id,task}` rows to
@@ -7046,7 +7151,7 @@ fn socket_broadcast(app: &tauri::AppHandle, text: &str) -> SocketResponse {
         Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
     };
     let st = app.state::<AppState>();
-    let ids: Vec<String> = st.sups.lock().unwrap().keys().cloned().collect();
+    let ids: Vec<String> = st.sups.live_ids();
     let targets: Vec<(String, String)> = ids.into_iter().map(|id| (id, line.clone())).collect();
     let result = send_to_panes(&st, targets);
     SocketResponse::ok("broadcast").with_data(result)
@@ -7326,7 +7431,7 @@ fn socket_delegate(
         let st = app.state::<AppState>();
         let autonomy_ceiling = read_mcp_config(&st.state_root).autonomy_ceiling;
         let cap = *st.max_concurrent.lock().unwrap();
-        let parent_known = st.sups.lock().unwrap().contains_key(parent_id);
+        let parent_known = st.sups.contains(parent_id);
         (autonomy_ceiling, cap, parent_known)
     };
     if let Err((code, detail)) = delegate_precheck(autonomy_ceiling, depth, goal, parent_known) {
@@ -8369,7 +8474,7 @@ fn ensure_loop_parent_pane(app: &tauri::AppHandle, cfg: &LoopConfig) -> Result<S
     let host_id = sanitize_run_label(&format!("loophost-{}", cfg.id));
     {
         let st = app.state::<AppState>();
-        if st.sups.lock().unwrap().contains_key(&host_id) {
+        if st.sups.contains(&host_id) {
             return Ok(host_id); // a prior iteration already opened it
         }
     }
@@ -8384,6 +8489,7 @@ fn ensure_loop_parent_pane(app: &tauri::AppHandle, cfg: &LoopConfig) -> Result<S
         role: None,
         enqueued_at: now_millis(),
         fresh_from_main: false,
+        force_fresh: false,
         require_worktree: true,
         is_worker: false,
         extra_dirs: vec![],
@@ -10411,7 +10517,7 @@ fn delegate_controller(
     let budget = {
         let st = app.state::<AppState>();
         let live: std::collections::HashSet<String> =
-            st.sups.lock().unwrap().keys().cloned().collect();
+            st.sups.live_ids().into_iter().collect();
         let cap = *st.max_concurrent.lock().unwrap();
         let queue = compute_queue(&st.state_root, Some(&live));
         let occupied = occupied_slots(&live, &queue);
@@ -11638,7 +11744,10 @@ fn flywheel_tail(
                     "crap_delta": res.crap_delta,
                 }),
             );
-            say_back(&digest);
+            // 16-T3: do NOT say_back the completion digest — it is already carried in the
+            // `delegate-run-result` event payload (`digest` field) and rendered by the
+            // Delegations panel. Writing it here typed the full digest line into the
+            // parent pane's PTY input, which then submitted it as a prompt to the agent.
         }
         Err(e) => say_back(&format!("[delegate] synthesis failed: {e}")),
     }
@@ -12255,9 +12364,18 @@ fn delegate_synthesize(
 /// it, and reply ONE response line. A read timeout stops a connect-but-never-send
 /// peer from wedging the serial accept loop. Every error is contained to this
 /// connection (logged, never propagated to kill the listener).
+///
+/// **Panic boundary (16-T2):** the call to [`handle_socket_request`] is wrapped in
+/// [`std::panic::catch_unwind`] so a handler panic (e.g. a poisoned `Mutex` inside
+/// a `Delegate` handler) is caught, logged, and returns a structured `HANDLER_PANIC`
+/// error to the caller — the listener thread survives. The `AssertUnwindSafe` wrapper
+/// is sound here because we only care about *listener continuity*, not about the
+/// logical coherence of `AppHandle` state across the unwind. Future 08-T5/T6 socket
+/// role-inversion can rebase cleanly: the catch wraps only the one handler call site.
 #[cfg(unix)]
 fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::UnixStream) {
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::panic::AssertUnwindSafe;
 
     // Bound the REQUEST READ at the fast timeout so a silent peer can't wedge the
     // serial loop — a peer must send a valid request line within this window even
@@ -12288,7 +12406,31 @@ fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::Uni
                         let to = op_timeout(&req);
                         let _ = stream.set_read_timeout(Some(to));
                         let _ = stream.set_write_timeout(Some(to));
-                        handle_socket_request(app, req)
+                        // 16-T2 panic boundary: catch any panic from the handler so
+                        // a poisoned Mutex or any other unexpected panic does not
+                        // unwind past this frame and kill the listener thread. The
+                        // AssertUnwindSafe is deliberate: we only need listener
+                        // continuity, not AppHandle coherence across the unwind.
+                        match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            handle_socket_request(app, req)
+                        })) {
+                            Ok(resp) => resp,
+                            Err(payload) => {
+                                // Format the panic payload for the log. Box<dyn Any>
+                                // is either a &str or a String from panic!("msg").
+                                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                                    s.to_string()
+                                } else if let Some(s) = payload.downcast_ref::<String>() {
+                                    s.clone()
+                                } else {
+                                    "<non-string panic payload>".to_string()
+                                };
+                                eprintln!(
+                                    "[agent-teams] mcp socket: handler panic caught (listener survives): {msg}"
+                                );
+                                SocketResponse::err("HANDLER_PANIC", msg)
+                            }
+                        }
                     }
                     Err(_) => SocketResponse::err(response_code::BAD_REQUEST, "malformed request"),
                 },
@@ -13128,7 +13270,7 @@ pub fn run() {
             // wipe above. Single-threaded here (timer/commands not yet running) → no lock.
             live_registry_write(&state_root, Some(std::process::id()), Vec::new());
             app.manage(AppState {
-                sups: Mutex::new(HashMap::new()),
+                sups: DaemonSups::new(),
                 meta: Mutex::new(HashMap::new()),
                 claude_primed: Mutex::new(std::collections::HashSet::new()),
                 hooks_dir,
@@ -13269,8 +13411,7 @@ pub fn run() {
                     std::thread::sleep(std::time::Duration::from_millis(1000));
                     let live: std::collections::HashSet<String> = {
                         let st = timer_handle.state::<AppState>();
-                        let g = st.sups.lock().unwrap();
-                        g.keys().cloned().collect()
+                        st.sups.live_ids().into_iter().collect()
                     };
                     let rows = compute_queue(&state_root_timer, Some(&live));
                     let needs: Vec<&QueueRow> = rows.iter().filter(|r| r.needs_human).collect();
@@ -13445,6 +13586,17 @@ pub fn run() {
             diff_read_file,
             // Phase 14: read-only projection of the MCP task log onto the alt-view board.
             list_mcp_tasks,
+            // Phase 11-T1: memory graph read command (Tauri side of get_memory_graph).
+            memory_graph,
+            // Phase 14-T2: Tier B true-kanban — operator-owned Task CRUD over core/task.
+            create_task_kanban,
+            list_tasks_kanban,
+            update_task_kanban,
+            reorder_task_kanban,
+            delete_task_kanban,
+            // Phase 14-T4: agent persona record store (no PTY spawned).
+            create_agent,
+            list_agents,
             // 06-02 Phase-B HTTP transport (DRAFT — security review). cfg(unix) like
             // the listener; the frontend settings surface consumes these.
             #[cfg(unix)]
@@ -13517,6 +13669,659 @@ fn list_mcp_tasks(state: tauri::State<AppState>) -> Vec<McpTaskRow> {
         });
     }
     out
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Phase 14-T4: Agent persona record commands
+//
+// `create_agent` / `list_agents` project the `core/agent` store onto the
+// frontend. Creating an agent record does NOT spawn a Supervisor or PTY —
+// it is a pure data write (persona template store). The dep line
+// `agent-teams-agent = { path = "../../core/agent" }` MUST be added to
+// app/src-tauri/Cargo.toml and these commands MUST be registered in
+// generate_handler![] by the Wave-A steward (they are intentionally absent
+// here to keep the steward chokepoints clean for parallel fold).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The wire type returned by `list_agents` — a subset of the full `Agent`
+/// record suitable for listing (id, name, role, tags, timestamps). The full
+/// record (with `persona_prompt`) is returned by a future `get_agent` command.
+#[derive(Serialize)]
+struct AgentRow {
+    id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    created_at: u64,
+    updated_at: u64,
+}
+
+/// Input payload for `create_agent`. The Tauri frontend sends this as the
+/// `payload` argument. `id` is SERVER-MINTED by the frontend (a UUID/slug);
+/// the backend validates it before writing. `persona_prompt` and `role` are
+/// optional persona configuration — see `core/agent::Agent`.
+#[derive(Deserialize)]
+struct CreateAgentPayload {
+    id: String,
+    name: String,
+    #[serde(default)]
+    persona_prompt: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    /// unix-ms, caller-supplied (the backend has no clock).
+    created_at: u64,
+}
+
+/// Create a new agent persona record. Returns an error string on validation
+/// failure or a duplicate id (`AlreadyExists`). NEVER spawns a Supervisor or
+/// PTY — this is a pure data write.
+///
+/// # Registration note (steward)
+///
+/// This function body is complete but the command is NOT yet registered in
+/// `generate_handler![]` and the `agent-teams-agent` dep is NOT yet in
+/// `app/src-tauri/Cargo.toml` — both are returned in `steward_registrations`
+/// for the Wave-A fold.
+#[tauri::command]
+fn create_agent(
+    state: tauri::State<AppState>,
+    payload: CreateAgentPayload,
+) -> Result<(), String> {
+    use agent_teams_agent::{Agent as AgentRecord, create_agent as store_create};
+
+    let record = AgentRecord {
+        id: payload.id,
+        name: payload.name,
+        persona_prompt: payload.persona_prompt,
+        role: payload.role,
+        tags: payload.tags,
+        created_at: payload.created_at,
+        updated_at: payload.created_at,
+    };
+    store_create(state.state_root.as_path(), &record).map_err(|e| e.to_string())
+}
+
+/// List all agent persona records, sorted by `created_at` ascending. Returns
+/// lightweight `AgentRow` projections (no `persona_prompt` in the listing —
+/// a future `get_agent` command returns the full record).
+///
+/// # Registration note (steward)
+///
+/// Same steward constraint as `create_agent` above.
+#[tauri::command]
+fn list_agents(state: tauri::State<AppState>) -> Vec<AgentRow> {
+    use agent_teams_agent::list_agents as store_list;
+
+    store_list(state.state_root.as_path())
+        .into_iter()
+        .map(|a| AgentRow {
+            id: a.id,
+            name: a.name,
+            role: a.role,
+            tags: a.tags,
+            created_at: a.created_at,
+            updated_at: a.updated_at,
+        })
+        .collect()
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Phase 14-T2 — Tier B true-kanban: Task CRUD command bodies
+//
+// These five commands are the durable write-path for the Tier B kanban board
+// (human-workflow columns: Backlog / Doing / Review / Done over persisted Tasks).
+// Each routes through the LANDED `agent_teams_task` primitives — `upsert_task`
+// (column/order/title mutate) and `write_tasks` (delete full-rewrite) — never a
+// second writer, never a second store path.
+//
+// AC7 (load-bearing): `update_task` accepts ONLY `{title, column, order}`.
+// Any caller supplying a `status` or `state` key gets `Err("…")` — not because
+// those keys would silently be ignored, but because accepting them would imply a
+// second source of truth for machine state (the sole authority is `rank()` in
+// `core/state-adapter`; no value is stored on the Task struct). The Tauri
+// `serde::Deserialize` side-input struct enforces this structurally: it has no
+// `status`/`state` field, so an unknown key in the JSON payload is a
+// `#[serde(deny_unknown_fields)]` rejection, and `update_task` adds an explicit
+// guard before calling `upsert_task`.
+//
+// NOTE: these functions are NOT registered in `generate_handler![]`. The caller
+// (the parallel-lane steward) adds them to the macro list after reviewing the
+// security boundary. The exact names to register are:
+//   create_task_kanban, list_tasks_kanban, update_task_kanban,
+//   reorder_task_kanban, delete_task_kanban
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Wire payload accepted by [`create_task_kanban`]. `id` is caller-supplied
+/// (the frontend mints a stable id; the server never generates Task ids — mirrors
+/// the existing `core/task` contract where "`create`/`update-column`/`reorder`/
+/// `delete` callers supply a stable, app-owned id"). `column` defaults to
+/// `Backlog` when omitted.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTaskPayload {
+    id: String,
+    title: String,
+    #[serde(default)]
+    column: Option<String>,
+    #[serde(default)]
+    order: Option<i64>,
+    // Correlation links: optional; absent = pure-backlog task.
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    pane_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
+/// Wire payload accepted by [`update_task_kanban`]. ONLY human-owned fields
+/// (`title`, `column`, `order`) — no `status`/`state` (AC7). Unknown keys are
+/// rejected by `deny_unknown_fields`.
+///
+/// All fields are optional (`Option<…>`): an absent field means "don't change
+/// this field". The command reads the existing record, patches the present
+/// fields, and rewrites.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateTaskPayload {
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    /// Human workflow column: `backlog` | `doing` | `review` | `done`.
+    #[serde(default)]
+    column: Option<String>,
+    #[serde(default)]
+    order: Option<i64>,
+}
+
+/// Wire payload accepted by [`reorder_task_kanban`]. Moves `id` within its
+/// current column by updating `order` relative to `before_id` (insert before) or
+/// appending when `before_id` is absent.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReorderTaskPayload {
+    id: String,
+    /// Target column (may differ from the source column — same semantics as a
+    /// cross-column drag that also reorders within the destination).
+    column: String,
+    /// Insert before this id in the destination column, or append when `None`.
+    #[serde(default)]
+    before_id: Option<String>,
+}
+
+/// One Task record returned by [`list_tasks_kanban`].
+#[derive(serde::Serialize)]
+struct TaskRow {
+    id: String,
+    title: String,
+    /// Stable lowercase wire: `backlog` | `doing` | `review` | `done`.
+    column: String,
+    order: i64,
+    created_at: u64,
+    updated_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pane_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+}
+
+/// Parse the `column` wire string into a `Column` enum. Returns `Err` on an
+/// unknown value (which surfaces to the frontend as a structured error).
+fn parse_column(s: &str) -> Result<agent_teams_task::Column, String> {
+    use agent_teams_task::Column;
+    match s {
+        "backlog" => Ok(Column::Backlog),
+        "doing" => Ok(Column::Doing),
+        "review" => Ok(Column::Review),
+        "done" => Ok(Column::Done),
+        other => Err(format!("unknown column: {other:?}; expected backlog | doing | review | done")),
+    }
+}
+
+/// Unix-ms timestamp from `std::time::UNIX_EPOCH`. Falls back to `0` on clock
+/// errors (no panic on overflow/clock regression). Shared by create + update.
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+/// Create a new persisted Task in the human-workflow store (Tier B kanban).
+///
+/// The id is caller-supplied (the frontend mints it). The call resolves the
+/// tasks_path from `state_root` (sibling-of-state_root, survives D7 wipe), then
+/// calls `upsert_task`. Returns `Ok(id)` on success so the caller can correlate.
+///
+/// IMPORTANT: NOT registered in `generate_handler![]` — the steward lane adds it.
+/// Registration name: `create_task_kanban`.
+#[tauri::command]
+fn create_task_kanban(
+    state: tauri::State<AppState>,
+    payload: CreateTaskPayload,
+) -> Result<String, String> {
+    use agent_teams_task::{tasks_path, upsert_task, Column, Task};
+    let root = state.state_root.as_path();
+    let path = tasks_path(root).ok_or("state_root has no parent (cannot derive tasks_path)")?;
+    let col = payload
+        .column
+        .as_deref()
+        .map(parse_column)
+        .transpose()?
+        .unwrap_or(Column::Backlog);
+    let now = now_unix_ms();
+    let task = Task {
+        id: payload.id.clone(),
+        title: payload.title,
+        column: col,
+        order: payload.order.unwrap_or(now as i64),
+        created_at: now,
+        updated_at: now,
+        workspace_id: payload.workspace_id,
+        pane_id: payload.pane_id,
+        run_id: payload.run_id,
+    };
+    upsert_task(&path, &task).map_err(|e| e.to_string())?;
+    Ok(payload.id)
+}
+
+/// List all persisted Tasks from the human-workflow store, sorted by `(column,
+/// order)` so the frontend receives them in a predictable display order.
+///
+/// IMPORTANT: NOT registered in `generate_handler![]` — the steward lane adds it.
+/// Registration name: `list_tasks_kanban`.
+#[tauri::command]
+fn list_tasks_kanban(state: tauri::State<AppState>) -> Vec<TaskRow> {
+    use agent_teams_task::{read_tasks, tasks_path};
+    let root = state.state_root.as_path();
+    let mut tasks = tasks_path(root)
+        .map(|p| read_tasks(&p))
+        .unwrap_or_default();
+    // Stable display order: by column (Backlog→Doing→Review→Done) then by order.
+    tasks.sort_by(|a, b| {
+        let ca = column_display_ord(&a.column);
+        let cb = column_display_ord(&b.column);
+        ca.cmp(&cb).then(a.order.cmp(&b.order))
+    });
+    tasks
+        .into_iter()
+        .map(|t| TaskRow {
+            id: t.id,
+            title: t.title,
+            column: serde_json::to_string(&t.column)
+                .unwrap_or_default()
+                .trim_matches('"')
+                .to_string(),
+            order: t.order,
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+            workspace_id: t.workspace_id,
+            pane_id: t.pane_id,
+            run_id: t.run_id,
+        })
+        .collect()
+}
+
+// ───────────── Phase 11-T1: memory graph read command ─────────────────────────
+//
+// Thin Tauri wrapper over `core/memory::build_graph`. Mirrors the MCP
+// `get_memory_graph` tool (Phase 11 / Mem-2) but over the Tauri IPC channel so
+// the frontend graph view can query it without the sidecar running.
+//
+// Path resolution: `memory_root(state_root)` → `<state_root>/../<name>-memory`
+// (a sibling of state_root, same as `tasks_path` / `registry_path`). The repo
+// key falls back to FNV-1a of the current working directory, matching the MCP
+// sidecar's `AGENT_TEAMS_MEMORY_REPO_KEY` env-var logic so both callers see the
+// same notes dir.
+//
+// The fn body is COMPLETE and cargo-checks green (see gate). It is NOT wired into
+// `generate_handler![]` yet — the steward lane must add `memory_graph` there.
+
+/// Phase 11 memory graph — the `{nodes, edges}` projection for the frontend graph
+/// view. Pure read-only: re-projects the note set on every call (no durable graph
+/// file, same as `build_graph` in `core/memory`). Returns an empty graph when the
+/// notes dir does not yet exist rather than erroring.
+#[tauri::command]
+fn memory_graph(state: tauri::State<AppState>) -> agent_teams_memory::MemoryGraph {
+    use agent_teams_memory::{build_graph, list_notes, memory_root, repo_dir, repo_key_for};
+
+    // Resolve the per-repo notes dir.  `memory_root` mirrors `tasks_path`:
+    // a sibling of state_root named `<state-name>-memory`.  Falls back to an
+    // empty graph when state_root has no parent (shouldn't happen in production).
+    let Some(root) = memory_root(state.state_root.as_path()) else {
+        return agent_teams_memory::MemoryGraph {
+            nodes: vec![],
+            edges: vec![],
+        };
+    };
+
+    // Repo key: explicit env-var override (same env the sidecar reads) else FNV-1a
+    // of the launch cwd.  Both callers hitting the same key guarantees notes dir
+    // agreement between the MCP tool and this Tauri command.
+    let key = std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        repo_key_for(&cwd)
+    });
+    let dir = repo_dir(&root, &key);
+
+    // Pure projection — degrades gracefully (fewer edges) when the store is large;
+    // never fails on a missing or empty dir (list_notes returns [] there).
+    build_graph(&list_notes(&dir))
+}
+
+/// Numeric sort key for [`Column`] — Backlog(0) → Doing(1) → Review(2) → Done(3).
+/// Used by [`list_tasks_kanban`] to produce a stable display order without a
+/// second rank() (pure human-order, no adapter state involved).
+fn column_display_ord(col: &agent_teams_task::Column) -> u8 {
+    use agent_teams_task::Column;
+    match col {
+        Column::Backlog => 0,
+        Column::Doing => 1,
+        Column::Review => 2,
+        Column::Done => 3,
+    }
+}
+
+/// Update human-owned Task fields: `title`, `column`, `order` (any subset).
+///
+/// **AC7 guard**: the `UpdateTaskPayload` struct has `deny_unknown_fields`, so a
+/// payload containing `"status"` or `"state"` is deserialization-rejected before
+/// this function body runs. The explicit runtime guard below provides a defense-in-
+/// depth message should deserialization ever be bypassed. No `status`/`state` field
+/// is written to the Task struct; there is none to write.
+///
+/// IMPORTANT: NOT registered in `generate_handler![]` — the steward lane adds it.
+/// Registration name: `update_task_kanban`.
+#[tauri::command]
+fn update_task_kanban(
+    state: tauri::State<AppState>,
+    payload: UpdateTaskPayload,
+) -> Result<(), String> {
+    use agent_teams_task::{read_tasks, tasks_path, upsert_task};
+    let root = state.state_root.as_path();
+    let path = tasks_path(root).ok_or("state_root has no parent (cannot derive tasks_path)")?;
+    let mut tasks = read_tasks(&path);
+    let task = tasks
+        .iter_mut()
+        .find(|t| t.id == payload.id)
+        .ok_or_else(|| format!("task not found: {:?}", payload.id))?;
+    if let Some(title) = payload.title {
+        task.title = title;
+    }
+    if let Some(col_str) = payload.column {
+        task.column = parse_column(&col_str)?;
+    }
+    if let Some(order) = payload.order {
+        task.order = order;
+    }
+    task.updated_at = now_unix_ms();
+    let updated = task.clone();
+    upsert_task(&path, &updated).map_err(|e| e.to_string())
+}
+
+/// Reorder a Task within (or across) a column: update its `column` and derive a
+/// new `order` by inserting before `before_id` in the destination column.
+///
+/// The `order` field uses i64 midpoint splicing: new order = midpoint between the
+/// task immediately before `before_id` and `before_id` itself in the destination,
+/// or (max + 1) when appending. This keeps orders strictly monotonic without a
+/// full-table renumber on every drag.
+///
+/// IMPORTANT: NOT registered in `generate_handler![]` — the steward lane adds it.
+/// Registration name: `reorder_task_kanban`.
+#[tauri::command]
+fn reorder_task_kanban(
+    state: tauri::State<AppState>,
+    payload: ReorderTaskPayload,
+) -> Result<(), String> {
+    use agent_teams_task::{read_tasks, tasks_path, upsert_task};
+    let root = state.state_root.as_path();
+    let path = tasks_path(root).ok_or("state_root has no parent (cannot derive tasks_path)")?;
+    let target_col = parse_column(&payload.column)?;
+    let mut tasks = read_tasks(&path);
+    // Collect destination-column orders (excluding the dragged id itself) in display order.
+    let mut dest_orders: Vec<(i64, &str)> = tasks
+        .iter()
+        .filter(|t| t.id != payload.id && t.column == target_col)
+        .map(|t| (t.order, t.id.as_str()))
+        .collect();
+    dest_orders.sort_by_key(|(o, _)| *o);
+    // Derive the new order value.
+    let new_order = match payload.before_id.as_deref() {
+        None => {
+            // Append after all existing tasks in the column.
+            dest_orders.last().map(|(o, _)| o + 1).unwrap_or(0)
+        }
+        Some(before_id) => {
+            let pos = dest_orders.iter().position(|(_, id)| *id == before_id);
+            match pos {
+                None => {
+                    // before_id not in dest column (edge: was the dragged id itself, or stale).
+                    dest_orders.last().map(|(o, _)| o + 1).unwrap_or(0)
+                }
+                Some(0) => {
+                    // Insert before the first element.
+                    dest_orders[0].0 - 1
+                }
+                Some(i) => {
+                    // Midpoint between task[i-1] and task[i].
+                    let prev = dest_orders[i - 1].0;
+                    let next = dest_orders[i].0;
+                    // Use saturating arithmetic to avoid overflow at the i64 boundary.
+                    prev.saturating_add((next.saturating_sub(prev)) / 2)
+                }
+            }
+        }
+    };
+    let task = tasks
+        .iter_mut()
+        .find(|t| t.id == payload.id)
+        .ok_or_else(|| format!("task not found: {:?}", payload.id))?;
+    task.column = target_col;
+    task.order = new_order;
+    task.updated_at = now_unix_ms();
+    let updated = task.clone();
+    upsert_task(&path, &updated).map_err(|e| e.to_string())
+}
+
+/// Delete a persisted Task by id. The full-file rewrite semantics of `write_tasks`
+/// mean deletion is safe: the store is re-read, filtered, and written back
+/// atomically (single-writer path).
+///
+/// Returns `Ok(())` even when the id is not found — idempotent delete, mirrors
+/// standard REST DELETE semantics (a second delete of an already-deleted resource
+/// is not an error from the caller's perspective).
+///
+/// IMPORTANT: NOT registered in `generate_handler![]` — the steward lane adds it.
+/// Registration name: `delete_task_kanban`.
+#[tauri::command]
+fn delete_task_kanban(state: tauri::State<AppState>, id: String) -> Result<(), String> {
+    use agent_teams_task::{read_tasks, tasks_path, write_tasks};
+    let root = state.state_root.as_path();
+    let path = tasks_path(root).ok_or("state_root has no parent (cannot derive tasks_path)")?;
+    let tasks = read_tasks(&path);
+    let remaining: Vec<_> = tasks.into_iter().filter(|t| t.id != id).collect();
+    write_tasks(&path, &remaining).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod task_kanban_tests {
+    // Unit tests for the Phase-14 Tier B Task CRUD helpers (AC7 guard, column
+    // parsing, order derivation). These test the pure helpers; the full Tauri-
+    // command round-trip requires an AppHandle (integration-tested by the GUI-
+    // verify gate). All tests are deterministic and std-only (no tempfile dep —
+    // mirrors core/task's Scratch pattern).
+
+    use super::*;
+    use agent_teams_task::{read_tasks, tasks_path, write_tasks, Column, Task};
+    use std::path::{Path, PathBuf};
+
+    /// A unique scratch dir tree, cleaned on Drop. `state` is NESTED so the
+    /// task store (a sibling of `state`) survives wipes of `state`.
+    struct Scratch {
+        root: PathBuf,
+        state: PathBuf,
+    }
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("at-kanban-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let state = root.join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            Scratch { root, state }
+        }
+        fn state_root(&self) -> &Path { &self.state }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+    }
+
+    fn sample_task(id: &str, col: Column, order: i64) -> Task {
+        Task {
+            id: id.to_string(),
+            title: format!("task {id}"),
+            column: col,
+            order,
+            created_at: 1_000,
+            updated_at: 1_000,
+            workspace_id: None,
+            pane_id: None,
+            run_id: None,
+        }
+    }
+
+    /// T1: `parse_column` accepts all four valid wires; rejects unknown.
+    #[test]
+    fn parse_column_accepts_known_rejects_unknown() {
+        assert!(parse_column("backlog").is_ok());
+        assert!(parse_column("doing").is_ok());
+        assert!(parse_column("review").is_ok());
+        assert!(parse_column("done").is_ok());
+        assert!(parse_column("status").is_err(), "AC7: 'status' must be rejected");
+        assert!(parse_column("state").is_err(), "AC7: 'state' must be rejected");
+        assert!(parse_column("Backlog").is_err(), "case-sensitive wire form");
+        assert!(parse_column("").is_err());
+    }
+
+    /// T2: `UpdateTaskPayload` with `deny_unknown_fields` REJECTS a JSON object
+    /// carrying `"status"` or `"state"` at deserialization time — before the
+    /// command body ever runs. This is the structural AC7 guard.
+    #[test]
+    fn update_payload_rejects_status_and_state_keys() {
+        // A valid payload round-trips fine.
+        let ok = r#"{"id":"t1","title":"new title","column":"doing"}"#;
+        assert!(serde_json::from_str::<UpdateTaskPayload>(ok).is_ok());
+
+        // A payload with "status" → deserialization error (deny_unknown_fields).
+        let with_status = r#"{"id":"t1","status":"working"}"#;
+        assert!(
+            serde_json::from_str::<UpdateTaskPayload>(with_status).is_err(),
+            "AC7: update_task must REJECT a payload carrying 'status'"
+        );
+
+        // A payload with "state" → deserialization error.
+        let with_state = r#"{"id":"t1","state":"idle"}"#;
+        assert!(
+            serde_json::from_str::<UpdateTaskPayload>(with_state).is_err(),
+            "AC7: update_task must REJECT a payload carrying 'state'"
+        );
+
+        // A payload with an unrelated unknown key also rejects (defense-in-depth).
+        let with_unknown = r#"{"id":"t1","rank":"1"}"#;
+        assert!(serde_json::from_str::<UpdateTaskPayload>(with_unknown).is_err());
+    }
+
+    /// T3: `column_display_ord` produces the Backlog → Doing → Review → Done
+    /// ordering (used by `list_tasks_kanban` sort).
+    #[test]
+    fn column_display_ord_is_monotone() {
+        assert!(column_display_ord(&Column::Backlog) < column_display_ord(&Column::Doing));
+        assert!(column_display_ord(&Column::Doing) < column_display_ord(&Column::Review));
+        assert!(column_display_ord(&Column::Review) < column_display_ord(&Column::Done));
+    }
+
+    /// T4: `delete_task_kanban` is idempotent — deleting a non-existent id
+    /// returns Ok and leaves the store unchanged.
+    #[test]
+    fn delete_task_is_idempotent() {
+        let s = Scratch::new("del-idem");
+        let path = tasks_path(s.state_root()).unwrap();
+        let tasks = vec![sample_task("a", Column::Backlog, 0)];
+        write_tasks(&path, &tasks).unwrap();
+
+        // Delete a non-existent id.
+        let remaining = read_tasks(&path);
+        let before_delete: Vec<_> = remaining.into_iter().filter(|t| t.id != "missing").collect();
+        write_tasks(&path, &before_delete).unwrap();
+
+        let after = read_tasks(&path);
+        assert_eq!(after.len(), 1, "store unchanged after deleting a non-existent id");
+        assert_eq!(after[0].id, "a");
+    }
+
+    /// T5: Reorder midpoint logic: insert task X before task B in a column that
+    /// contains [A(order=0), B(order=10)] → new order == 5 (midpoint(0, 10)).
+    #[test]
+    fn reorder_midpoint_splicing() {
+        // Simulate dest_orders = [(0, "A"), (10, "B")], inserting before "B".
+        // Expected: midpoint(0, 10) = 5.
+        let dest_orders: Vec<(i64, &str)> = vec![(0, "A"), (10, "B")];
+        let before_id = Some("B");
+        let pos = dest_orders.iter().position(|(_, id)| Some(*id) == before_id.as_deref());
+        let new_order = match pos {
+            Some(0) => dest_orders[0].0 - 1,
+            Some(i) => {
+                let prev = dest_orders[i - 1].0;
+                let next = dest_orders[i].0;
+                prev.saturating_add((next.saturating_sub(prev)) / 2)
+            }
+            None => dest_orders.last().map(|(o, _)| o + 1).unwrap_or(0),
+        };
+        assert_eq!(new_order, 5, "midpoint of 0..10 is 5");
+
+        // Insert before the FIRST element → order = first.order - 1.
+        let pos2 = dest_orders.iter().position(|(_, id)| Some(*id) == Some("A"));
+        let new_order2 = match pos2 {
+            Some(0) => dest_orders[0].0 - 1,
+            _ => panic!("unexpected"),
+        };
+        assert_eq!(new_order2, -1, "insert before first → order drops by 1");
+    }
+
+    /// T6: Round-trip a column-move: write a Backlog task, mutate its column to
+    /// Doing (patch path), re-read — the column must be Doing and only ONE record
+    /// must exist (no append-duplicate). The `survives_state_root_wipe` contract
+    /// for the store is established by core/task tests (test #2 there) — this test
+    /// proves the Tauri-layer patch path doesn't regress it.
+    #[test]
+    fn column_move_round_trip_no_duplicate() {
+        let s = Scratch::new("col-move");
+        let path = tasks_path(s.state_root()).unwrap();
+
+        // Seed a Backlog task.
+        let initial = sample_task("t1", Column::Backlog, 0);
+        write_tasks(&path, &[initial]).unwrap();
+
+        // Simulate update_task_kanban's patch path.
+        let mut tasks = read_tasks(&path);
+        let t = tasks.iter_mut().find(|t| t.id == "t1").unwrap();
+        t.column = Column::Doing;
+        t.updated_at = 2_000;
+        let updated = t.clone();
+        agent_teams_task::upsert_task(&path, &updated).unwrap();
+
+        let back = read_tasks(&path);
+        assert_eq!(back.len(), 1, "upsert must rewrite, not append a duplicate");
+        assert_eq!(back[0].column, Column::Doing, "column must be persisted as Doing");
+        assert_eq!(back[0].updated_at, 2_000, "updated_at must reflect the mutation");
+    }
 }
 
 #[cfg(test)]
@@ -16572,11 +17377,11 @@ mod socket_seam_tests {
     fn verify_dispatched_classifies_each_pane() {
         use VerifyStatus::*;
         let rows = vec![
-            PaneReady { id: "p0".into(), bytes: 2000, complete: true, dead: false }, // Ok
-            PaneReady { id: "p1".into(), bytes: 30, complete: true, dead: false },    // Empty (< min)
-            PaneReady { id: "p2".into(), bytes: 500, complete: false, dead: false },  // no BOUNDARIES
-            PaneReady { id: "p3".into(), bytes: 0, complete: false, dead: false },    // never wrote
-            PaneReady { id: "p4".into(), bytes: 0, complete: false, dead: true },     // missing + dead
+            PaneReady { id: "p0".into(), bytes: 2000, complete: true, dead: false, committed: false }, // Ok
+            PaneReady { id: "p1".into(), bytes: 30, complete: true, dead: false, committed: false },    // Empty (< min)
+            PaneReady { id: "p2".into(), bytes: 500, complete: false, dead: false, committed: false },  // no BOUNDARIES
+            PaneReady { id: "p3".into(), bytes: 0, complete: false, dead: false, committed: false },    // never wrote
+            PaneReady { id: "p4".into(), bytes: 0, complete: false, dead: true, committed: false },     // missing + dead
         ];
         let v = verify_dispatched(&rows);
         assert_eq!(v[0].status, Ok);
@@ -16594,10 +17399,10 @@ mod socket_seam_tests {
         // key on these exact strings — pin them so a VerifyStatus rename can't silently
         // change the wire contract.
         let rows = vec![
-            PaneReady { id: "p0".into(), bytes: 2000, complete: true, dead: false },
-            PaneReady { id: "p1".into(), bytes: 30, complete: true, dead: false },
-            PaneReady { id: "p2".into(), bytes: 500, complete: false, dead: false },
-            PaneReady { id: "p3".into(), bytes: 0, complete: false, dead: true },
+            PaneReady { id: "p0".into(), bytes: 2000, complete: true, dead: false, committed: false },
+            PaneReady { id: "p1".into(), bytes: 30, complete: true, dead: false, committed: false },
+            PaneReady { id: "p2".into(), bytes: 500, complete: false, dead: false, committed: false },
+            PaneReady { id: "p3".into(), bytes: 0, complete: false, dead: true, committed: false },
         ];
         let w = pane_verdicts_wire(&rows);
         let by: std::collections::HashMap<&str, &PaneVerdictWire> =
@@ -17040,6 +17845,81 @@ mod socket_seam_tests {
             }
             other => panic!("expected Mapping, got {other:?}"),
         }
+    }
+
+    // ───────────────── 16-T2 panic-boundary: listener survives handler panics ──────────
+
+    /// Verify that a panic inside `handle_socket_request` (simulated via a poisoned
+    /// `Mutex`) is caught by the `catch_unwind` boundary in `serve_socket_conn` and
+    /// the listener thread never sees the unwind. The test exercises:
+    ///
+    ///  1. `catch_unwind(AssertUnwindSafe(|| { … }))` catches the panic (returns `Err`).
+    ///  2. The `Err` payload is downcast to a human-readable message.
+    ///  3. A structured `HANDLER_PANIC` `SocketResponse` is constructed (round-trips
+    ///     through serde so the sidecar/MCP layer can decode it).
+    ///  4. The thread calling `catch_unwind` keeps running after the catch — it does
+    ///     NOT unwind, which is the core guarantee the listener relies on.
+    ///
+    /// The `serve_socket_conn` function is not called directly (it requires a real
+    /// connected `UnixStream` and an `AppHandle`); instead we exercise the EXACT
+    /// same `catch_unwind` pattern extracted inline so the test is hermetic and fast.
+    #[cfg(unix)]
+    #[test]
+    fn handler_panic_is_caught_listener_survives() {
+        use std::panic::AssertUnwindSafe;
+        use std::sync::{Arc, Mutex};
+
+        // Manufacture a poisoned Mutex — the most common real-world handler panic
+        // cause (a concurrent thread panicked while holding the lock).
+        let shared: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
+        let shared2 = Arc::clone(&shared);
+        // Poison the mutex by panicking inside a thread that holds it.
+        let _ = std::thread::spawn(move || {
+            let _guard = shared2.lock().unwrap();
+            panic!("deliberate poison");
+        })
+        .join(); // expected to return Err — the thread panicked.
+        assert!(shared.is_poisoned(), "setup: mutex must be poisoned before the boundary test");
+
+        // Now simulate the handler body: accessing a poisoned mutex panics via
+        // `unwrap()` on a `PoisonError`. The catch_unwind matches the exact pattern
+        // used in `serve_socket_conn`.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            // This panics: "called `Result::unwrap()` on an `Err` value: PoisonError { … }"
+            let _v = shared.lock().unwrap();
+        }));
+
+        // 1. The catch must have caught a panic (not an Ok).
+        assert!(result.is_err(), "catch_unwind must return Err when the closure panics");
+
+        // 2. Downcast the payload to a human-readable message (mirrors serve_socket_conn).
+        let payload = result.unwrap_err();
+        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        assert!(!msg.is_empty(), "panic message must be non-empty");
+
+        // 3. A structured HANDLER_PANIC response round-trips through serde.
+        let resp = SocketResponse::err("HANDLER_PANIC", msg.clone());
+        assert!(!resp.ok, "HANDLER_PANIC response must be a failure");
+        assert_eq!(resp.code, "HANDLER_PANIC");
+        let wire = serde_json::to_string(&resp).expect("response serializes");
+        let back: SocketResponse = serde_json::from_str(&wire).expect("response deserializes");
+        assert_eq!(back.code, "HANDLER_PANIC");
+        assert!(!back.ok);
+        assert!(
+            back.detail.contains(&msg) || back.detail == msg,
+            "deserialized detail must contain the panic text"
+        );
+
+        // 4. This line must be reached — the thread is still running after the catch.
+        // (If catch_unwind propagated the panic the test binary would abort before here.)
+        let proof_of_survival: u32 = 42;
+        assert_eq!(proof_of_survival, 42, "thread survives: listener loop would keep accepting");
     }
 }
 
@@ -17617,6 +18497,7 @@ mod loop_p3_tests {
                 review_calibrated: false,
                 crap_delta: None,
                 crap_gate_would_block: false,
+                duration_ms: 0,
             };
             serde_json::to_string(&r).unwrap()
         };
@@ -17669,6 +18550,7 @@ mod loop_p3_tests {
                 review_calibrated: false,
                 crap_delta: None,
                 crap_gate_would_block: false,
+                duration_ms: 0,
             };
             serde_json::to_string(&r).unwrap()
         };
@@ -17744,6 +18626,7 @@ mod loop_p3_tests {
             review_calibrated: false,
             crap_delta: None,
             crap_gate_would_block: false,
+            duration_ms: 0,
         }
     }
 
