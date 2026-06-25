@@ -37,19 +37,37 @@
 //!   `Delegate`) WRAP the in-app synthesizer (design §7); the daemon does NOT relocate
 //!   it — it answers [`response_code::SERVED_BY_APP`] and the GUI routes them to the app.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crate::handlers::{handle_send_input, PaneWrite};
+use crate::frames::{code as frame_code, StreamFrame};
+use crate::handlers::{handle_send_input, PaneStream, PaneWrite};
 use crate::sups::DaemonSups;
 use agent_teams_core::{
-    op_requires_mutations, op_served_by_app, op_timeout, read_mcp_config, response_code,
-    SocketData, SocketRequest, SocketResponse, FAST_OP_TIMEOUT,
+    op_requires_mutations, op_served_by_app, read_mcp_config, response_code, SocketData,
+    SocketRequest, SocketResponse, FAST_OP_TIMEOUT,
 };
+use supervisor::subscribers::{subscribe_to, Subscription, DEFAULT_SUB_CAPACITY};
+
+/// Poll cadence for the streaming connection loop (§5 Q2). While a connection has ACTIVE
+/// subscriptions the read window is this short interval so the loop wakes promptly to
+/// DRAIN each subscription's queue and flush delta frames even when the peer sends no
+/// further request. With NO active subscription the loop awaits at [`FAST_OP_TIMEOUT`]
+/// (the slice-2 await window). Delta latency is bounded by one interval.
+const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Idle deadline while subscriptions are active (§6): if NO request arrives AND NO delta
+/// is produced for this long, the connection is closed (and all its subscriptions
+/// dropped). Distinct from [`FAST_OP_TIMEOUT`] (the await-a-request window). A pane that
+/// is actively streaming resets the deadline on every delta, so this only fires on a
+/// genuinely idle subscription.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Cap on a single request line so a same-user peer that never sends a newline can't
 /// grow daemon memory unbounded. Mirrors the app's `MAX_REQUEST_BYTES` (64 KiB).
@@ -74,7 +92,7 @@ const MAX_INFLIGHT_CONNS: usize = 128;
 /// PTY-ownership transfer lands — design Q4).
 pub fn serve<V>(listener: UnixListener, sups: Arc<DaemonSups<V>>, state_root: PathBuf)
 where
-    V: PaneWrite + Send + 'static,
+    V: PaneWrite + PaneStream + Send + 'static,
 {
     // In-flight handler-thread count for the bounded concurrency cap (MF-A).
     let inflight = Arc::new(AtomicUsize::new(0));
@@ -127,7 +145,7 @@ where
                         }
                     }
                     let _inflight_guard = InflightGuard(inflight_for_thread);
-                    handle_conn(stream, &sr, |req| route_request(&s, req));
+                    handle_conn(stream, &sr, SupRouter { sups: s });
                 });
             }
             Err(e) => {
@@ -139,25 +157,121 @@ where
     }
 }
 
-/// Serve one connection: euid-gate ONCE, then loop reading newline-delimited request
-/// lines (each capped at [`MAX_REQUEST_BYTES`]) and replying a [`SocketResponse`] line.
+/// A per-connection request router. The streaming connection loop ([`handle_conn`]) is
+/// generic over this so the unit tests can drive it with a plain closure (gate/panic
+/// coverage) while production uses [`SupRouter`] (real streaming over [`DaemonSups`]).
 ///
-/// `dispatch` is the per-request router (production passes `|req| route_request(&sups,
-/// req)`; the tests pass a closure so a panicking handler can be exercised). It is
-/// invoked inside [`std::panic::catch_unwind`] so a handler panic is caught, logged, and
-/// returned as a `HANDLER_PANIC` error — the connection loop survives (MF-A panic
-/// isolation), exactly as the app's `serve_socket_conn` does.
+/// `Attach`/`Detach` are NOT routed through [`one_shot`](ConnRouter::one_shot) — the loop
+/// intercepts them to manage per-connection subscriptions (§5 Q2, the NON-exclusive
+/// loop). Everything else goes through `one_shot` under the loop's panic boundary.
+trait ConnRouter {
+    /// Route a one-shot op (everything EXCEPT `Attach`/`Detach`) to a response.
+    fn one_shot(&self, req: SocketRequest) -> SocketResponse;
+    /// `Attach`: atomically snapshot + register pane `id` under `key`. Default
+    /// `Unavailable` (closure routers don't stream).
+    fn attach(&self, _id: &str, _key: u64) -> AttachResult {
+        AttachResult::Unavailable
+    }
+    /// Is pane `id` still alive? Used to distinguish a `PANE_DIED` close from an
+    /// `OVERFLOW` drop when a subscription's channel disconnects. Default `false`.
+    fn pane_alive(&self, _id: &str) -> bool {
+        false
+    }
+}
+
+/// The outcome of [`ConnRouter::attach`].
+enum AttachResult {
+    /// Streaming established: the atomic snapshot + the live subscription to track.
+    Ok(Subscription),
+    /// The pane was absent or already dead → `PANE_DIED` (no half-upgrade).
+    PaneDied,
+    /// This router does not stream (closure test routers) → `STREAMING_UNAVAILABLE`.
+    Unavailable,
+}
+
+/// Closures route one-shot ops only; they neither stream nor know liveness. This blanket
+/// impl lets the gate/panic unit tests keep passing a plain `Fn` as the router.
+impl<F: Fn(SocketRequest) -> SocketResponse> ConnRouter for F {
+    fn one_shot(&self, req: SocketRequest) -> SocketResponse {
+        self(req)
+    }
+}
+
+/// The production router over the daemon's live-pane map. `one_shot` reuses
+/// [`route_request`]; `attach` does the lock-shed snapshot + register (§4); `pane_alive`
+/// reads liveness under the map lock (the CONNECTION thread MAY take the map lock — only
+/// the READER fan-out is forbidden from doing so).
+struct SupRouter<V> {
+    sups: Arc<DaemonSups<V>>,
+}
+
+impl<V: PaneWrite + PaneStream> ConnRouter for SupRouter<V> {
+    fn one_shot(&self, req: SocketRequest) -> SocketResponse {
+        route_request(&self.sups, req)
+    }
+
+    fn attach(&self, id: &str, key: u64) -> AttachResult {
+        // LOCK SHEDDING (mirror `handle_read_output`): under the map lock, gate liveness
+        // and clone the two O(1) per-pane handles, then DROP the map lock. The
+        // snapshot-copy + register happens off the map lock, under buffer→subscriber only.
+        let handles = self.sups.with_mut(id, |sup| {
+            if sup.is_alive() {
+                Some(sup.stream_handles())
+            } else {
+                None
+            }
+        });
+        let (buf, subs) = match handles {
+            Some(Some(h)) => h,           // present + alive
+            Some(None) | None => return AttachResult::PaneDied, // present-but-dead, or absent
+        };
+        // Map lock released. ATOMIC snapshot+register under buffer→subscriber (§4): the
+        // first delta is GUARANTEED contiguous with the snapshot baseline. A TOCTOU where
+        // the pane is removed between the gate and here self-heals — the reader's
+        // close-on-exit makes the subscription's channel disconnect → PANE_DIED frame.
+        let sub = subscribe_to(&buf, &subs, key, DEFAULT_SUB_CAPACITY);
+        AttachResult::Ok(sub)
+    }
+
+    fn pane_alive(&self, id: &str) -> bool {
+        self.sups.with_mut(id, |sup| sup.is_alive()).unwrap_or(false)
+    }
+}
+
+/// One live subscription tracked by a connection (§5 Q1 multiplex: a connection owns a
+/// `Vec` of these, one per attached pane). Dropping it DEREGISTERS from the pane's
+/// registry, so closing the connection drops every subscription (`Vec` drop → each
+/// `ActiveSub` drop).
+struct ActiveSub {
+    pane_id: String,
+    key: u64,
+    rx: std::sync::mpsc::Receiver<supervisor::subscribers::OutputDelta>,
+    registry: supervisor::subscribers::SubscriberHandle,
+}
+
+impl Drop for ActiveSub {
+    fn drop(&mut self) {
+        // Deregister takes ONLY the subscriber lock (never buffer / map) → no ordering
+        // hazard, and must not panic (recover a poisoned lock).
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deregister(self.key);
+    }
+}
+
+/// Serve one connection (§5 Q2 — the NON-exclusive streaming loop): euid-gate ONCE, then
+/// loop. Each iteration reads whatever request bytes are available (short poll window
+/// while subscriptions are active, [`FAST_OP_TIMEOUT`] while awaiting), routes any
+/// complete request lines, THEN drains every active subscription's bounded queue, writing
+/// pending delta/error frames. One-shot ops and `Attach`/`Detach` are routed UNIFORMLY in
+/// the same loop — there is no exclusive "subscription active" state that rejects a
+/// one-shot op while streaming.
 ///
-/// Gate order per request (MF-C/MF-D): parse → (if mutating) FRESH `allow_mutations`
-/// read → dispatch. The euid gate is checked once up front (the peer cannot change uid
-/// mid-connection).
-fn handle_conn<F>(mut stream: UnixStream, state_root: &Path, dispatch: F)
-where
-    F: Fn(SocketRequest) -> SocketResponse,
-{
-    // FAST_OP_TIMEOUT read window while AWAITING a request (mirror the app): a silent
-    // peer can't pin the connection thread forever. Widened per-op only AFTER a valid
-    // request is parsed (the daemon serves no long op in slice 2, but mirror the shape).
+/// Gate order per request (MF-C/MF-D): parse → SERVED_BY_APP routing → (if mutating)
+/// FRESH `allow_mutations` read → dispatch (under the MF-A panic boundary). The euid gate
+/// is checked once up front (the peer cannot change uid mid-connection).
+fn handle_conn<R: ConnRouter>(mut stream: UnixStream, state_root: &Path, router: R) {
     let _ = stream.set_read_timeout(Some(FAST_OP_TIMEOUT));
     let _ = stream.set_write_timeout(Some(FAST_OP_TIMEOUT));
 
@@ -177,92 +291,315 @@ where
         }
     }
 
-    // One BufReader for the whole connection; each line is independently capped via
-    // `by_ref().take(MAX_REQUEST_BYTES)` so the cap is PER LINE while the BufReader's
-    // buffered bytes survive across iterations (a single `take` would consume it).
-    let mut reader = BufReader::new(stream.try_clone().expect("clone unix stream for read"));
-    loop {
-        let mut line = String::new();
-        match reader.by_ref().take(MAX_REQUEST_BYTES).read_line(&mut line) {
-            // EOF — the peer closed the connection. Clean exit.
-            Ok(0) => return,
-            Ok(_) => {
-                let resp = match serde_json::from_str::<SocketRequest>(line.trim_end()) {
-                    Ok(req) => {
-                        // Per-op read/write window (mirror the app). The daemon answers no
-                        // long op in slice 2, but threading `op_timeout` keeps the shape.
-                        let to = op_timeout(&req);
-                        let _ = stream.set_read_timeout(Some(to));
-                        let _ = stream.set_write_timeout(Some(to));
+    let mut read_stream = stream.try_clone().expect("clone unix stream for read");
+    let mut pending: Vec<u8> = Vec::new();
+    let mut active: Vec<ActiveSub> = Vec::new();
+    let mut next_key: u64 = 0;
+    let mut last_activity = Instant::now();
 
-                        // MF-D routing FIRST (ahead of the mutation gate): the synthesis/
-                        // orchestration ops are NEVER served by the daemon — it owns no
-                        // synthesizer — so answer SERVED_BY_APP regardless of
-                        // `allow_mutations`. This is a routing fact, not a capability grant
-                        // (the daemon does no work either way). Doing it before the gate is
-                        // load-bearing: these ops are ALSO classified mutating, so on a
-                        // default install (mutations OFF) the gate would otherwise return
-                        // MUTATIONS_DISABLED, which the GUI cannot distinguish from "wrong
-                        // endpoint" → it would never re-route (e.g. an Orchestrate preview).
-                        if op_served_by_app(&req) {
-                            SocketResponse::err(
-                                response_code::SERVED_BY_APP,
-                                "synthesis/orchestration ops are served by the app, not the daemon",
-                            )
-                        }
-                        // MF-C/MF-D: read `allow_mutations` FRESH per MUTATING request —
-                        // never cached. Read ops (ListLive/Attach/Detach) skip this gate.
-                        else if op_requires_mutations(&req)
-                            && !read_mcp_config(state_root).allow_mutations
-                        {
-                            SocketResponse::err(
-                                response_code::MUTATIONS_DISABLED,
-                                "allow_mutations is false in mcp-config.json",
-                            )
-                        } else {
-                            // MF-A panic boundary: a handler panic is caught here so it
-                            // can never unwind past the loop and drop the connection.
-                            match std::panic::catch_unwind(AssertUnwindSafe(|| dispatch(req))) {
-                                Ok(r) => r,
-                                Err(payload) => {
-                                    let msg = panic_message(&payload);
-                                    eprintln!(
-                                        "[daemon] mcp socket: handler panic caught (connection survives): {msg}"
-                                    );
-                                    SocketResponse::err("HANDLER_PANIC", msg)
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => SocketResponse::err(response_code::BAD_REQUEST, "malformed request"),
-                };
-                // Reset the read window to the fast default before awaiting the NEXT
-                // request (a prior long op must not widen the await window).
-                let _ = stream.set_read_timeout(Some(FAST_OP_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(FAST_OP_TIMEOUT));
-                write_response(&mut stream, &resp);
+    loop {
+        let streaming = !active.is_empty();
+        let read_to = if streaming { STREAM_POLL_INTERVAL } else { FAST_OP_TIMEOUT };
+        let _ = read_stream.set_read_timeout(Some(read_to));
+
+        match read_available(&mut read_stream, &mut pending) {
+            ReadOutcome::Eof => return,
+            ReadOutcome::TooLong => {
+                // A single request line exceeded the cap with no newline — cannot safely
+                // resync, so reply BAD_REQUEST and close (mirror the app's MAX_REQUEST cap).
+                let _ = write_resp(
+                    &mut stream,
+                    &SocketResponse::err(response_code::BAD_REQUEST, "request line exceeds cap"),
+                );
+                return;
             }
-            // A read error (timeout on a silent peer, or a broken pipe) ends THIS
-            // connection only — the per-connection thread exits, the listener is fine.
-            Err(_) => return,
+            ReadOutcome::Idle => {
+                if !streaming {
+                    // Awaiting a request with no subscriptions and the peer went silent →
+                    // close (the slice-2 await-timeout behavior).
+                    return;
+                }
+                // Streaming idle tick → fall through to drain + the idle-deadline check.
+            }
+            ReadOutcome::Lines(lines) => {
+                for line in lines {
+                    last_activity = Instant::now();
+                    if !handle_request_line(
+                        &line,
+                        &router,
+                        state_root,
+                        &mut stream,
+                        &mut active,
+                        &mut next_key,
+                    ) {
+                        return; // a write failed (peer gone) → reap connection + all subs
+                    }
+                }
+            }
+        }
+
+        // Drain every active subscription → flush pending delta/error frames (MF-B write
+        // timeout per frame). A frame write failure reaps the whole connection.
+        if !drain_subscriptions(&mut active, &mut stream, &router, &mut last_activity) {
+            return;
+        }
+
+        // Idle deadline while streaming: no request AND no delta for the window → close.
+        if !active.is_empty() && last_activity.elapsed() >= STREAM_IDLE_TIMEOUT {
+            return;
         }
     }
 }
 
-/// Route ONE parsed request to its handler (MF-D). The euid + (for mutating ops) the
-/// fresh `allow_mutations` gate have ALREADY passed in [`handle_conn`] before this runs.
+/// The outcome of one [`read_available`] call.
+enum ReadOutcome {
+    /// One or more COMPLETE request lines (trailing `\n` included) were read.
+    Lines(Vec<String>),
+    /// The read timed out (no full line yet) — the loop drains subscriptions and retries.
+    Idle,
+    /// The peer closed the connection, or an unrecoverable read error.
+    Eof,
+    /// A single unterminated line grew past [`MAX_REQUEST_BYTES`] (a peer that never
+    /// sends a newline) — the memory-bound trip.
+    TooLong,
+}
+
+/// Read whatever bytes are currently available (one `read`, honoring the stream's
+/// timeout) into `pending`, then split out every COMPLETE newline-terminated line. A
+/// multibyte UTF-8 char split across two reads is reassembled before the line is cut
+/// (lines are only formed at a `\n`, which is ASCII). A timeout with no full line is
+/// `Idle` (so the loop can still drain subscriptions). The unterminated-tail length is
+/// capped (`TooLong`) so a peer that never sends `\n` cannot grow memory unbounded.
+fn read_available(stream: &mut UnixStream, pending: &mut Vec<u8>) -> ReadOutcome {
+    let mut chunk = [0u8; 4096];
+    match stream.read(&mut chunk) {
+        Ok(0) => ReadOutcome::Eof,
+        Ok(n) => {
+            pending.extend_from_slice(&chunk[..n]);
+            // Memory bound: an unterminated line past the cap (no newline anywhere).
+            if pending.len() as u64 > MAX_REQUEST_BYTES && !pending.contains(&b'\n') {
+                return ReadOutcome::TooLong;
+            }
+            let mut lines = Vec::new();
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = pending.drain(..=pos).collect();
+                // A non-UTF-8 line becomes empty → BAD_REQUEST downstream (never panics).
+                lines.push(String::from_utf8(raw).unwrap_or_default());
+            }
+            if lines.is_empty() {
+                ReadOutcome::Idle // partial data buffered, no full line yet
+            } else {
+                ReadOutcome::Lines(lines)
+            }
+        }
+        // A read TIMEOUT (no data within the window) is the normal streaming poll tick.
+        Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+            ReadOutcome::Idle
+        }
+        // Any other error (broken pipe etc.) closes THIS connection only.
+        Err(_) => ReadOutcome::Eof,
+    }
+}
+
+/// Parse + gate + route ONE request line. Returns `false` only on a fatal WRITE failure
+/// (peer gone) so the caller reaps the connection. `Attach`/`Detach` are handled here
+/// (they mutate the per-connection subscription set); all other ops go through
+/// `router.one_shot` under the MF-A panic boundary.
+fn handle_request_line<R: ConnRouter>(
+    line: &str,
+    router: &R,
+    state_root: &Path,
+    stream: &mut UnixStream,
+    active: &mut Vec<ActiveSub>,
+    next_key: &mut u64,
+) -> bool {
+    let req = match serde_json::from_str::<SocketRequest>(line.trim_end()) {
+        Ok(r) => r,
+        Err(_) => {
+            return write_resp(
+                stream,
+                &SocketResponse::err(response_code::BAD_REQUEST, "malformed request"),
+            )
+        }
+    };
+
+    // MF-D routing FIRST (ahead of the mutation gate): synthesis ops are SERVED_BY_APP
+    // regardless of `allow_mutations`, so the GUI can tell "wrong endpoint" from
+    // "capability off" and re-route. (Attach/Detach are not synthesis ops → fall through.)
+    if op_served_by_app(&req) {
+        return write_resp(
+            stream,
+            &SocketResponse::err(
+                response_code::SERVED_BY_APP,
+                "synthesis/orchestration ops are served by the app, not the daemon",
+            ),
+        );
+    }
+    // MF-C/MF-D: read `allow_mutations` FRESH per MUTATING request. Read ops
+    // (ListLive/Attach/Detach) skip this gate.
+    if op_requires_mutations(&req) && !read_mcp_config(state_root).allow_mutations {
+        return write_resp(
+            stream,
+            &SocketResponse::err(
+                response_code::MUTATIONS_DISABLED,
+                "allow_mutations is false in mcp-config.json",
+            ),
+        );
+    }
+
+    match req {
+        SocketRequest::Attach { id } => handle_attach(&id, router, stream, active, next_key),
+        SocketRequest::Detach { id } => handle_detach(&id, stream, active),
+        other => {
+            // MF-A panic boundary: a one-shot handler panic is caught so it can never
+            // unwind past the loop and drop the connection.
+            let resp = match std::panic::catch_unwind(AssertUnwindSafe(|| router.one_shot(other))) {
+                Ok(r) => r,
+                Err(payload) => {
+                    let msg = panic_message(&payload);
+                    eprintln!(
+                        "[daemon] mcp socket: handler panic caught (connection survives): {msg}"
+                    );
+                    SocketResponse::err("HANDLER_PANIC", msg)
+                }
+            };
+            write_resp(stream, &resp)
+        }
+    }
+}
+
+/// `Attach{id}`: atomically snapshot + register, reply `STREAMING`, then send the
+/// snapshot frame and start tracking the subscription. A re-`Attach` to an
+/// already-subscribed pane drops the old subscription first (fresh snapshot). Pane
+/// absent/dead → `PANE_DIED` (no half-upgrade; the connection stays in awaiting state).
+fn handle_attach<R: ConnRouter>(
+    id: &str,
+    router: &R,
+    stream: &mut UnixStream,
+    active: &mut Vec<ActiveSub>,
+    next_key: &mut u64,
+) -> bool {
+    // Re-attach: drop any existing subscription for this pane (Drop deregisters it) so the
+    // client gets a single fresh snapshot rather than two overlapping subscriptions.
+    if let Some(pos) = active.iter().position(|a| a.pane_id == id) {
+        active.remove(pos);
+    }
+    let key = *next_key;
+    *next_key += 1;
+    match router.attach(id, key) {
+        AttachResult::Ok(sub) => {
+            let Subscription { baseline, snapshot, key: sub_key, rx, registry } = sub;
+            // TRACK the subscription FIRST: if a frame write below fails (peer gone), the
+            // connection reaps and this `ActiveSub`'s Drop deregisters it — no leaked
+            // subscriber left in the pane registry.
+            active.push(ActiveSub { pane_id: id.to_string(), key: sub_key, rx, registry });
+            // Reply STREAMING (request/response correlation), THEN the snapshot frame —
+            // always before any delta (the loop's drain runs only after this returns).
+            let streaming_ok = SocketResponse {
+                ok: true,
+                code: response_code::STREAMING.to_string(),
+                detail: "streaming".to_string(),
+                data: None,
+            };
+            if !write_resp(stream, &streaming_ok) {
+                return false;
+            }
+            write_frame(stream, &StreamFrame::snapshot(id, baseline, &snapshot))
+        }
+        AttachResult::PaneDied => write_resp(
+            stream,
+            &SocketResponse::err(response_code::PANE_DIED, "pane absent or no longer alive"),
+        ),
+        AttachResult::Unavailable => write_resp(
+            stream,
+            &SocketResponse::err(
+                response_code::STREAMING_UNAVAILABLE,
+                "streaming is not available on this endpoint",
+            ),
+        ),
+    }
+}
+
+/// `Detach{id}`: drop the subscription for `id` on this connection (its `Drop`
+/// deregisters from the pane registry). Other subscriptions persist. No-op OK if absent.
+fn handle_detach(id: &str, stream: &mut UnixStream, active: &mut Vec<ActiveSub>) -> bool {
+    if let Some(pos) = active.iter().position(|a| a.pane_id == id) {
+        active.remove(pos);
+    }
+    write_resp(stream, &SocketResponse::ok("detached"))
+}
+
+/// Drain EVERY active subscription's bounded queue, writing the pending frames (§5 Q1
+/// multiplex — each frame tagged with its pane id). A subscription whose channel is
+/// `Disconnected` is CLOSED with one error frame and removed: `PANE_DIED` if the pane is
+/// gone, `OVERFLOW` if the pane is still alive (the reader dropped this slow subscription
+/// to stay unblocked — MF-B). The connection itself survives unless a frame WRITE fails
+/// (peer gone), which returns `false` to reap it. `last_activity` advances on every frame.
+fn drain_subscriptions<R: ConnRouter>(
+    active: &mut Vec<ActiveSub>,
+    stream: &mut UnixStream,
+    router: &R,
+    last_activity: &mut Instant,
+) -> bool {
+    let mut i = 0;
+    while i < active.len() {
+        let mut removed = false;
+        loop {
+            match active[i].rx.try_recv() {
+                Ok(delta) => {
+                    let frame = StreamFrame::delta(
+                        &active[i].pane_id,
+                        delta.prev_total,
+                        delta.new_total,
+                        &delta.data,
+                    );
+                    if !write_frame(stream, &frame) {
+                        return false;
+                    }
+                    *last_activity = Instant::now();
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // The sender(s) dropped: either the reader's close-on-death cleared the
+                    // registry (pane gone) or the reader dropped THIS sub on overflow (pane
+                    // still alive). Distinguish via liveness (the connection MAY take the
+                    // map lock; only the reader fan-out may not).
+                    let (c, detail) = if router.pane_alive(&active[i].pane_id) {
+                        (
+                            frame_code::OVERFLOW,
+                            "subscription dropped (slow consumer); re-attach for a fresh snapshot",
+                        )
+                    } else {
+                        (frame_code::PANE_DIED, "pane died")
+                    };
+                    let frame = StreamFrame::error(&active[i].pane_id, c, detail);
+                    active.remove(i); // Drop deregisters (no-op: already gone from the set)
+                    *last_activity = Instant::now();
+                    if !write_frame(stream, &frame) {
+                        return false;
+                    }
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        if !removed {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Route ONE parsed ONE-SHOT request to its handler (MF-D). The euid + (for mutating ops)
+/// fresh `allow_mutations` gate have ALREADY passed before this runs. `Attach`/`Detach`
+/// are NOT routed here — the connection loop ([`handle_conn`]) intercepts them to manage
+/// per-connection subscriptions; the arms below are an unreachable defensive fallback for
+/// a direct call (kept only so the match stays exhaustive).
 ///
 /// * `ListLive` → the live pane ids (+ optional metadata). EUID-gated only (MF-D).
-/// * `SendInput` → the slice-1 [`handle_send_input`] (normalize → split-submit); never
-///   a raw write.
-/// * `Focus` → daemon-local: validate the pane exists. The daemon owns no window, so
-///   "focus" here is the liveness check the relaunched GUI's focus-by-id needs; the
-///   actual window raise is the attached GUI's job.
-/// * `Orchestrate`/`Broadcast`/`Handoff`/`Synthesize`/`Delegate` → these WRAP the in-app
-///   synthesizer (design §7); the daemon does not serve them →
-///   [`response_code::SERVED_BY_APP`].
-/// * `Attach`/`Detach` → streaming is slice 3 → [`response_code::STREAMING_UNAVAILABLE`]
-///   (the connection is kept alive by [`handle_conn`]).
+/// * `SendInput` → the slice-1 [`handle_send_input`] (normalize → split-submit).
+/// * `Focus` → daemon-local pane existence check.
+/// * synthesis ops → [`response_code::SERVED_BY_APP`].
 fn route_request<V: PaneWrite>(sups: &DaemonSups<V>, req: SocketRequest) -> SocketResponse {
     match req {
         SocketRequest::ListLive => {
@@ -292,21 +629,54 @@ fn route_request<V: PaneWrite>(sups: &DaemonSups<V>, req: SocketRequest) -> Sock
             response_code::SERVED_BY_APP,
             "synthesis/orchestration ops are served by the app, not the daemon",
         ),
+        // Loop-intercepted (see the doc above) — defensive fallback only.
         SocketRequest::Attach { .. } | SocketRequest::Detach { .. } => SocketResponse::err(
             response_code::STREAMING_UNAVAILABLE,
-            "streaming (Attach/Detach) not yet available (lands in slice 3)",
+            "streaming (Attach/Detach) is handled by the connection loop, not route_request",
         ),
     }
 }
 
-/// Serialize a response as one JSON line and write it to the stream (best-effort — a
-/// write failure on a vanished peer is ignored, never propagated to kill the thread).
+/// Serialize a response as one JSON line and write it (best-effort — used for the
+/// pre-loop FORBIDDEN/BUSY replies where there is no connection state to reap).
 fn write_response(stream: &mut UnixStream, resp: &SocketResponse) {
     if let Ok(mut out) = serde_json::to_string(resp) {
         out.push('\n');
         let _ = stream.write_all(out.as_bytes());
         let _ = stream.flush();
     }
+}
+
+/// Write one [`SocketResponse`] line with the MF-B write timeout. Returns `false` on a
+/// write failure (peer gone) so the caller reaps the connection.
+fn write_resp(stream: &mut UnixStream, resp: &SocketResponse) -> bool {
+    match serde_json::to_string(resp) {
+        Ok(mut out) => {
+            out.push('\n');
+            write_all_timed(stream, out.as_bytes())
+        }
+        // A serialize failure is not the peer's fault → don't reap the connection.
+        Err(_) => true,
+    }
+}
+
+/// Write one [`StreamFrame`] line with the MF-B write timeout. Returns `false` on a write
+/// failure (a write timeout reaps the connection and ALL its subscriptions).
+fn write_frame(stream: &mut UnixStream, frame: &StreamFrame) -> bool {
+    match serde_json::to_string(frame) {
+        Ok(mut out) => {
+            out.push('\n');
+            write_all_timed(stream, out.as_bytes())
+        }
+        Err(_) => true,
+    }
+}
+
+/// `write_all` + `flush` under [`FAST_OP_TIMEOUT`] (MF-B). A timeout / broken pipe ⇒
+/// `false` (reap the connection); success ⇒ `true`.
+fn write_all_timed(stream: &mut UnixStream, bytes: &[u8]) -> bool {
+    let _ = stream.set_write_timeout(Some(FAST_OP_TIMEOUT));
+    stream.write_all(bytes).and_then(|()| stream.flush()).is_ok()
 }
 
 /// Format a `catch_unwind` payload (a `Box<dyn Any>`, either a `&str` or `String` from
@@ -358,8 +728,12 @@ fn peer_allowed(peer_euid: u32, our_euid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
     use std::thread;
+    use supervisor::subscribers::{close_subscribers, push_and_fanout, SubscriberHandle, SubscriberSet};
+    use supervisor::PaneBuffer;
 
     /// A cheap pane stand-in (the slice-1 handlers' `FakePane`): records PTY writes in
     /// order, exposes a wire string + liveness — the exact [`PaneWrite`] surface. A real
@@ -424,17 +798,113 @@ mod tests {
     }
 
     /// Spawn a connection-handler thread over a socketpair (same-user by construction →
-    /// the euid ACCEPT path), returning the client end + a join handle. `dispatch` routes
-    /// requests; `state_root` feeds the fresh mutation-gate read.
-    fn spawn_handler<F>(state_root: PathBuf, dispatch: F) -> (UnixStream, thread::JoinHandle<()>)
+    /// the euid ACCEPT path), returning the client end + a join handle. `router` routes
+    /// requests (a plain closure for the gate/panic tests via the blanket [`ConnRouter`]
+    /// impl, or a [`SupRouter`] for streaming); `state_root` feeds the fresh mutation gate.
+    fn spawn_handler<R>(state_root: PathBuf, router: R) -> (UnixStream, thread::JoinHandle<()>)
     where
-        F: Fn(SocketRequest) -> SocketResponse + Send + 'static,
+        R: ConnRouter + Send + 'static,
     {
         let (server, client) = UnixStream::pair().expect("socketpair");
         let h = thread::spawn(move || {
-            handle_conn(server, &state_root, dispatch);
+            handle_conn(server, &state_root, router);
         });
         (client, h)
+    }
+
+    // ───────────────── slice-3 streaming: PaneStream test double + helpers ─────────────────
+
+    /// A streaming-capable pane double built on the REAL [`PaneBuffer`] + [`SubscriberSet`]
+    /// substrate, so a test drives the EXACT production push/fanout/subscribe code (not a
+    /// re-implementation). Cloning shares all state via `Arc`s: the copy stored in
+    /// `DaemonSups` and the test's handle operate on the SAME buffer + registry, so a test
+    /// `feed`/`die` is visible to the subscription the connection's `Attach` registered.
+    #[derive(Clone)]
+    struct StreamFakePane {
+        harness: &'static str,
+        alive: Arc<AtomicBool>,
+        buf: Arc<Mutex<PaneBuffer>>,
+        subs: SubscriberHandle,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl StreamFakePane {
+        fn new(harness: &'static str) -> Self {
+            StreamFakePane {
+                harness,
+                alive: Arc::new(AtomicBool::new(true)),
+                buf: Arc::new(Mutex::new(PaneBuffer::new(1024))),
+                subs: Arc::new(Mutex::new(SubscriberSet::new())),
+                writes: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+        /// Mimic the PTY reader appending a chunk: append + fan out (the exact production
+        /// critical section).
+        fn feed(&self, chunk: &[u8]) {
+            push_and_fanout(&self.buf, &self.subs, chunk);
+        }
+        /// Mimic pane death: the reader's loop ends → close all senders, and the pane is no
+        /// longer alive.
+        fn die(&self) {
+            self.alive.store(false, Ordering::SeqCst);
+            close_subscribers(&self.subs);
+        }
+        /// Mimic the reader DROPPING this slow subscription on overflow (MF-B): the sender
+        /// is dropped while the pane stays ALIVE — the connection should emit OVERFLOW, not
+        /// PANE_DIED.
+        fn overflow_drop(&self) {
+            close_subscribers(&self.subs);
+        }
+    }
+    impl PaneWrite for StreamFakePane {
+        fn is_alive(&mut self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+        fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+            self.writes.lock().unwrap().push(data.to_vec());
+            Ok(())
+        }
+        fn harness_wire(&self) -> &'static str {
+            self.harness
+        }
+    }
+    impl PaneStream for StreamFakePane {
+        fn stream_handles(&self) -> (Arc<Mutex<PaneBuffer>>, SubscriberHandle) {
+            (self.buf.clone(), self.subs.clone())
+        }
+    }
+
+    /// Spawn the real [`SupRouter`] connection loop over a streaming `DaemonSups`.
+    fn spawn_stream_handler(
+        state_root: PathBuf,
+        sups: Arc<DaemonSups<StreamFakePane>>,
+    ) -> (UnixStream, thread::JoinHandle<()>) {
+        spawn_handler(state_root, SupRouter { sups })
+    }
+
+    /// A persistent newline-JSON line reader for the streaming tests — ONE `BufReader` for
+    /// the whole connection so buffered bytes (a frame read while looking for a response)
+    /// are never lost between reads. A 5s read timeout turns a missing frame into a clear
+    /// test failure rather than a hang.
+    struct Lines {
+        r: BufReader<UnixStream>,
+    }
+    impl Lines {
+        fn new(stream: &UnixStream) -> Self {
+            let c = stream.try_clone().unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            Lines { r: BufReader::new(c) }
+        }
+        fn next(&mut self) -> serde_json::Value {
+            let mut line = String::new();
+            let n = self.r.read_line(&mut line).expect("read a frame/response line");
+            assert!(n > 0, "unexpected EOF waiting for a frame/response");
+            serde_json::from_str(line.trim_end()).expect("parse json line")
+        }
+    }
+
+    /// Decode a frame's base64 `data` field to bytes.
+    fn frame_data(v: &serde_json::Value) -> Vec<u8> {
+        crate::frames::b64_decode(v["data"].as_str().expect("data field")).expect("valid base64")
     }
 
     // ── euid gate ──
@@ -583,33 +1053,224 @@ mod tests {
         h.join().unwrap();
     }
 
-    // ── MF-D: Attach/Detach get the slice-3-not-yet code WITHOUT dropping the connection ──
+    // ── slice 3: real streaming — snapshot-on-attach, then deltas ──
 
     #[test]
-    fn attach_detach_are_streaming_unavailable_and_keep_connection_alive() {
-        // Attach/Detach are EUID-only read ops (no mutation gate). Slice 2 answers
-        // STREAMING_UNAVAILABLE and KEEPS the connection alive — proven by issuing a
-        // SECOND request on the SAME connection and getting a normal response.
+    fn attach_returns_snapshot_then_deltas_arrive_as_frames() {
+        // Attach (EUID-only) → STREAMING reply + a snapshot frame carrying recent()+baseline;
+        // subsequent reader chunks arrive as delta frames with correct prev/new totals and a
+        // base64 round-trip.
         let state_root = temp_state_root_with_mutations(false);
-        let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
-        sups.insert("ws", FakePane::new("claude"));
-        let s = Arc::clone(&sups);
-        let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
+        let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
+        let pane = StreamFakePane::new("claude");
+        pane.feed(b"hello "); // pre-existing scrollback before the attach
+        sups.insert("ws", pane.clone());
+        let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
+        let mut lines = Lines::new(&client);
 
         send_request(&mut client, &SocketRequest::Attach { id: "ws".into() });
-        let r1 = read_response(&client);
-        assert!(!r1.ok);
-        assert_eq!(r1.code, response_code::STREAMING_UNAVAILABLE);
+        let resp = lines.next();
+        assert_eq!(resp["ok"], true, "attach reply: {resp}");
+        assert_eq!(resp["code"], response_code::STREAMING);
 
-        send_request(&mut client, &SocketRequest::Detach { id: "ws".into() });
-        let r2 = read_response(&client);
-        assert_eq!(r2.code, response_code::STREAMING_UNAVAILABLE);
+        let snap = lines.next();
+        assert_eq!(snap["frame"], "snapshot");
+        assert_eq!(snap["id"], "ws");
+        assert_eq!(snap["baseline"], 6, "baseline == total_pushed at attach");
+        assert_eq!(snap["data_len"], 6);
+        assert_eq!(frame_data(&snap), b"hello ", "snapshot == recent() window");
 
-        // The connection survived BOTH stubs — a ListLive on the SAME connection still works.
+        // a reader chunk after the snapshot → a delta frame contiguous with the baseline.
+        pane.feed(b"world");
+        let d1 = lines.next();
+        assert_eq!(d1["frame"], "delta");
+        assert_eq!(d1["id"], "ws");
+        assert_eq!(d1["prev_total"], 6, "first delta is contiguous with the snapshot baseline");
+        assert_eq!(d1["new_total"], 11);
+        assert_eq!(frame_data(&d1), b"world");
+
+        pane.feed(b"!");
+        let d2 = lines.next();
+        assert_eq!(d2["prev_total"], 11, "deltas are contiguous (no gap in a live sub)");
+        assert_eq!(d2["new_total"], 12);
+        assert_eq!(frame_data(&d2), b"!");
+
+        // Drop the Lines reader's cloned fd too, so the server sees EOF promptly (a
+        // lingering dup would otherwise hold the connection open until the idle timeout).
+        drop(lines);
+        drop(client);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn attach_to_absent_pane_is_pane_died_and_connection_survives() {
+        // A pane absent from the map → PANE_DIED (no half-upgrade), and the connection stays
+        // in awaiting-request state — a ListLive on the SAME connection still works.
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
+        sups.insert("ws", StreamFakePane::new("claude"));
+        let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
+        let mut lines = Lines::new(&client);
+
+        send_request(&mut client, &SocketRequest::Attach { id: "ghost".into() });
+        let resp = lines.next();
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["code"], response_code::PANE_DIED);
+
         send_request(&mut client, &SocketRequest::ListLive);
-        let r3 = read_response(&client);
-        assert!(r3.ok, "connection must stay alive after Attach/Detach stubs: {r3:?}");
-        assert!(matches!(r3.data, Some(SocketData::LivePanes { .. })));
+        let r = lines.next();
+        assert_eq!(r["ok"], true, "connection survives a failed attach: {r}");
+        drop(lines);
+        drop(client);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn attach_to_dead_pane_is_pane_died() {
+        // A pane present but failing is_alive() → PANE_DIED (the D30 gate at attach time).
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
+        let pane = StreamFakePane::new("claude");
+        pane.die(); // mark dead before the attach
+        sups.insert("ws", pane);
+        let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
+        let mut lines = Lines::new(&client);
+
+        send_request(&mut client, &SocketRequest::Attach { id: "ws".into() });
+        let resp = lines.next();
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["code"], response_code::PANE_DIED);
+        drop(lines);
+        drop(client);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn pane_death_midstream_emits_a_pane_died_error_frame() {
+        // A pane that dies mid-subscription → the reader closes the senders → the connection
+        // drains any buffered delta, then emits a PANE_DIED error frame closing that sub.
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
+        let pane = StreamFakePane::new("claude");
+        sups.insert("ws", pane.clone());
+        let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
+        let mut lines = Lines::new(&client);
+
+        send_request(&mut client, &SocketRequest::Attach { id: "ws".into() });
+        assert_eq!(lines.next()["code"], response_code::STREAMING); // streaming reply
+        assert_eq!(lines.next()["frame"], "snapshot"); // empty snapshot
+
+        pane.feed(b"x");
+        let d = lines.next();
+        assert_eq!(d["frame"], "delta");
+        assert_eq!(frame_data(&d), b"x");
+
+        pane.die();
+        let err = lines.next();
+        assert_eq!(err["frame"], "error");
+        assert_eq!(err["id"], "ws");
+        assert_eq!(err["code"], crate::frames::code::PANE_DIED);
+        drop(lines);
+        drop(client);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn overflow_drops_the_subscription_with_an_overflow_frame_and_keeps_connection() {
+        // A subscription whose sender is dropped while the pane is STILL ALIVE (the reader's
+        // MF-B drop-on-overflow) → the connection emits an OVERFLOW error frame (NOT
+        // PANE_DIED) and the connection survives (a ListLive afterward still works).
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
+        let pane = StreamFakePane::new("claude");
+        sups.insert("ws", pane.clone());
+        let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
+        let mut lines = Lines::new(&client);
+
+        send_request(&mut client, &SocketRequest::Attach { id: "ws".into() });
+        assert_eq!(lines.next()["code"], response_code::STREAMING);
+        assert_eq!(lines.next()["frame"], "snapshot");
+
+        pane.overflow_drop(); // reader drops the slow sub; pane stays alive
+        let err = lines.next();
+        assert_eq!(err["frame"], "error");
+        assert_eq!(err["code"], crate::frames::code::OVERFLOW, "alive pane + dropped sub → OVERFLOW");
+
+        send_request(&mut client, &SocketRequest::ListLive);
+        assert_eq!(lines.next()["ok"], true, "connection survives an overflow-dropped sub");
+        drop(lines);
+        drop(client);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn multiplex_detach_removes_one_subscription_others_persist() {
+        // Two subscriptions on ONE connection (§5 Q1). Detach ws1 → its feed produces no
+        // frame; ws2 keeps streaming. Proven by feeding ws1 THEN ws2 and getting ws2's delta
+        // as the next frame (ws1's feed dropped silently).
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
+        let ws1 = StreamFakePane::new("claude");
+        let ws2 = StreamFakePane::new("codex");
+        sups.insert("ws1", ws1.clone());
+        sups.insert("ws2", ws2.clone());
+        let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
+        let mut lines = Lines::new(&client);
+
+        send_request(&mut client, &SocketRequest::Attach { id: "ws1".into() });
+        assert_eq!(lines.next()["code"], response_code::STREAMING);
+        assert_eq!(lines.next()["frame"], "snapshot");
+        send_request(&mut client, &SocketRequest::Attach { id: "ws2".into() });
+        assert_eq!(lines.next()["code"], response_code::STREAMING);
+        assert_eq!(lines.next()["frame"], "snapshot");
+
+        send_request(&mut client, &SocketRequest::Detach { id: "ws1".into() });
+        let det = lines.next();
+        assert_eq!(det["ok"], true, "detach is a no-op-OK reply: {det}");
+
+        ws1.feed(b"gone"); // ws1 detached → fans to nobody (no frame)
+        ws2.feed(b"live"); // ws2 still subscribed → a delta
+        let d = lines.next();
+        assert_eq!(d["frame"], "delta");
+        assert_eq!(d["id"], "ws2", "only the still-subscribed pane streams; ws1's feed dropped");
+        assert_eq!(frame_data(&d), b"live");
+        drop(lines);
+        drop(client);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn multiplex_isolation_overflow_drops_one_sub_other_keeps_streaming() {
+        // Two subs on one connection; one is overflow-dropped (alive) while the other keeps
+        // receiving deltas — per-subscription isolation (each owns its OWN bounded queue).
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
+        let ws1 = StreamFakePane::new("claude");
+        let ws2 = StreamFakePane::new("codex");
+        sups.insert("ws1", ws1.clone());
+        sups.insert("ws2", ws2.clone());
+        let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
+        let mut lines = Lines::new(&client);
+
+        send_request(&mut client, &SocketRequest::Attach { id: "ws1".into() });
+        assert_eq!(lines.next()["code"], response_code::STREAMING);
+        assert_eq!(lines.next()["frame"], "snapshot");
+        send_request(&mut client, &SocketRequest::Attach { id: "ws2".into() });
+        assert_eq!(lines.next()["code"], response_code::STREAMING);
+        assert_eq!(lines.next()["frame"], "snapshot");
+
+        ws1.overflow_drop(); // drop ws1's slow sub (alive) → an OVERFLOW frame for ws1
+        let err = lines.next();
+        assert_eq!(err["frame"], "error");
+        assert_eq!(err["id"], "ws1");
+        assert_eq!(err["code"], crate::frames::code::OVERFLOW);
+
+        ws2.feed(b"still here"); // ws2 unaffected → keeps streaming
+        let d = lines.next();
+        assert_eq!(d["frame"], "delta");
+        assert_eq!(d["id"], "ws2");
+        assert_eq!(frame_data(&d), b"still here");
+        drop(lines);
         drop(client);
         h.join().unwrap();
     }

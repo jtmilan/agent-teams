@@ -49,6 +49,37 @@ impl PaneWrite for supervisor::Supervisor {
     }
 }
 
+/// The streaming capability the daemon's `Attach` (08 Sub-build 3 / slice 3) needs from
+/// a daemon-owned pane: O(1) clones of its (buffer, subscriber-registry) handles so the
+/// snapshot+register runs OFF the map lock (the lock-shedding `output_handle()` pattern).
+/// Implemented for the real [`supervisor::Supervisor`] (production) and a streaming test
+/// double. Kept SEPARATE from [`PaneWrite`] so the slice-1/2 write handlers stay generic
+/// over `V: PaneWrite` alone; only the streaming path requires `V: PaneWrite + PaneStream`.
+pub trait PaneStream {
+    /// O(1) clones of the pane's output buffer + subscriber registry. The caller drops
+    /// the map lock, then `supervisor::subscribers::subscribe_to(&buf, &subs, ..)`
+    /// atomically snapshots+registers under the buffer→subscriber lock (NEVER the map
+    /// lock — the reader fan-out depends on that invariant).
+    #[allow(clippy::type_complexity)]
+    fn stream_handles(
+        &self,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<supervisor::PaneBuffer>>,
+        supervisor::subscribers::SubscriberHandle,
+    );
+}
+
+impl PaneStream for supervisor::Supervisor {
+    fn stream_handles(
+        &self,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<supervisor::PaneBuffer>>,
+        supervisor::subscribers::SubscriberHandle,
+    ) {
+        supervisor::Supervisor::stream_handles(self)
+    }
+}
+
 /// The daemon-side `SendInput` entry (08 Sub-build 3 / MF-E) and the ONLY public write
 /// path: NORMALIZE the text first (reject interior newline / control bytes — so a
 /// same-user socket peer can neither inject a second TUI line nor drive the TUI via

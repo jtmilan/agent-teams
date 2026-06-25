@@ -46,6 +46,7 @@
 //! * [`reattach`]   — the pure re-attach-vs-cold-resume partition (AC-2/AC-6).
 //! * [`install`]    — LaunchAgent plist generation for A1 socket-activation (D45).
 
+pub mod frames;
 pub mod handlers;
 pub mod idle_tick;
 pub mod install;
