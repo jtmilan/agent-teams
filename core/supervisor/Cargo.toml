@@ -7,6 +7,9 @@ description = "Agent Teams — PTY session supervisor + git-worktree isolation (
 [dependencies]
 portable-pty = "0.8"
 state-adapter = { path = "../state-adapter" }
+# PURE worker/harness logic (Harness/HarnessDescriptor/worker_spawn/worker_args/effective_write_mode/
+# worker_git_deny_env) extracted to this dep-light crate; re-exported from lib.rs so callers are unchanged.
+harness = { path = "../harness" }
 # 08-T4: the bounded recent-scrollback substrate behind `Supervisor::snapshot` (a
 # whole-window `ByteRing::recent` read). The delta byte-cursor protocol stays on
 # `PaneBuffer::delta` (this crate); `ByteRing` is the simple tail-bounded snapshot a

@@ -361,6 +361,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "state-adapter",
+]
+
+[[package]]
 name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -801,6 +810,7 @@ name = "supervisor"
 version = "0.1.0"
 dependencies = [
  "agent-teams-ringbuf",
+ "harness",
  "portable-pty",
  "roles",
  "serde_json",
