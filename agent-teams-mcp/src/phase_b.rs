@@ -67,10 +67,43 @@
 use serde::Serialize;
 
 pub mod auth;
+pub mod http;
 pub mod mutations;
 pub mod socket;
 
 pub use auth::AuthError;
+
+/// Transport selector (Phase 12 / D51): UDS PREFERRED, HTTP additive fallback.
+///
+/// - If the Unix socket CONNECTS → dial it (the euid gate, no Bearer ever on a wire). The
+///   UDS path is BYTE-FOR-BYTE unchanged (`socket::dial` / `socket::dial_op`) — no
+///   regression. `per_op` picks the per-op read window (`dial_op`) for the Context-Router
+///   ops vs the fast `dial` for the 06-02 mutations.
+/// - ELSE if `http_enabled` (checked inside `dial_http_op`'s discovery) → the verify-before-
+///   send HTTP fallback (`dial_http_op`): challenge → MAC verify → Bearer mutation, all on
+///   ONE kept-alive TcpStream (H1). NEVER eager / Bearer-first.
+/// - ELSE → `APP_NOT_RUNNING` (the caller's `map_reply` maps any `Incomplete` to it).
+///
+/// We probe UDS by attempting a connect FIRST: a present, connectable socket always wins
+/// (stronger boundary). Only its ABSENCE opens the HTTP path. `http_enabled=false`,
+/// `allow_mutations=false`, or a missing port/token make the HTTP discovery fail closed.
+pub fn dial_selected(
+    socket: &std::path::Path,
+    state_dir: &std::path::Path,
+    req: &socket::SocketRequest,
+    per_op: bool,
+) -> Result<socket::SocketResponse, PhaseBError> {
+    // Probe UDS: a successful connect ⇒ the live app's socket is up ⇒ PREFER it.
+    if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+        return if per_op {
+            socket::dial_op(socket, req)
+        } else {
+            socket::dial(socket, req)
+        };
+    }
+    // UDS absent/refused → the verify-before-send HTTP fallback (gated inside discovery).
+    http::dial_http_op(state_dir, req)
+}
 
 /// Error returned by every Phase-B *behavioral* entry point until the phase is
 /// implemented. Pure helpers (paths / consts) and the deny-by-default
