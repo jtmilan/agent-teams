@@ -293,9 +293,12 @@ pub fn http_port_path(state_root: &Path) -> Option<PathBuf> {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SocketRequest {
     /// Route the human's reply to a live workspace PTY. `text` is exactly one
-    /// line; the **app** appends the single trailing `\n` at the `send_input`
-    /// boundary (the `\n`-submits-TUI invariant). Interior newlines are REJECTED
-    /// (a second line could inject a second TUI submission — the Model-A risk).
+    /// line; the write path appends the single trailing `\r` (CR — the
+    /// Enter-submits-TUI invariant: raw-mode agent TUIs bind Enter to CR, and cooked
+    /// shells map CR→LF via ICRNL, so one trailing `\r` submits in BOTH modes).
+    /// Interior newlines AND every other control byte are REJECTED by
+    /// [`normalize_input`] before any PTY write (a second line could inject a second
+    /// TUI submission — the Model-A risk; a control byte could drive the TUI).
     SendInput { id: String, text: String },
     /// Raise / jump to a workspace in the running app.
     Focus { id: String },
@@ -331,6 +334,29 @@ pub enum SocketRequest {
     /// `parent_id`+`depth` are stamped into manifest.json (forward-compat recursion guard).
     /// depth>1 is REJECTED in the MVP. Double-gated: `allow_mutations` AND `autonomy_ceiling>=1`.
     Delegate { parent_id: String, goal: String, max_workers: u32, depth: u32 },
+
+    // ───────────────── role-inversion read ops (08 Sub-build 3, §3.1) ─────────────────
+    // All EUID-GATED ONLY (no `allow_mutations` check — MF-D): they expose only
+    // same-user PTY scrollback the user could already read by attaching the GUI, and
+    // they are the re-attach path that MUST work on a default install. See
+    // [`op_requires_mutations`].
+    /// Query the daemon's live pane set. Returns immediately (`FAST_OP_TIMEOUT`).
+    /// EUID-GATED ONLY (no `allow_mutations` check — MF-D). The relaunched GUI calls
+    /// this BEFORE any spawn to discover already-live ids (AC-6 anti-double-spawn).
+    /// Reply carries [`SocketData::LivePanes`].
+    ListLive,
+    /// Upgrade THIS connection to a long-lived output subscription for pane `id`. On
+    /// success the server sends a snapshot frame then enters delta mode on the same
+    /// connection (the streaming machinery is slice 2/3 — this variant is the wire
+    /// type only). Multiplexed: multiple `Attach{id}` on one connection stream several
+    /// panes, each frame tagged with its `id`. EUID-GATED ONLY (MF-D). Failure (pane
+    /// absent / died during setup) → error response ([`response_code::PANE_DIED`]); the
+    /// connection stays in awaiting-request state (no half-upgrade).
+    Attach { id: String },
+    /// Close the subscription for pane `id` on this connection. No-op (OK) if not
+    /// subscribed. Other subscriptions persist; closing the connection drops all.
+    /// EUID-GATED ONLY (MF-D).
+    Detach { id: String },
 }
 
 /// The per-op read/write timeout. The SINGLE source of truth both the app
@@ -405,6 +431,102 @@ pub fn delegate_admit(requested: u32, max_concurrent: usize) -> u32 {
 /// MVP pins depth=1 (no recursion). True only for depth==1.
 pub fn delegate_depth_ok(depth: u32) -> bool { depth == 1 }
 
+// ───────────────────── write-path payload defenses (08 Sub-build 3 / MF-E) ───────────────────
+//
+// Lifted from the app's `write_to_pane` site so the GUI accept path and the daemon
+// accept loop share ONE implementation and can never drift (design §2 MF-E). These
+// are pure and dep-free; they operate on the harness's stable WIRE STRING (the
+// `Harness` enum stays app/supervisor-local — callers map their harness → wire via
+// `descriptor().wire`).
+
+/// The `\n`-rule normalizer (pure → unit-tested). Mutation text MUST be exactly one
+/// line of LITERAL text; this returns `text` with a single trailing `\r` appended
+/// (the Enter-submits-TUI invariant: raw-mode agent TUIs — claude/codex/opencode —
+/// submit on CR `\r`, not LF `\n`; cooked shells map CR→LF via the tty's ICRNL, so a
+/// trailing `\r` submits in BOTH modes while a bare `\n` only submits a cooked shell).
+/// A trailing `\n`/`\r\n` the caller already added is collapsed to one. INTERIOR
+/// newlines are REJECTED (`Err`) — a multi-line payload could submit a second TUI line
+/// (e.g. sneak an extra "yes"), the Model-A auto-confirm risk. Any other CONTROL
+/// character is also REJECTED: ESC (`\x1b`), Ctrl-C (`\x03`), backspace, tab, DEL, C1
+/// controls, etc. drive the TUI (cursor/history/signals/completion) rather than
+/// delivering literal text, which would violate the Model-A "literal text only"
+/// invariant for a socket peer (security review A.4, D38). The trailing `\r` we append
+/// below is the ONLY control byte allowed to reach the PTY. Empty text is allowed (a
+/// bare Enter).
+pub fn normalize_input(text: &str) -> Result<String, &'static str> {
+    // Strip a single trailing newline the caller may have included, then forbid any
+    // remaining interior newline (CR or LF).
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("interior newline rejected (input must be a single line)");
+    }
+    // Forbid every other control character — only literal text may reach the PTY.
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("control character rejected (input must be literal single-line text)");
+    }
+    // Submit with CR (`\r`), not LF (`\n`): raw-mode agent TUIs (claude/codex/opencode/
+    // commandcode) bind Enter to CR and ignore a bare LF, so `\n` left the text sitting
+    // unsubmitted in the input box. Cooked shells map CR→LF via the tty's ICRNL, so a
+    // trailing `\r` submits in BOTH raw and cooked panes. Still exactly one control byte.
+    Ok(format!("{trimmed}\r"))
+}
+
+/// Paste-burst-coalescing TUIs misread a trailing `\r` GLUED to the text as a
+/// newline-insert instead of submit, so the submit `\r` must be a SEPARATE PTY write
+/// (see the GUI `write_to_pane` two-phase write and the daemon `handle_split_write`).
+/// Every interactive agent TUI now coalesces a glued `\r` (paste-burst for codex; Ink
+/// stdin batching for cursor/commandcode/opencode; claude Code v2.1.181 joined). Only
+/// `bash` (a raw shell, ICRNL maps CR→LF) submits on the single concat write. Operates
+/// on the harness WIRE STRING so core needs no `Harness` enum.
+pub fn harness_needs_split_submit(wire: &str) -> bool {
+    wire != "bash"
+}
+
+/// Per-harness settle (ms) between the body write and the lone submit `\r` — the window
+/// the harness's paste-burst / Ink stdin coalescer needs to flush the body BEFORE the
+/// `\r` arrives as its OWN keypress. SCALED by payload: a long paste arrives in more TTY
+/// chunks, so the coalescer debounces LATER — a fixed short window fires mid-paste and
+/// the `\r` is folded into the composer instead of submitting (06-08: a ~600B orchestrate
+/// task hung on commandcode + opencode at the old fixed 120ms). Base is per-harness (Ink
+/// TUIs batch slower than codex's paste-burst); `+1ms / 3 bytes` over it, capped at
+/// 1200ms. Operates on the harness WIRE STRING. An unknown wire defaults to the
+/// claude/100ms base (a safe non-zero window — only `bash` is exempt, and
+/// `harness_needs_split_submit` already gates whether this is reached at all).
+pub fn split_settle_ms(wire: &str, payload_len: usize) -> u64 {
+    let base: u64 = match wire {
+        "codex" => 80,        // paste-burst detection flushes fast
+        "claude" => 100,      // v2.1.181 glued-\r coalescing
+        "cursor" => 150,      // Ink stdin batching
+        "opencode" => 180,    // joined the coalescing set (06-08)
+        "commandcode" => 200, // Ink, slowest batching observed
+        "bash" => return 0,   // never splits (harness_needs_split_submit=false)
+        _ => 100,             // unknown harness → claude-equivalent safe default
+    };
+    (base + (payload_len as u64) / 3).min(1200)
+}
+
+/// MF-D op classifier (pure → unit-tested). `true` for the mutating ops (which require
+/// BOTH the euid gate AND the per-request `allow_mutations` gate), `false` for the
+/// euid-gated-only read ops (`ListLive`/`Attach`/`Detach`) that MUST work on a default
+/// install so re-attach can happen with `allow_mutations=false` (design §2 MF-D). The
+/// `match` is EXHAUSTIVE (no `_` arm) so adding a `SocketRequest` variant forces an
+/// explicit read-vs-mutate decision here rather than silently defaulting.
+pub fn op_requires_mutations(req: &SocketRequest) -> bool {
+    match req {
+        SocketRequest::ListLive
+        | SocketRequest::Attach { .. }
+        | SocketRequest::Detach { .. } => false,
+        SocketRequest::SendInput { .. }
+        | SocketRequest::Focus { .. }
+        | SocketRequest::Orchestrate { .. }
+        | SocketRequest::Broadcast { .. }
+        | SocketRequest::Handoff { .. }
+        | SocketRequest::Synthesize { .. }
+        | SocketRequest::Delegate { .. } => true,
+    }
+}
+
 /// One `{id, task}` entry in an `Orchestrate{dispatch:false}` preview mapping. The
 /// core mirror of the app's private `Dispatch` row — defined HERE so the structured
 /// [`SocketResponse::data`] payload crosses the wire through the shared SSOT and the
@@ -468,6 +590,15 @@ pub enum SocketData {
     /// `verdicts` is the `verify_dispatched` engine's answer to "did every dispatched
     /// harness produce a usable report" (so the host sees what was/wasn't consolidated).
     Synthesis { report_path: String, run_id: String, verdicts: Vec<PaneVerdictWire> },
+    /// `ListLive` reply (08 Sub-build 3, §3.2): the live workspace ids + optional
+    /// metadata. Mirrors `LiveRegistry.workspaces`. `workspaces` may be omitted (serde
+    /// default) for a minimal reply — when present it carries the per-id [`LiveWorkspace`]
+    /// rows the relaunched GUI needs to partition reattach-vs-cold-resume.
+    LivePanes {
+        ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspaces: Option<Vec<LiveWorkspace>>,
+    },
 }
 
 /// The app's structured reply to a [`SocketRequest`] (one line of JSON). NEVER
@@ -541,6 +672,12 @@ pub mod response_code {
     /// AppState mutexes / the concurrency cap (review Q1 re-entrancy). The caller should
     /// wait for the in-flight run's write-back before delegating again.
     pub const DELEGATION_IN_FLIGHT: &str = "DELEGATION_IN_FLIGHT";
+    /// `Attach` succeeded; the connection has entered streaming mode (08 Sub-build 3,
+    /// §3.3). The snapshot frame follows on the same connection.
+    pub const STREAMING: &str = "STREAMING";
+    /// `Attach` failed: the pane was live at `ListLive` time but died during setup
+    /// (08 Sub-build 3, §3.3) — the subscription is not established.
+    pub const PANE_DIED: &str = "PANE_DIED";
 }
 
 /// MCP runtime config (SIBLING of `state_root`). SAFE defaults: every capability
@@ -1276,6 +1413,135 @@ mod tests {
             serde_json::from_str::<SocketRequest>(&h).unwrap(),
             SocketRequest::Handoff { from: "a1".into(), to: "b2".into(), instruction: "wire it up".into() }
         );
+    }
+
+    // ───────────── role-inversion read ops + write-path defenses (08 Sub-build 3) ─────────────
+
+    #[test]
+    fn role_inversion_read_ops_round_trip_by_tag() {
+        // ListLive → {"op":"list_live"} (unit variant, no fields).
+        let l = serde_json::to_string(&SocketRequest::ListLive).unwrap();
+        assert_eq!(l, r#"{"op":"list_live"}"#);
+        assert_eq!(serde_json::from_str::<SocketRequest>(&l).unwrap(), SocketRequest::ListLive);
+        // Attach → {"op":"attach","id":..}
+        let a = serde_json::to_string(&SocketRequest::Attach { id: "w1".into() }).unwrap();
+        assert_eq!(a, r#"{"op":"attach","id":"w1"}"#);
+        assert_eq!(
+            serde_json::from_str::<SocketRequest>(&a).unwrap(),
+            SocketRequest::Attach { id: "w1".into() }
+        );
+        // Detach → {"op":"detach","id":..}
+        let d = serde_json::to_string(&SocketRequest::Detach { id: "w1".into() }).unwrap();
+        assert_eq!(d, r#"{"op":"detach","id":"w1"}"#);
+        assert_eq!(
+            serde_json::from_str::<SocketRequest>(&d).unwrap(),
+            SocketRequest::Detach { id: "w1".into() }
+        );
+    }
+
+    #[test]
+    fn live_panes_payload_round_trips_with_and_without_workspaces() {
+        // Minimal reply: ids only, `workspaces` omitted (serde default → no key on wire).
+        let minimal = SocketResponse::ok("live")
+            .with_data(SocketData::LivePanes { ids: vec!["a".into(), "b".into()], workspaces: None });
+        let s = serde_json::to_string(&minimal).unwrap();
+        assert!(s.contains(r#""kind":"live_panes""#));
+        assert!(!s.contains("workspaces"), "None workspaces is skipped on the wire");
+        assert_eq!(serde_json::from_str::<SocketResponse>(&s).unwrap(), minimal);
+        // Full reply: ids + the LiveWorkspace metadata rows.
+        let full = SocketResponse::ok("live").with_data(SocketData::LivePanes {
+            ids: vec!["a".into()],
+            workspaces: Some(vec![LiveWorkspace {
+                id: "a".into(),
+                pid: Some(42),
+                harness: Some("claude".into()),
+                repo: None,
+                spawned_at: None,
+            }]),
+        });
+        let s = serde_json::to_string(&full).unwrap();
+        let back: SocketResponse = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, full);
+        match back.data.unwrap() {
+            SocketData::LivePanes { ids, workspaces } => {
+                assert_eq!(ids, vec!["a".to_string()]);
+                assert_eq!(workspaces.unwrap()[0].harness.as_deref(), Some("claude"));
+            }
+            other => panic!("expected LivePanes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn new_response_codes_have_their_exact_strings() {
+        assert_eq!(response_code::STREAMING, "STREAMING");
+        assert_eq!(response_code::PANE_DIED, "PANE_DIED");
+    }
+
+    #[test]
+    fn op_requires_mutations_false_for_read_ops_true_for_mutations() {
+        // Read ops (MF-D): euid-gated only, no allow_mutations gate.
+        assert!(!op_requires_mutations(&SocketRequest::ListLive));
+        assert!(!op_requires_mutations(&SocketRequest::Attach { id: "w".into() }));
+        assert!(!op_requires_mutations(&SocketRequest::Detach { id: "w".into() }));
+        // Mutating ops: behind allow_mutations.
+        assert!(op_requires_mutations(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(op_requires_mutations(&SocketRequest::Focus { id: "w".into() }));
+        assert!(op_requires_mutations(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
+        assert!(op_requires_mutations(&SocketRequest::Broadcast { text: "t".into() }));
+        assert!(op_requires_mutations(&SocketRequest::Handoff {
+            from: "a".into(), to: "b".into(), instruction: "i".into()
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
+        assert!(op_requires_mutations(&SocketRequest::Delegate {
+            parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1
+        }));
+    }
+
+    #[test]
+    fn normalize_input_appends_cr_and_rejects_interior_and_control_bytes() {
+        // bare text gains exactly one \r (CR — Enter for raw-mode TUIs)
+        assert_eq!(normalize_input("approve").unwrap(), "approve\r");
+        // caller-supplied trailing \n / \r\n is collapsed to the single \r submit
+        assert_eq!(normalize_input("approve\n").unwrap(), "approve\r");
+        assert_eq!(normalize_input("approve\r\n").unwrap(), "approve\r");
+        // empty ⇒ a bare Enter
+        assert_eq!(normalize_input("").unwrap(), "\r");
+        // interior newline (CR or LF) → rejected (no second TUI line)
+        assert!(normalize_input("yes\nyes").is_err());
+        assert!(normalize_input("a\r\nb").is_err());
+        // every other control byte → rejected (can't drive the TUI)
+        assert!(normalize_input("\x1b[A").is_err()); // ESC — history nav
+        assert!(normalize_input("\x03").is_err()); // Ctrl-C — SIGINT
+        assert!(normalize_input("oops\x08").is_err()); // backspace
+        assert!(normalize_input("a\tb").is_err()); // tab — completion
+        assert!(normalize_input("x\x7f").is_err()); // DEL
+        assert!(normalize_input("\u{0085}").is_err()); // C1 (NEL)
+    }
+
+    #[test]
+    fn harness_needs_split_submit_true_for_all_but_bash() {
+        for wire in ["claude", "cursor", "codex", "commandcode", "opencode"] {
+            assert!(harness_needs_split_submit(wire), "{wire} must split-submit");
+        }
+        assert!(!harness_needs_split_submit("bash"), "bash submits on a single write");
+    }
+
+    #[test]
+    fn split_settle_ms_scales_with_payload_caps_and_bash_is_zero() {
+        // Ink (commandcode) batches slower than codex paste-burst.
+        assert!(split_settle_ms("commandcode", 0) >= split_settle_ms("codex", 0));
+        // a longer paste settles longer.
+        assert!(split_settle_ms("commandcode", 3000) > split_settle_ms("commandcode", 0));
+        // capped at 1200ms.
+        assert_eq!(split_settle_ms("commandcode", 1_000_000), 1200);
+        // bash never splits → zero settle.
+        assert_eq!(split_settle_ms("bash", 5000), 0);
+        // the exact per-harness bases are pinned (mirror the lifted app values).
+        assert_eq!(split_settle_ms("codex", 0), 80);
+        assert_eq!(split_settle_ms("claude", 0), 100);
+        assert_eq!(split_settle_ms("cursor", 0), 150);
+        assert_eq!(split_settle_ms("opencode", 0), 180);
+        assert_eq!(split_settle_ms("commandcode", 0), 200);
     }
 
     #[test]

@@ -41,7 +41,7 @@
 //! (which can OOM-panic), build the data OUTSIDE the closure and pass it in.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use supervisor::Supervisor;
 
 /// The daemon's live-pane map: workspace id → its live session value (a real
@@ -50,6 +50,16 @@ use supervisor::Supervisor;
 /// production type alias is [`DaemonSups`] over `Supervisor`.
 pub struct DaemonSups<V = Supervisor> {
     sups: Mutex<HashMap<String, V>>,
+    /// Per-pane write-serialization locks (08 Sub-build 3 / MF-A + MF-E). The daemon's
+    /// per-connection threads mean two same-user socket peers can issue concurrent
+    /// `SendInput` to the SAME pane; the split-submit write is two PTY writes with an
+    /// UNLOCKED settle between them, so without a per-pane guard the bodies/`\r`s of two
+    /// writers can interleave and splice a task (A-body, B-body, A-`\r` submitting B's
+    /// half-written line). [`write_lock`](DaemonSups::write_lock) hands out a STABLE
+    /// per-id `Mutex` that `handle_split_write` holds across BOTH phases — while the
+    /// `sups` map lock is STILL never held across the settle sleep. Keyed by id, lazily
+    /// minted; a removed pane's stale entry is harmless (bounded by distinct ids seen).
+    write_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl<V> Default for DaemonSups<V> {
@@ -61,7 +71,24 @@ impl<V> Default for DaemonSups<V> {
 impl<V> DaemonSups<V> {
     /// A new, empty live-pane map.
     pub fn new() -> Self {
-        Self { sups: Mutex::new(HashMap::new()) }
+        Self { sups: Mutex::new(HashMap::new()), write_locks: Mutex::new(HashMap::new()) }
+    }
+
+    /// The per-pane write-serialization lock for `id` (08 Sub-build 3 / MF-A). Lazily
+    /// minted and STABLE per id, so every `SendInput` to the same pane contends on the
+    /// SAME `Mutex<()>` — `handle_split_write` holds it across both phases of the
+    /// split-submit write so two concurrent socket peers' body/`\r` writes can never
+    /// interleave. The lock taken HERE is only the brief `write_locks` map lock; the
+    /// returned `Arc<Mutex<()>>` is what the caller holds across the settle sleep (the
+    /// per-pane `Supervisor` map lock is taken only transiently inside each phase, never
+    /// across the sleep), so the map lock is never pinned by a sleeping writer.
+    pub fn write_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        self.write_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_string())
+            .or_default()
+            .clone()
     }
 
     /// Lock the inner map, recovering a poisoned lock rather than propagating the

@@ -18,51 +18,146 @@
 //! the simple whole-window snapshot a future cold re-attach repaints from.
 
 use crate::sups::DaemonSups;
-use agent_teams_core::{response_code, SocketResponse};
+use agent_teams_core::{
+    harness_needs_split_submit, normalize_input, response_code, split_settle_ms, SocketResponse,
+};
 
-/// Handle a write-to-pane request through the gated write path: resolve the pane,
-/// reject a write to a dead PTY (the D30 `is_alive` gate, owned ONCE here so every
-/// caller inherits it), else write the bytes.
-///
-/// - `Some(Ok(()))`  → `OK`
-/// - `Some(Err(e))`  → `DEAD_PANE` (dead PTY or the underlying write error)
-/// - `None`          → `UNKNOWN_WORKSPACE` (no such id)
-///
-/// SUB-BUILD 3 TRANSFER OBLIGATION (not done here — these handlers are unwired):
-/// the GUI's `write_to_pane` does TWO things this raw handler does NOT, and the
-/// daemon's accept loop (08-T5/T6) MUST replicate them BEFORE calling this:
-///  1. `normalize_input` — reject interior newlines and control characters so a
-///     same-user socket peer cannot inject a second TUI line / drive the TUI via
-///     ESC/Ctrl-C/tab. This handler writes raw bytes and does NOT normalize.
-///  2. the split-submit two-phase write — for `harness_needs_split_submit` harnesses
-///     (every interactive agent TUI; only bash is exempt) the body and the lone `\r`
-///     must be SEPARATE PTY writes with a settle between them, else the task is
-///     swallowed mid-paste. This handler issues a single raw write.
-/// Both currently live only in `app/src-tauri/src/lib.rs`; Sub-build 3 either lifts
-/// them into `agent_teams_core` for reuse or applies them in the accept loop ahead of
-/// this call. See the ACs added to `08-03-SUBBUILD3-SOCKET-DESIGN.md`.
-pub fn handle_write_to_pane(sups: &DaemonSups, id: &str, data: &[u8]) -> SocketResponse {
-    let outcome = sups.with_mut(id, |sup| {
-        if !sup.is_alive() {
-            Err("workspace is no longer alive".to_string())
-        } else {
-            sup.write(data).map_err(|e| e.to_string())
-        }
-    });
-    write_outcome_to_response(outcome)
+/// The minimal capability the gated split-write path needs from a daemon-owned pane
+/// value. Implemented for the real [`supervisor::Supervisor`] (production) and for a
+/// cheap test double (so the two-phase ordering is unit-testable without a live PTY —
+/// a real `Supervisor` owns a spawned child and cannot be constructed in a test). The
+/// `harness_wire` is the stable WIRE STRING (`descriptor().wire`) so the split-submit /
+/// settle decision routes through the shared `agent_teams_core` helpers (MF-E).
+pub trait PaneWrite {
+    /// D30 liveness — `false` ⇒ the PTY is a corpse and the write must be rejected.
+    fn is_alive(&mut self) -> bool;
+    /// Write raw bytes to the PTY master.
+    fn write(&mut self, data: &[u8]) -> std::io::Result<()>;
+    /// The harness's stable wire id (`"claude"` / `"bash"` / …).
+    fn harness_wire(&self) -> &'static str;
 }
 
-/// Map the `with_mut` gated-write outcome to its wire response. Extracted so the
-/// branch logic — the D30 `is_alive` gate's `DEAD_PANE` arm in particular — is
-/// unit-testable WITHOUT a real PTY (a `Supervisor` owns a spawned child and can't
-/// be constructed in a test). The three arms mirror `handle_write_to_pane`'s doc:
-/// `Some(Ok)` → OK, `Some(Err)` → DEAD_PANE, `None` → UNKNOWN_WORKSPACE.
-fn write_outcome_to_response(outcome: Option<Result<(), String>>) -> SocketResponse {
-    match outcome {
-        Some(Ok(())) => SocketResponse::ok("written"),
-        Some(Err(e)) => SocketResponse::err(response_code::DEAD_PANE, e),
-        None => SocketResponse::err(response_code::UNKNOWN_WORKSPACE, "no such workspace"),
+impl PaneWrite for supervisor::Supervisor {
+    fn is_alive(&mut self) -> bool {
+        supervisor::Supervisor::is_alive(self)
     }
+    fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        supervisor::Supervisor::write(self, data)
+    }
+    fn harness_wire(&self) -> &'static str {
+        self.harness.descriptor().wire
+    }
+}
+
+/// The daemon-side `SendInput` entry (08 Sub-build 3 / MF-E) and the ONLY public write
+/// path: NORMALIZE the text first (reject interior newline / control bytes — so a
+/// same-user socket peer can neither inject a second TUI line nor drive the TUI via
+/// ESC/Ctrl-C/tab) and ONLY then two-phase split-write it. The raw [`handle_split_write`]
+/// is `pub(crate)`, so it is UNREACHABLE from outside this crate without the payload
+/// defense in front of it — "unreachable without normalize" is enforced by VISIBILITY,
+/// not just prose. A non-normalizable payload → `BAD_REQUEST`, never written. This is the
+/// composition the slice-2/3 accept loop wires `SendInput` to (it is NOT a socket server,
+/// just the normalize→split wiring). The old raw `handle_write_to_pane` (no normalize, no
+/// split) is DELETED — it was zero-caller dead code and a second reachable raw path.
+///
+/// SUB-BUILD 3 TRANSFER OBLIGATION — claude banner-prime (NOT done here):
+/// the GUI's `write_to_pane` (`app/src-tauri/src/lib.rs:1340-1364`) sends ONE Esc before
+/// the FIRST write to a claude pane to dismiss claude Code v2.1.181's "N setup issues:
+/// MCP" startup banner that INTERCEPTS Enter — without it the first dispatched line
+/// buffers and never submits (re-sends only glue more text onto the unsent line). This
+/// path mirrors only the split-SUBMIT half of the GUI shape, NOT the one-time prime. In
+/// the role-inversion end state the daemon OWNS the claude PTY, so the accept loop
+/// (08-T5/T6) that drives the FIRST `SendInput` to a freshly-spawned claude pane MUST
+/// replicate the prime (one-time Esc + 250ms settle, keyed by a per-pane "primed" set)
+/// BEFORE this call, or the first daemon submit silently fails. Tracked in the §9 build
+/// checklist of `08-04-SUBBUILD3-HARDENED-DESIGN.md`.
+pub fn handle_send_input<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, text: &str) -> SocketResponse {
+    match normalize_input(text) {
+        Ok(normalized) => handle_split_write(sups, id, normalized.as_bytes()),
+        Err(e) => SocketResponse::err(response_code::BAD_REQUEST, e),
+    }
+}
+
+/// Handle a write through the gated split-submit two-phase path (08 Sub-build 3 /
+/// MF-E). `pub(crate)` — NOT a public entry: the only way in is [`handle_send_input`],
+/// which has ALREADY passed the bytes through [`normalize_input`]. This function owns the
+/// D30 gate, the per-pane write serialization, and the split-submit two PTY writes.
+///
+/// PER-PANE SERIALIZATION (MF-A): the daemon runs per-connection threads, so two
+/// same-user socket peers can issue concurrent `SendInput` to the SAME pane. The body and
+/// the deferred lone `\r` are SEPARATE PTY writes with an UNLOCKED settle between them;
+/// without serialization the two writers' bodies/`\r`s can interleave and splice (A-body,
+/// B-body, A-`\r` submitting B's half-written line). A per-pane write lock
+/// (`DaemonSups::write_lock`) is held across BOTH phases so body+`\r` submit as an ATOMIC
+/// unit per pane — while the global `DaemonSups` map lock is STILL never held across the
+/// settle sleep (only the per-pane `()` lock is).
+///
+/// Mirrors the split-SUBMIT half of the GUI `write_to_pane` shape
+/// (`app/src-tauri/src/lib.rs:1365-1419`); the GUI's one-time claude banner-prime is a
+/// transfer obligation documented on [`handle_send_input`], not replicated here.
+///  - Phase 1 under ONE `with_mut` (map) lock: D30 `is_alive` gate; for a
+///    `harness_needs_split_submit` harness whose data ends in `\r`, write the BODY and
+///    record `(wire, body_len)` to defer the lone `\r`; otherwise write the data in one
+///    shot (bash, or a payload with no trailing `\r`).
+///  - The map lock is RELEASED before the settle `sleep` (never held across the sleep).
+///  - Phase 2 (only when deferred): sleep `split_settle_ms(wire, body_len)` OUTSIDE the
+///    map lock so the harness's paste/Ink coalescer flushes the body, then re-acquire and
+///    write the lone `\r` as its OWN PTY read event (else it folds into the composer and
+///    the task never submits). A pane that vanished during the settle is a no-op.
+///
+/// - `Some(Ok)`  → `OK` (`"written"`)
+/// - `Some(Err)` → `DEAD_PANE`
+/// - `None`      → `UNKNOWN_WORKSPACE`
+pub(crate) fn handle_split_write<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, data: &[u8]) -> SocketResponse {
+    // Per-pane write lock spanning BOTH phases (MF-A): serialize concurrent SendInput to
+    // the SAME pane so two socket peers' body/\r writes can never interleave. The map lock
+    // is still taken only transiently inside each phase, never across the settle sleep.
+    let pane_lock = sups.write_lock(id);
+    let _wguard = pane_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Phase 1: D30 gate + body write under ONE map lock; yields whether to defer the \r.
+    let defer = sups.with_mut(id, |sup| -> Result<Option<(&'static str, usize)>, String> {
+        // D30: reject writes to a dead PTY instead of silently swallowing them.
+        if !sup.is_alive() {
+            return Err("workspace is no longer alive".to_string());
+        }
+        match data.strip_suffix(b"\r") {
+            // split-submit harness with a trailing \r → write the body now, defer the \r.
+            Some(body) if harness_needs_split_submit(sup.harness_wire()) => {
+                sup.write(body).map_err(|e| e.to_string())?;
+                Ok(Some((sup.harness_wire(), body.len())))
+            }
+            // bash, or no trailing \r → single write, no defer.
+            _ => {
+                sup.write(data).map_err(|e| e.to_string())?;
+                Ok(None)
+            }
+        }
+    });
+    // `with_mut` released the lock on return — the settle sleep below stays OUTSIDE it.
+    let defer = match defer {
+        None => return SocketResponse::err(response_code::UNKNOWN_WORKSPACE, "no such workspace"),
+        Some(Err(e)) => return SocketResponse::err(response_code::DEAD_PANE, e),
+        Some(Ok(d)) => d,
+    };
+    if let Some((wire, body_len)) = defer {
+        // Per-harness, payload-scaled settle before the lone submit \r (OUTSIDE the lock).
+        std::thread::sleep(std::time::Duration::from_millis(split_settle_ms(wire, body_len)));
+        // Absent id here is a no-op (the pane vanished during the settle); only a
+        // live-pane write error propagates as DEAD_PANE.
+        let outcome = sups
+            .with_mut(id, |sup| {
+                if sup.is_alive() {
+                    sup.write(b"\r").map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_or(Ok(()));
+        if let Err(e) = outcome {
+            return SocketResponse::err(response_code::DEAD_PANE, e);
+        }
+    }
+    SocketResponse::ok("written")
 }
 
 /// Handle a read-output request: return the pane's recent bounded scrollback
@@ -111,47 +206,156 @@ mod tests {
     use super::*;
     use agent_teams_core::response_code;
 
-    // The handlers are GENERIC over the stored value only through DaemonSups<V>; a real
-    // Supervisor can't be constructed in a unit test (it owns a spawned PTY). The
-    // UNKNOWN_WORKSPACE branch — the one branch that does NOT touch the Supervisor — is
-    // driven with an empty DaemonSups<Supervisor>. The write handler's Some(Ok)/Some(Err)
-    // arms (the D30 dead-pane gate's DEAD_PANE response in particular) are driven via the
-    // extracted pure `write_outcome_to_response` mapper below, so the branch logic is
-    // covered WITHOUT a live PTY. The read/resize Some(...) arms still require a live PTY
-    // and are covered by the supervisor crate's own PTY tests + the operator GUI-verify (AC-1).
+    /// A cheap pane stand-in for the split-write tests. A real `Supervisor` owns a
+    /// spawned PTY child and cannot be constructed in a unit test, so this records each
+    /// PTY write in ORDER (proving the two-phase body-then-`\r` ordering) and exposes a
+    /// harness wire string + a liveness flag — the exact surface [`PaneWrite`] needs.
+    #[derive(Debug, Clone)]
+    struct FakePane {
+        harness: &'static str,
+        alive: bool,
+        writes: Vec<Vec<u8>>,
+    }
+
+    impl FakePane {
+        fn new(harness: &'static str) -> Self {
+            FakePane { harness, alive: true, writes: Vec::new() }
+        }
+    }
+
+    impl PaneWrite for FakePane {
+        fn is_alive(&mut self) -> bool {
+            self.alive
+        }
+        fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+            self.writes.push(data.to_vec());
+            Ok(())
+        }
+        fn harness_wire(&self) -> &'static str {
+            self.harness
+        }
+    }
 
     #[test]
-    fn write_to_absent_pane_is_unknown_workspace() {
-        let sups = DaemonSups::new();
-        let r = handle_write_to_pane(&sups, "ghost", b"hi");
+    fn split_write_for_split_harness_does_two_writes_body_then_cr() {
+        // A split-submit harness (codex) with a trailing \r → body and the lone \r must
+        // be SEPARATE PTY writes, in that order (the load-bearing MF-E split-submit ACs).
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        sups.insert("ws", FakePane::new("codex"));
+        let r = handle_split_write(&sups, "ws", b"do the thing\r");
+        assert!(r.ok, "live split-write must succeed");
+        let writes = sups.with_snapshot("ws", |p| p.writes.clone()).unwrap();
+        assert_eq!(
+            writes,
+            vec![b"do the thing".to_vec(), b"\r".to_vec()],
+            "split harness: body first, then the lone \\r as its own write"
+        );
+    }
+
+    #[test]
+    fn split_write_for_bash_does_single_write() {
+        // bash never coalesces a glued \r → it submits on the SINGLE concat write.
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        sups.insert("sh", FakePane::new("bash"));
+        let r = handle_split_write(&sups, "sh", b"ls\r");
+        assert!(r.ok);
+        let writes = sups.with_snapshot("sh", |p| p.writes.clone()).unwrap();
+        assert_eq!(writes, vec![b"ls\r".to_vec()], "bash: one shot, no deferred \\r");
+    }
+
+    #[test]
+    fn split_write_to_absent_pane_is_unknown_workspace() {
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        let r = handle_split_write(&sups, "ghost", b"hi\r");
         assert!(!r.ok);
         assert_eq!(r.code, response_code::UNKNOWN_WORKSPACE);
     }
 
-    // The Some(Ok) / Some(Err) arms of handle_write_to_pane require a live PTY to drive
-    // through with_mut, so they're exercised via the extracted pure mapper. This covers
-    // the load-bearing D30 gate: a dead-pane write (gate returns Err) MUST surface
-    // DEAD_PANE, never OK.
     #[test]
-    fn write_outcome_dead_pane_maps_to_dead_pane_code() {
-        let r = write_outcome_to_response(Some(Err("workspace is no longer alive".into())));
+    fn split_write_to_dead_pane_is_dead_pane() {
+        // D30 gate: a write to a dead PTY is rejected (never silently swallowed), and
+        // nothing is written to the corpse.
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        sups.insert("ws", FakePane { harness: "codex", alive: false, writes: Vec::new() });
+        let r = handle_split_write(&sups, "ws", b"do the thing\r");
         assert!(!r.ok);
         assert_eq!(r.code, response_code::DEAD_PANE);
-        assert_eq!(r.detail, "workspace is no longer alive");
+        let writes = sups.with_snapshot("ws", |p| p.writes.clone()).unwrap();
+        assert!(writes.is_empty(), "dead pane must receive no bytes");
     }
 
     #[test]
-    fn write_outcome_ok_maps_to_ok() {
-        let r = write_outcome_to_response(Some(Ok(())));
+    fn send_input_normalizes_before_split_write() {
+        // The composed entry: a single line is normalized (+\r appended) then split-written.
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        sups.insert("ws", FakePane::new("claude"));
+        let r = handle_send_input(&sups, "ws", "approve");
         assert!(r.ok);
+        let writes = sups.with_snapshot("ws", |p| p.writes.clone()).unwrap();
+        // claude splits → body "approve" then the lone \r normalize appended.
+        assert_eq!(writes, vec![b"approve".to_vec(), b"\r".to_vec()]);
     }
 
     #[test]
-    fn write_outcome_absent_maps_to_unknown_workspace() {
-        let r = write_outcome_to_response(None);
+    fn send_input_rejects_interior_newline_without_writing() {
+        // MF-E: a multi-line payload is rejected at normalize — never reaches the PTY,
+        // so a socket peer cannot sneak a second TUI submission ("yes\nyes").
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        sups.insert("ws", FakePane::new("claude"));
+        let r = handle_send_input(&sups, "ws", "yes\nyes");
         assert!(!r.ok);
-        assert_eq!(r.code, response_code::UNKNOWN_WORKSPACE);
+        assert_eq!(r.code, response_code::BAD_REQUEST);
+        let writes = sups.with_snapshot("ws", |p| p.writes.clone()).unwrap();
+        assert!(writes.is_empty(), "a rejected payload must not write any bytes");
     }
+
+    #[test]
+    fn send_input_rejects_control_byte_without_writing() {
+        // MF-E: a control byte (ESC) is rejected — can't drive the TUI history/signals.
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        sups.insert("ws", FakePane::new("codex"));
+        let r = handle_send_input(&sups, "ws", "\x1b[A");
+        assert!(!r.ok);
+        assert_eq!(r.code, response_code::BAD_REQUEST);
+        assert!(sups.with_snapshot("ws", |p| p.writes.clone()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_send_input_to_same_pane_never_splices_body_and_cr() {
+        // MF-A per-pane serialization: two concurrent SendInput peers to the SAME pane
+        // must not interleave. The split-submit write is body → (UNLOCKED settle) → \r;
+        // the per-pane write lock holds across BOTH phases so the recorded PTY writes are
+        // two CONTIGUOUS (body, \r) pairs — never the spliced [bodyA, bodyB, \rA, \rB]
+        // that a missing lock would produce (B grabs the map lock during A's settle).
+        use std::sync::Arc;
+        use std::thread;
+        let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
+        sups.insert("ws", FakePane::new("codex"));
+        let a = {
+            let s = Arc::clone(&sups);
+            thread::spawn(move || handle_send_input(&*s, "ws", "aaa"))
+        };
+        let b = {
+            let s = Arc::clone(&sups);
+            thread::spawn(move || handle_send_input(&*s, "ws", "bbb"))
+        };
+        assert!(a.join().unwrap().ok, "writer A must succeed");
+        assert!(b.join().unwrap().ok, "writer B must succeed");
+        let writes = sups.with_snapshot("ws", |p| p.writes.clone()).unwrap();
+        assert_eq!(writes.len(), 4, "two split-submit writes = 4 PTY writes, got {writes:?}");
+        let valid = writes
+            == vec![b"aaa".to_vec(), b"\r".to_vec(), b"bbb".to_vec(), b"\r".to_vec()]
+            || writes == vec![b"bbb".to_vec(), b"\r".to_vec(), b"aaa".to_vec(), b"\r".to_vec()];
+        assert!(valid, "body+\\r must submit atomically per pane (no splice), got {writes:?}");
+    }
+
+    // The handlers are GENERIC over the stored value only through DaemonSups<V>; a real
+    // Supervisor can't be constructed in a unit test (it owns a spawned PTY). The
+    // UNKNOWN_WORKSPACE branch is driven with an empty DaemonSups. The split-write
+    // Some(Ok)/Some(Err) arms (the D30 dead-pane gate's DEAD_PANE response in particular)
+    // are covered WITHOUT a live PTY via the `FakePane` PaneWrite double in the
+    // split_write_* tests above. The read/resize Some(...) arms still require a live PTY
+    // and are covered by the supervisor crate's own PTY tests + the operator GUI-verify (AC-1).
 
     #[test]
     fn read_absent_pane_is_unknown_workspace() {
