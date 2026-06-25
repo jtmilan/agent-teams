@@ -13519,6 +13519,104 @@ fn list_mcp_tasks(state: tauri::State<AppState>) -> Vec<McpTaskRow> {
     out
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Phase 14-T4: Agent persona record commands
+//
+// `create_agent` / `list_agents` project the `core/agent` store onto the
+// frontend. Creating an agent record does NOT spawn a Supervisor or PTY —
+// it is a pure data write (persona template store). The dep line
+// `agent-teams-agent = { path = "../../core/agent" }` MUST be added to
+// app/src-tauri/Cargo.toml and these commands MUST be registered in
+// generate_handler![] by the Wave-A steward (they are intentionally absent
+// here to keep the steward chokepoints clean for parallel fold).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The wire type returned by `list_agents` — a subset of the full `Agent`
+/// record suitable for listing (id, name, role, tags, timestamps). The full
+/// record (with `persona_prompt`) is returned by a future `get_agent` command.
+#[derive(Serialize)]
+struct AgentRow {
+    id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    created_at: u64,
+    updated_at: u64,
+}
+
+/// Input payload for `create_agent`. The Tauri frontend sends this as the
+/// `payload` argument. `id` is SERVER-MINTED by the frontend (a UUID/slug);
+/// the backend validates it before writing. `persona_prompt` and `role` are
+/// optional persona configuration — see `core/agent::Agent`.
+#[derive(Deserialize)]
+struct CreateAgentPayload {
+    id: String,
+    name: String,
+    #[serde(default)]
+    persona_prompt: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    /// unix-ms, caller-supplied (the backend has no clock).
+    created_at: u64,
+}
+
+/// Create a new agent persona record. Returns an error string on validation
+/// failure or a duplicate id (`AlreadyExists`). NEVER spawns a Supervisor or
+/// PTY — this is a pure data write.
+///
+/// # Registration note (steward)
+///
+/// This function body is complete but the command is NOT yet registered in
+/// `generate_handler![]` and the `agent-teams-agent` dep is NOT yet in
+/// `app/src-tauri/Cargo.toml` — both are returned in `steward_registrations`
+/// for the Wave-A fold.
+#[tauri::command]
+fn create_agent(
+    state: tauri::State<AppState>,
+    payload: CreateAgentPayload,
+) -> Result<(), String> {
+    use agent_teams_agent::{Agent as AgentRecord, create_agent as store_create};
+
+    let record = AgentRecord {
+        id: payload.id,
+        name: payload.name,
+        persona_prompt: payload.persona_prompt,
+        role: payload.role,
+        tags: payload.tags,
+        created_at: payload.created_at,
+        updated_at: payload.created_at,
+    };
+    store_create(state.state_root.as_path(), &record).map_err(|e| e.to_string())
+}
+
+/// List all agent persona records, sorted by `created_at` ascending. Returns
+/// lightweight `AgentRow` projections (no `persona_prompt` in the listing —
+/// a future `get_agent` command returns the full record).
+///
+/// # Registration note (steward)
+///
+/// Same steward constraint as `create_agent` above.
+#[tauri::command]
+fn list_agents(state: tauri::State<AppState>) -> Vec<AgentRow> {
+    use agent_teams_agent::list_agents as store_list;
+
+    store_list(state.state_root.as_path())
+        .into_iter()
+        .map(|a| AgentRow {
+            id: a.id,
+            name: a.name,
+            role: a.role,
+            tags: a.tags,
+            created_at: a.created_at,
+            updated_at: a.updated_at,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod diff_viewer_tests {
     use super::*;
