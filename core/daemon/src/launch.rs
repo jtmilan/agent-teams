@@ -138,14 +138,11 @@ impl LaunchMechanism for LaunchdSocketActivation {
                     // SAFETY: `fds` was set by launchd; freeing it is our contract.
                     unsafe { libc::free(fds as *mut libc::c_void) };
                 }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!(
-                        "launch_activate_socket(\"{SOCKET_NAME}\") failed with rc={rc}. \
-                         Is the daemon running under launchd with a Sockets plist? \
-                         Use DoubleFork (--dev) when running outside launchd.",
-                    ),
-                ));
+                return Err(std::io::Error::other(format!(
+                    "launch_activate_socket(\"{SOCKET_NAME}\") failed with rc={rc}. \
+                     Is the daemon running under launchd with a Sockets plist? \
+                     Use DoubleFork (--dev) when running outside launchd.",
+                )));
             }
 
             if cnt == 0 {
@@ -155,13 +152,10 @@ impl LaunchMechanism for LaunchdSocketActivation {
                     // SAFETY: same contract — free before returning.
                     unsafe { libc::free(fds as *mut libc::c_void) };
                 }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!(
-                        "launch_activate_socket(\"{SOCKET_NAME}\") succeeded but \
-                         returned 0 fds. Check the plist Sockets/Listeners dict.",
-                    ),
-                ));
+                return Err(std::io::Error::other(format!(
+                    "launch_activate_socket(\"{SOCKET_NAME}\") succeeded but \
+                     returned 0 fds. Check the plist Sockets/Listeners dict.",
+                )));
             }
 
             if cnt > 1 {
