@@ -45,6 +45,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 supervisor = { path = "../../core/supervisor" }
 state-adapter = { path = "../../core/state-adapter" }
+# Phase 2 (vendor→upstream) Stage 1: the orchestrate-pure layer (PaneCtx/Wave/Dispatch/
+# Orchestration/ClaudeUsage + build_orchestration_prompt/parse_orchestration) is the SSOT
+# in core/flywheel; the app delegates to it instead of carrying its own copy.
+flywheel = { path = "../../core/flywheel" }
 # 08-T4: AppState.sups is now the daemon-owned live-pane abstraction (DaemonSups) —
 # the relocated owner of the PTY master fds. In this slice it runs IN-PROCESS (the
 # daemon is not yet the socket server — Sub-build 3); the type move is what lets the

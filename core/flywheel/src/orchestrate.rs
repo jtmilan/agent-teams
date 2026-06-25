@@ -107,6 +107,22 @@ impl ClaudeUsage {
         }
     }
 
+    /// Parse a worker's stream-json log: the LAST `{"type":"result", …}` line carries the run's
+    /// usage. Missing file / no result line → zeros (a worker that died unrecorded costs 0 here,
+    /// which is honest — its usage was never reported). (Lifted from the agent-teams app
+    /// `ClaudeUsage::from_stream_log`; consumed by the delegate controller's per-worker usage sum.)
+    pub fn from_stream_log(path: &std::path::Path) -> ClaudeUsage {
+        let body = std::fs::read_to_string(path).unwrap_or_default();
+        body.lines()
+            .rev()
+            .find_map(|line| {
+                let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                (v.get("type").and_then(|t| t.as_str()) == Some("result"))
+                    .then(|| ClaudeUsage::from_value(&v))
+            })
+            .unwrap_or_default()
+    }
+
     /// Accumulate another call's usage into this running total. (Lifted from the agent-teams app
     /// `ClaudeUsage::add` ~L3905; consumed by `synthesize_core`'s retry-pass usage summing.)
     pub fn add(&mut self, o: &ClaudeUsage) {
@@ -685,5 +701,25 @@ mod tests {
         assert!(p.contains("use fewer"), "surplus-pane instruction present");
         assert!(p.contains("\"two_wave\""), "object schema demands two_wave");
         assert!(p.contains("\"role\""), "asks for an inferred role");
+    }
+
+    #[test]
+    fn claude_usage_from_stream_log_reads_last_result_line() {
+        let nonce = std::process::id();
+        let path = std::env::temp_dir().join(format!("fw-stream-{nonce}.log"));
+        std::fs::write(
+            &path,
+            "{\"type\":\"assistant\"}\n\
+             {\"type\":\"result\",\"total_cost_usd\":0.5,\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}\n",
+        )
+        .unwrap();
+        let u = ClaudeUsage::from_stream_log(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(u.input, 10);
+        assert_eq!(u.output, 20);
+        assert_eq!(u.cost_usd, 0.5);
+        // missing file → zeros, never errors
+        let z = ClaudeUsage::from_stream_log(std::path::Path::new("/no/such/fw-stream.log"));
+        assert_eq!(z, ClaudeUsage::default());
     }
 }
