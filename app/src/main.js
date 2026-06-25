@@ -1883,14 +1883,24 @@ function findBoardTask(id) { return tasksForScope().find((t) => t && t.id === id
 function updateBoardTask(id, patch) { const t = findBoardTask(id); if (!t) return; Object.assign(t, patch); saveBoardTasks(); }
 function deleteBoardTask(id) { const k = taskScope(); if (Array.isArray(boardTasks[k])) boardTasks[k] = boardTasks[k].filter((t) => t.id !== id); saveBoardTasks(); }
 
-// ---- MCP task-model projection (Phase-14 durable log/store) — read-only board cards ----
+// ---- MCP task-model projection (Phase-14 durable log/store) — board cards ----
 // Distinct from the localStorage `boardTasks` above: these come from the backend
 // `list_mcp_tasks` (folds the append-only `agent-teams-tasks-log.jsonl`), are GLOBAL
-// (no workspace scope — shown in every workspace), and are READ-ONLY here (the log is
-// agent/operator-owned; lifecycle advances via the MCP `task_transition`, not the GUI).
+// (no workspace scope), and are RENDERED here. Lifecycle-based column placement is the
+// default; an operator can drag a card to a new column, which calls `update_task_kanban`
+// to persist the column override in the durable operator store (Tier B true-kanban).
 let _mcpTasks = [];
 let _mcpSig = ""; // change-gate so an unchanged poll doesn't rebuild the board
-// lifecycle (created|assigned|doing|review|done) → board column.
+
+// ---- Tier B operator task store (Phase-14-T2 durable kanban) ----
+// `_operatorTasks` holds the result of `list_tasks_kanban`: tasks whose columns the
+// human has explicitly set via drag. Index by id for O(1) column lookup.
+// A task in _operatorTasksById overrides the lifecycle-derived column for the MCP card.
+let _operatorTasks = [];
+let _operatorTasksById = {}; // id → TaskRow (from list_tasks_kanban)
+
+// lifecycle (created|assigned|doing|review|done) → default board column.
+// When a task has a durable operator-store column, that wins over this.
 function mcpTaskCol(lifecycle) {
   switch (lifecycle) {
     case "assigned":
@@ -1900,9 +1910,65 @@ function mcpTaskCol(lifecycle) {
     default: return "Backlog"; // created + any unknown stage
   }
 }
+
+// Effective column for an MCP task: operator-store column wins; lifecycle column is the fallback.
+function mcpEffectiveCol(t) {
+  const override = _operatorTasksById[t.id];
+  if (override && override.column) {
+    // Map the wire form (backlog/doing/review/done) to the display column.
+    switch (override.column) {
+      case "backlog": return "Backlog";
+      case "doing": return "Working";
+      case "review": return "Needs you";
+      case "done": return "Done";
+    }
+  }
+  return mcpTaskCol(t.lifecycle);
+}
+
 async function refreshMcpTasks() {
   if (!hasTauri()) return;
   try { _mcpTasks = (await invoke("list_mcp_tasks")) || []; } catch (_) { _mcpTasks = []; }
+  // Also refresh the operator task store so column overrides are current.
+  try {
+    _operatorTasks = (await invoke("list_tasks_kanban")) || [];
+    _operatorTasksById = {};
+    for (const t of _operatorTasks) { if (t && t.id) _operatorTasksById[t.id] = t; }
+  } catch (_) {
+    _operatorTasks = [];
+    _operatorTasksById = {};
+  }
+}
+
+// Persist a durable column move for an MCP task via the Tauri CRUD commands.
+// If the task already exists in the operator store, update its column; otherwise
+// create it (minting an operator-store entry from the MCP log task). Fire-and-forget:
+// the board re-renders optimistically from the local cache and the next refreshMcpTasks
+// poll confirms the persisted state. Never throws (fail-soft on IPC error).
+async function persistMcpTaskColumnMove(mcpTask, newColumn) {
+  if (!hasTauri()) return;
+  // Map display column back to wire form.
+  const colWire = { "Backlog": "backlog", "Working": "doing", "Needs you": "review", "Done": "done" }[newColumn] || "backlog";
+  const existing = _operatorTasksById[mcpTask.id];
+  try {
+    if (existing) {
+      await invoke("update_task_kanban", { payload: { id: mcpTask.id, column: colWire } });
+    } else {
+      await invoke("create_task_kanban", {
+        payload: {
+          id: mcpTask.id,
+          title: mcpTask.title || "",
+          column: colWire,
+          order: null,
+        },
+      });
+    }
+    // Update local cache immediately so the next renderBoard reflects the change
+    // before the next full poll tick.
+    _operatorTasksById[mcpTask.id] = { ...existing, id: mcpTask.id, column: colWire };
+  } catch (_) {
+    // Fail-soft: the column move was optimistic; the next poll will show the true state.
+  }
 }
 
 let boardOpen = false;
@@ -2059,8 +2125,9 @@ function renderBoard(queue, all) {
     const ordered = [];
     for (const id of ids) ordered.push({ id, type: "row" });
     for (const t of tasks) { if (t && t.status === colName) ordered.push({ id: t.id, type: "task", t }); }
-    // MCP task-model cards (global, read-only) folded into their lifecycle's column.
-    for (const t of _mcpTasks) { if (t && mcpTaskCol(t.lifecycle) === colName) ordered.push({ id: t.id, type: "mcp", t }); }
+    // MCP task-model cards (global): placed by effective column — operator-store override
+    // wins over the lifecycle-derived default (Tier B durable kanban, Phase-14-T2).
+    for (const t of _mcpTasks) { if (t && mcpEffectiveCol(t) === colName) ordered.push({ id: t.id, type: "mcp", t }); }
     for (const item of ordered) {
       want.add(item.id);
       let rec = boardCardNodes.get(item.id);
@@ -2185,17 +2252,21 @@ function updateTaskCard(el, t) {
   }
 }
 
-// Render an MCP task-model card (.board-card.task.mcp) — READ-ONLY: the durable log is
-// agent/operator-owned, so no inline edit / delete / drag here (lifecycle advances via the
-// MCP `task_transition`). Carries the server-minted `task_…` id + a lifecycle chip.
+// Render an MCP task-model card (.board-card.task.mcp) — the durable log drives
+// lifecycle, but the operator can drag cross-column to set a durable column override
+// via the Tier B kanban CRUD commands (Phase-14-T2). The lifecycle chip shows the
+// agent-owned lifecycle stage; the column placement reflects any operator override.
+// No inline title edit / delete: the MCP log is append-only (title set at genesis).
 function renderMcpTaskCard(t) {
   const card = document.createElement("div");
   card.className = "board-card task mcp";
+  card.draggable = true;
   card.dataset.id = t.id;
   card.dataset.task = "1";
   card.dataset.mcp = "1";
+  card.dataset.col = mcpEffectiveCol(t);
   const dot = document.createElement("span");
-  dot.className = "board-card-dot task-dot";
+  dot.className = "board-card-dot task-dot mcp-dot";
   const title = document.createElement("span");
   title.className = "board-card-id task-title";
   title.textContent = t.title || "Untitled task";
@@ -2207,11 +2278,27 @@ function renderMcpTaskCard(t) {
   chip.textContent = t.lifecycle || "created";
   meta.appendChild(chip);
   card.append(dot, title, meta);
+  // Durable cross-column drag: read id/col LIVE from the dataset (the node persists
+  // across reconcile ticks and can move columns on a state change or operator drag).
+  card.addEventListener("dragstart", (e) => {
+    card.classList.add("dragging");
+    try {
+      e.dataTransfer.setData("text/at-id", card.dataset.id);
+      e.dataTransfer.setData("text/at-col", card.dataset.col);
+      e.dataTransfer.setData("text/at-mcp", "1"); // signal: this is a durable-drag MCP card
+      e.dataTransfer.effectAllowed = "move";
+    } catch (_) {}
+  });
+  card.addEventListener("dragend", () => card.classList.remove("dragging"));
   return card;
 }
 
-// Mutate an MCP task card IN PLACE (reconcile path). Title + lifecycle chip vary.
+// Mutate an MCP task card IN PLACE (reconcile path). Title + lifecycle chip + column vary.
 function updateMcpTaskCard(el, t) {
+  const dragging = el.classList.contains("dragging");
+  el.className = "board-card task mcp" + (dragging ? " dragging" : "");
+  // Keep dataset.col in sync so the next dragstart reads the current column.
+  el.dataset.col = mcpEffectiveCol(t);
   const title = el.querySelector(".task-title");
   if (title) { const txt = t.title || "Untitled task"; if (title.textContent !== txt) { title.textContent = txt; title.title = t.title || ""; } }
   const chip = el.querySelector(".task-cat");
@@ -2244,21 +2331,48 @@ function beginTaskTitleEdit(id, card) {
   [input, cat].forEach((el) => { el.addEventListener("click", (e) => e.stopPropagation()); el.addEventListener("mousedown", (e) => e.stopPropagation()); });
 }
 
-// Handle a drop on a column: cross-column = NO-OP (boardReorder returns null → no
-// backend call, no column change). Intra-column = recompute + persist the session-only
-// override, then re-render. The drop target id is the card the pointer is over.
+// Handle a drop on a column: routes by card type.
+//
+// • Queue-row cards (pane ids): intra-column reorder = session-only override;
+//   cross-column = NO-OP (Model A — the board reflects machine state, never sets it).
+// • localStorage user-task cards (ids starting "t"): cross-column = localStorage update.
+// • MCP task-model cards (text/at-mcp == "1"): cross-column = durable column move via
+//   `update_task_kanban` / `create_task_kanban` (Tier B true-kanban, Phase-14-T2).
 function onBoardDrop(targetCol, e) {
-  let draggedId = "", sourceCol = "";
+  let draggedId = "", sourceCol = "", isMcp = false;
   try {
     draggedId = e.dataTransfer.getData("text/at-id");
     sourceCol = e.dataTransfer.getData("text/at-col");
+    isMcp = e.dataTransfer.getData("text/at-mcp") === "1";
   } catch (_) {}
   if (!draggedId) return;
-  // user task (id starts "t"): cross-column allowed → update status; same-column → no-op.
+
+  // MCP task card: durable cross-column move (Tier B kanban).
+  if (isMcp) {
+    if (sourceCol !== targetCol) {
+      const mcpTask = _mcpTasks.find((t) => t && t.id === draggedId);
+      if (mcpTask) {
+        // Optimistic local update so the board reflects the new column immediately,
+        // before the async IPC call completes (avoids a visible flash-back on fast polls).
+        _operatorTasksById[draggedId] = {
+          ...(_operatorTasksById[draggedId] || {}),
+          id: draggedId,
+          column: { "Backlog": "backlog", "Working": "doing", "Needs you": "review", "Done": "done" }[targetCol] || "backlog",
+        };
+        persistMcpTaskColumnMove(mcpTask, targetCol);
+      }
+      renderBoard(_lastQueue, _lastAll);
+    }
+    return;
+  }
+
+  // localStorage user task (id starts "t"): cross-column allowed → update status.
   if (draggedId.charAt(0) === "t" && findBoardTask(draggedId)) {
     if (sourceCol !== targetCol) { updateBoardTask(draggedId, { status: targetCol }); renderBoard(_lastQueue, _lastAll); }
     return;
   }
+
+  // Queue-row card: intra-column reorder (session-only); cross-column = NO-OP (Model A).
   const overCard = e.target && e.target.closest ? e.target.closest(".board-card") : null;
   const beforeId = overCard && overCard.dataset.id !== draggedId ? overCard.dataset.id : null;
   const current = applyOrder(bucketByColumn(boardRows(_lastQueue, _lastAll), BOARD_COLS)[targetCol], boardOrder[targetCol]);

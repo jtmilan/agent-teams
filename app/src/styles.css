@@ -2074,6 +2074,29 @@ input.task-edit {
 input.task-edit:focus { outline: none; border-color: var(--display); }
 input.task-edit-cat { flex: 0 0 84px; }
 
+/* ──────── Phase-14-T2 Tier B true-kanban: durable MCP task cards ──────── */
+/* MCP task cards share the .board-card.task base but use the info color to
+   signal "agent-created, durable column". The dot uses a distinct color from
+   the localStorage task dot so the operator can tell the two card flavors apart
+   at a glance. Draggable (cursor:grab) unlike the pre-14-T2 read-only MCP cards. */
+.board-card.task.mcp {
+  border-left: 2px solid color-mix(in srgb, var(--info) 60%, var(--line));
+  cursor: grab;
+}
+.board-card.task.mcp:hover { border-left-color: var(--info); }
+.board-card.task.mcp .mcp-dot {
+  background: var(--info); opacity: 0.75;
+  width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
+}
+/* Lifecycle chip on MCP cards: info tint (distinct from the gray localStorage chip). */
+.board-card.task.mcp .task-cat {
+  color: var(--info); border-color: color-mix(in srgb, var(--info) 50%, var(--line));
+}
+/* While a MCP card is dragging to a new column, dim it (same as queue-row dragging). */
+.board-card.task.mcp.dragging { opacity: 0.5; cursor: grabbing; }
+/* Drag-over highlight on the target column is already covered by .board-col.drag-over
+   (border-color: var(--accent)); no additional rule needed. */
+
 /* ════════ topbar dedupe / IA — one labeled .tbtn system + groups + overflow ════════ */
 .topbar-actions { gap: var(--s-1); align-items: center; }
 .topbar-actions .tbtn {
