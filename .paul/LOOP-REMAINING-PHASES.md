@@ -16,6 +16,15 @@ Integration branch: `feat/phases-waveA` (Wave A+B landed, green). Started: 2026-
 ## 🏁 LOOP COMPLETE (2026-06-25)
 **CODEABLE QUEUE EMPTY — loop stopped at the operator-gate wall.** All agent-codeable remaining work landed across **PR #232** (Wave A+B → main) + **PR #233** (08-T4 → #232, stacked). Everything below is human-gated (GUI-verify / security review / decision / credential / multi-week) — no agent can clear it. See the OPERATOR-GATE WALL section.
 
+## 📄 UNBLOCK-ARTIFACTS PASS (2026-06-25, post-loop) → PR #234
+Operator asked to "land the remaining phases"; the loop can't (all human-gated), so instead authored the agent-producible review/design INPUTS that make the *security* gates fast to clear. Workflow `wf_d6b77c0a-db2` (8 agents: author → adversarial citation-verify → revise). NO source touched — gate inputs only. Branch `docs/unblock-security-artifacts` → **PR #234** (NOT merged; human red line).
+- **`08-SECURITY-REVIEW-subbuild3-role-inversion.md`** — rebuilt lost /tmp report, post-08-T4 grounded. **CONDITIONAL GO**, 4 blockers: (2.1) concurrent listener + write-timeout + bounded queue, (1.1) per-request `allow_mutations` read, (write-path) lift `normalize_input`+split-submit into `agent_teams_core` and gate daemon `SendInput`, (3.1) A1-launchd-only/no-A2-fallback. **NEW finding:** 08-T4 `handle_write_to_pane` (core/daemon/src/handlers.rs) writes RAW — bypasses the app's normalize+split hardening.
+- **`12-02-SECURITY-REREVIEW.md`** — audited revised 12-01-PLAN vs the 5 required changes (H1/H2/H3/H4 + HMAC-SSOT) → **GO / design-sound-build-can-proceed.** All CLOSED; AC-9 (dynamic-squat) + AC-10 (no-Bearer-mutation-401) present; HMAC key pinned to 32 hex-decoded bytes + KAT'd. **Operator may type `security-approved` to unblock Phase 12 Tasks 2-4.**
+- **`08-04-SUBBUILD3-HARDENED-DESIGN.md`** — ground-truths + supersedes the 08-03 draft (55 citations, 0 bad), bakes must-fixes in as design constraints. Build target once 08-T5/T6/T7 gate clears.
+- Adversarial verify caught + corrected a stale `acquire_listener is still todo!()` claim (both A1/A2 implemented per 08-T2).
+
+**Operator next:** (1) merge PR #234; (2) Phase 12 — type `security-approved` (re-review is GO) → unblocks the gated dial/listener build; (3) 08-T5/T6/T7 — the gate doc is now CONDITIONAL GO with 4 itemized blockers; closing them in the task spec (as ACs+tests) clears the build.
+
 ## ITERATION LOG
 - **Firing 1 (2026-06-25):** ledger created. Launched 08-T4 build workflow (implement → adversarial panel → fix → gate) on `feat/08-t4-sups-migration`. Awaiting completion.
 - **Firing 2 (2026-06-25):** 08-T4 workflow completed GREEN (implement `ba552bb` + fix `88a8f18`; `cargo test --workspace` 297 pass/0 fail; 10 HIGH/MED review findings fixed). Pushed `feat/phases-waveA` + `feat/08-t4-sups-migration`; opened **PR #232** (Wave A+B → main) + **PR #233** (08-T4 → #232). Next codeable lane = DOCS.
