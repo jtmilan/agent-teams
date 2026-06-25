@@ -11711,7 +11711,10 @@ fn flywheel_tail(
                     "crap_delta": res.crap_delta,
                 }),
             );
-            say_back(&digest);
+            // 16-T3: do NOT say_back the completion digest — it is already carried in the
+            // `delegate-run-result` event payload (`digest` field) and rendered by the
+            // Delegations panel. Writing it here typed the full digest line into the
+            // parent pane's PTY input, which then submitted it as a prompt to the agent.
         }
         Err(e) => say_back(&format!("[delegate] synthesis failed: {e}")),
     }
