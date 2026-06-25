@@ -13554,6 +13554,17 @@ pub fn run() {
             diff_read_file,
             // Phase 14: read-only projection of the MCP task log onto the alt-view board.
             list_mcp_tasks,
+            // Phase 11-T1: memory graph read command (Tauri side of get_memory_graph).
+            memory_graph,
+            // Phase 14-T2: Tier B true-kanban — operator-owned Task CRUD over core/task.
+            create_task_kanban,
+            list_tasks_kanban,
+            update_task_kanban,
+            reorder_task_kanban,
+            delete_task_kanban,
+            // Phase 14-T4: agent persona record store (no PTY spawned).
+            create_agent,
+            list_agents,
             // 06-02 Phase-B HTTP transport (DRAFT — security review). cfg(unix) like
             // the listener; the frontend settings surface consumes these.
             #[cfg(unix)]

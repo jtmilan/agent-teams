@@ -24,7 +24,7 @@
   "bundle": {
     "active": true,
     "targets": ["app", "dmg"],
-    "externalBin": ["binaries/whisper-cli", "binaries/agent-teams-mcp", "binaries/agent-teams-daemon"],
+    "externalBin": ["binaries/whisper-cli", "binaries/agent-teams-mcp"],
     "resources": {
       "../../core/hooks/state-writer.sh": "hooks/state-writer.sh",
       "../../core/hooks/codex-notify.sh": "hooks/codex-notify.sh",
