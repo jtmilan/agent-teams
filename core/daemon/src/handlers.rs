@@ -49,6 +49,37 @@ impl PaneWrite for supervisor::Supervisor {
     }
 }
 
+/// The streaming capability the daemon's `Attach` (08 Sub-build 3 / slice 3) needs from
+/// a daemon-owned pane: O(1) clones of its (buffer, subscriber-registry) handles so the
+/// snapshot+register runs OFF the map lock (the lock-shedding `output_handle()` pattern).
+/// Implemented for the real [`supervisor::Supervisor`] (production) and a streaming test
+/// double. Kept SEPARATE from [`PaneWrite`] so the slice-1/2 write handlers stay generic
+/// over `V: PaneWrite` alone; only the streaming path requires `V: PaneWrite + PaneStream`.
+pub trait PaneStream {
+    /// O(1) clones of the pane's output buffer + subscriber registry. The caller drops
+    /// the map lock, then `supervisor::subscribers::subscribe_to(&buf, &subs, ..)`
+    /// atomically snapshots+registers under the buffer→subscriber lock (NEVER the map
+    /// lock — the reader fan-out depends on that invariant).
+    #[allow(clippy::type_complexity)]
+    fn stream_handles(
+        &self,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<supervisor::PaneBuffer>>,
+        supervisor::subscribers::SubscriberHandle,
+    );
+}
+
+impl PaneStream for supervisor::Supervisor {
+    fn stream_handles(
+        &self,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<supervisor::PaneBuffer>>,
+        supervisor::subscribers::SubscriberHandle,
+    ) {
+        supervisor::Supervisor::stream_handles(self)
+    }
+}
+
 /// The daemon-side `SendInput` entry (08 Sub-build 3 / MF-E) and the ONLY public write
 /// path: NORMALIZE the text first (reject interior newline / control bytes — so a
 /// same-user socket peer can neither inject a second TUI line nor drive the TUI via
@@ -109,6 +140,17 @@ pub fn handle_send_input<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, text: &st
 /// - `Some(Err)` → `DEAD_PANE`
 /// - `None`      → `UNKNOWN_WORKSPACE`
 pub(crate) fn handle_split_write<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, data: &[u8]) -> SocketResponse {
+    // MEMORY BOUND (MF-A): mint the per-pane write lock ONLY for a KNOWN pane. The slice-2
+    // socket router (`route_request`) feeds ARBITRARY peer-supplied ids straight in; without
+    // this gate, `write_lock` would lazily insert a permanent `write_locks` entry for every
+    // distinct id BEFORE the `with_mut` existence check, so a same-user peer (mutations ON)
+    // streaming distinct nonexistent ids would grow the long-lived daemon's memory unbounded.
+    // A small TOCTOU (pane removed between this check and the lock) only yields a harmless
+    // transient entry keyed by a real id — bounded by distinct REAL panes, never by attacker
+    // input.
+    if !sups.contains(id) {
+        return SocketResponse::err(response_code::UNKNOWN_WORKSPACE, "no such workspace");
+    }
     // Per-pane write lock spanning BOTH phases (MF-A): serialize concurrent SendInput to
     // the SAME pane so two socket peers' body/\r writes can never interleave. The map lock
     // is still taken only transiently inside each phase, never across the settle sleep.
@@ -269,6 +311,29 @@ mod tests {
         let r = handle_split_write(&sups, "ghost", b"hi\r");
         assert!(!r.ok);
         assert_eq!(r.code, response_code::UNKNOWN_WORKSPACE);
+    }
+
+    #[test]
+    fn unknown_pane_send_input_mints_no_write_lock() {
+        // MF-A memory bound: a SendInput against an arbitrary nonexistent id must return
+        // UNKNOWN_WORKSPACE WITHOUT leaving a permanent write_locks entry — else a peer
+        // streaming distinct unknown ids (the socket router feeds them straight in) grows
+        // the long-lived daemon's memory unbounded.
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        for id in ["ghost-1", "ghost-2", "ghost-3"] {
+            let r = handle_send_input(&sups, id, "x");
+            assert!(!r.ok);
+            assert_eq!(r.code, response_code::UNKNOWN_WORKSPACE);
+        }
+        assert_eq!(
+            sups.write_lock_count(),
+            0,
+            "unknown ids must never mint a write lock (unbounded-growth defense)"
+        );
+        // A KNOWN pane DOES mint exactly one stable lock (the serialization seam still works).
+        sups.insert("ws", FakePane::new("claude"));
+        assert!(handle_send_input(&sups, "ws", "approve").ok);
+        assert_eq!(sups.write_lock_count(), 1, "a known pane mints exactly one write lock");
     }
 
     #[test]

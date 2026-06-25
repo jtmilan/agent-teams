@@ -38,11 +38,15 @@
 //! * [`handlers`]   — pure write/read/resize/list request handlers over `DaemonSups`
 //!                    (Sub-build 2 machinery; the socket server that calls them is
 //!                    Sub-build 3).
+//! * [`server`]     — the Sub-build 3 (slice 2) accept-loop socket SERVER: per-connection
+//!                    threads (MF-A), euid + fresh-`allow_mutations` gates (MF-C/MF-D),
+//!                    op routing. Streaming (Attach/Detach) lands in slice 3.
 //! * [`registry_writer`] — the daemon's `agent-teams-live.json` writer (its own pid +
 //!                    real child pids); built now, driven in Sub-build 3.
 //! * [`reattach`]   — the pure re-attach-vs-cold-resume partition (AC-2/AC-6).
 //! * [`install`]    — LaunchAgent plist generation for A1 socket-activation (D45).
 
+pub mod frames;
 pub mod handlers;
 pub mod idle_tick;
 pub mod install;
@@ -51,4 +55,5 @@ pub mod lifecycle;
 pub mod reattach;
 pub mod registry_writer;
 pub mod runstate;
+pub mod server;
 pub mod sups;
