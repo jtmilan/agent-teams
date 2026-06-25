@@ -4,6 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Agent Teams</title>
+    <!-- Nothing OS type stack: Doto (dot-matrix display) · Space Grotesk (UI) · Space Mono (labels/data).
+         Bundled locally — @font-face blocks live in the polish layer, woff2 under /vendor/fonts/.
+         CDN runtime dependency removed (was fonts.googleapis.com css2 + 2 preconnects). -->
     <link rel="stylesheet" href="/vendor/xterm.css" />
     <link rel="stylesheet" href="/styles.css" />
     <!-- P5 (unified-engine §3.6/§3.10) smart-PR-review + CRAP-delta surface. READ-ONLY display
@@ -80,7 +83,7 @@
     <div id="app">
       <aside id="rail">
         <div class="rail-brand">
-          <svg class="brand-logo" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z" opacity=".92"/><path d="M12 7.5 7 10v4l5 2.5 5-2.5v-4z" fill="#0a0d12" opacity=".55"/></svg>
+          <svg class="brand-logo" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z" opacity=".92"/><path d="M12 7.5 7 10v4l5 2.5 5-2.5v-4z" fill="#000000" opacity=".55"/></svg>
           <span class="brand-mark">Agent Teams</span>
         </div>
         <div id="rail-head">
@@ -121,12 +124,12 @@
             </span>
             <span class="tb-sep" aria-hidden="true"></span>
             <!-- ORCHESTRATE — one goal → agents work -->
-            <button id="bridge-btn" class="tbtn tbtn-primary" title="Orchestrate — one goal → a tailored task per open pane (⌘⇧O)"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg> Orchestrate</button>
+            <button id="bridge-btn" class="tbtn tbtn-primary" title="Orchestrate — one goal → a tailored task per open pane (⌘⇧O)"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg> Orchestrate <kbd class="lc-kbd">⌘⇧O</kbd></button>
             <button id="delegate-btn" class="tbtn" title="Delegate — spawn throwaway workers for a goal; one merged result returns"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg> Delegate</button>
             <button id="flywheel-btn" class="tbtn" title="Flywheel — one goal → audit → fix → verify → PR, one press per cycle"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Flywheel</button>
             <span class="tb-sep" aria-hidden="true"></span>
             <!-- LIVE OPS + RUN HISTORY -->
-            <button id="broadcast-btn" class="tbtn" title="Broadcast typing to all panes (⌘⇧I)"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Broadcast</button>
+            <button id="broadcast-btn" class="tbtn" title="Broadcast typing to all panes (⌘⇧I)"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg> Broadcast <kbd class="lc-kbd">⌘⇧I</kbd></button>
             <button id="runs-btn" class="tbtn" title="Runs — your past Delegate / Flywheel runs for this workspace"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> Runs<span id="dg-badge" class="dg-badge hidden"></span></button>
             <button id="loops-btn" class="tbtn" title="Loops — saved goals that re-run until they pass"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Loops</button>
             <span class="tb-sep" aria-hidden="true"></span>
@@ -146,7 +149,7 @@
           <div id="launcher" class="hidden" role="region" aria-label="Get started">
             <div class="lc-card">
               <div class="lc-brand">
-                <svg class="lc-logo" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z" opacity=".92"/><path d="M12 7.5 7 10v4l5 2.5 5-2.5v-4z" fill="#0a0d12" opacity=".55"/></svg>
+                <svg class="lc-logo" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z" opacity=".92"/><path d="M12 7.5 7 10v4l5 2.5 5-2.5v-4z" fill="#000000" opacity=".55"/></svg>
                 <span class="lc-wordmark">Agent Teams</span>
               </div>
               <h1 class="lc-headline">Build the future.</h1>
@@ -336,6 +339,10 @@
           <div id="br-preview-list"></div>
         </div>
         <p id="br-note" class="modal-sub hidden"></p>
+        <div id="br-synth-progress" class="br-synth hidden">
+          <div class="br-synth-head"><span id="br-synth-phase">Building the PRD…</span><span id="br-synth-elapsed">0:00</span></div>
+          <div class="br-synth-track"><div id="br-synth-bar"></div></div>
+        </div>
         <label class="modal-sub"><input type="checkbox" id="br-autoplan" /> Eve mode — auto-plan the team's roles + agents cross-examine the merged diff on ship (off = normal orchestration)</label>
         <label id="br-auto-wrap" class="modal-sub br-auto hidden"><input type="checkbox" id="br-auto" checked /> Auto-synthesize when the agents finish</label>
         <label class="modal-sub br-auto"><input type="checkbox" id="br-unify" /> Ship — open a PR (off = report only)</label>

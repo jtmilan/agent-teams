@@ -5905,6 +5905,7 @@ const SYNTH_ADJUDICATOR_EFFORT: &str = "xhigh";
 #[tauri::command]
 async fn bridge_synthesize(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     dir: String,
     goal: String,
 ) -> Result<String, String> {
@@ -5984,6 +5985,7 @@ async fn bridge_synthesize(
     let crap_on = mcp.flywheel_crap;
     let goal_for_core = goal.clone();
     let dirp_for_core = dirp.clone();
+    let app_for_emit = app.clone(); // PRD-synthesis progress events → frontend renders the live bar
     // Live-pane runs join the SAME Run history as headless/delegate (delegate-runs.jsonl). Snapshot
     // the record inputs HERE — the move-closure below consumes pane_ids / run_label / goal.
     #[cfg(feature = "delegate-live")]
@@ -5997,6 +5999,17 @@ async fn bridge_synthesize(
     // (write_path, verdict, usage) so the post-await tail can write the history record.
     let (write_path, verdict, usage) = tauri::async_runtime::spawn_blocking(
         move || -> Result<(PathBuf, BridgeVerdict, ClaudeUsage), String> {
+        // Live progress: emit a phase + % at each synthesis milestone. The fan-in is the one long,
+        // opaque step (Opus over every report) — without this the UI sat on a static "Building PRD…"
+        // with no sign of life. EMIT-ONLY: never reads back, never affects the verdict.
+        let emit = |phase: &str, pct: u8| {
+            let _ = app_for_emit.emit(
+                "bridge-synth-progress",
+                serde_json::json!({ "phase": phase, "pct": pct }),
+            );
+        };
+        let synth_calls = std::sync::atomic::AtomicUsize::new(0);
+        emit("Gathering git truth from each pane", 12);
         let gr = git_root.unwrap_or_else(|| PathBuf::from("."));
         let truth: Vec<PaneTruth> = pane_wts
             .iter()
@@ -6026,6 +6039,7 @@ async fn bridge_synthesize(
         {
             let committed = panes_with_commits(&gr, &pane_ids);
             if !committed.is_empty() {
+                emit("Re-folding the integration tree (late commits)", 28);
                 let res = assemble_integration_blocking(
                     &gr,
                     &format!("bridge-integ-{run_label}"),
@@ -6039,6 +6053,7 @@ async fn bridge_synthesize(
             }
         }
         let repo = RepoTarget { git_root: gr, integ_target, refreshed_fold: refreshed };
+        emit("Running authoritative tests + computing verdict", 45);
         let out = synthesize_core(
             &docs,
             &truth,
@@ -6053,6 +6068,14 @@ async fn bridge_synthesize(
                 crap_on,                    // P5 §3.10 (default off → inert)
             },
             &|p: &str| -> Result<(String, ClaudeUsage), String> {
+                // First call = the PRD synthesis; any later call = the independent conflict
+                // adversary (rule 4). Surface which, so the long Opus step always shows life.
+                let nth = synth_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if nth == 0 {
+                    emit("Synthesizing the PRD with Opus 4.8", 70);
+                } else {
+                    emit("Adjudicating conflicts (independent Opus 4.8)", 88);
+                }
                 // bridge captures no usage (track_usage:false) — return default + the parsed doc.
                 // 06-10: Opus 4.8 @ xhigh — this fan-in is also the conflict ADJUDICATOR (rule 4).
                 let raw = run_claude_capture(
@@ -6068,10 +6091,12 @@ async fn bridge_synthesize(
             },
             &dirp_for_core,
         )?;
+        emit("Writing the PRD", 98);
         Ok((out.write_path, out.verdict, out.usage))
     })
     .await
     .map_err(|e| e.to_string())??;
+    let _ = app.emit("bridge-synth-progress", serde_json::json!({ "phase": "PRD ready", "pct": 100 }));
     // Non-live build: the verdict/usage tuple members are otherwise unused (history is live-only).
     #[cfg(not(feature = "delegate-live"))]
     let _ = (&verdict, &usage);

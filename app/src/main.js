@@ -3,7 +3,8 @@
 // feedback loop). No bundler: ESM-vendored xterm + withGlobalTauri.
 import { Terminal } from "/vendor/xterm.mjs";
 import { FitAddon } from "/vendor/addon-fit.mjs";
-import { WebglAddon } from "/vendor/addon-webgl.mjs";
+// WebglAddon is LAZY-loaded (see attachWebgl): its ~124KB module is parsed only on the first
+// terminal that attaches WebGL, not at launcher boot (the launcher opens zero terminals).
 import { openWizard } from "./wizard.js";
 import * as ltree from "./layout-tree.js";
 import { reconcilePlan, railMeta } from "./rail-core.js";
@@ -74,7 +75,7 @@ let _lastAll = [];
 // Identity-only ramp (muted, status-free): never collides with status colors
 // (--success green / --need amber / --danger red), so a workspace's identity dot
 // can't be mistaken for a live status signal. Status dots use --need/--muted in renderWorkspaces.
-const WS_PALETTE = ["#6f8fd6", "#8a7fd0", "#5fa8c4", "#c98fb0", "#7fb098", "#b0a06f"];
+const WS_PALETTE = ["#E0E0E0", "#C8C8C8", "#A8A8A8", "#909090", "#787878", "#646464"];
 
 // xterm surface sourced from the CSS design tokens so the terminal stays in sync
 // with --bg/--fg/--font-mono (no hardcoded-hex drift). Read once at module load
@@ -83,8 +84,12 @@ const _cssVar = (name, fallback) => {
   try { return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback; }
   catch (_) { return fallback; }
 };
-const TERM_THEME = { background: _cssVar("--bg", "#0a0d12"), foreground: _cssVar("--fg", "#cbd5e1") };
-const TERM_FONT = _cssVar("--font-mono", "Menlo, Monaco, monospace");
+const TERM_THEME = { background: _cssVar("--bg", "#000000"), foreground: _cssVar("--fg", "#E8E8E8") };
+// Terminal scrollback uses a SYSTEM monospace (not the Space Mono webfont): a font-display:swap
+// webfont swaps in AFTER first paint, forcing xterm to remeasure + repaint every pane (an N-pane
+// reflow storm at boot). System fonts resolve instantly → zero FOUT. The Nothing-OS look lives in
+// the UI chrome (--font-mono, untouched), not the agent scrollback. Override via --font-term.
+const TERM_FONT = _cssVar("--font-term", 'ui-monospace, "SF Mono", Menlo, Monaco, monospace');
 
 function newWsId() { return "ws" + (Date.now() % 100000) + "x" + wsSeq++; }
 // reverse lookup: which workspace owns a pane id
@@ -354,6 +359,7 @@ function ensureSession(id) {
   el.style.display = "none";
   const head = document.createElement("div");
   head.className = "pane-head";
+  head.dataset.state = "idle"; // Nothing-OS status tick — seeded idle; pollQueue drives live state
   head.onclick = () => setActivePane(id); // click header → select this tile (stay in grid)
   head.addEventListener("mousedown", (e) => startPaneDrag(id, e)); // grab header → drag-to-reorder (#6)
   const phId = document.createElement("span");
@@ -513,8 +519,37 @@ function fitSession(s, id) {
 const MAX_WEBGL = 8;
 // Field kill-switch (rollback without a rebuild): localStorage at_no_webgl="1" → never attach.
 let webglDisabled = (() => { try { return localStorage.getItem("at_no_webgl") === "1"; } catch (_) { return false; } })();
-function attachWebgl(s) {
+// Lazily-loaded WebglAddon constructor, cached after the first dynamic import() so the ~124KB
+// module is parsed exactly ONCE — on the first terminal that attaches WebGL, never at launcher
+// boot. _WebglCtor holds the resolved class; _WebglLoad de-dupes concurrent first-attach loads.
+let _WebglCtor = null;
+let _WebglLoad = null;
+function loadWebglCtor() {
+  if (_WebglCtor) return Promise.resolve(_WebglCtor);
+  if (!_WebglLoad) {
+    _WebglLoad = import("/vendor/addon-webgl.mjs")
+      .then((m) => { _WebglCtor = m.WebglAddon; return _WebglCtor; })
+      .catch((e) => { _WebglLoad = null; throw e; }); // allow a retry on a transient load failure
+  }
+  return _WebglLoad;
+}
+// async because the addon module loads lazily on first use. The sole caller (syncRenderers) is
+// fire-and-forget — nothing awaits the return — so async is safe and WebGL still attaches on the
+// first terminal exactly as before. Guards are RE-CHECKED after the await: the session may have
+// hidden/disposed (s.webgl set by a racing call, s.term gone) while the module was loading.
+async function attachWebgl(s) {
   if (webglDisabled || !s || s.webgl || s.webglBlocked || !s.term) return;
+  let WebglAddon;
+  try {
+    WebglAddon = await loadWebglCtor();
+  } catch (_) {
+    // Module failed to load (e.g. offline vendor asset) — leave the DOM renderer in place for
+    // this pane WITHOUT latching the global disable: a later attach can retry the import.
+    s.webglBlocked = true;
+    return;
+  }
+  // The world may have moved during the await — re-assert every guard before touching the term.
+  if (webglDisabled || s.webgl || s.webglBlocked || !s.term) return;
   try {
     const addon = new WebglAddon();
     addon.onContextLoss(() => {
@@ -1448,6 +1483,9 @@ async function pollQueue() {
       // Scheduler is the ONE time-varying surface (elapsedLabel ticks while queued) —
       // keep it repainting while anything is pending; otherwise only on real change.
       if (changed || Object.keys(pending).length) renderScheduler(queue);
+      // Live session cost readout: a small reduce over dgRuns each tick (cheap). Catches the case
+      // where a run completes via an event path that didn't already call renderSessionCost.
+      renderSessionCost();
       // While the board overlay is open, keep its MCP task lane fresh — agents/operators
       // may transition tasks out-of-band. Change-gated (`_mcpSig`) so an unchanged poll
       // does NOT rebuild the board (respects the renderBoard-on-change convention).
@@ -2487,11 +2525,62 @@ function buildSchedRow(id) {
   return rec;
 }
 
+// Idempotent segmented capacity meter (Nothing-OS instrument readout): `max` discrete
+// square blocks, `_schedWorking` filled (var(--display)), red only AT capacity, the rest
+// var(--line-strong). The working count rides alongside as a Doto `.metric`. Clears +
+// rebuilds the block strip each call so a cap change (± stepper) reflows the segments;
+// label text stays the same SSOT (`_schedWorking`/`max`) the backend caps on.
+function renderSchedMeter(working, max) {
+  const head = document.getElementById("sched-head");
+  if (!head) return;
+  let meter = document.getElementById("sched-meter");
+  if (!meter) {
+    meter = document.createElement("span");
+    meter.id = "sched-meter";
+    meter.className = "sched-meter";
+    meter.setAttribute("aria-hidden", "true");
+    // place after the label, before the ± actions, inside #sched-head
+    const actions = head.querySelector(".sched-head-actions");
+    if (actions) head.insertBefore(meter, actions); else head.appendChild(meter);
+  }
+  const atCap = working >= max && max > 0;
+  meter.classList.toggle("at-cap", atCap);
+  // rebuild blocks (idempotent): clear, then append `max` <i>, first `working` filled
+  meter.replaceChildren();
+  for (let i = 0; i < max; i++) {
+    const blk = document.createElement("i");
+    if (i < working) blk.className = "on";
+    meter.appendChild(blk);
+  }
+}
+
 function renderScheduler(queue) {
   if (Array.isArray(queue)) _schedWorking = queue.filter((r) => r.state === "working").length;
   const max = schedMax();
   const label = document.getElementById("sched-label");
-  if (label) label.textContent = `Scheduler · ${_schedWorking}/${max}`;
+  // KEEP a mono-caps "SCHEDULER" word + the working count as a Doto `.metric` gauge.
+  // textContent path is gone (we now own child nodes); guard against re-clobbering.
+  if (label) {
+    let m = label.querySelector(".metric");
+    if (!label.dataset.instr) {
+      label.dataset.instr = "1";
+      label.replaceChildren();
+      const word = document.createElement("span");
+      word.className = "sched-word";
+      word.textContent = "SCHEDULER";
+      m = document.createElement("span");
+      m.className = "metric";
+      const sep = document.createElement("span");
+      sep.className = "sched-frac";
+      label.append(word, m, sep);
+    }
+    m = label.querySelector(".metric");
+    if (m) m.textContent = String(_schedWorking);
+    const frac = label.querySelector(".sched-frac");
+    if (frac) frac.textContent = `/ ${max}`;
+    m && m.classList.toggle("metric--accent", _schedWorking >= max && max > 0);
+  }
+  renderSchedMeter(_schedWorking, max);
   const ul = document.getElementById("scheduler");
   if (!ul) return;
   const ids = Object.keys(pending);
@@ -2856,6 +2945,32 @@ function updateWsRow(rec, wsId, needIds, errIds) {
   rec.close.title = ws.dormant ? "Forget workspace" : "Close workspace (kills agents)";
 }
 
+// Pane-head status tick (Nothing-OS instrument readout): drive a `data-state` attribute
+// on each live pane's `.pane-head` from the latest queue poll, so CSS can paint a small
+// status dot — working=var(--display), idle=var(--muted), needs-input=var(--need) amber,
+// error/dead=var(--accent) red. Precedence mirrors updateWsRow: dead corpse outranks
+// needs-you, which outranks error, which outranks the raw working/idle state. Reads
+// sessions[id].el (the term-pane) → its `.pane-head` child. No-op for panes with no head.
+function paneStateFor(id, row) {
+  if (deadPanes.has(id)) return "error";          // corpse → terminal red (dead tier)
+  if (!row) return "idle";                         // no live queue row → idle/muted
+  if (row.needs_human) return "needs-input";       // amber, awaiting the human
+  if (row.state === "error") return "error";       // backend error tier → red
+  if (row.state === "working") return "working";   // actively running → display white
+  return "idle";                                   // starting/idle/anything else → muted
+}
+function paintPaneHeadTicks(queue) {
+  const byId = new Map((queue || []).map((r) => [r.id, r]));
+  for (const id of Object.keys(sessions)) {
+    const s = sessions[id];
+    if (!s || !s.el) continue;
+    const head = s.el.querySelector(".pane-head");
+    if (!head) continue;
+    const st = paneStateFor(id, byId.get(id));
+    if (head.dataset.state !== st) head.dataset.state = st;
+  }
+}
+
 // Render the WORKSPACES list. `queue` (latest poll) drives the amber dot.
 function renderWorkspaces(queue) {
   const ul = document.getElementById("workspaces");
@@ -2865,6 +2980,7 @@ function renderWorkspaces(queue) {
   if (renamingWs) { if (ul.querySelector("input.ws-rename")) return; renamingWs = null; }
   const needIds = new Set((queue || []).filter((r) => r.needs_human).map((r) => r.id));
   const errIds = new Set((queue || []).filter((r) => r.state === "error").map((r) => r.id));
+  paintPaneHeadTicks(queue); // Nothing-OS pane-head status tick (data-state → CSS dot color)
   const wsIds = Object.keys(workspaces);
   const live = new Set(wsIds);
   // EXIT — drop nodes for workspaces that no longer exist (closed / forgotten).
@@ -3537,7 +3653,10 @@ function setBridgePhase(phase, label) {
   if (phase === "spawn") { b.classList.add("hidden"); bcSyncAction(); return; }
   b.classList.remove("hidden");
   b.textContent = label || BR_PHASE_LABEL[phase] || phase;
-  b.disabled = phase === "planning" || phase === "running" || phase === "collecting";
+  // disabled while in flight (planning/running/collecting) OR while any synthesis is busy — a
+  // restored/previewed plan sets phase "preview" (enabled) but an auto PRD synth may still be
+  // running; keep the button locked until the synthesizer finishes (re-synced in its finally).
+  b.disabled = phase === "planning" || phase === "running" || phase === "collecting" || bridgeSynthBusy;
   if (phase !== "prd") b.title = "";
   bcSyncAction(); // the dock's action button mirrors #br-primary exactly (one dispatcher)
 }
@@ -5197,6 +5316,10 @@ function bridgeRunLabel() {
 // dead panes. Each task is appended with an instruction to write the agent's result
 // to <runDir>/<pane>.md, so the Bridge can FAN-IN and synthesize a final document.
 async function dispatchBridge() {
+  // never dispatch while a synthesis is in flight — a restored/previewed plan can leave the
+  // primary button enabled (phase "preview") while an auto PRD synth is still running; sending
+  // now would race the synthesizer. Wait for it to finish.
+  if (bridgeSynthBusy) { showToast("Synthesis in progress — wait for it to finish"); return; }
   if (!bridgePreview.length) return;
   // never clobber a known goal with a blanked field (reopen blanks #br-goal; the plan
   // was synthesized FROM a goal, so keep the last non-empty one).
@@ -5622,6 +5745,22 @@ async function synthesizeResults(auto = false) {
   const err = document.getElementById("br-error");
   err.textContent = "";
   setBridgePhase("collecting");
+  // Live PRD-synthesis progress: reveal the bar + tick an elapsed timer. Backend
+  // (bridge-synth-progress) fills the phase label + bar %; the timer + shimmer cover the long,
+  // opaque Opus fan-in so the user sees it's alive — not skipped or neglected.
+  const synthProg = document.getElementById("br-synth-progress");
+  const synthBar = document.getElementById("br-synth-bar");
+  const synthPhaseEl = document.getElementById("br-synth-phase");
+  const synthElapsedEl = document.getElementById("br-synth-elapsed");
+  if (synthProg) synthProg.classList.remove("hidden");
+  if (synthBar) synthBar.style.width = "5%";
+  if (synthPhaseEl) synthPhaseEl.textContent = "Starting synthesis…";
+  const synthStart = Date.now();
+  const synthTimer = setInterval(() => {
+    if (!synthElapsedEl) return;
+    const s = Math.floor((Date.now() - synthStart) / 1000);
+    synthElapsedEl.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  }, 1000);
   try {
     const path = await invoke("bridge_synthesize", { dir, goal });
     try { await invoke("open_external", { url: path }); } catch (_) {}
@@ -5675,6 +5814,14 @@ async function synthesizeResults(auto = false) {
     setBridgePhase("ready", "Retry — build PRD →");
   } finally {
     bridgeSynthBusy = false;
+    // synth finished — re-enable the primary button for the now-current phase, preserving the
+    // label already set in try/catch ("Open PR →" / "Retry — build PRD →"). Without this the
+    // bridgeSynthBusy guard in setBridgePhase would leave it disabled until the next phase change.
+    { const b = document.getElementById("br-primary"); if (b) setBridgePhase(bridgePhase, b.textContent); }
+    clearInterval(synthTimer);
+    if (synthBar) synthBar.style.width = "100%";
+    // leave the completed bar a beat (so the jump to 100% reads), then hide for the next run
+    setTimeout(() => { document.getElementById("br-synth-progress")?.classList.add("hidden"); }, 1200);
   }
 }
 
@@ -6724,6 +6871,17 @@ document.getElementById("up-later")?.addEventListener("click", hideUpdateCard);
 document.getElementById("up-x")?.addEventListener("click", hideUpdateCard);
 if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("update-available", (e) => showUpdate(e && e.payload && e.payload.version));
+  // PRD-synthesis progress: backend emits a {phase, pct} per milestone (gather → re-fold →
+  // tests/verdict → synthesize (Opus) → adjudicate → write). Fill the phase label + bar so the
+  // long opaque fan-in is visibly alive, not skipped. The elapsed timer (synthesizeResults) keeps
+  // ticking between phases — the shimmer + timer cover the minutes-long Opus step.
+  tauriEvent.listen("bridge-synth-progress", (e) => {
+    const p = (e && e.payload) || {};
+    const phaseEl = document.getElementById("br-synth-phase");
+    const barEl = document.getElementById("br-synth-bar");
+    if (phaseEl && p.phase) phaseEl.textContent = p.phase;
+    if (barEl && typeof p.pct === "number") barEl.style.width = Math.max(0, Math.min(100, p.pct)) + "%";
+  });
 }
 
 // ---- Delegations panel: WATCH headless delegate workers live ----
@@ -6771,6 +6929,58 @@ function dgNewestInScope() {
     .filter(([, r]) => histWsFilter === "__all__" || (r.workspace_id || "") === histWsFilter)
     .sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]));
   return f.length ? f[0][0] : null;
+}
+
+// ── Session cost meter (rail readout) ─────────────────────────────────────────────────────────
+// Sum of every run's usage.cost_usd across the History store (dgRuns) — the SAME field bench-core
+// benchmarkRows sums per (harness·model). Missing / null / non-numeric → 0, so a partial-usage or
+// old/default-build record contributes nothing rather than NaN-poisoning the total. Cheap: a small
+// reduce over the in-memory Map, run on the poll tick + on history change.
+function sessionCostUsd() {
+  let sum = 0;
+  for (const run of dgRuns.values()) {
+    const c = run && run.usage && Number(run.usage.cost_usd);
+    if (c > 0) sum += c; // Number(undefined|null|"")→NaN; NaN>0 is false → skipped
+  }
+  return sum;
+}
+// Soft budget: above it, the metric flips to the ONE signal-red accent (.metric--accent). Override
+// via localStorage at_cost_budget; 0 / unset → no budget (never flips). Kept dead-simple per spec.
+const SESSION_COST_BUDGET = (() => {
+  try { const v = parseFloat(localStorage.getItem("at_cost_budget")); return v > 0 ? v : 0; }
+  catch (_) { return 0; }
+})();
+// The readout is created lazily in JS (not index.html) and inserted just before #hint at the rail
+// bottom. Cached so we build the node once; subsequent calls only touch the metric text/class.
+let _sessionCostEl = null;
+function ensureSessionCostEl() {
+  if (_sessionCostEl) return _sessionCostEl;
+  const rail = document.getElementById("rail");
+  const hint = document.getElementById("hint");
+  if (!rail) return null;
+  const el = document.createElement("div");
+  el.id = "session-cost";
+  const label = document.createElement("span");
+  label.className = "sc-label"; // mono-caps "SESSION"
+  label.textContent = "SESSION";
+  const metric = document.createElement("span");
+  metric.className = "metric"; // Doto readout (CSS in polish_7_costmeter.css)
+  metric.textContent = "$0.00";
+  el.appendChild(label);
+  el.appendChild(metric);
+  if (hint && hint.parentNode === rail) rail.insertBefore(el, hint);
+  else rail.appendChild(el);
+  _sessionCostEl = el;
+  return el;
+}
+function renderSessionCost() {
+  const el = ensureSessionCostEl();
+  if (!el) return;
+  const metric = el.querySelector(".metric");
+  if (!metric) return;
+  const usd = sessionCostUsd();
+  metric.textContent = "$" + usd.toFixed(2);
+  metric.classList.toggle("metric--accent", SESSION_COST_BUDGET > 0 && usd > SESSION_COST_BUDGET);
 }
 
 // Compact relative time ("just now" / "5m" / "3h" / "2d", else a date). For the one-line row.
@@ -7143,11 +7353,22 @@ function renderBench() {
     name.title = name.textContent + (i === 0 && r.avgDurMs ? " — fastest by avg time" : "");
     const n = document.createElement("span"); n.className = "bm-n"; n.textContent = String(r.runs);
     n.title = `${r.timedRuns} timed · ${r.costRuns} with cost`;
-    const dur = document.createElement("span"); dur.className = "bm-dur"; dur.textContent = benchDur(r.avgDurMs);
+    // Doto instrument-readout: avg duration rides as a `.metric` gauge.
+    const dur = document.createElement("span"); dur.className = "bm-dur";
+    { const dm = document.createElement("span"); dm.className = "metric"; dm.textContent = benchDur(r.avgDurMs); dur.appendChild(dm); }
     const cost = document.createElement("span"); cost.className = "bm-cost"; cost.textContent = benchCost(r.avgCostUsd, r.costRuns);
     const pass = document.createElement("span"); pass.className = "bm-pass";
-    pass.textContent = r.passRate === null ? "—" : `${Math.round(r.passRate * 100)}%`;
     pass.title = r.passRate === null ? "no tested (pass/reject) runs" : `${r.passes}/${r.gatedRuns} tested runs passed`;
+    if (r.passRate === null) {
+      pass.textContent = "—";
+    } else {
+      // tiny segmented bar — r.gatedRuns blocks, r.passes filled (Nothing-OS, square blocks)
+      const pct = document.createElement("span"); pct.className = "metric bm-pass-pct"; pct.textContent = `${Math.round(r.passRate * 100)}%`;
+      const bar = document.createElement("span"); bar.className = "bm-pass-bar"; bar.setAttribute("aria-hidden", "true");
+      const total = Math.max(1, r.gatedRuns | 0);
+      for (let k = 0; k < total; k++) { const blk = document.createElement("i"); if (k < (r.passes | 0)) blk.className = "on"; bar.appendChild(blk); }
+      pass.append(pct, bar);
+    }
     tr.append(name, n, dur, cost, pass);
     table.appendChild(tr);
   });
@@ -7212,22 +7433,32 @@ function renderHistory() {
 
     const meta = document.createElement("span");
     meta.className = "dg-row-meta";
-    let metaStr = "";
+    // Doto instrument-readout pass: the duration (and cost) ride as `.metric` Doto gauges
+    // rather than plain inline text. The duration/cost values are wrapped in their own
+    // spans; the surrounding separators + glyphs + review markers stay text nodes so the
+    // existing meta layout is byte-for-byte preserved (no per-run test bar — the record
+    // carries no per-run test counts, so none is fabricated).
+    const txt = (s) => meta.appendChild(document.createTextNode(s));
     const dur = dgFmtDur(dgDurationMs(runId, run)); // per-run TIMING (benchmark)
-    if (dur) metaStr += ` · ⏱ ${dur}`;
+    if (dur) {
+      txt(" · ⏱ ");
+      const m = document.createElement("span"); m.className = "metric"; m.textContent = dur; meta.appendChild(m);
+    }
     const cost = run.usage && Number(run.usage.cost_usd);
-    if (cost) metaStr += ` · $${cost.toFixed(cost < 1 ? 4 : 2)}`;
-    if (run.pr_url) metaStr += " · 🔀 PR";
+    if (cost) {
+      txt(" · $");
+      const m = document.createElement("span"); m.className = "metric"; m.textContent = cost.toFixed(cost < 1 ? 4 : 2); meta.appendChild(m);
+    }
+    if (run.pr_url) txt(" · 🔀 PR");
     // P5: at-a-glance review markers on the collapsed row (full detail on expand). The reviewer is
     // ADVISORY in P5, so these annotate — they don't replace the enforced verdict pill on the left.
     const rd = dgReviewData(run);
     if (rd) {
-      if (rd.calibrated === false) metaStr += " · ⚠ uncal";
-      else if (rd.dec === "request_changes") metaStr += " · ✕ review";
-      else if (rd.dec === "approve") metaStr += " · ✓ review";
-      if (rd.crap && rd.crap.gate_would_block === true) metaStr += " · ⚠ CRAP";
+      if (rd.calibrated === false) txt(" · ⚠ uncal");
+      else if (rd.dec === "request_changes") txt(" · ✕ review");
+      else if (rd.dec === "approve") txt(" · ✓ review");
+      if (rd.crap && rd.crap.gate_would_block === true) txt(" · ⚠ CRAP");
     }
-    meta.textContent = metaStr;
 
     row.append(chev, verd, when, harn, meta);
     // ACCORDION: clicking a row opens it + collapses the rest; clicking the open one collapses it.
@@ -7355,6 +7586,9 @@ function dgUpdateEmpty() {
 // Toolbar badge: count of workers currently "running" (so a fired delegation is noticeable
 // without hijacking the screen with an auto-opened scrim modal).
 function dgUpdateBadge() {
+  // History changed (a run started/finished/rehydrated) → refresh the rail cost readout. Cheap and
+  // safe to call here: dgUpdateBadge fires on every worker/run event + after loadDelegateHistory.
+  renderSessionCost();
   const badge = document.getElementById("dg-badge");
   if (!badge) return;
   const open = delegationsEl && !delegationsEl.classList.contains("hidden");
@@ -7429,6 +7663,7 @@ async function loadDelegateHistory() {
     });
     added = true;
   }
+  if (added) renderSessionCost(); // rehydrated runs carry usage → refresh the rail cost readout
   if (added && historyEl && !historyEl.classList.contains("hidden")) renderHistory();
 }
 function closeDelegations() {
@@ -7980,6 +8215,7 @@ if (Number.isFinite(parseInt(localStorage.getItem("at_max_concurrent2"), 10))) s
 else renderScheduler();
 pollOutput();
 pollQueue();
+renderSessionCost(); // seed the rail cost readout ($0.00) at boot, before the first poll/history load
 pollDelegateHud(); // background headless-run progress chip (+ stuck-lock force-clear)
 restoreBridgeRun(); // resume an in-flight Bridge fan-in after a webview reload — else pollBridgeReady's guard (bridgeRunDir && bridgePaneIds.length) stays false and auto-synth is silently inert until the modal is reopened
 // dock: a reload during a run reopens the dock showing the resumed run (the restore
