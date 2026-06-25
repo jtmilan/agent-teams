@@ -54,6 +54,11 @@ roles = { path = "../../core/roles" }
 # Phase 14 task model — the app projects the MCP task log/store onto the alt-view
 # board (list_mcp_tasks). Read-only here: fold the append-only log, never mutate.
 agent-teams-task = { path = "../../core/task" }
+# Phase 11 memory graph — the app exposes `memory_graph` (a thin Tauri read command
+# returning the {nodes,edges} projection) for the frontend graph view. Pure read;
+# the schemars feature is NOT enabled here (we serde the types directly, no MCP
+# outputSchema needed on the Tauri wire).
+agent-teams-memory = { path = "../../core/memory" }
 # 06-02 Phase-B socket seam: getpeereid (peer euid) + geteuid for the same-user
 # (euid) check on the Unix-domain mutation socket. macOS uses getpeereid (not the
 # Linux SO_PEERCRED). libc (not nix) keeps the dep surface minimal.
