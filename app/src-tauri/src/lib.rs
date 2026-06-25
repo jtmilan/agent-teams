@@ -599,10 +599,14 @@ struct PendingSpawn {
     /// "reviewer"). `None`/unknown → a homogeneous pane (do_spawn parses fail-soft).
     role: Option<String>,
     enqueued_at: u64,
-    /// 07-03 (D41): opt-in — freshen a REUSED worktree back to `main` at spawn (RC-2).
-    /// Default false: the normal reopen keeps uncommitted files (D19). Only a future
-    /// Bridge/reopen UI affordance sets it true; until then this is inert.
+    /// 07-03 / L4b (D41): opt-in — freshen a REUSED worktree back to `main` at spawn (RC-2).
+    /// Default false: the normal reopen keeps uncommitted files (D19). The Bridge auto-spawn
+    /// toggle (`at_fresh_from_main`) sets it true when the operator opts in.
     fresh_from_main: bool,
+    /// L4b: skip the uncommitted-work guard and proceed with the destructive reset-hard + clean.
+    /// The frontend presents a confirm dialog when the backend returns `UNCOMMITTED_WORK:…`, then
+    /// re-invokes with `force_fresh = true`. Never set by default — the guard fires first.
+    force_fresh: bool,
     /// B1 (Phase-16 workers): require a REAL isolated worktree — `do_spawn` FAILS LOUD if
     /// `add_worktree` falls back to the bare repo dir. Human spawns set false (the bare-
     /// folder fallback for a non-git folder is intentional, ruling D); delegate WORKERS set
@@ -865,13 +869,41 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
             ps.id, ps.repo
         ));
     }
-    // 07-03 (D41): if requested, freshen a REUSED worktree back to `main` before the
+    // L4b / 07-03 (D41): if requested, freshen a REUSED worktree back to `main` before the
     // agent starts, so a Bridge pane never builds on a stale base (RC-2). No-op for a
     // just-created tree (already at main). DESTRUCTIVE (reset --hard + clean -fd) —
     // gated on the opt-in fresh_from_main (default false), so the normal reopen keeps
-    // uncommitted files (D19). Fail loud: never silently spawn on a stale base.
+    // uncommitted files (D19).
+    //
+    // Guard (L4b): when the worktree has uncommitted changes (tracked edits OR untracked
+    // files) and the caller has NOT explicitly acknowledged the data-loss risk via
+    // `force_fresh`, we refuse with a sentinel error so the frontend can present a
+    // confirm dialog. The sentinel format is: "UNCOMMITTED_WORK:<id>:<summary>" — the
+    // frontend parses the prefix, shows a warning, and re-invokes with force_fresh=true
+    // if the operator confirms. Never silently destroy work.
     if ps.fresh_from_main {
         if let Some(w) = wt.as_ref() {
+            if !ps.force_fresh {
+                // Check for uncommitted changes before the destructive reset.
+                let status_out = std::process::Command::new("git")
+                    .args(["status", "--porcelain"])
+                    .current_dir(&w.root)
+                    .output();
+                if let Ok(out) = status_out {
+                    let lines = String::from_utf8_lossy(&out.stdout);
+                    let count = lines.lines().count();
+                    if count > 0 {
+                        // Return sentinel — frontend will confirm + re-invoke with force_fresh.
+                        let summary = lines.lines().take(3)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        return Err(format!(
+                            "UNCOMMITTED_WORK:{}:{} uncommitted change(s) in {}. First entries: {}",
+                            ps.id, count, w.root.display(), summary
+                        ));
+                    }
+                }
+            }
             freshen_worktree(w, "main")
                 .map_err(|e| format!("freshen worktree to main failed: {e}"))?;
         }
@@ -1012,6 +1044,14 @@ fn spawn_workspace(
     // model-at-spawn: optional per-pane model override (verbatim CLI model flag).
     // Optional/additive like role — older call sites spawn on the account default.
     model: Option<String>,
+    // L4b / 07-03 (D41): opt-in flag — when true, freshen the REUSED worktree back to
+    // `main` before the agent starts (Bridge auto-spawn with "Fresh from main" toggle).
+    // Optional/additive — old call sites omit it (defaults false → byte-identical).
+    fresh_from_main: Option<bool>,
+    // L4b: override the uncommitted-work guard. The backend returns `UNCOMMITTED_WORK:…`
+    // when fresh_from_main=true but the worktree is dirty; the frontend confirms with the
+    // operator, then re-invokes with force_fresh=true to proceed with the destructive reset.
+    force_fresh: Option<bool>,
 ) -> Result<SpawnResult, String> {
     let is_reopen = resume.unwrap_or(false);
     let already_live = state.sups.lock().unwrap().contains_key(&id);
@@ -1045,7 +1085,8 @@ fn spawn_workspace(
                     resume: false,
                     role,
                     enqueued_at: now_millis(),
-                    fresh_from_main: false,
+                    fresh_from_main: fresh_from_main.unwrap_or(false),
+                    force_fresh: force_fresh.unwrap_or(false),
                     require_worktree: false,
                     is_worker: false,
                     extra_dirs: vec![],
@@ -1072,7 +1113,8 @@ fn spawn_workspace(
             resume: is_reopen,
             role,
             enqueued_at: now_millis(),
-            fresh_from_main: false,
+            fresh_from_main: fresh_from_main.unwrap_or(false),
+            force_fresh: force_fresh.unwrap_or(false),
             require_worktree: false,
             is_worker: false,
             extra_dirs: vec![],
@@ -8414,6 +8456,7 @@ fn ensure_loop_parent_pane(app: &tauri::AppHandle, cfg: &LoopConfig) -> Result<S
         role: None,
         enqueued_at: now_millis(),
         fresh_from_main: false,
+        force_fresh: false,
         require_worktree: true,
         is_worker: false,
         extra_dirs: vec![],
