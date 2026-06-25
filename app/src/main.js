@@ -7693,6 +7693,93 @@ function renderWorkers() {
   // layout PER CARD; batching all appends first costs a single layout flush total.
   for (const f of feeds) f.scrollTop = f.scrollHeight;
   dgUpdateStop(); // P1.6: keep the Stop button's enabled state in sync
+
+  // 16-T3: COMPLETION DIGEST — surface the most recent run's outcome here in the
+  // Delegations panel instead of typing it into the parent pane's PTY input.
+  // A run completion is a RARE event (once per delegation), not a per-tick stream,
+  // so this is rendered as a static card below the live workers section.
+  // We pick the newest completed run that has a non-empty digest; if there's none
+  // (no run has finished yet, or history is cleared) the block is silently omitted.
+  dgRenderCompletionDigest(host);
+}
+
+// 16-T3: build and append a completion digest card into `host` for the most recently
+// finished run (newest by ts, must have a digest). Called at the tail of renderWorkers
+// so it appears below the live workers feed — visible without leaving the Delegations
+// panel — after each delegation run finishes.
+function dgRenderCompletionDigest(host) {
+  if (!dgRuns.size) return;
+  // Sort descending by run timestamp; take the first entry that carries a digest.
+  const sorted = [...dgRuns.entries()].sort((a, b) => dgRunTs(b[0], b[1]) - dgRunTs(a[0], a[1]));
+  const entry = sorted.find(([, r]) => typeof r.digest === "string" && r.digest);
+  if (!entry) return;
+  const [runId, run] = entry;
+
+  const ux = dgVerdictUx((run.verdict || "").toLowerCase());
+  const v = (run.verdict || "").toLowerCase();
+  const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory";
+
+  const sec = document.createElement("div");
+  sec.className = "dg-section";
+  sec.textContent = "Last run — completion digest";
+  host.appendChild(sec);
+
+  const card = document.createElement("div");
+  card.className = "dg-result" + (known ? " " + v : "");
+  card.title = runId; // run id on hover for the operator
+
+  // verdict pill + relative time on one head row
+  const cardHead = document.createElement("div");
+  cardHead.className = "dg-result-head";
+  const verd = document.createElement("span");
+  verd.className = "dg-verdict " + (known ? v : "unknown");
+  verd.textContent = ux.pill;
+  cardHead.appendChild(verd);
+  if (run.ts_ms) {
+    const when = document.createElement("span");
+    when.className = "dg-row-when";
+    when.textContent = dgRelTime(run.ts_ms);
+    cardHead.appendChild(when);
+  }
+  card.appendChild(cardHead);
+
+  // the full digest line (monospace, pre-wrap) — the exact text the backend composed,
+  // surfaced HERE instead of being typed into the parent PTY. Never innerHTML.
+  const dig = document.createElement("div");
+  dig.className = "dg-result-digest";
+  dig.textContent = run.digest;
+  card.appendChild(dig);
+
+  // plain-language verdict meaning — same text the History panel shows on expand
+  const mean = document.createElement("div");
+  mean.className = "dg-result-mean";
+  mean.textContent = ux.mean;
+  card.appendChild(mean);
+
+  // action row: Open report / Open PR (same helpers the History panel uses)
+  if (run.path || run.pr_url) {
+    const foot = document.createElement("div");
+    foot.className = "dg-result-foot";
+    if (run.path) {
+      const openBtn = document.createElement("button");
+      openBtn.className = "dg-open";
+      openBtn.type = "button";
+      openBtn.textContent = "Open report ↗";
+      openBtn.addEventListener("click", () => dgOpenResult(run.path));
+      foot.appendChild(openBtn);
+    }
+    if (run.pr_url) {
+      const prBtn = document.createElement("button");
+      prBtn.className = "dg-open";
+      prBtn.type = "button";
+      prBtn.textContent = "Open PR ↗";
+      prBtn.addEventListener("click", () => dgOpenPR(run.pr_url));
+      foot.appendChild(prBtn);
+    }
+    card.appendChild(foot);
+  }
+
+  host.appendChild(card);
 }
 
 // #dg-empty shows only when there are NO live workers (Delegations is workers-only now; past runs
@@ -8161,7 +8248,8 @@ if (tauriEvent && tauriEvent.listen) {
   });
   // P0.2: run-level completion — ONE event per delegation after synthesis. Carries the verdict
   // (lowercase pass|hold|reject), the REAL written path (final.md | final.HELD.md), and the
-  // parent-pane digest → drives the completion card. Inert in a default build (the backend only
+  // completion digest → drives the Delegations completion card (16-T3: digest is shown HERE,
+  // never typed into the parent pane's PTY). Inert in a default build (the backend only
   // emits this behind cfg(feature="delegate-live")).
   tauriEvent.listen("delegate-run-result", (e) => {
     const p = e && e.payload;
@@ -8170,6 +8258,10 @@ if (tauriEvent && tauriEvent.listen) {
     dgRuns.set(p.run_id, {
       verdict: typeof p.verdict === "string" ? p.verdict : "",
       path: typeof p.path === "string" ? p.path : "",
+      // 16-T3: digest is now DISPLAYED IN THE DELEGATIONS PANEL by dgRenderCompletionDigest.
+      // It was previously written to the parent pane's PTY input (say_back in lib.rs) which
+      // caused it to be submitted as an agent prompt. The backend no longer calls say_back for
+      // the completion digest; the payload field here is the sole consumer.
       digest: typeof p.digest === "string" ? p.digest : "",
       // Phase 3: present only when a shipped run opened a PR (null/absent otherwise).
       pr_url: typeof p.pr_url === "string" ? p.pr_url : "",
@@ -8195,10 +8287,20 @@ if (tauriEvent && tauriEvent.listen) {
     // spoken completion (continuous-monitoring ask): the flywheel verdict, hands-free.
     announce(`Flywheel run finished — verdict ${p.verdict || "unknown"}${p.pr_url ? ". A pull request was opened." : "."}`);
     // A run completed → accordion-expand THIS run (newest), collapsing the rest. Re-render the
-    // History panel (new row) if open, and the Delegations panel (finishing worker → done) if open.
+    // History panel (new row) if open.
     dgExpandedId = p.run_id;
     if (historyEl && !historyEl.classList.contains("hidden")) renderHistory();
-    if (delegationsEl && !delegationsEl.classList.contains("hidden")) renderWorkers();
+    // 16-T3: surface the completion digest in the Delegations panel. If it is already open,
+    // re-render it (dgRenderCompletionDigest runs at the tail of renderWorkers). If it is
+    // CLOSED, open it — the operator fired this delegation and deserves to see the outcome
+    // without having to hunt for the toolbar button (same logic as dgMaybeAutoOpen at run START).
+    if (delegationsEl) {
+      if (delegationsEl.classList.contains("hidden")) {
+        openDelegations(); // opens + calls renderDelegations which calls renderWorkers
+      } else {
+        renderWorkers();   // already open — refresh to paint the completion card
+      }
+    }
     dgUpdateBadge();
   });
 }
