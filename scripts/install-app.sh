@@ -204,8 +204,20 @@ echo "==> installed v$VER"
 # conflict if the prod plist is already loaded. A separate dev-daemon plist is
 # out of scope (daemon is a prod-path feature; dev smoke-testing uses the stub
 # main.rs which exits immediately).
-if [[ "$TESTING" != "1" ]]; then
-  _DAEMON_BINARY="$DEST/Contents/MacOS/agent-teams-daemon"
+_DAEMON_BINARY="$DEST/Contents/MacOS/agent-teams-daemon"
+if [[ "$TESTING" == "1" ]]; then
+  : # --testing dev variant: no daemon plist (see the note above)
+elif [[ ! -x "$_DAEMON_BINARY" ]]; then
+  # GATED-OFF (security review): the daemon binary is intentionally ABSENT from
+  # tauri.conf externalBin, so it is NEVER bundled. Registering its LaunchAgent anyway is
+  # pure downside — on `launchctl bootstrap`, launchd binds SockPathName (the SAME
+  # agent-teams-mcp.sock the running app's MCP server binds → a socket-ownership race) yet
+  # could never exec the missing binary. Register the LaunchAgent ONLY when the binary
+  # actually exists in the bundle (i.e. the daemon feature was intentionally turned ON and
+  # added to externalBin). Until role-inversion socket handover lands this is always
+  # skipped — keeping the daemon gated OFF at the launchd layer too, not just at bundling.
+  echo "==> daemon binary not bundled (gated OFF) — skipping daemon LaunchAgent registration"
+else
   _DAEMON_STATE_DIR="${AGENT_TEAMS_STATE_DIR:-$HOME/Library/Application Support/agent-teams}"
   # Socket path mirrors agent_teams_core::socket_path: state_root-sibling named
   # agent-teams-mcp.sock. state_root itself is state_dir/agent-teams (the nested dir
