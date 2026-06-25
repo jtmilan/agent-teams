@@ -14,6 +14,7 @@ import { benchmarkRows, fmtDur as benchDur, fmtCost as benchCost } from "./bench
 import { allLivePanes } from "./bridge-panes.js";
 import { initialChat, chatReduce, classifyInput, formatRoleBadge } from "./bridge-chat-core.js";
 import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
+import { isPaneSettled } from "./bridge-settle.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -5814,12 +5815,21 @@ async function pollBridgeReady() {
       let settledCount = 0;
       let allSettled = rows.length > 0;
       let anyOutput = false;
+      // 07-T3: build the code-wave set once per poll tick; a pane is code-wave when
+      // bridgeCodePaneIds is non-empty AND the pane id is in that set. This is false for
+      // single-wave runs (bridgeCodePaneIds is []) and for verify-wave panes (not in the
+      // set). The commit gate in isPaneSettled is only enforced for code-wave panes.
+      const codeWaveSet = bridgeCodePaneIds.length
+        ? new Set(bridgeCodePaneIds)
+        : null;
       for (const r of rows) {
-        const stable = r.bytes > 0 && bridgeReadyPrev[r.id] === r.bytes;
         if (r.bytes > 0) anyOutput = true;
-        let settled = r.dead
-          ? (r.bytes === 0 || stable)               // corpse: nothing, or a stable (non-truncating) doc
-          : (r.bytes > 0 && r.complete && stable);   // live: complete report + size-stable
+        // 07-T3: use the shared pure predicate (bridge-settle.js). For code-wave panes in
+        // a two-wave run this additionally requires r.committed (≥1 commit on the branch),
+        // preventing premature assembly when the agent writes "## BOUNDARIES" before
+        // completing its `git commit`.
+        const isCodeWave = codeWaveSet !== null && codeWaveSet.has(r.id);
+        const settled = isPaneSettled(r, bridgeReadyPrev[r.id] ?? 0, isCodeWave);
         // live per-pane chip (open modal only — setPaneState no-ops when the row is absent)
         if (r.dead) {
           setPaneState(r.id, r.bytes > 0 ? "✗ died (partial report)" : "✗ dead", "bad");
@@ -5829,6 +5839,10 @@ async function pollBridgeReady() {
           setPaneState(r.id, "✓ report", "ok");
           announcePaneOnce(r.id, "done", `${paneHarnessName(r.id)} finished its report.`);
         }
+        // 07-T3: code-wave pane wrote its report (complete + stable) but the commit has
+        // not landed yet — surface "committing…" so the operator doesn't see a stale
+        // "writing report…" chip when the agent is actually running `git commit`.
+        else if (isCodeWave && r.complete && r.bytes > 0 && bridgeReadyPrev[r.id] === r.bytes && !r.committed) setPaneState(r.id, "committing…");
         else if (r.bytes > 0) setPaneState(r.id, "writing report…");
         else {
           // No report bytes at all: stall detection. quiet = time since the pane last
