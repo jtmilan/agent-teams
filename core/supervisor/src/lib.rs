@@ -1880,6 +1880,18 @@ mod tests {
         assert_eq!(ring.recent(), b.retained());
         assert_eq!(ring.recent(), b"abcdef");
 
+        // in the HYSTERESIS window → buf.len() > cap but <= cap + cap/2, so compaction
+        // has NOT yet fired and the whole over-cap window is still retained. recent_ring()
+        // builds a ByteRing::with_capacity(buf.len()) and the push hits the
+        // `bytes.len() >= cap` branch (clear + extend the whole tail). recent() must STILL
+        // equal the full retained window — the snapshot is never lossy inside this window.
+        let mut b = PaneBuffer::new(8);
+        b.push(b"abcdefghij"); // 10 bytes: > cap(8) but <= 12 → no compaction
+        assert_eq!(b.retained(), b"abcdefghij", "no compaction inside the hysteresis window");
+        let ring = b.recent_ring();
+        assert_eq!(ring.recent(), b"abcdefghij");
+        assert_eq!(ring.recent(), b.retained());
+
         // after a compaction dropped the front → recent() is the retained TAIL only
         let mut b = PaneBuffer::new(8);
         b.push(b"abcdefghijklm"); // compacts → retained "fghijklm" (base 5)
@@ -1892,6 +1904,48 @@ mod tests {
             String::from_utf8_lossy(&ring.recent()).to_string(),
             "fghijklm"
         );
+    }
+
+    /// 08-T4: drive the EXACT `Supervisor::snapshot` read chain — lock the
+    /// `Arc<Mutex<PaneBuffer>>`, go through `recent_ring().recent()`, lossy-decode —
+    /// without a PTY. `Supervisor::snapshot` owns nothing but `self.output` for this
+    /// read, so replicating the expression over a hand-built buffer proves the new
+    /// ByteRing route end-to-end (the live-PTY pty.rs tests only cover it incidentally).
+    #[test]
+    fn snapshot_read_chain_through_mutex_matches_recent_ring() {
+        let output = Arc::new(Mutex::new(PaneBuffer::new(8)));
+        output.lock().unwrap().push(b"abcdefghijklm"); // compacts → tail "fghijklm"
+
+        // the exact body of Supervisor::snapshot()
+        let snap = output
+            .lock()
+            .map(|o| String::from_utf8_lossy(&o.recent_ring().recent()).to_string())
+            .unwrap_or_default();
+        assert_eq!(snap, "fghijklm");
+
+        // empty buffer → empty snapshot (the cold-reattach-before-output case)
+        let empty = Arc::new(Mutex::new(PaneBuffer::new(8)));
+        let snap = empty
+            .lock()
+            .map(|o| String::from_utf8_lossy(&o.recent_ring().recent()).to_string())
+            .unwrap_or_default();
+        assert_eq!(snap, "");
+
+        // a poisoned lock is recovered to the empty default (matches snapshot's
+        // .unwrap_or_default()), never a panic.
+        let poisoned = Arc::new(Mutex::new(PaneBuffer::new(8)));
+        poisoned.lock().unwrap().push(b"xyz");
+        let p2 = poisoned.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = p2.lock().unwrap();
+            panic!("poison it");
+        })
+        .join();
+        let snap = poisoned
+            .lock()
+            .map(|o| String::from_utf8_lossy(&o.recent_ring().recent()).to_string())
+            .unwrap_or_default();
+        assert_eq!(snap, "", "poisoned lock → default empty (snapshot never panics)");
     }
 
     /// The compaction cut never lands mid-codepoint: it advances over UTF-8

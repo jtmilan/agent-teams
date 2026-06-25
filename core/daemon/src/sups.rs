@@ -27,6 +27,18 @@
 //! the lock, then do the slow work) are expressed by returning the handle FROM the
 //! closure — exactly as `read_output_delta` already does. A poisoned lock is
 //! recovered (`into_inner`) rather than panicking a command thread.
+//!
+//! ## Closures MUST NOT panic under the guard
+//!
+//! Because [`with_mut`](DaemonSups::with_mut) / [`with_map_mut`](DaemonSups::with_map_mut)
+//! run the closure WHILE the inner `Mutex` guard is alive, a closure that PANICS
+//! mid-mutation poisons the lock and can leave the map partially updated (e.g. a batch
+//! role-set that set some panes and not others). `guard()` recovers the poison
+//! (`into_inner`) so the next caller still gets the data, but a half-applied batch is
+//! silent. Therefore closures passed to these accessors MUST be panic-free: prefer
+//! returning a `Result` for any fallible step (as the write path does — `write_all`
+//! errors map to `Err`, never an unwind). If a future closure needs a heavy allocation
+//! (which can OOM-panic), build the data OUTSIDE the closure and pass it in.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -251,6 +263,26 @@ mod tests {
         });
         dead.sort();
         assert_eq!(dead, vec!["ws-2".to_string()]);
+
+        // mutations made THROUGH the &mut handle must persist past the closure. Flip a
+        // field (the set_pane_roles shape) and remove an entry (the dead-pane retain
+        // sweep) and assert the map state survives.
+        s.with_map_mut(|m| {
+            m.get_mut("ws-2").unwrap().alive = true;
+        });
+        assert_eq!(s.with_snapshot("ws-2", |p| p.alive), Some(true), "field mutation persisted");
+
+        // retain only live panes (now all three are alive) → no removals
+        s.with_map_mut(|m| m.retain(|_, p| p.alive));
+        assert_eq!(s.count_live(), 3, "all live → retain keeps all");
+
+        // mark ws-1 dead, then retain → ws-1 is dropped through the &mut handle
+        s.with_map_mut(|m| {
+            m.get_mut("ws-1").unwrap().alive = false;
+        });
+        s.with_map_mut(|m| m.retain(|_, p| p.alive));
+        assert_eq!(s.count_live(), 2, "dead-pane retain removed ws-1");
+        assert!(!s.contains("ws-1"), "ws-1 removal persisted past the closure");
     }
 
     #[test]

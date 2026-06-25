@@ -641,6 +641,15 @@ The sidecar (`agent-teams-mcp`) currently dials the app's socket. With Sub-build
 
 **Why this matters:** On a default install, `allow_mutations=false`. If `list_live` and `attach` were behind this gate, a relaunched GUI could never re-attach on the default config. The read-side ops must bypass `allow_mutations`.
 
+### G.2 Write-Path Input Hardening (REQUIRED on `SendInput`)
+
+The euid + `allow_mutations` gates are *who-may-write* checks. They do NOT sanitize the *payload*. Inside the same-user trust boundary, the GUI's `write_to_pane` still applies two payload defenses that the daemon's `handle_write_to_pane` (08-T4) does NOT — it writes raw bytes after the D30 `is_alive` gate. The accept loop MUST replicate both BEFORE calling `handle_write_to_pane`, or lift them into `agent_teams_core` for shared reuse:
+
+- **AC-WRITE-1 (normalize):** The accept loop MUST apply `normalize_input` (reject interior `\n`/`\r` and any control character; append the single submit `\r`) to every `SendInput.text` before `handle_write_to_pane`. Without it a same-user MCP client could inject a second TUI line (sneak an extra "yes") or drive the TUI via ESC/Ctrl-C/tab/DEL — the exact Model-A "literal single-line text only" defense (security review A.4 / D38). Non-normalizable input → `BAD_REQUEST`, never written.
+- **AC-WRITE-2 (split-submit):** For `harness_needs_split_submit` harnesses (every interactive agent TUI; only bash is exempt) the body and the lone `\r` MUST be SEPARATE PTY writes with a per-harness, payload-scaled settle between them (`split_settle_ms`). A single glued write is swallowed mid-paste by the Ink/paste-burst coalescers — the original bug this was built to fix. Either port the GUI's two-phase `write_to_pane` body or add a `handle_split_write` companion gated identically.
+
+Both `normalize_input` and `harness_needs_split_submit`/`split_settle_ms` currently live only in `app/src-tauri/src/lib.rs`. Preferred: move them into `agent_teams_core` so the GUI and the daemon accept loop share ONE implementation (no second write path drifting from the first).
+
 ---
 
 ## PART H: IDLE SHUTDOWN & PANE LIVENESS
