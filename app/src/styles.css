@@ -86,6 +86,205 @@
   font-size: 13px;
   letter-spacing: 0.005em;
 }
+
+/* ============================================================
+   THEMEABLE SKINS — html[data-skin="<name>"] token overrides.
+   The whole app keys off the :root custom properties above, so
+   re-declaring the SAME token names under an html[data-skin]
+   attribute re-skins every component at once. No-attribute =
+   the default Nothing skin (untouched). Each block restates the
+   FULL token set (sourced from the exploration mockups' :root)
+   plus the few app tokens the mockups omit (--display, --focus,
+   --scrim, --attention-bg-hover, --shadow-toast).
+   Decorative flourishes are scoped under their own selector and
+   never leak to the default look.
+   Fonts (Sora / Fraunces / VT323 / Inter / JetBrains Mono / IBM
+   Plex Mono / etc.) are bundled via @font-face by a teammate —
+   referenced here with sensible system fallbacks.
+   ============================================================ */
+
+/* ---- AURORA — deep indigo base, soft corner aurora glows, glass
+   surfaces, pink→violet→blue brand. Sora display / system ui /
+   JetBrains Mono. ---- */
+html[data-skin="aurora"] {
+  --bg:#0a0b14; --panel:#10121f; --elevated:#161a2b; --overlay:#1d2336;
+  --line:#262c42; --line-strong:#3a4262; --hairline-hi:#3a4570;
+  --fg:#e4e9f5; --fg-secondary:#a9b3cc; --muted:#7d869f; --disabled:#565f78;
+  --display:#ffffff;
+
+  --accent:#ff5d9e; --accent-hover:#ff7cb0; --accent-strong:#e23e86; --on-accent:#1b0510;
+  --accent-subtle:rgba(255,93,158,0.15);
+
+  --brand-1:#ff5d9e; --brand-2:#a855f7; --brand-3:#6d8bff;
+  --grad-brand:linear-gradient(135deg,var(--brand-1) 0%,var(--brand-2) 100%);
+  --grad-brand-tri:linear-gradient(120deg,var(--brand-1) 0%,var(--brand-2) 52%,var(--brand-3) 100%);
+  --grad-brand-soft:linear-gradient(135deg,color-mix(in srgb,var(--brand-1) 22%,transparent),color-mix(in srgb,var(--brand-2) 20%,transparent));
+  --on-brand:#ffffff;
+  --glow-accent:0 0 0 1px color-mix(in srgb,var(--brand-1) 44%,transparent),0 8px 30px -6px color-mix(in srgb,var(--brand-2) 62%,transparent),inset 0 1px 0 rgba(255,255,255,.20);
+
+  --need:#ffb340; --need-strong:#ffc266; --on-attention:#1a1205;
+  --success:#3fe39a; --danger:#ff6b6b; --warning:#f6c453; --info:#5cc8ff;
+
+  --bg-hover:rgba(40,46,72,.45); --selected:rgba(168,85,247,.12);
+  --attention-bg:rgba(255,179,64,.10); --attention-bg-hover:rgba(255,179,64,.16);
+
+  --scrim:rgba(6,7,14,.72);
+  --focus:var(--display);
+  --shadow-modal:0 1px 0 rgba(255,255,255,.07) inset,0 24px 60px -12px rgba(0,0,0,.72),0 4px 16px rgba(0,0,0,.5);
+  --shadow-toast:0 1px 0 rgba(255,255,255,.06) inset,0 10px 30px -12px rgba(0,0,0,.7),0 2px 8px -4px rgba(0,0,0,.5);
+
+  --font-ui:-apple-system,"SF Pro Text","Inter",system-ui,sans-serif;
+  --font-mono:"JetBrains Mono","SF Mono",Menlo,Monaco,monospace;
+  --font-display:"Sora",-apple-system,system-ui,sans-serif;
+  --fw-regular:400; --fw-medium:500; --fw-semibold:600;
+}
+/* aurora flourish: soft corner aurora glows behind the terminal canvas */
+html[data-skin="aurora"] #terminal { position: relative; }
+html[data-skin="aurora"] #terminal::before {
+  content: ""; position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  background:
+    radial-gradient(900px 620px at 99% -10%, color-mix(in srgb,var(--brand-1) 24%,transparent) 0%, transparent 58%),
+    radial-gradient(840px 660px at -8% 112%, color-mix(in srgb,var(--brand-2) 22%,transparent) 0%, transparent 56%),
+    radial-gradient(700px 520px at 60% -16%, color-mix(in srgb,var(--brand-3) 14%,transparent) 0%, transparent 60%);
+}
+html[data-skin="aurora"] #terminal > * { position: relative; z-index: 1; }
+
+/* ---- ATELIER — warm editorial, LIGHT. Paper bg, dark ink, burnt-
+   orange accent. The token swap flips the whole app to light.
+   Fraunces serif display / Inter ui / IBM Plex Mono. ---- */
+html[data-skin="atelier"] {
+  --bg:#f6f4ee; --panel:#ffffff; --elevated:#fbfaf6; --overlay:#f1eee5;
+  --line:#e6e1d6; --line-strong:#d6d0c2; --hairline-hi:#efece3;
+  --fg:#1c1a16; --fg-secondary:#6b665c; --muted:#9a9488; --disabled:#b7b1a4;
+  --display:#000000;
+
+  --accent:#c8551f; --accent-hover:#e0641f; --accent-strong:#a8430f; --on-accent:#ffffff;
+  --accent-subtle:rgba(200,85,31,0.12);
+
+  --brand-1:#c8551f; --brand-2:#2f4a8f; --brand-3:#b97a3c;
+  --grad-brand:linear-gradient(135deg,var(--accent) 0%,var(--accent-strong) 100%);
+  --grad-brand-tri:linear-gradient(120deg,var(--brand-1) 0%,var(--brand-2) 100%);
+  --grad-brand-soft:linear-gradient(135deg,color-mix(in srgb,var(--accent) 8%,transparent),color-mix(in srgb,var(--brand-3) 8%,transparent));
+  --on-brand:#ffffff;
+  --glow-accent:0 0 0 1px color-mix(in srgb,var(--accent) 32%,transparent),0 1px 2px rgba(0,0,0,.05);
+
+  --need:#c8851f; --need-strong:#b5751a; --on-attention:#ffffff;
+  --success:#3c7d52; --danger:#b23b2e; --warning:#c8851f; --info:#2f4a8f;
+
+  --bg-hover:#f1eee5; --selected:#fbf2ea;
+  --attention-bg:#fbf2e1; --attention-bg-hover:#f6ead0;
+
+  --scrim:rgba(28,26,22,.32);
+  --focus:var(--accent);
+  --shadow-modal:0 1px 2px rgba(0,0,0,.05),0 8px 28px -12px rgba(28,26,22,.18);
+  --shadow-toast:0 1px 2px rgba(0,0,0,.05),0 6px 20px -10px rgba(28,26,22,.16);
+
+  --font-ui:"Inter",-apple-system,system-ui,sans-serif;
+  --font-mono:"IBM Plex Mono","SF Mono",Menlo,Monaco,monospace;
+  --font-display:"Fraunces",Georgia,"Times New Roman",serif;
+  --fw-regular:400; --fw-medium:500; --fw-semibold:600;
+}
+/* atelier flourish: faint paper-grain dot field (light only) */
+html[data-skin="atelier"] body {
+  background-image: radial-gradient(color-mix(in srgb,var(--fg) 4%,transparent) .5px, transparent .5px);
+  background-size: 22px 22px;
+}
+
+/* ---- PHOSPHOR — black-green CRT terminal. Mono everything, VT323
+   pixel display. JetBrains Mono ui+mono. ---- */
+html[data-skin="phosphor"] {
+  --bg:#050705; --panel:#070b08; --elevated:#0b110d; --overlay:#101a13;
+  --line:#143a23; --line-strong:#1d5232; --hairline-hi:#1a4a2c;
+  --fg:#8fdcb0; --fg-secondary:#6fb88c; --muted:#4f6b58; --disabled:#385041;
+  --display:#d6ffe9;
+
+  --accent:#33ff99; --accent-hover:#5bffae; --accent-strong:#16e07d; --on-accent:#021008;
+  --accent-subtle:rgba(51,255,153,0.14);
+
+  --brand-1:#33ff99; --brand-2:#2bd97f; --brand-3:#1fae64;
+  --grad-brand:linear-gradient(135deg,var(--brand-1) 0%,var(--brand-2) 100%);
+  --grad-brand-tri:linear-gradient(120deg,var(--brand-1) 0%,var(--brand-2) 55%,var(--brand-3) 100%);
+  --grad-brand-soft:linear-gradient(135deg,color-mix(in srgb,var(--brand-1) 12%,transparent),color-mix(in srgb,var(--brand-2) 12%,transparent));
+  --on-brand:#021008;
+  --glow-accent:0 0 0 1px color-mix(in srgb,var(--brand-1) 55%,transparent),0 0 14px -2px color-mix(in srgb,var(--brand-1) 60%,transparent);
+
+  --need:#ffb000; --need-strong:#ffc24d; --on-attention:#180e00;
+  --success:#33ff99; --danger:#ff5555; --warning:#ffb000; --info:#4fd6ff;
+
+  --bg-hover:#0e1711; --selected:#0f2117;
+  --attention-bg:color-mix(in srgb,#ffb000 9%,#050705); --attention-bg-hover:color-mix(in srgb,#ffb000 14%,#050705);
+
+  --scrim:rgba(2,7,4,.78);
+  --focus:var(--accent);
+  --shadow-modal:0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent),0 18px 50px -10px rgba(0,0,0,.85),0 0 40px -12px color-mix(in srgb,var(--accent) 35%,transparent);
+  --shadow-toast:0 0 0 1px color-mix(in srgb,var(--accent) 22%,transparent),0 0 28px -10px color-mix(in srgb,var(--accent) 35%,transparent);
+
+  --font-ui:"JetBrains Mono","IBM Plex Mono","SF Mono",Menlo,monospace;
+  --font-mono:"JetBrains Mono","IBM Plex Mono","SF Mono",Menlo,monospace;
+  --font-display:"VT323","JetBrains Mono",monospace;
+  --fw-regular:400; --fw-medium:500; --fw-semibold:600;
+}
+/* phosphor flourish: faint CRT scanlines over the whole surface */
+html[data-skin="phosphor"] body::after {
+  content: ""; position: fixed; inset: 0; z-index: 9998; pointer-events: none;
+  background: repeating-linear-gradient(0deg, rgba(51,255,153,.035) 0 1px, transparent 1px 3px);
+  mix-blend-mode: screen;
+}
+
+/* ---- PRECISION — cool near-black, single indigo accent, depth via
+   1px borders not shadows. Inter ui+display / JetBrains Mono mono. ---- */
+html[data-skin="precision"] {
+  --bg:#08090c; --panel:#0c0e13; --elevated:#13161d; --overlay:#191d26;
+  --line:#1c2029; --line-strong:#2a2f3a; --hairline-hi:#2a2f3a;
+  --fg:#e6e8ec; --fg-secondary:#9aa0ab; --muted:#636a76; --disabled:#474d58;
+  --display:#ffffff;
+
+  --accent:#7c6cff; --accent-hover:#9385ff; --accent-strong:#6a58f5; --on-accent:#ffffff;
+  --accent-subtle:rgba(124,108,255,0.14);
+
+  --brand-1:#7c6cff; --brand-2:#7c6cff; --brand-3:#9385ff;
+  --grad-brand:linear-gradient(180deg,#8475ff 0%,#7363f5 100%);
+  --grad-brand-tri:linear-gradient(168deg,#ffffff 0%,#eef0f4 38%,#8b919e 100%);
+  --grad-brand-soft:linear-gradient(180deg,color-mix(in srgb,var(--accent) 14%,transparent),color-mix(in srgb,var(--accent) 7%,transparent));
+  --on-brand:#ffffff;
+  --glow-accent:0 0 0 1px color-mix(in srgb,var(--accent) 55%,transparent),0 4px 16px -6px color-mix(in srgb,var(--accent) 60%,transparent),inset 0 1px 0 rgba(255,255,255,.10);
+
+  --need:#e0a153; --need-strong:#eeb869; --on-attention:#0c0e13;
+  --success:#3fce86; --danger:#ff6369; --warning:#e0a153; --info:#5cc8ff;
+
+  --bg-hover:#13161d; --selected:#15131f;
+  --attention-bg:color-mix(in srgb,#e0a153 10%,#08090c); --attention-bg-hover:color-mix(in srgb,#e0a153 15%,#08090c);
+
+  --scrim:rgba(8,9,12,.74);
+  --focus:var(--display);
+  --shadow-modal:0 24px 64px -16px rgba(0,0,0,.72),0 2px 8px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.05);
+  --shadow-toast:0 8px 24px -10px rgba(0,0,0,.6),0 1px 4px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.05);
+
+  --font-ui:"Inter",-apple-system,system-ui,sans-serif;
+  --font-mono:"JetBrains Mono","SF Mono",Menlo,Monaco,monospace;
+  --font-display:"Inter",-apple-system,system-ui,sans-serif;
+  --fw-regular:400; --fw-medium:500; --fw-semibold:600;
+}
+/* precision flourish: faint blueprint grid behind the terminal canvas */
+html[data-skin="precision"] #terminal {
+  background-image:
+    radial-gradient(900px 540px at 64% -16%, color-mix(in srgb,var(--accent) 9%,transparent), transparent 68%),
+    linear-gradient(rgba(255,255,255,.022) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.022) 1px, transparent 1px);
+  background-size: auto, 100% 32px, 32px 100%;
+}
+
+/* ---- SKIN PICKER tile (default-scoped helper for buildSettings) ----
+   A .count-tile variant carrying a color swatch chip so the picker
+   can preview each skin's accent. Lives in the default scope so it
+   renders identically regardless of which skin is active. ---- */
+.skin-tile { display: inline-flex; align-items: center; gap: var(--s-2); }
+.skin-tile .skin-swatch {
+  width: 12px; height: 12px; border-radius: 50%;
+  border: 1px solid var(--line-strong); flex: 0 0 auto;
+  background: var(--swatch, var(--accent));
+}
+
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 #app { display: flex; height: 100vh; }
 /* ---- global keyboard focus ring ---- */
@@ -3702,3 +3901,134 @@ label.modal-sub input[type="checkbox"]:focus-visible {
 
 /* kbd chip on the white primary pill — invert to dark-on-white (review fix) */
 .tbtn-primary .lc-kbd { background: transparent; color: var(--bg); border-color: rgba(0,0,0,.28); }
+
+/* ---- alt-skin fonts (Aurora/Atelier/Phosphor/Precision) — @font-face, local woff2 ---- */
+/* Alternate-skin fonts (latin subset only) — bundled locally.
+   Sora (Aurora), Fraunces + Inter + IBM Plex Mono (Atelier),
+   VT323 + IBM Plex Mono + JetBrains Mono (Phosphor),
+   Inter + JetBrains Mono (Precision).
+   Default Nothing fonts (Doto / Space Grotesk / Space Mono) are bundled elsewhere. */
+
+/* Fraunces — latin */
+@font-face {
+  font-family: 'Fraunces';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(/vendor/fonts/fraunces-400-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Fraunces';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url(/vendor/fonts/fraunces-600-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* IBM Plex Mono — latin */
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(/vendor/fonts/ibm-plex-mono-400-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url(/vendor/fonts/ibm-plex-mono-600-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* Inter — latin */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(/vendor/fonts/inter-400-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url(/vendor/fonts/inter-500-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url(/vendor/fonts/inter-600-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url(/vendor/fonts/inter-700-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* JetBrains Mono — latin */
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(/vendor/fonts/jetbrains-mono-400-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url(/vendor/fonts/jetbrains-mono-700-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* Sora — latin */
+@font-face {
+  font-family: 'Sora';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(/vendor/fonts/sora-400-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Sora';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url(/vendor/fonts/sora-700-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Sora';
+  font-style: normal;
+  font-weight: 800;
+  font-display: swap;
+  src: url(/vendor/fonts/sora-800-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* VT323 — latin */
+@font-face {
+  font-family: 'VT323';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(/vendor/fonts/vt323-400-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}

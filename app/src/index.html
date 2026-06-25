@@ -9,6 +9,19 @@
          CDN runtime dependency removed (was fonts.googleapis.com css2 + 2 preconnects). -->
     <link rel="stylesheet" href="/vendor/xterm.css" />
     <link rel="stylesheet" href="/styles.css" />
+    <!-- skin bootstrap (pre-paint) — sets html[data-skin] before first paint so a persisted /
+         deep-linked skin doesn't flash the default. Mirrors the SKINS allowlist in main.js,
+         which re-confirms idempotently on load. -->
+    <script>
+      (function () {
+        try {
+          var allow = ["aurora", "atelier", "phosphor", "precision"];
+          var q = new URLSearchParams(location.search).get("skin");
+          var s = q || localStorage.getItem("at_skin") || "";
+          if (allow.indexOf(s) !== -1) document.documentElement.dataset.skin = s;
+        } catch (e) {}
+      })();
+    </script>
     <!-- P5 (unified-engine §3.6/§3.10) smart-PR-review + CRAP-delta surface. READ-ONLY display
          in the run-result detail; absent on advisory/old runs (degrades gracefully → nothing
          rendered). Kept here (not styles.css) because P5 edits are scoped to main.js + index.html. -->

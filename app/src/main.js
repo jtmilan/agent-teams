@@ -84,12 +84,95 @@ const _cssVar = (name, fallback) => {
   try { return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback; }
   catch (_) { return fallback; }
 };
-const TERM_THEME = { background: _cssVar("--bg", "#000000"), foreground: _cssVar("--fg", "#E8E8E8") };
+// xterm theme is no longer a frozen const — a skin change rewrites :root tokens, so the
+// theme must be recomputed FRESH from the current computed --bg/--fg on every (re)theme.
+// computeTermTheme() is the single source of truth: used at terminal-creation time (so a
+// new pane honors the active skin) AND on a live skin switch (re-themes every session).
+// Always returns a COMPLETE theme (background + foreground guaranteed) so xterm can never
+// be handed a half-object and blank the pane.
+function computeTermTheme() {
+  return {
+    background: _cssVar("--bg", "#000000"),
+    foreground: _cssVar("--fg", "#E8E8E8"),
+  };
+}
+
+// ---- Themeable skins (data-skin token sets) -------------------------------------------
+// The whole look is driven by :root CSS custom properties; styles.css ships per-skin
+// overrides under html[data-skin="…"]. Switching skins = swapping that attribute. Nothing
+// is the default and is expressed as the BARE :root (no data-skin attribute at all).
+const SKINS = ["nothing", "aurora", "atelier", "phosphor", "precision"];
+const SKIN_KEY = "at_skin";
+function isValidSkin(name) { return SKINS.includes(name); }
+// Active skin resolution order: (a) ?skin= URL param, (b) localStorage, (c) default nothing.
+function resolveBootSkin() {
+  try {
+    const q = new URLSearchParams(location.search).get("skin");
+    if (q && isValidSkin(q)) return q;
+  } catch (_) {}
+  try {
+    const ls = localStorage.getItem(SKIN_KEY);
+    if (ls && isValidSkin(ls)) return ls;
+  } catch (_) {}
+  return "nothing";
+}
+function currentSkin() {
+  const d = document.documentElement.dataset.skin;
+  return (d && isValidSkin(d)) ? d : "nothing";
+}
+// Apply WITHOUT persisting — used at boot. nothing → remove the attribute (bare :root).
+function applySkinAttr(name) {
+  const skin = isValidSkin(name) ? name : "nothing";
+  if (skin === "nothing") delete document.documentElement.dataset.skin;
+  else document.documentElement.dataset.skin = skin;
+}
+// Boot apply: resolve + set the attribute BEFORE the first render so the initial paint
+// (and the first terminal's theme) already reflects the active skin.
+applySkinAttr(resolveBootSkin());
+
+const TERM_THEME = computeTermTheme();
 // Terminal scrollback uses a SYSTEM monospace (not the Space Mono webfont): a font-display:swap
 // webfont swaps in AFTER first paint, forcing xterm to remeasure + repaint every pane (an N-pane
 // reflow storm at boot). System fonts resolve instantly → zero FOUT. The Nothing-OS look lives in
 // the UI chrome (--font-mono, untouched), not the agent scrollback. Override via --font-term.
 const TERM_FONT = _cssVar("--font-term", 'ui-monospace, "SF Mono", Menlo, Monaco, monospace');
+
+// Live skin switch: swap the data-skin attribute, persist, then RE-THEME every live
+// terminal. TERM_THEME was computed once at boot from the OLD tokens, so after a skin
+// change it's stale — each terminal must be handed a freshly-computed theme and forced to
+// repaint (DOM renderer via term.refresh; WebGL renderer via its own forced repaint), then
+// refit so nothing clips against the new metrics.
+function setSkin(name) {
+  const skin = isValidSkin(name) ? name : "nothing";
+  applySkinAttr(skin);
+  try {
+    if (skin === "nothing") localStorage.removeItem(SKIN_KEY);
+    else localStorage.setItem(SKIN_KEY, skin);
+  } catch (_) {}
+  // The :root tokens have changed — recompute ONCE and apply to every session's terminal.
+  const theme = computeTermTheme();
+  for (const id of Object.keys(sessions)) {
+    const s = sessions[id];
+    if (!s || !s.term) continue;
+    try {
+      s.term.options.theme = theme;
+      // DOM renderer: force a full repaint of every visible row with the new palette.
+      s.term.refresh(0, Math.max(0, s.term.rows - 1));
+      // WebGL renderer: the addon caches the theme on its GL atlas; clearTextureAtlas()
+      // (when present) invalidates it so the next frame re-rasterizes glyphs with the new
+      // colors. Fall back to a plain refresh otherwise — the refresh above already ran.
+      if (s.webgl && typeof s.webgl.clearTextureAtlas === "function") {
+        try { s.webgl.clearTextureAtlas(); } catch (_) {}
+      }
+    } catch (_) { /* one stubborn pane must never abort the rest of the re-theme */ }
+  }
+  // Token swaps can change font metrics / chrome sizing — refit + relayout so no pane clips.
+  try { relayout(); } catch (_) {}
+  for (const id of Object.keys(sessions)) {
+    try { fitSession(sessions[id], id); } catch (_) {}
+  }
+  return skin;
+}
 
 function newWsId() { return "ws" + (Date.now() % 100000) + "x" + wsSeq++; }
 // reverse lookup: which workspace owns a pane id
@@ -430,7 +513,9 @@ function ensureSession(id) {
     fontFamily: TERM_FONT,
     cursorBlink: true,
     scrollback: 5000,
-    theme: TERM_THEME,
+    // Fresh per-creation read (not the stale boot-time TERM_THEME const): a pane created
+    // AFTER a skin switch must honor the active skin's --bg/--fg.
+    theme: computeTermTheme(),
   });
   let fit = null;
   try { fit = new FitAddon(); term.loadAddon(fit); } catch (_) { fit = null; }
@@ -6400,6 +6485,40 @@ function buildSettings() {
   const h2 = document.createElement("h2");
   h2.textContent = "Settings";
   card.appendChild(h2);
+
+  // --- SKIN picker (re-skins the whole app by swapping html[data-skin]) ---
+  const skinLabel = document.createElement("div");
+  skinLabel.className = "br-section-label";
+  skinLabel.textContent = "SKIN";
+  card.appendChild(skinLabel);
+
+  const skinRow = document.createElement("div");
+  skinRow.id = "skin-row";
+  skinRow.className = "chip-row";
+  const SKIN_TILES = [
+    ["nothing", "Nothing"],
+    ["aurora", "Aurora"],
+    ["atelier", "Atelier"],
+    ["phosphor", "Phosphor"],
+    ["precision", "Precision"],
+  ];
+  const active = currentSkin();
+  for (const [name, display] of SKIN_TILES) {
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = "count-tile skin-tile" + (name === active ? " active" : "");
+    tile.dataset.skin = name;
+    tile.textContent = display;
+    tile.addEventListener("click", () => {
+      setSkin(name);
+      // Repaint the active marker live across the whole row.
+      for (const t of skinRow.querySelectorAll(".skin-tile")) {
+        t.classList.toggle("active", t.dataset.skin === name);
+      }
+    });
+    skinRow.appendChild(tile);
+  }
+  card.appendChild(skinRow);
 
   // --- subsection header ---
   const subLabel = document.createElement("div");
