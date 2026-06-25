@@ -233,6 +233,32 @@ impl LaunchMechanism for DoubleFork {
     }
 }
 
+/// **MF-F launch posture** (08 Sub-build 3 slice 2): pick the launch mechanism by the
+/// `--dev` flag and acquire the listener with NO automatic A1→A2 fallback.
+///
+/// * `dev == false` (production) → **A1** [`LaunchdSocketActivation`]. On ANY A1 error
+///   the `Err` is RETURNED so `main` can log + EXIT (fail loud). It MUST NOT silently
+///   self-bind — falling back to A2 in production would re-introduce the AC-4 idle-shutdown
+///   break D45 ruled out, so the fallback is deliberately absent here.
+/// * `dev == true` → **A2** [`DoubleFork`] self-bind, the explicit dev escape hatch.
+///
+/// Returns the bound listener plus the mechanism's [`LaunchMechanism::name`] for logging.
+/// The two paths are mutually exclusive: A2 is reached ONLY via the explicit flag, never
+/// as a consequence of an A1 failure.
+pub fn acquire_listener_with_posture(
+    dev: bool,
+    state_root: &Path,
+) -> std::io::Result<(UnixListener, &'static str)> {
+    if dev {
+        let m = DoubleFork;
+        m.acquire_listener(state_root).map(|l| (l, m.name()))
+    } else {
+        // PRODUCTION = A1 ONLY. No fallback: an A1 error propagates so main exits.
+        let m = LaunchdSocketActivation;
+        m.acquire_listener(state_root).map(|l| (l, m.name()))
+    }
+}
+
 // ---- Composable socket-acquisition primitives (Phase-08 pure slice) ----
 //
 // These are the un-gated building blocks underneath the two `acquire_listener`
@@ -380,6 +406,65 @@ mod tests {
         let err = DoubleFork.acquire_listener(std::path::Path::new("/")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("no parent"), "got: {err}");
+    }
+
+    // ---- MF-F launch posture: A1-only in production, A2 only via the explicit flag ----
+
+    #[test]
+    fn posture_production_is_a1_only_and_does_not_fall_back_to_self_bind() {
+        // PRODUCTION posture (dev=false) outside launchd: A1 acquire_listener FAILS, the
+        // Err is returned (main exits — fail loud), and CRUCIALLY no self-bind happened —
+        // the socket file at socket_path(state_root) must NOT exist (no A2 fallback).
+        let base = std::env::temp_dir()
+            .join(format!("at-posture-prod-{}", std::process::id()));
+        let state_root = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&state_root).unwrap();
+        let socket = agent_teams_core::socket_path(&state_root).expect("state_root has a parent");
+
+        let res = acquire_listener_with_posture(false, &state_root);
+
+        #[cfg(target_os = "macos")]
+        assert!(res.is_err(), "A1 outside launchd must fail (no fallback to self-bind)");
+        #[cfg(not(target_os = "macos"))]
+        assert!(res.is_err(), "A1 is Unsupported off-macOS — still an error, never a fallback");
+
+        assert!(
+            !socket.exists(),
+            "production posture must NOT self-bind on A1 failure (exit-not-fallback): {}",
+            socket.display()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn posture_dev_flag_self_binds_via_a2() {
+        // DEV posture (dev=true) self-binds via A2 at socket_path(state_root) — A2 is
+        // reachable ONLY through the explicit flag.
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let base = std::env::temp_dir()
+            .join(format!("at-posture-dev-{}", std::process::id()));
+        let state_root = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&state_root).unwrap();
+        let socket = agent_teams_core::socket_path(&state_root).expect("state_root has a parent");
+
+        let (listener, name) =
+            acquire_listener_with_posture(true, &state_root).expect("dev posture self-binds");
+        assert_eq!(name, "double-fork", "dev posture uses A2");
+        assert!(socket.exists(), "A2 self-bind must create the socket file");
+
+        let s = socket.clone();
+        let h = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2];
+            conn.read_exact(&mut buf).unwrap();
+            buf
+        });
+        UnixStream::connect(&s).expect("connect").write_all(b"ok").unwrap();
+        assert_eq!(&h.join().unwrap(), b"ok");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

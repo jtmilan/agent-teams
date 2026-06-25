@@ -1,14 +1,66 @@
-//! `agent-teams-daemon` binary — Sub-build 1 STUB.
+//! `agent-teams-daemon` binary — Phase 08 Sub-build 3 (slice 2).
 //!
-//! The launch mechanism (launchd socket-activation vs. double-fork) is an
-//! UNRESOLVED blocking checkpoint (`.paul/phases/08-daemon/08-01-PLAN.md`). Until
-//! it is settled, this entry point only announces that and exits — it never drives
-//! a `launch::LaunchMechanism` (whose `acquire_listener` is a gated `todo!()`).
+//! GATED OFF: this binary is built but NOT bundled or launched in production (it is
+//! not in `tauri.conf` `externalBin`). It exists so the daemon socket SERVER compiles
+//! + tests, and so the launch posture is real. PTY-ownership transfer (how live panes
+//! get INTO the daemon's [`DaemonSups`]) is design Q4, deferred — so this serves an
+//! EMPTY map today (every `ListLive` returns no ids until spawn-transfer lands).
+//!
+//! ## Launch posture (MF-F)
+//!
+//! * Production (no flag) → **A1** launchd socket-activation
+//!   ([`agent_teams_daemon::launch::LaunchdSocketActivation`]). On ANY A1 error this
+//!   logs and EXITS (fail loud) — it MUST NOT silently self-bind. Under the ratified
+//!   D45, A1 is the only posture that lets idle-shutdown (AC-4) coexist with
+//!   auto-restart; a self-bind fallback would re-introduce the break D45 ruled out.
+//! * `--dev` → **A2** [`agent_teams_daemon::launch::DoubleFork`] self-bind, the explicit
+//!   developer escape hatch (run the daemon without an installed launchd plist).
+//!
+//! The A1-vs-A2 selection + the no-fallback guarantee live in
+//! [`agent_teams_daemon::launch::acquire_listener_with_posture`].
+
+use std::sync::Arc;
+
+use agent_teams_daemon::launch::acquire_listener_with_posture;
+use agent_teams_daemon::server::serve;
+use agent_teams_daemon::sups::DaemonSups;
+
+/// Resolve the app's `state_root` so the daemon reads the SAME `mcp-config.json`
+/// (sibling of `state_root`) the app writes — the source of truth for the
+/// per-request `allow_mutations` gate. Mirrors the hook convention
+/// (`AGENT_TEAMS_STATE_DIR`, falling back to the default Application Support path).
+fn resolve_state_root() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("AGENT_TEAMS_STATE_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(home).join("Library/Application Support/agent-teams")
+}
 
 fn main() {
+    // A2 (self-bind) is reachable ONLY via this explicit flag — never as an A1 fallback.
+    let dev = std::env::args().skip(1).any(|a| a == "--dev");
+    let state_root = resolve_state_root();
+
+    let (listener, mech) = match acquire_listener_with_posture(dev, &state_root) {
+        Ok(v) => v,
+        Err(e) => {
+            // MF-F: fail LOUD on A1 error — do NOT fall through to a self-bind.
+            eprintln!(
+                "agent-teams-daemon: acquire listener failed: {e}; exiting \
+                 (A1 launchd socket-activation = fail-loud, no A2 fallback). \
+                 Run with --dev to self-bind outside launchd."
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // Empty map for now: PTY-ownership transfer into the daemon is design Q4 (deferred).
+    // The production stored value is the real `Supervisor` (the PTY-owning pane).
+    let sups: Arc<DaemonSups<supervisor::Supervisor>> = Arc::new(DaemonSups::new());
     eprintln!(
-        "agent-teams-daemon: launch mechanism unresolved \
-         (launchd-vs-double-fork, see 08-01-PLAN); skeleton only, exiting."
+        "agent-teams-daemon: listening via {mech}; state_root={}",
+        state_root.display()
     );
-    std::process::exit(0);
+    serve(listener, sups, state_root);
 }
