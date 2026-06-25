@@ -12328,9 +12328,18 @@ fn delegate_synthesize(
 /// it, and reply ONE response line. A read timeout stops a connect-but-never-send
 /// peer from wedging the serial accept loop. Every error is contained to this
 /// connection (logged, never propagated to kill the listener).
+///
+/// **Panic boundary (16-T2):** the call to [`handle_socket_request`] is wrapped in
+/// [`std::panic::catch_unwind`] so a handler panic (e.g. a poisoned `Mutex` inside
+/// a `Delegate` handler) is caught, logged, and returns a structured `HANDLER_PANIC`
+/// error to the caller — the listener thread survives. The `AssertUnwindSafe` wrapper
+/// is sound here because we only care about *listener continuity*, not about the
+/// logical coherence of `AppHandle` state across the unwind. Future 08-T5/T6 socket
+/// role-inversion can rebase cleanly: the catch wraps only the one handler call site.
 #[cfg(unix)]
 fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::UnixStream) {
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::panic::AssertUnwindSafe;
 
     // Bound the REQUEST READ at the fast timeout so a silent peer can't wedge the
     // serial loop — a peer must send a valid request line within this window even
@@ -12361,7 +12370,31 @@ fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::Uni
                         let to = op_timeout(&req);
                         let _ = stream.set_read_timeout(Some(to));
                         let _ = stream.set_write_timeout(Some(to));
-                        handle_socket_request(app, req)
+                        // 16-T2 panic boundary: catch any panic from the handler so
+                        // a poisoned Mutex or any other unexpected panic does not
+                        // unwind past this frame and kill the listener thread. The
+                        // AssertUnwindSafe is deliberate: we only need listener
+                        // continuity, not AppHandle coherence across the unwind.
+                        match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            handle_socket_request(app, req)
+                        })) {
+                            Ok(resp) => resp,
+                            Err(payload) => {
+                                // Format the panic payload for the log. Box<dyn Any>
+                                // is either a &str or a String from panic!("msg").
+                                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                                    s.to_string()
+                                } else if let Some(s) = payload.downcast_ref::<String>() {
+                                    s.clone()
+                                } else {
+                                    "<non-string panic payload>".to_string()
+                                };
+                                eprintln!(
+                                    "[agent-teams] mcp socket: handler panic caught (listener survives): {msg}"
+                                );
+                                SocketResponse::err("HANDLER_PANIC", msg)
+                            }
+                        }
                     }
                     Err(_) => SocketResponse::err(response_code::BAD_REQUEST, "malformed request"),
                 },
@@ -17766,6 +17799,81 @@ mod socket_seam_tests {
             }
             other => panic!("expected Mapping, got {other:?}"),
         }
+    }
+
+    // ───────────────── 16-T2 panic-boundary: listener survives handler panics ──────────
+
+    /// Verify that a panic inside `handle_socket_request` (simulated via a poisoned
+    /// `Mutex`) is caught by the `catch_unwind` boundary in `serve_socket_conn` and
+    /// the listener thread never sees the unwind. The test exercises:
+    ///
+    ///  1. `catch_unwind(AssertUnwindSafe(|| { … }))` catches the panic (returns `Err`).
+    ///  2. The `Err` payload is downcast to a human-readable message.
+    ///  3. A structured `HANDLER_PANIC` `SocketResponse` is constructed (round-trips
+    ///     through serde so the sidecar/MCP layer can decode it).
+    ///  4. The thread calling `catch_unwind` keeps running after the catch — it does
+    ///     NOT unwind, which is the core guarantee the listener relies on.
+    ///
+    /// The `serve_socket_conn` function is not called directly (it requires a real
+    /// connected `UnixStream` and an `AppHandle`); instead we exercise the EXACT
+    /// same `catch_unwind` pattern extracted inline so the test is hermetic and fast.
+    #[cfg(unix)]
+    #[test]
+    fn handler_panic_is_caught_listener_survives() {
+        use std::panic::AssertUnwindSafe;
+        use std::sync::{Arc, Mutex};
+
+        // Manufacture a poisoned Mutex — the most common real-world handler panic
+        // cause (a concurrent thread panicked while holding the lock).
+        let shared: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
+        let shared2 = Arc::clone(&shared);
+        // Poison the mutex by panicking inside a thread that holds it.
+        let _ = std::thread::spawn(move || {
+            let _guard = shared2.lock().unwrap();
+            panic!("deliberate poison");
+        })
+        .join(); // expected to return Err — the thread panicked.
+        assert!(shared.is_poisoned(), "setup: mutex must be poisoned before the boundary test");
+
+        // Now simulate the handler body: accessing a poisoned mutex panics via
+        // `unwrap()` on a `PoisonError`. The catch_unwind matches the exact pattern
+        // used in `serve_socket_conn`.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            // This panics: "called `Result::unwrap()` on an `Err` value: PoisonError { … }"
+            let _v = shared.lock().unwrap();
+        }));
+
+        // 1. The catch must have caught a panic (not an Ok).
+        assert!(result.is_err(), "catch_unwind must return Err when the closure panics");
+
+        // 2. Downcast the payload to a human-readable message (mirrors serve_socket_conn).
+        let payload = result.unwrap_err();
+        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        assert!(!msg.is_empty(), "panic message must be non-empty");
+
+        // 3. A structured HANDLER_PANIC response round-trips through serde.
+        let resp = SocketResponse::err("HANDLER_PANIC", msg.clone());
+        assert!(!resp.ok, "HANDLER_PANIC response must be a failure");
+        assert_eq!(resp.code, "HANDLER_PANIC");
+        let wire = serde_json::to_string(&resp).expect("response serializes");
+        let back: SocketResponse = serde_json::from_str(&wire).expect("response deserializes");
+        assert_eq!(back.code, "HANDLER_PANIC");
+        assert!(!back.ok);
+        assert!(
+            back.detail.contains(&msg) || back.detail == msg,
+            "deserialized detail must contain the panic text"
+        );
+
+        // 4. This line must be reached — the thread is still running after the catch.
+        // (If catch_unwind propagated the panic the test binary would abort before here.)
+        let proof_of_survival: u32 = 42;
+        assert_eq!(proof_of_survival, 42, "thread survives: listener loop would keep accepting");
     }
 }
 
