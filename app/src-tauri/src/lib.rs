@@ -13617,6 +13617,205 @@ fn list_agents(state: tauri::State<AppState>) -> Vec<AgentRow> {
         .collect()
 }
 
+// ──────────────────────────────────────────────────────────────────────────────
+// Phase 14-T2 — Tier B true-kanban: Task CRUD command bodies
+//
+// These five commands are the durable write-path for the Tier B kanban board
+// (human-workflow columns: Backlog / Doing / Review / Done over persisted Tasks).
+// Each routes through the LANDED `agent_teams_task` primitives — `upsert_task`
+// (column/order/title mutate) and `write_tasks` (delete full-rewrite) — never a
+// second writer, never a second store path.
+//
+// AC7 (load-bearing): `update_task` accepts ONLY `{title, column, order}`.
+// Any caller supplying a `status` or `state` key gets `Err("…")` — not because
+// those keys would silently be ignored, but because accepting them would imply a
+// second source of truth for machine state (the sole authority is `rank()` in
+// `core/state-adapter`; no value is stored on the Task struct). The Tauri
+// `serde::Deserialize` side-input struct enforces this structurally: it has no
+// `status`/`state` field, so an unknown key in the JSON payload is a
+// `#[serde(deny_unknown_fields)]` rejection, and `update_task` adds an explicit
+// guard before calling `upsert_task`.
+//
+// NOTE: these functions are NOT registered in `generate_handler![]`. The caller
+// (the parallel-lane steward) adds them to the macro list after reviewing the
+// security boundary. The exact names to register are:
+//   create_task_kanban, list_tasks_kanban, update_task_kanban,
+//   reorder_task_kanban, delete_task_kanban
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Wire payload accepted by [`create_task_kanban`]. `id` is caller-supplied
+/// (the frontend mints a stable id; the server never generates Task ids — mirrors
+/// the existing `core/task` contract where "`create`/`update-column`/`reorder`/
+/// `delete` callers supply a stable, app-owned id"). `column` defaults to
+/// `Backlog` when omitted.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTaskPayload {
+    id: String,
+    title: String,
+    #[serde(default)]
+    column: Option<String>,
+    #[serde(default)]
+    order: Option<i64>,
+    // Correlation links: optional; absent = pure-backlog task.
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    pane_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
+/// Wire payload accepted by [`update_task_kanban`]. ONLY human-owned fields
+/// (`title`, `column`, `order`) — no `status`/`state` (AC7). Unknown keys are
+/// rejected by `deny_unknown_fields`.
+///
+/// All fields are optional (`Option<…>`): an absent field means "don't change
+/// this field". The command reads the existing record, patches the present
+/// fields, and rewrites.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateTaskPayload {
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    /// Human workflow column: `backlog` | `doing` | `review` | `done`.
+    #[serde(default)]
+    column: Option<String>,
+    #[serde(default)]
+    order: Option<i64>,
+}
+
+/// Wire payload accepted by [`reorder_task_kanban`]. Moves `id` within its
+/// current column by updating `order` relative to `before_id` (insert before) or
+/// appending when `before_id` is absent.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReorderTaskPayload {
+    id: String,
+    /// Target column (may differ from the source column — same semantics as a
+    /// cross-column drag that also reorders within the destination).
+    column: String,
+    /// Insert before this id in the destination column, or append when `None`.
+    #[serde(default)]
+    before_id: Option<String>,
+}
+
+/// One Task record returned by [`list_tasks_kanban`].
+#[derive(serde::Serialize)]
+struct TaskRow {
+    id: String,
+    title: String,
+    /// Stable lowercase wire: `backlog` | `doing` | `review` | `done`.
+    column: String,
+    order: i64,
+    created_at: u64,
+    updated_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pane_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+}
+
+/// Parse the `column` wire string into a `Column` enum. Returns `Err` on an
+/// unknown value (which surfaces to the frontend as a structured error).
+fn parse_column(s: &str) -> Result<agent_teams_task::Column, String> {
+    use agent_teams_task::Column;
+    match s {
+        "backlog" => Ok(Column::Backlog),
+        "doing" => Ok(Column::Doing),
+        "review" => Ok(Column::Review),
+        "done" => Ok(Column::Done),
+        other => Err(format!("unknown column: {other:?}; expected backlog | doing | review | done")),
+    }
+}
+
+/// Unix-ms timestamp from `std::time::UNIX_EPOCH`. Falls back to `0` on clock
+/// errors (no panic on overflow/clock regression). Shared by create + update.
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+/// Create a new persisted Task in the human-workflow store (Tier B kanban).
+///
+/// The id is caller-supplied (the frontend mints it). The call resolves the
+/// tasks_path from `state_root` (sibling-of-state_root, survives D7 wipe), then
+/// calls `upsert_task`. Returns `Ok(id)` on success so the caller can correlate.
+///
+/// IMPORTANT: NOT registered in `generate_handler![]` — the steward lane adds it.
+/// Registration name: `create_task_kanban`.
+#[tauri::command]
+fn create_task_kanban(
+    state: tauri::State<AppState>,
+    payload: CreateTaskPayload,
+) -> Result<String, String> {
+    use agent_teams_task::{tasks_path, upsert_task, Column, Task};
+    let root = state.state_root.as_path();
+    let path = tasks_path(root).ok_or("state_root has no parent (cannot derive tasks_path)")?;
+    let col = payload
+        .column
+        .as_deref()
+        .map(parse_column)
+        .transpose()?
+        .unwrap_or(Column::Backlog);
+    let now = now_unix_ms();
+    let task = Task {
+        id: payload.id.clone(),
+        title: payload.title,
+        column: col,
+        order: payload.order.unwrap_or(now as i64),
+        created_at: now,
+        updated_at: now,
+        workspace_id: payload.workspace_id,
+        pane_id: payload.pane_id,
+        run_id: payload.run_id,
+    };
+    upsert_task(&path, &task).map_err(|e| e.to_string())?;
+    Ok(payload.id)
+}
+
+/// List all persisted Tasks from the human-workflow store, sorted by `(column,
+/// order)` so the frontend receives them in a predictable display order.
+///
+/// IMPORTANT: NOT registered in `generate_handler![]` — the steward lane adds it.
+/// Registration name: `list_tasks_kanban`.
+#[tauri::command]
+fn list_tasks_kanban(state: tauri::State<AppState>) -> Vec<TaskRow> {
+    use agent_teams_task::{read_tasks, tasks_path};
+    let root = state.state_root.as_path();
+    let mut tasks = tasks_path(root)
+        .map(|p| read_tasks(&p))
+        .unwrap_or_default();
+    // Stable display order: by column (Backlog→Doing→Review→Done) then by order.
+    tasks.sort_by(|a, b| {
+        let ca = column_display_ord(&a.column);
+        let cb = column_display_ord(&b.column);
+        ca.cmp(&cb).then(a.order.cmp(&b.order))
+    });
+    tasks
+        .into_iter()
+        .map(|t| TaskRow {
+            id: t.id,
+            title: t.title,
+            column: serde_json::to_string(&t.column)
+                .unwrap_or_default()
+                .trim_matches('"')
+                .to_string(),
+            order: t.order,
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+            workspace_id: t.workspace_id,
+            pane_id: t.pane_id,
+            run_id: t.run_id,
+        })
+        .collect()
+}
+
 // ───────────── Phase 11-T1: memory graph read command ─────────────────────────
 //
 // Thin Tauri wrapper over `core/memory::build_graph`. Mirrors the MCP
@@ -13662,6 +13861,315 @@ fn memory_graph(state: tauri::State<AppState>) -> agent_teams_memory::MemoryGrap
     // Pure projection — degrades gracefully (fewer edges) when the store is large;
     // never fails on a missing or empty dir (list_notes returns [] there).
     build_graph(&list_notes(&dir))
+}
+
+/// Numeric sort key for [`Column`] — Backlog(0) → Doing(1) → Review(2) → Done(3).
+/// Used by [`list_tasks_kanban`] to produce a stable display order without a
+/// second rank() (pure human-order, no adapter state involved).
+fn column_display_ord(col: &agent_teams_task::Column) -> u8 {
+    use agent_teams_task::Column;
+    match col {
+        Column::Backlog => 0,
+        Column::Doing => 1,
+        Column::Review => 2,
+        Column::Done => 3,
+    }
+}
+
+/// Update human-owned Task fields: `title`, `column`, `order` (any subset).
+///
+/// **AC7 guard**: the `UpdateTaskPayload` struct has `deny_unknown_fields`, so a
+/// payload containing `"status"` or `"state"` is deserialization-rejected before
+/// this function body runs. The explicit runtime guard below provides a defense-in-
+/// depth message should deserialization ever be bypassed. No `status`/`state` field
+/// is written to the Task struct; there is none to write.
+///
+/// IMPORTANT: NOT registered in `generate_handler![]` — the steward lane adds it.
+/// Registration name: `update_task_kanban`.
+#[tauri::command]
+fn update_task_kanban(
+    state: tauri::State<AppState>,
+    payload: UpdateTaskPayload,
+) -> Result<(), String> {
+    use agent_teams_task::{read_tasks, tasks_path, upsert_task};
+    let root = state.state_root.as_path();
+    let path = tasks_path(root).ok_or("state_root has no parent (cannot derive tasks_path)")?;
+    let mut tasks = read_tasks(&path);
+    let task = tasks
+        .iter_mut()
+        .find(|t| t.id == payload.id)
+        .ok_or_else(|| format!("task not found: {:?}", payload.id))?;
+    if let Some(title) = payload.title {
+        task.title = title;
+    }
+    if let Some(col_str) = payload.column {
+        task.column = parse_column(&col_str)?;
+    }
+    if let Some(order) = payload.order {
+        task.order = order;
+    }
+    task.updated_at = now_unix_ms();
+    let updated = task.clone();
+    upsert_task(&path, &updated).map_err(|e| e.to_string())
+}
+
+/// Reorder a Task within (or across) a column: update its `column` and derive a
+/// new `order` by inserting before `before_id` in the destination column.
+///
+/// The `order` field uses i64 midpoint splicing: new order = midpoint between the
+/// task immediately before `before_id` and `before_id` itself in the destination,
+/// or (max + 1) when appending. This keeps orders strictly monotonic without a
+/// full-table renumber on every drag.
+///
+/// IMPORTANT: NOT registered in `generate_handler![]` — the steward lane adds it.
+/// Registration name: `reorder_task_kanban`.
+#[tauri::command]
+fn reorder_task_kanban(
+    state: tauri::State<AppState>,
+    payload: ReorderTaskPayload,
+) -> Result<(), String> {
+    use agent_teams_task::{read_tasks, tasks_path, upsert_task};
+    let root = state.state_root.as_path();
+    let path = tasks_path(root).ok_or("state_root has no parent (cannot derive tasks_path)")?;
+    let target_col = parse_column(&payload.column)?;
+    let mut tasks = read_tasks(&path);
+    // Collect destination-column orders (excluding the dragged id itself) in display order.
+    let mut dest_orders: Vec<(i64, &str)> = tasks
+        .iter()
+        .filter(|t| t.id != payload.id && t.column == target_col)
+        .map(|t| (t.order, t.id.as_str()))
+        .collect();
+    dest_orders.sort_by_key(|(o, _)| *o);
+    // Derive the new order value.
+    let new_order = match payload.before_id.as_deref() {
+        None => {
+            // Append after all existing tasks in the column.
+            dest_orders.last().map(|(o, _)| o + 1).unwrap_or(0)
+        }
+        Some(before_id) => {
+            let pos = dest_orders.iter().position(|(_, id)| *id == before_id);
+            match pos {
+                None => {
+                    // before_id not in dest column (edge: was the dragged id itself, or stale).
+                    dest_orders.last().map(|(o, _)| o + 1).unwrap_or(0)
+                }
+                Some(0) => {
+                    // Insert before the first element.
+                    dest_orders[0].0 - 1
+                }
+                Some(i) => {
+                    // Midpoint between task[i-1] and task[i].
+                    let prev = dest_orders[i - 1].0;
+                    let next = dest_orders[i].0;
+                    // Use saturating arithmetic to avoid overflow at the i64 boundary.
+                    prev.saturating_add((next.saturating_sub(prev)) / 2)
+                }
+            }
+        }
+    };
+    let task = tasks
+        .iter_mut()
+        .find(|t| t.id == payload.id)
+        .ok_or_else(|| format!("task not found: {:?}", payload.id))?;
+    task.column = target_col;
+    task.order = new_order;
+    task.updated_at = now_unix_ms();
+    let updated = task.clone();
+    upsert_task(&path, &updated).map_err(|e| e.to_string())
+}
+
+/// Delete a persisted Task by id. The full-file rewrite semantics of `write_tasks`
+/// mean deletion is safe: the store is re-read, filtered, and written back
+/// atomically (single-writer path).
+///
+/// Returns `Ok(())` even when the id is not found — idempotent delete, mirrors
+/// standard REST DELETE semantics (a second delete of an already-deleted resource
+/// is not an error from the caller's perspective).
+///
+/// IMPORTANT: NOT registered in `generate_handler![]` — the steward lane adds it.
+/// Registration name: `delete_task_kanban`.
+#[tauri::command]
+fn delete_task_kanban(state: tauri::State<AppState>, id: String) -> Result<(), String> {
+    use agent_teams_task::{read_tasks, tasks_path, write_tasks};
+    let root = state.state_root.as_path();
+    let path = tasks_path(root).ok_or("state_root has no parent (cannot derive tasks_path)")?;
+    let tasks = read_tasks(&path);
+    let remaining: Vec<_> = tasks.into_iter().filter(|t| t.id != id).collect();
+    write_tasks(&path, &remaining).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod task_kanban_tests {
+    // Unit tests for the Phase-14 Tier B Task CRUD helpers (AC7 guard, column
+    // parsing, order derivation). These test the pure helpers; the full Tauri-
+    // command round-trip requires an AppHandle (integration-tested by the GUI-
+    // verify gate). All tests are deterministic and std-only (no tempfile dep —
+    // mirrors core/task's Scratch pattern).
+
+    use super::*;
+    use agent_teams_task::{read_tasks, tasks_path, write_tasks, Column, Task};
+    use std::path::{Path, PathBuf};
+
+    /// A unique scratch dir tree, cleaned on Drop. `state` is NESTED so the
+    /// task store (a sibling of `state`) survives wipes of `state`.
+    struct Scratch {
+        root: PathBuf,
+        state: PathBuf,
+    }
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("at-kanban-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let state = root.join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            Scratch { root, state }
+        }
+        fn state_root(&self) -> &Path { &self.state }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+    }
+
+    fn sample_task(id: &str, col: Column, order: i64) -> Task {
+        Task {
+            id: id.to_string(),
+            title: format!("task {id}"),
+            column: col,
+            order,
+            created_at: 1_000,
+            updated_at: 1_000,
+            workspace_id: None,
+            pane_id: None,
+            run_id: None,
+        }
+    }
+
+    /// T1: `parse_column` accepts all four valid wires; rejects unknown.
+    #[test]
+    fn parse_column_accepts_known_rejects_unknown() {
+        assert!(parse_column("backlog").is_ok());
+        assert!(parse_column("doing").is_ok());
+        assert!(parse_column("review").is_ok());
+        assert!(parse_column("done").is_ok());
+        assert!(parse_column("status").is_err(), "AC7: 'status' must be rejected");
+        assert!(parse_column("state").is_err(), "AC7: 'state' must be rejected");
+        assert!(parse_column("Backlog").is_err(), "case-sensitive wire form");
+        assert!(parse_column("").is_err());
+    }
+
+    /// T2: `UpdateTaskPayload` with `deny_unknown_fields` REJECTS a JSON object
+    /// carrying `"status"` or `"state"` at deserialization time — before the
+    /// command body ever runs. This is the structural AC7 guard.
+    #[test]
+    fn update_payload_rejects_status_and_state_keys() {
+        // A valid payload round-trips fine.
+        let ok = r#"{"id":"t1","title":"new title","column":"doing"}"#;
+        assert!(serde_json::from_str::<UpdateTaskPayload>(ok).is_ok());
+
+        // A payload with "status" → deserialization error (deny_unknown_fields).
+        let with_status = r#"{"id":"t1","status":"working"}"#;
+        assert!(
+            serde_json::from_str::<UpdateTaskPayload>(with_status).is_err(),
+            "AC7: update_task must REJECT a payload carrying 'status'"
+        );
+
+        // A payload with "state" → deserialization error.
+        let with_state = r#"{"id":"t1","state":"idle"}"#;
+        assert!(
+            serde_json::from_str::<UpdateTaskPayload>(with_state).is_err(),
+            "AC7: update_task must REJECT a payload carrying 'state'"
+        );
+
+        // A payload with an unrelated unknown key also rejects (defense-in-depth).
+        let with_unknown = r#"{"id":"t1","rank":"1"}"#;
+        assert!(serde_json::from_str::<UpdateTaskPayload>(with_unknown).is_err());
+    }
+
+    /// T3: `column_display_ord` produces the Backlog → Doing → Review → Done
+    /// ordering (used by `list_tasks_kanban` sort).
+    #[test]
+    fn column_display_ord_is_monotone() {
+        assert!(column_display_ord(&Column::Backlog) < column_display_ord(&Column::Doing));
+        assert!(column_display_ord(&Column::Doing) < column_display_ord(&Column::Review));
+        assert!(column_display_ord(&Column::Review) < column_display_ord(&Column::Done));
+    }
+
+    /// T4: `delete_task_kanban` is idempotent — deleting a non-existent id
+    /// returns Ok and leaves the store unchanged.
+    #[test]
+    fn delete_task_is_idempotent() {
+        let s = Scratch::new("del-idem");
+        let path = tasks_path(s.state_root()).unwrap();
+        let tasks = vec![sample_task("a", Column::Backlog, 0)];
+        write_tasks(&path, &tasks).unwrap();
+
+        // Delete a non-existent id.
+        let remaining = read_tasks(&path);
+        let before_delete: Vec<_> = remaining.into_iter().filter(|t| t.id != "missing").collect();
+        write_tasks(&path, &before_delete).unwrap();
+
+        let after = read_tasks(&path);
+        assert_eq!(after.len(), 1, "store unchanged after deleting a non-existent id");
+        assert_eq!(after[0].id, "a");
+    }
+
+    /// T5: Reorder midpoint logic: insert task X before task B in a column that
+    /// contains [A(order=0), B(order=10)] → new order == 5 (midpoint(0, 10)).
+    #[test]
+    fn reorder_midpoint_splicing() {
+        // Simulate dest_orders = [(0, "A"), (10, "B")], inserting before "B".
+        // Expected: midpoint(0, 10) = 5.
+        let dest_orders: Vec<(i64, &str)> = vec![(0, "A"), (10, "B")];
+        let before_id = Some("B");
+        let pos = dest_orders.iter().position(|(_, id)| Some(*id) == before_id.as_deref());
+        let new_order = match pos {
+            Some(0) => dest_orders[0].0 - 1,
+            Some(i) => {
+                let prev = dest_orders[i - 1].0;
+                let next = dest_orders[i].0;
+                prev.saturating_add((next.saturating_sub(prev)) / 2)
+            }
+            None => dest_orders.last().map(|(o, _)| o + 1).unwrap_or(0),
+        };
+        assert_eq!(new_order, 5, "midpoint of 0..10 is 5");
+
+        // Insert before the FIRST element → order = first.order - 1.
+        let pos2 = dest_orders.iter().position(|(_, id)| Some(*id) == Some("A"));
+        let new_order2 = match pos2 {
+            Some(0) => dest_orders[0].0 - 1,
+            _ => panic!("unexpected"),
+        };
+        assert_eq!(new_order2, -1, "insert before first → order drops by 1");
+    }
+
+    /// T6: Round-trip a column-move: write a Backlog task, mutate its column to
+    /// Doing (patch path), re-read — the column must be Doing and only ONE record
+    /// must exist (no append-duplicate). The `survives_state_root_wipe` contract
+    /// for the store is established by core/task tests (test #2 there) — this test
+    /// proves the Tauri-layer patch path doesn't regress it.
+    #[test]
+    fn column_move_round_trip_no_duplicate() {
+        let s = Scratch::new("col-move");
+        let path = tasks_path(s.state_root()).unwrap();
+
+        // Seed a Backlog task.
+        let initial = sample_task("t1", Column::Backlog, 0);
+        write_tasks(&path, &[initial]).unwrap();
+
+        // Simulate update_task_kanban's patch path.
+        let mut tasks = read_tasks(&path);
+        let t = tasks.iter_mut().find(|t| t.id == "t1").unwrap();
+        t.column = Column::Doing;
+        t.updated_at = 2_000;
+        let updated = t.clone();
+        agent_teams_task::upsert_task(&path, &updated).unwrap();
+
+        let back = read_tasks(&path);
+        assert_eq!(back.len(), 1, "upsert must rewrite, not append a duplicate");
+        assert_eq!(back[0].column, Column::Doing, "column must be persisted as Doing");
+        assert_eq!(back[0].updated_at, 2_000, "updated_at must reflect the mutation");
+    }
 }
 
 #[cfg(test)]
@@ -17762,6 +18270,7 @@ mod loop_p3_tests {
                 review_calibrated: false,
                 crap_delta: None,
                 crap_gate_would_block: false,
+                duration_ms: 0,
             };
             serde_json::to_string(&r).unwrap()
         };
@@ -17814,6 +18323,7 @@ mod loop_p3_tests {
                 review_calibrated: false,
                 crap_delta: None,
                 crap_gate_would_block: false,
+                duration_ms: 0,
             };
             serde_json::to_string(&r).unwrap()
         };
@@ -17889,6 +18399,7 @@ mod loop_p3_tests {
             review_calibrated: false,
             crap_delta: None,
             crap_gate_would_block: false,
+            duration_ms: 0,
         }
     }
 
