@@ -1,0 +1,33 @@
+[package]
+name = "collision-radar"
+version = "0.1.0"
+edition = "2021"
+description = "Agent Teams — cross-pane file-collision RADAR (prototype). A pre-flight, advisory pass that predicts which files ≥2 live panes are about to fight over BEFORE the Bridge assembler/fold runs — turning the codebase's most-repeated footgun (parallel worktrees editing the same file) into a single ranked report instead of a post-fold conflict surprise."
+
+[lib]
+name = "collision_radar"
+path = "src/lib.rs"
+
+# GATED OFF in production: like `agent-teams-daemon`, this binary compiles + tests
+# but is NOT in `tauri.conf` `externalBin`, so it is never bundled or auto-launched.
+# It is advisory only — it OWNS NO PTY, sets NO agent state, and never enters
+# `rank()`. Reading worktrees is pure observation.
+[[bin]]
+name = "collision-radar"
+path = "src/main.rs"
+
+# DEPENDENCY DISCIPLINE (load-bearing, mirrors core/daemon + core/memory):
+#  · serde + serde_json ONLY for new external deps → the `CollisionReport` is a
+#    serde-able wire projection a future GUI/MCP panel can consume verbatim (same
+#    shape discipline as core/mcp's `QueueRow`).
+#  · `agent-teams-core` (core/mcp) by PATH — we REUSE its `read_registry` /
+#    `LiveRegistry` / `LiveWorkspace` to find the live fleet. Per the core/daemon
+#    precedent, depending on this crate is NOT "editing core/mcp"; we touch no file
+#    there and never redefine the registry SSOT.
+#  · NO git2 — we shell out via `std::process::Command` (zero native-build cost,
+#    mirrors how the supervisor drives git worktrees). The radar is observation, not
+#    mutation, so a thin `git diff --name-only` call is the whole footprint.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+agent-teams-core = { path = "../mcp" }
