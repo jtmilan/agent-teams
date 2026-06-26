@@ -5393,6 +5393,18 @@ fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketRe
                 "role-inversion read op is served by the daemon, not the app socket",
             )
         }
+        // 08 Q4 daemon-spawns-on-behalf (Spawn/Close). Like the role-inversion read ops above,
+        // these are DAEMON-LOCAL wire types — the daemon owns the PTY map + the gated spawn
+        // lifecycle (it builds argv + opens the PTY + owns the Child). The in-app spawn path is
+        // a direct Tauri command, NOT this socket, so the app-side server never legitimately
+        // serves Spawn/Close → reject as BAD_REQUEST rather than pretending to spawn. (Keeps the
+        // shared SocketRequest match EXHAUSTIVE now that core/mcp carries these variants
+        // unconditionally — the daemon-spawn cargo feature gates the daemon HANDLER, not the
+        // wire enum, so the app must handle them regardless of that feature.)
+        SocketRequest::Spawn { .. } | SocketRequest::Close { .. } => SocketResponse::err(
+            response_code::BAD_REQUEST,
+            "daemon-spawn op is served by the daemon, not the app socket",
+        ),
     }
 }
 

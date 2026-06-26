@@ -202,6 +202,50 @@ pub(crate) fn handle_split_write<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, d
     SocketResponse::ok("written")
 }
 
+/// Q4 claude banner-prime (must-fix C7) — the daemon-side replica of the GUI's
+/// `write_to_pane` one-time Esc + settle. Because the Q4 daemon OWNS the claude PTY, the
+/// FIRST `SendInput` to a freshly-spawned claude pane must dismiss claude Code's "N setup
+/// issues: MCP" startup banner (which INTERCEPTS Enter) — else the first dispatched line
+/// buffers and never submits. Keyed by a per-pane `primed` set (reset on (re)spawn).
+///
+/// C7 CONSTRAINT: the prime is a HARDCODED Esc (the ONLY internal byte) written through
+/// the one normalize-bypassing path, per-pane, and NEVER carries peer bytes — so MF-E's
+/// "only literal text reaches the PTY" holds for everything except this single fixed
+/// internal prime. A non-claude pane needs no prime (marked primed once, then skipped).
+/// Compiled only under `cfg(any(test, feature = "daemon-spawn"))` (the default build never
+/// owns a claude PTY, so it never primes).
+#[cfg(any(test, feature = "daemon-spawn"))]
+pub fn maybe_prime_claude<V: PaneWrite>(
+    sups: &DaemonSups<V>,
+    primed: &std::sync::Mutex<std::collections::HashSet<String>>,
+    id: &str,
+) {
+    // Check-and-set under the primed lock ONLY (released before any map lock — no nesting):
+    // claim the prime exactly once per pane. A racing second writer sees it already claimed.
+    let claimed = {
+        let mut g = primed.lock().unwrap_or_else(|e| e.into_inner());
+        if g.contains(id) {
+            false
+        } else {
+            g.insert(id.to_string());
+            true
+        }
+    };
+    if !claimed {
+        return;
+    }
+    // Only a claude pane needs the banner-prime. (A non-claude pane stays "claimed" — a
+    // harmless marker; it just means we never reconsider it.)
+    let is_claude = sups.with_mut(id, |s| s.harness_wire() == "claude").unwrap_or(false);
+    if !is_claude {
+        return;
+    }
+    // The single hardcoded Esc, then a settle so claude dismisses the banner BEFORE the
+    // first real submit arrives. Never peer bytes.
+    let _ = sups.with_mut(id, |s| s.write(b"\x1b"));
+    std::thread::sleep(std::time::Duration::from_millis(250));
+}
+
 /// Handle a read-output request: return the pane's recent bounded scrollback
 /// (the `ByteRing::recent`-style whole-window read).
 ///
@@ -421,6 +465,38 @@ mod tests {
     // are covered WITHOUT a live PTY via the `FakePane` PaneWrite double in the
     // split_write_* tests above. The read/resize Some(...) arms still require a live PTY
     // and are covered by the supervisor crate's own PTY tests + the operator GUI-verify (AC-1).
+
+    #[test]
+    fn maybe_prime_claude_sends_one_esc_to_claude_once_and_never_to_bash() {
+        // C7: a claude pane gets exactly ONE hardcoded Esc on the first call, nothing on
+        // the second (per-pane primed set); a bash pane never gets an Esc.
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        sups.insert("c", FakePane::new("claude"));
+        sups.insert("sh", FakePane::new("bash"));
+        let primed = Mutex::new(HashSet::new());
+
+        maybe_prime_claude(&sups, &primed, "c");
+        assert_eq!(
+            sups.with_snapshot("c", |p| p.writes.clone()).unwrap(),
+            vec![b"\x1b".to_vec()],
+            "claude pane primed with exactly one Esc"
+        );
+        // second call → no second Esc (already primed).
+        maybe_prime_claude(&sups, &primed, "c");
+        assert_eq!(
+            sups.with_snapshot("c", |p| p.writes.clone()).unwrap().len(),
+            1,
+            "no re-prime on a primed pane"
+        );
+        // bash pane → never primed (no Esc).
+        maybe_prime_claude(&sups, &primed, "sh");
+        assert!(
+            sups.with_snapshot("sh", |p| p.writes.clone()).unwrap().is_empty(),
+            "bash never gets a banner-prime"
+        );
+    }
 
     #[test]
     fn read_absent_pane_is_unknown_workspace() {

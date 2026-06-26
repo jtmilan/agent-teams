@@ -186,6 +186,16 @@ impl Harness {
     pub fn inject_harness(self) -> Option<InjectHarness> {
         self.descriptor().inject
     }
+
+    /// Map a stable WIRE string back to its variant (the inverse of
+    /// `descriptor().wire`). Table-driven off [`Harness::all`], so a new harness is
+    /// parseable the moment it has a descriptor row — no per-variant arm to forget
+    /// (the same shape as the app's `parse_harness`). Lifted into this shared crate so
+    /// the Q4 daemon can validate a wire `SpawnSpec.harness` without reaching into the
+    /// app; the app's `parse_harness` is left untouched. `None` for an unknown wire.
+    pub fn from_wire(s: &str) -> Option<Harness> {
+        Harness::all().into_iter().find(|h| h.descriptor().wire == s)
+    }
 }
 
 /// Build the per-worker PERMISSION CLI flags for an UNATTENDED delegate worker (Phase-16).
@@ -463,6 +473,22 @@ pub fn worker_spawn(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn from_wire_round_trips_every_variant_and_rejects_unknown() {
+        // Inverse of descriptor().wire for every variant — the Q4 daemon's harness
+        // validator. A new variant is covered automatically (driven off all()).
+        for h in Harness::all() {
+            assert_eq!(
+                Harness::from_wire(h.descriptor().wire),
+                Some(h),
+                "{h:?} must round-trip through its wire string"
+            );
+        }
+        assert_eq!(Harness::from_wire("nope"), None, "unknown wire → None");
+        assert_eq!(Harness::from_wire(""), None, "empty wire → None");
+        assert_eq!(Harness::from_wire("Claude"), None, "wire is case-sensitive (lowercase)");
+    }
 
     #[test]
     fn worker_args_only_for_claude_workers_and_carries_the_no_stall_contract() {

@@ -357,6 +357,72 @@ pub enum SocketRequest {
     /// subscribed. Other subscriptions persist; closing the connection drops all.
     /// EUID-GATED ONLY (MF-D).
     Detach { id: String },
+
+    // ───────────────── Q4 daemon-spawns-on-behalf (approach B, §2) ─────────────────
+    /// Q4 daemon-spawns-on-behalf. The DAEMON builds argv + opens the PTY + spawns the
+    /// child, owning the master fd AND the owned `Child` from birth — the most
+    /// consequential op in the protocol (it can spawn an arbitrary harness that survives
+    /// app quit). MUTATING + daemon-local. Gated by euid + per-request `allow_mutations`
+    /// AND a SEPARATE dedicated `daemon_spawn_enabled` flag (both default OFF); the daemon
+    /// then RE-VALIDATES every field of [`SpawnSpec`] independently of the app (the gates
+    /// answer WHO may spawn, never WHAT is spawned).
+    Spawn { spec: SpawnSpec },
+    /// Close a daemon-owned pane: remove it from the daemon's live map, kill the child
+    /// (kernel-tied, PID-reuse-safe), remove the worktree, rewrite the live registry, and
+    /// audit-log. Idempotent-OK for an absent id (like [`SocketRequest::Detach`]).
+    Close { id: String },
+}
+
+/// The wire SSOT for a Q4 [`SocketRequest::Spawn`] — constrained fields ONLY, never
+/// argv / an fd / a `Box<dyn Child>`. The daemon maps this INTO a `WorkspaceSpec`
+/// (`core/supervisor`) daemon-side after re-validating every field; this DTO gains no
+/// new app coupling (the `Harness` enum stays supervisor/app-local — `harness` is the
+/// stable wire string, validated via `Harness::from_wire`).
+///
+/// **`force_fresh` is structurally ABSENT (decision 5 / must-fix C5):** the destructive
+/// freshen (`git reset --hard` + `git clean -fd`) is UNREPRESENTABLE over the wire, so an
+/// injected `"force_fresh":true` is dropped by serde and never reaches `freshen_worktree`.
+/// `is_worker=true` is WIRE-REJECTED by the daemon (decision 3 / C4) — the in-app
+/// delegate/flywheel worker path keeps LOCAL spawn for workers. `repo` + `id` cross the
+/// wire SEPARATELY (never a pre-resolved worktree path) so the daemon re-derives and
+/// re-validates the sanctioned per-id worktree itself (C2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SpawnSpec {
+    /// Workspace/pane id. Keys the per-id worktree dir, the write-lock map, and the
+    /// registry — daemon validates charset/length / no sep / no `..` ([`validate_spawn_id`]).
+    pub id: String,
+    /// Harness WIRE string (`"claude"` / `"bash"` / …); daemon maps via `Harness::from_wire`.
+    pub harness: String,
+    /// Repo root the per-id worktree is derived under (C2). NOT a resolved worktree path.
+    pub repo: String,
+    /// Stable conversation id (claude `--session-id` / `--resume`); `None` → harness picks.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Reopen an existing conversation rather than start fresh.
+    #[serde(default)]
+    pub resume: bool,
+    /// Typed agent role (wire string; fail-soft parse daemon-side).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Delegate-worker flag. WIRE-REJECTED if `true` (decision 3 / C4).
+    #[serde(default)]
+    pub is_worker: bool,
+    /// Extra writable dirs (`--add-dir`). Each is REPO-SCOPE validated daemon-side
+    /// ([`extra_dir_in_repo_scope`]) — an out-of-repo dir is rejected (decision 2 / C3).
+    #[serde(default)]
+    pub extra_dirs: Vec<String>,
+    /// Optional model override (verbatim to the harness CLI; harness validates it).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// NON-destructive freshen request: re-base a REUSED worktree onto main. If the
+    /// reused tree is dirty the daemon returns [`response_code::UNCOMMITTED_WORK`] — it
+    /// NEVER runs the destructive freshen (decision 5); the GUI confirms + cleans app-side.
+    #[serde(default)]
+    pub fresh_from_main: bool,
+    /// Require a real isolated worktree (fail loud if `add_worktree` cannot create one).
+    #[serde(default)]
+    pub require_worktree: bool,
 }
 
 /// The per-op read/write timeout. The SINGLE source of truth both the app
@@ -380,6 +446,11 @@ pub fn op_timeout(req: &SocketRequest) -> std::time::Duration {
         // headless-claude passes (synthesis → adversary → decide), so it gets the wider window.
         SocketRequest::Orchestrate { .. } => ORCHESTRATE_TIMEOUT,
         SocketRequest::Synthesize { .. } => SYNTHESIZE_TIMEOUT,
+        // Q4 Spawn = worktree add + fork/exec + claude/cursor trust pre-seed + injection
+        // → seconds, far past the 5s FAST_OP_TIMEOUT. Explicit arm (this match HAS a `_`
+        // fallthrough, so without it Spawn would silently get the too-short fast window).
+        // `Close` (remove + kill + worktree remove) correctly falls to the fast arm.
+        SocketRequest::Spawn { .. } => SPAWN_TIMEOUT,
         _ => FAST_OP_TIMEOUT,
     }
 }
@@ -403,6 +474,13 @@ pub const ORCHESTRATE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// final.md AND the Opus tokens already spent on the escalation. A no-conflict run still
 /// returns far inside this window (it makes only the single synthesis pass).
 pub const SYNTHESIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(780);
+
+/// Read/write window for a Q4 [`SocketRequest::Spawn`] — wider than [`FAST_OP_TIMEOUT`]
+/// because the daemon's `handle_spawn` does a `git worktree add` (sparse checkout on a
+/// big repo can take seconds) + fork/exec + claude/cursor trust pre-seed + MCP/persona
+/// injection before it can reply. Bounded so a wedged same-user peer mid-spawn can stall
+/// only its own connection for at most this long.
+pub const SPAWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 // ───────────────────── delegate fairness + depth policy (MVP) ───────────────────
 //
@@ -523,7 +601,12 @@ pub fn op_requires_mutations(req: &SocketRequest) -> bool {
         | SocketRequest::Broadcast { .. }
         | SocketRequest::Handoff { .. }
         | SocketRequest::Synthesize { .. }
-        | SocketRequest::Delegate { .. } => true,
+        | SocketRequest::Delegate { .. }
+        // Q4: Spawn/Close MUTATE the daemon's live-pane set → euid + fresh per-request
+        // `allow_mutations` (a default install refuses them). The daemon ALSO checks the
+        // separate `daemon_spawn_enabled` gate inside `handle_spawn` — both default OFF.
+        | SocketRequest::Spawn { .. }
+        | SocketRequest::Close { .. } => true,
     }
 }
 
@@ -551,8 +634,90 @@ pub fn op_served_by_app(req: &SocketRequest) -> bool {
         | SocketRequest::SendInput { .. }
         | SocketRequest::Focus { .. }
         | SocketRequest::Attach { .. }
-        | SocketRequest::Detach { .. } => false,
+        | SocketRequest::Detach { .. }
+        // Q4: Spawn/Close are DAEMON-LOCAL — the daemon owns `DaemonSups` + links the
+        // supervisor crate, so it serves them itself (NOT served by the app synthesizer).
+        | SocketRequest::Spawn { .. }
+        | SocketRequest::Close { .. } => false,
     }
+}
+
+// ───────────────────── Q4 spawn-payload validators (C1/C3/C6) ───────────────────
+//
+// Pure, dep-free re-validators the DAEMON applies independently of the app to a wire
+// `SpawnSpec` (the gates answer WHO, these answer WHAT — app-side validation is no
+// defense because a same-user peer crafts the Spawn directly). Lifted into this shared
+// crate so the daemon validates without reaching into the app (the `normalize_input`
+// pattern applied to `Spawn`).
+
+/// Validate a peer-supplied workspace id BEFORE it keys the per-id worktree dir
+/// (`add_worktree` → `git_root/.agent-teams-worktrees/<id>`), the write-lock map, or the
+/// registry (C1). `true` iff `id` is non-empty, within the length cap, and uses ONLY
+/// `[A-Za-z0-9_-]`. Forbidding `.`/`/`/`\\`/whitespace/control bytes makes a path
+/// separator or `..` traversal structurally impossible — over the wire the id is
+/// attacker-influenced (app-side it is server-set provenance, `AGENT_TEAMS_PANE_ID`).
+pub fn validate_spawn_id(id: &str) -> bool {
+    const MAX_ID_LEN: usize = 128;
+    !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Repo-scope an `extra_dir` (`--add-dir`, `supervisor::worker_args`) BEFORE it grants
+/// the spawned agent write access (C3 / decision 2). PURE lexical containment: `true`
+/// iff both paths are ABSOLUTE, the `extra_dir` carries no `.`/`..` component (so a
+/// non-existent dir can't smuggle traversal), and `extra_dir` is `repo_root` itself or a
+/// whole-component descendant of it (`Path::starts_with`, so `/repo-evil` is NOT under
+/// `/repo`). The daemon passes the CANONICALIZED repo root (and canonicalizes the
+/// `extra_dir` when it exists) so a symlink can't escape the lexical check. The opt-in
+/// allowlist-of-roots (default empty) is a SEPARATE, deferred check layered on top.
+pub fn extra_dir_in_repo_scope(repo_root: &Path, extra_dir: &Path) -> bool {
+    use std::path::Component;
+    if !repo_root.is_absolute() || !extra_dir.is_absolute() {
+        return false;
+    }
+    if extra_dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return false;
+    }
+    extra_dir.starts_with(repo_root)
+}
+
+/// Validate a peer-supplied `session_id` BEFORE it flows VERBATIM into the harness argv
+/// (claude `session_args` emits `["--resume", id]` / `["--session-id", id]`). `--resume`
+/// takes an OPTIONAL value, so a session_id that is itself a flag token
+/// (e.g. `--dangerously-skip-permissions`) is NOT consumed as the resume value — a
+/// clap-style parser reads it as a STANDALONE FLAG and the spawned agent runs in
+/// permission-bypass/YOLO mode (flag injection that nullifies the C3 extra_dirs repo-scope).
+/// `true` iff non-empty, within the length cap, ASCII `[A-Za-z0-9_-]` only (covers UUIDs —
+/// claude's session id form), and NOT leading with `-` (the load-bearing anti-injection
+/// check). The wire-attacker-influenced session_id is the `Spawn` analogue of `id`
+/// ([`validate_spawn_id`]) — the daemon re-validates it (C6: gates answer WHO, never WHAT).
+pub fn validate_session_id(id: &str) -> bool {
+    const MAX_SESSION_ID_LEN: usize = 128;
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID_LEN
+        && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validate a peer-supplied `model` override BEFORE it flows VERBATIM into the harness argv
+/// (`model_args` emits `["--model", m]` / `["-m", m]`). A model that is itself a flag token
+/// (leading `-`, e.g. `--dangerously-skip-permissions`) is the same flag-injection class as
+/// [`validate_session_id`]; interior whitespace / control bytes have no place in a model id.
+/// `true` iff non-empty, within the length cap, NOT leading with `-` (the load-bearing
+/// check), and free of whitespace/control bytes. The charset is intentionally LOOSER than
+/// `session_id` because model ids legitimately contain `/` and `.`
+/// (opencode `provider/model`, dated snapshots like `claude-3-5-sonnet-20241022`). An empty
+/// model is handled by the caller as "account default" (never reaches this validator).
+pub fn validate_model(m: &str) -> bool {
+    const MAX_MODEL_LEN: usize = 128;
+    !m.is_empty()
+        && m.len() <= MAX_MODEL_LEN
+        && !m.starts_with('-')
+        && !m.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
 /// One `{id, task}` entry in an `Orchestrate{dispatch:false}` preview mapping. The
@@ -721,6 +886,32 @@ pub mod response_code {
     /// buggy client) cannot grow daemon threads without limit. The caller may retry once
     /// existing connections drain.
     pub const BUSY: &str = "BUSY";
+
+    // ───────────────── Q4 daemon-spawns-on-behalf (approach B, §10) ─────────────────
+    /// `Spawn` passed the euid + `allow_mutations` gates but the SEPARATE dedicated
+    /// `daemon_spawn_enabled` flag is OFF (decision 1 / B2) — the daemon spawns NOTHING
+    /// and the GUI falls back to local spawn. The DISABLED/refused variant: `allow_mutations`
+    /// alone is never sufficient.
+    pub const SPAWN_DISABLED: &str = "SPAWN_DISABLED";
+    /// `Spawn`/`Close` reached a daemon built WITHOUT the `daemon-spawn` feature (compiled
+    /// out by default). The route arm has no handler; the GUI falls back to local spawn.
+    pub const SPAWN_UNAVAILABLE: &str = "SPAWN_UNAVAILABLE";
+    /// `Spawn` over an id that is ALREADY live (reject-over-live-id / D5). The daemon does
+    /// NOT kill-on-replace over the wire (that would be a same-user-peer DoS on the running
+    /// agent); a deliberate reopen is an explicit `Close` then `Spawn`.
+    pub const ALREADY_LIVE: &str = "ALREADY_LIVE";
+    /// The daemon's INDEPENDENT re-validation of the wire spec failed (C1-C4): a bad id
+    /// (sep/`..`/charset/length), an unknown harness, `is_worker=true` (decision 3), an
+    /// out-of-repo `extra_dir` (decision 2), an out-of-scope/unmet worktree, etc. The gates
+    /// answer WHO; this answers WHAT — app-side validation is no defense (a peer bypasses it).
+    pub const SPAWN_REJECTED: &str = "SPAWN_REJECTED";
+    /// The daemon's max live-pane cap (`MAX_DAEMON_PANES`) was hit (decision 4 / panic
+    /// containment) — refused BEFORE any worktree op so a flood cannot grow daemon panes.
+    pub const CAP_EXCEEDED: &str = "CAP_EXCEEDED";
+    /// A reused worktree is DIRTY and `fresh_from_main` was requested. The daemon refuses
+    /// the destructive freshen over the wire (decision 5 / C5) and returns this with detail
+    /// `UNCOMMITTED_WORK:<id>:<summary>`; the GUI confirms + cleans app-side, then re-`Spawn`s.
+    pub const UNCOMMITTED_WORK: &str = "UNCOMMITTED_WORK";
 }
 
 /// MCP runtime config (SIBLING of `state_root`). SAFE defaults: every capability
@@ -866,6 +1057,17 @@ pub struct McpConfig {
     /// logged + skipped, never fatal. File-only, not LLM-settable.
     #[serde(default)]
     pub serena: bool,
+    /// Q4 DAEMON-SPAWN gate (decision 1 / B2): when `true`, the daemon's `handle_spawn`
+    /// is permitted to spawn on behalf of the GUI over the `Spawn` wire op. DEFAULT
+    /// `false`. This is a SEPARATE axis from `allow_mutations` (which gates WHO may issue
+    /// a mutating op) and from the future GUI routing flag — a peer's direct `Spawn`
+    /// cannot piggyback on the general mutation toggle. Read FRESH per request inside
+    /// `handle_spawn` (exactly like `allow_mutations`), so flipping it OFF refuses the
+    /// next spawn. A `Spawn` needs BOTH `allow_mutations=true` AND `daemon_spawn_enabled=true`
+    /// (and the compiled-in `daemon-spawn` feature); without all of them it is refused and
+    /// spawns nothing. File-only, not LLM-settable; flip ON only after the Q4 security review.
+    #[serde(default)]
+    pub daemon_spawn_enabled: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -877,7 +1079,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false }
     }
 }
 
@@ -1559,6 +1761,188 @@ mod tests {
         assert!(!op_served_by_app(&SocketRequest::Focus { id: "w".into() }));
         assert!(!op_served_by_app(&SocketRequest::Attach { id: "w".into() }));
         assert!(!op_served_by_app(&SocketRequest::Detach { id: "w".into() }));
+    }
+
+    // ───────────────── Q4 daemon-spawns-on-behalf wire (Stage 2) ─────────────────
+
+    fn sample_spawn_spec() -> SpawnSpec {
+        SpawnSpec {
+            id: "ws-1".into(),
+            harness: "claude".into(),
+            repo: "/repo".into(),
+            session_id: Some("sess".into()),
+            resume: false,
+            role: Some("builder".into()),
+            is_worker: false,
+            extra_dirs: vec![],
+            model: None,
+            fresh_from_main: false,
+            require_worktree: true,
+        }
+    }
+
+    #[test]
+    fn spawn_and_close_round_trip_by_tag() {
+        // Spawn → {"op":"spawn","spec":{…}} round-trips losslessly.
+        let spawn = SocketRequest::Spawn { spec: sample_spawn_spec() };
+        let s = serde_json::to_string(&spawn).unwrap();
+        assert!(s.starts_with(r#"{"op":"spawn","spec":{"#), "tagged spawn wire: {s}");
+        assert_eq!(serde_json::from_str::<SocketRequest>(&s).unwrap(), spawn);
+        // Close → {"op":"close","id":..}
+        let close = SocketRequest::Close { id: "ws-1".into() };
+        let c = serde_json::to_string(&close).unwrap();
+        assert_eq!(c, r#"{"op":"close","id":"ws-1"}"#);
+        assert_eq!(serde_json::from_str::<SocketRequest>(&c).unwrap(), close);
+    }
+
+    #[test]
+    fn spawn_spec_has_no_force_fresh_field_and_drops_an_injected_one() {
+        // C5 / decision 5: the destructive freshen is UNREPRESENTABLE on the wire. The
+        // serialized form must carry no `force_fresh` key…
+        let s = serde_json::to_string(&sample_spawn_spec()).unwrap();
+        assert!(!s.contains("force_fresh"), "force_fresh must not exist on the wire: {s}");
+        // …and an attacker who INJECTS one is silently ignored (serde drops the unknown
+        // field) — it can never reach `freshen_worktree`.
+        let injected = r#"{"id":"ws-1","harness":"claude","repo":"/repo","force_fresh":true}"#;
+        let spec: SpawnSpec = serde_json::from_str(injected).unwrap();
+        assert_eq!(spec.id, "ws-1");
+        assert!(!spec.fresh_from_main, "the only freshen field is non-destructive fresh_from_main");
+    }
+
+    #[test]
+    fn spawn_spec_optional_fields_default_when_absent() {
+        // The minimal wire form (only the three required fields) deserializes with safe
+        // defaults — is_worker false (so the wire-reject path is not auto-tripped), no
+        // extra_dirs, no resume.
+        let minimal = r#"{"id":"ws-9","harness":"bash","repo":"/r"}"#;
+        let spec: SpawnSpec = serde_json::from_str(minimal).unwrap();
+        assert!(!spec.is_worker && !spec.resume && !spec.fresh_from_main && !spec.require_worktree);
+        assert!(spec.session_id.is_none() && spec.role.is_none() && spec.model.is_none());
+        assert!(spec.extra_dirs.is_empty());
+    }
+
+    #[test]
+    fn spawn_and_close_classify_mutating_daemon_local_and_spawn_gets_the_wide_window() {
+        let spawn = SocketRequest::Spawn { spec: sample_spawn_spec() };
+        let close = SocketRequest::Close { id: "ws-1".into() };
+        // Mutating (euid + allow_mutations) …
+        assert!(op_requires_mutations(&spawn));
+        assert!(op_requires_mutations(&close));
+        // … and daemon-local (NOT served by the app synthesizer).
+        assert!(!op_served_by_app(&spawn));
+        assert!(!op_served_by_app(&close));
+        // Spawn gets the wide window (worktree add + fork/exec); Close stays fast.
+        assert_eq!(op_timeout(&spawn), SPAWN_TIMEOUT);
+        assert_eq!(op_timeout(&close), FAST_OP_TIMEOUT);
+        assert!(SPAWN_TIMEOUT.as_secs() > FAST_OP_TIMEOUT.as_secs());
+    }
+
+    #[test]
+    fn new_q4_response_codes_have_their_exact_strings() {
+        assert_eq!(response_code::SPAWN_DISABLED, "SPAWN_DISABLED");
+        assert_eq!(response_code::SPAWN_UNAVAILABLE, "SPAWN_UNAVAILABLE");
+        assert_eq!(response_code::ALREADY_LIVE, "ALREADY_LIVE");
+        assert_eq!(response_code::SPAWN_REJECTED, "SPAWN_REJECTED");
+        assert_eq!(response_code::CAP_EXCEEDED, "CAP_EXCEEDED");
+        assert_eq!(response_code::UNCOMMITTED_WORK, "UNCOMMITTED_WORK");
+    }
+
+    #[test]
+    fn validate_spawn_id_rejects_traversal_separators_and_overlength() {
+        // Accept the real id shape (`ws28901x0-p3`).
+        assert!(validate_spawn_id("ws28901x0-p3"));
+        assert!(validate_spawn_id("a_b-C9"));
+        // Reject empty, separators, traversal, dots, whitespace, control bytes.
+        assert!(!validate_spawn_id(""));
+        assert!(!validate_spawn_id(".."));
+        assert!(!validate_spawn_id("a/../b"));
+        assert!(!validate_spawn_id("a/b"));
+        assert!(!validate_spawn_id("a\\b"));
+        assert!(!validate_spawn_id("a.b"));
+        assert!(!validate_spawn_id("a b"));
+        assert!(!validate_spawn_id("a\nb"));
+        assert!(!validate_spawn_id(&"x".repeat(129)), "over the 128-char cap");
+        assert!(validate_spawn_id(&"x".repeat(128)), "exactly at the cap is allowed");
+    }
+
+    #[test]
+    fn extra_dir_in_repo_scope_accepts_in_repo_rejects_out_of_repo_and_traversal() {
+        let repo = Path::new("/repo");
+        // The repo root itself and any descendant are in scope.
+        assert!(extra_dir_in_repo_scope(repo, Path::new("/repo")));
+        assert!(extra_dir_in_repo_scope(repo, Path::new("/repo/bridge/run/id")));
+        // A sibling that merely shares a name PREFIX is NOT under the repo (whole-component).
+        assert!(!extra_dir_in_repo_scope(repo, Path::new("/repo-evil")));
+        // An out-of-repo absolute dir is rejected.
+        assert!(!extra_dir_in_repo_scope(repo, Path::new("/etc")));
+        // A `..` component is rejected even if it'd resolve back inside the repo (it is
+        // the real traversal vector and `Path::components` PRESERVES it).
+        assert!(!extra_dir_in_repo_scope(repo, Path::new("/repo/../etc")));
+        assert!(!extra_dir_in_repo_scope(repo, Path::new("/etc/../repo")));
+        // (`Path::components` normalizes a bare interior `.` away, so `/repo/./x` is
+        // lexically `/repo/x` and stays in scope — `.` is not a traversal vector.)
+        assert!(extra_dir_in_repo_scope(repo, Path::new("/repo/./x")));
+        // Relative paths (either side) are rejected (the daemon passes canonical absolutes).
+        assert!(!extra_dir_in_repo_scope(repo, Path::new("relative/dir")));
+        assert!(!extra_dir_in_repo_scope(Path::new("repo"), Path::new("/repo/x")));
+    }
+
+    #[test]
+    fn validate_session_id_accepts_uuids_and_rejects_flag_injection() {
+        // A claude session id is a UUID — accepted.
+        assert!(validate_session_id("3f2504e0-4f89-41d3-9a0c-0305e82c3301"));
+        assert!(validate_session_id("ws28901x0-p3"));
+        assert!(validate_session_id("a_b-C9"));
+        // The load-bearing anti-injection check: a leading `-` (a flag token on the
+        // optional-value `--resume` path) is REJECTED.
+        assert!(!validate_session_id("--dangerously-skip-permissions"));
+        assert!(!validate_session_id("-m"));
+        // Empty / whitespace / separators / control bytes are rejected (no argv mischief).
+        assert!(!validate_session_id(""));
+        assert!(!validate_session_id("a b"));
+        assert!(!validate_session_id("a/b"));
+        assert!(!validate_session_id("a.b"));
+        assert!(!validate_session_id("a\nb"));
+        assert!(!validate_session_id(&"x".repeat(129)), "over the 128-char cap");
+        assert!(validate_session_id(&"x".repeat(128)), "exactly at the cap is allowed");
+    }
+
+    #[test]
+    fn validate_model_accepts_real_ids_and_rejects_flag_injection() {
+        // Real model ids (incl. opencode provider/model + dated snapshots) are accepted.
+        assert!(validate_model("claude-haiku-4-5"));
+        assert!(validate_model("claude-3-5-sonnet-20241022"));
+        assert!(validate_model("anthropic/claude-opus-4"));
+        // The load-bearing anti-injection check: a leading `-` is REJECTED.
+        assert!(!validate_model("--dangerously-skip-permissions"));
+        assert!(!validate_model("-m"));
+        // Empty / whitespace / control bytes are rejected.
+        assert!(!validate_model(""));
+        assert!(!validate_model("foo bar"));
+        assert!(!validate_model("foo\tbar"));
+        assert!(!validate_model("foo\nbar"));
+        assert!(!validate_model(&"x".repeat(129)), "over the 128-char cap");
+    }
+
+    #[test]
+    fn daemon_spawn_enabled_defaults_off_and_reads_fresh() {
+        // The explicit Default is OFF (the fail-closed Q4 baseline).
+        assert!(!McpConfig::default().daemon_spawn_enabled);
+        let s = Scratch::new("daemon-spawn-gate");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent ⇒ OFF; missing field ⇒ serde default OFF; explicit false ⇒ OFF.
+        assert!(!read_mcp_config(s.path()).daemon_spawn_enabled);
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).daemon_spawn_enabled, "absent field defaults OFF");
+        fs::write(&p, r#"{"daemon_spawn_enabled":false}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).daemon_spawn_enabled);
+        // Only an explicit true enables — and it is INDEPENDENT of allow_mutations.
+        fs::write(&p, r#"{"allow_mutations":false,"daemon_spawn_enabled":true}"#).unwrap();
+        let cfg = read_mcp_config(s.path());
+        assert!(cfg.daemon_spawn_enabled && !cfg.allow_mutations, "separate axis from allow_mutations");
+        // Malformed ⇒ STILL the locked-down default (never fail open).
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).daemon_spawn_enabled);
     }
 
     #[test]

@@ -198,6 +198,12 @@ fn pty_io_roundtrip_and_lifecycle() {
     let mut sup = Supervisor::spawn(&spec, &hooks, &state, &sidecar).unwrap();
     assert!(sup.is_alive(), "session alive after spawn");
 
+    // Q4 child_pid accessor: while the child is live its OS pid is Some(plausible pid)
+    // — the value the daemon's registry writer captures AT SPAWN (it returns None once
+    // the child is reaped, which is exactly why capture must precede any try_wait).
+    let pid = sup.child_pid().expect("a live child has an OS pid");
+    assert!(pid > 1, "child pid must be a plausible live pid (> 1), got {pid}");
+
     sup.write(b"echo hello-pty-42\n").unwrap();
 
     let start = Instant::now();
