@@ -11,8 +11,8 @@ use agent_teams_core::{
 // 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
 // 06-03 Context Router: the structured payload + per-op timeout SSOT.
 use agent_teams_core::{
-    op_timeout, read_mcp_config, response_code, socket_path, DispatchEntry, PaneVerdictWire,
-    SocketData, SocketRequest, SocketResponse,
+    op_requires_mutations, op_timeout, read_mcp_config, response_code, socket_path, DispatchEntry,
+    PaneVerdictWire, SocketData, SocketRequest, SocketResponse,
 };
 // 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
 // NO peer euid (macOS gives no clean TCP peer-cred), so the Bearer token + Host/Origin
@@ -98,6 +98,12 @@ struct AppState {
     // into Supervisor::spawn so every Claude/Cursor pane gets the read-only MCP
     // surface. A missing binary degrades to "no MCP in the pane" (never a spawn err).
     sidecar_bin: PathBuf,
+    // Capability-by-role gate: the phase-b MUTATION sidecar handed ONLY to panes
+    // spawned with role Coordinator (team_broadcast/team_send_input/team_orchestrate/
+    // team_handoff). Every other pane gets `sidecar_bin` (read-only) and literally
+    // lacks those tools. Resolved once at setup; degrades to the read-only sidecar
+    // when no mutation binary is bundled (fail SAFE — coordinator simply can't broadcast).
+    coordinator_sidecar_bin: PathBuf,
     state_root: PathBuf,
     // persistent record of live worktrees (sibling of state_root so it survives
     // the startup wipe) — lets us sweep orphans left by crashes/restarts.
@@ -954,7 +960,17 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
         extra_dirs: ps.extra_dirs.iter().map(PathBuf::from).collect(),
         model: ps.model.clone(),
     };
-    let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root, &state.sidecar_bin) {
+    // Capability-by-role gate (coordinator-only broadcast): a pane spawned with role
+    // Coordinator gets the phase-b mutation sidecar; every other pane gets the read-only
+    // sidecar and has NO team_broadcast/team_send_input/team_orchestrate/team_handoff tool
+    // to call. Least-privilege — non-coordinators can't broadcast because the capability
+    // is absent, not merely refused at the socket gate.
+    let chosen_sidecar = if matches!(spec.role, Some(roles::AgentRole::Coordinator)) {
+        &state.coordinator_sidecar_bin
+    } else {
+        &state.sidecar_bin
+    };
+    let sup = match Supervisor::spawn(&spec, &state.hooks_dir, &state.state_root, chosen_sidecar) {
         Ok(s) => s,
         Err(e) => {
             // spawn failed — don't leak the worktree we just created
@@ -4949,6 +4965,105 @@ fn our_euid() -> u32 {
     unsafe { libc::geteuid() as u32 }
 }
 
+/// Coordinator-only decision (pure → unit-tested) — the INNER role gate on top of the
+/// same-user (euid) + `allow_mutations` gates. `Ok(())` iff the resolved CALLER pane is
+/// an `AgentRole::Coordinator`. Fail closed: `None` (unresolved caller — an external
+/// client, a reparented/double-forked dialer, or a pane we don't track) and every
+/// non-Coordinator role are refused. This is the hard half of "only the coordinator can
+/// broadcast/prompt": capability-by-role already withholds the team_broadcast TOOL from
+/// non-coordinator panes; this stops a worker that hand-rolls a raw socket client.
+fn coordinator_gate(caller_role: Option<roles::AgentRole>) -> Result<(), ()> {
+    match caller_role {
+        Some(roles::AgentRole::Coordinator) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+/// Read the connected peer's PID via `getsockopt(LOCAL_PEERPID)` (macOS). `None` on any
+/// error (fail closed). euid is identical across same-user panes and so cannot identify
+/// WHICH pane connected; the kernel-reported peer pid can, which is the load-bearing
+/// signal for the coordinator-only gate. NOT forgeable from an agent's prompt — the OS
+/// reports the real connecting process, so a worker's hand-rolled client carries the
+/// worker's own pid (→ worker pane → refused), never the coordinator's.
+#[cfg(all(unix, target_os = "macos"))]
+fn socket_peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    // sys/un.h: SOL_LOCAL = 0, LOCAL_PEERPID = 0x002. libc does not export these on all
+    // targets, so use the documented raw constants.
+    const SOL_LOCAL: libc::c_int = 0;
+    const LOCAL_PEERPID: libc::c_int = 0x002;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: fd is a live, connected AF_UNIX stream we just accepted; getsockopt writes
+    // the pid + len out-params we own. Non-zero return ⇒ failure ⇒ None.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            SOL_LOCAL,
+            LOCAL_PEERPID,
+            &mut pid as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc == 0 && pid > 0 {
+        Some(pid as u32)
+    } else {
+        None
+    }
+}
+
+/// The parent pid of `pid` (macOS). `None` on any error or a zero ppid. Used to walk a
+/// socket peer's ancestry up to a known pane harness pid (the dialer is a DESCENDANT of
+/// the harness, not the harness itself). Reads ppid via `/bin/ps` (absolute path — no
+/// PATH hijack): this toolchain's `libc` does not expose `kinfo_proc` for a direct
+/// `sysctl(KERN_PROC_PID)`, and `ps` is a trusted, always-present system binary.
+#[cfg(all(unix, target_os = "macos"))]
+fn parent_pid(pid: u32) -> Option<u32> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ppid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    if ppid == 0 {
+        None
+    } else {
+        Some(ppid)
+    }
+}
+
+/// Resolve the coordinator-only gate's CALLER role: walk the socket peer's pid up its
+/// parent-pid ancestry (bounded to 32 hops — pid-reuse + cycle guard) until a pid matches
+/// a LIVE pane's harness child pid, returning that pane's role. `None` when no tracked
+/// pane owns the connection (external client / reparented dialer) → the gate refuses.
+#[cfg(all(unix, target_os = "macos"))]
+fn caller_pane_role(app: &tauri::AppHandle, peer_pid: u32) -> Option<roles::AgentRole> {
+    // Snapshot {harness child pid -> role} for every live pane under the registry lock.
+    let st = app.state::<AppState>();
+    let pid_roles: Vec<(u32, Option<roles::AgentRole>)> = st.sups.with_map(|m| {
+        m.values()
+            .filter_map(|sup| sup.process_id().map(|pid| (pid, sup.role)))
+            .collect()
+    });
+    if pid_roles.is_empty() {
+        return None;
+    }
+    let mut cur = peer_pid;
+    for _ in 0..32 {
+        if let Some((_, role)) = pid_roles.iter().find(|(pid, _)| *pid == cur) {
+            return *role;
+        }
+        match parent_pid(cur) {
+            None => break,
+            Some(p) if p == cur || p == 0 => break, // defensive: no self/zero loop
+            Some(p) => cur = p,
+        }
+    }
+    None
+}
+
 /// Raise + focus the main window and tell the frontend to select a workspace by id
 /// (06-02). Distinct from `raise_and_jump` (which jumps to the queue TOP): this
 /// focuses a SPECIFIC id via the `focus-workspace` event → main.js `setActive(id)`.
@@ -5322,7 +5437,11 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
 /// [`focus_workspace_by_id`]; routes the 06-03 Context Router ops
 /// (`Orchestrate`/`Broadcast`/`Handoff`) through their thin wrappers above. Never
 /// panics; every failure is a structured code.
-fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketResponse {
+fn handle_socket_request(
+    app: &tauri::AppHandle,
+    req: SocketRequest,
+    caller_role: Option<roles::AgentRole>,
+) -> SocketResponse {
     // Capability gate (authoritative; absent/malformed config ⇒ off, fail safe).
     let allow = {
         let st = app.state::<AppState>();
@@ -5332,6 +5451,22 @@ fn handle_socket_request(app: &tauri::AppHandle, req: SocketRequest) -> SocketRe
         return SocketResponse::err(
             response_code::MUTATIONS_DISABLED,
             "allow_mutations is false in mcp-config.json",
+        );
+    }
+    // Coordinator-only HARD gate: EVERY mutating Context-Router op (SendInput / Orchestrate
+    // / Broadcast / Handoff / Synthesize / Delegate / Focus — the exact set behind the
+    // allow_mutations gate, via the `op_requires_mutations` SSOT so the two can never drift)
+    // may be driven ONLY by a pane whose role is Coordinator. The caller is identified by the
+    // socket peer pid → owning-pane role (NOT a self-declared wire field), so a worker pane
+    // that hand-rolls a raw socket client is refused even though euid + allow_mutations both
+    // pass. The TARGET of SendInput/Handoff/Delegate (id/from/to/parent_id) is unaffected — a
+    // coordinator legitimately routes input/work TO any pane. Read ops (ListLive / Attach /
+    // Detach) stay role-ungated (euid-only). Gating the full mutating set (not just the 4
+    // broadcast/prompt ops) closes the Synthesize/Delegate input-injection + spawn bypass.
+    if op_requires_mutations(&req) && coordinator_gate(caller_role).is_err() {
+        return SocketResponse::err(
+            response_code::FORBIDDEN,
+            "coordinator-only: the calling pane is not an AgentRole::Coordinator",
         );
     }
     match req {
@@ -10005,8 +10140,17 @@ fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::Uni
                         // unwind past this frame and kill the listener thread. The
                         // AssertUnwindSafe is deliberate: we only need listener
                         // continuity, not AppHandle coherence across the unwind.
+                        // Coordinator-only gate input: bind this connection to its
+                        // owning pane's role via the kernel-reported peer pid. Fail
+                        // closed (None ⇒ mutating ops refused) on any non-macOS target
+                        // or unresolved peer.
+                        #[cfg(target_os = "macos")]
+                        let caller_role =
+                            socket_peer_pid(&stream).and_then(|pid| caller_pane_role(app, pid));
+                        #[cfg(not(target_os = "macos"))]
+                        let caller_role: Option<roles::AgentRole> = None;
                         match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            handle_socket_request(app, req)
+                            handle_socket_request(app, req, caller_role)
                         })) {
                             Ok(resp) => resp,
                             Err(payload) => {
@@ -10291,7 +10435,11 @@ fn serve_http_request(
         // handle_socket_request time-boxes Orchestrate internally (D43), and tiny_http imposes
         // no response deadline, so a 180s Orchestrate is safe by construction.
         HttpGateDecision::Dispatch(parsed) => {
-            let resp = handle_socket_request(app, parsed);
+            // HTTP transport has no Unix peer pid → no pane identity → caller_role None →
+            // the coordinator-only gate refuses mutating ops over HTTP (fail closed). The
+            // loopback-HTTP path is for read/observability; pane-driven mutations come over
+            // the UDS socket where the peer pid binds the caller to its pane.
+            let resp = handle_socket_request(app, parsed, None);
             let body = serde_json::to_string(&resp).unwrap_or_else(|_| {
                 r#"{"ok":false,"code":"INTERNAL","message":"serialize failed"}"#.to_string()
             });
@@ -10627,6 +10775,41 @@ fn resolve_sidecar_bin() -> PathBuf {
     // last resort: the (absent) beside-exe path, or the prebuilt path — the caller
     // degrades to "no MCP in the pane" rather than failing the spawn.
     beside.unwrap_or(prebuilt)
+}
+
+/// Resolve the phase-b (mutation) sidecar handed ONLY to Coordinator-role panes — the
+/// capability half of the coordinator-only broadcast gate. Precedence mirrors
+/// [`resolve_sidecar_bin`] but targets a SEPARATE `agent-teams-mcp-coordinator` binary:
+/// 1. `AGENT_TEAMS_MCP_COORDINATOR_BIN` override (dev/tests); 2. the bundled
+/// `agent-teams-mcp-coordinator` beside the running app; 3. dev fallback — a local
+/// `target/{release,debug}/agent-teams-mcp` (a `--features phase-b-mutations` build).
+/// If NONE resolve, fall back to [`resolve_sidecar_bin`] (read-only) so a coordinator
+/// pane on a build that never bundled the mutation binary simply CANNOT broadcast —
+/// fail SAFE: never a silent grant, never a spawn failure.
+fn resolve_coordinator_sidecar_bin() -> PathBuf {
+    if let Ok(p) = std::env::var("AGENT_TEAMS_MCP_COORDINATOR_BIN") {
+        return PathBuf::from(p);
+    }
+    // beside the running executable (a SEPARATE bundled binary, distinct from the
+    // read-only `agent-teams-mcp` every pane otherwise gets).
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("agent-teams-mcp-coordinator")));
+    if let Some(cand) = &beside {
+        if cand.exists() {
+            return cand.clone();
+        }
+    }
+    // dev fallback: a local phase-b cargo build lands at target/{release,debug}/agent-teams-mcp.
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for profile in ["release", "debug"] {
+        let cand = manifest.join(format!("../../target/{profile}/agent-teams-mcp"));
+        if cand.exists() {
+            return cand;
+        }
+    }
+    // fail SAFE: no coordinator binary bundled → read-only sidecar (no broadcast tools).
+    resolve_sidecar_bin()
 }
 
 /// Resolve the ggml-tiny.en model. Precedence: 1. `AGENT_TEAMS_WHISPER_MODEL` override;
@@ -10965,6 +11148,9 @@ pub fn run() {
             // threaded into AppState.sidecar_bin → every Claude/Cursor pane spawn.
             let sidecar_bin = resolve_sidecar_bin();
             eprintln!("[agent-teams] sidecar_bin = {}", sidecar_bin.display());
+            // Capability-by-role: the phase-b mutation sidecar handed ONLY to Coordinator panes.
+            let coordinator_sidecar_bin = resolve_coordinator_sidecar_bin();
+            eprintln!("[agent-teams] coordinator_sidecar_bin = {}", coordinator_sidecar_bin.display());
             // clone for the HUD timer thread before state_root is moved into AppState
             let state_root_timer = state_root.clone();
             // clone for the 06-02 MCP socket listener thread (same reason).
@@ -10985,6 +11171,7 @@ pub fn run() {
                 claude_primed: Mutex::new(std::collections::HashSet::new()),
                 hooks_dir,
                 sidecar_bin,
+                coordinator_sidecar_bin,
                 state_root,
                 worktree_registry,
                 // Plan 05-02 scheduler: cap of working agents; empty queue; run-log as a
@@ -14847,6 +15034,21 @@ mod socket_seam_tests {
     fn mutation_gate_blocks_when_off_allows_when_on() {
         assert!(mutation_gate(true).is_ok());
         assert!(mutation_gate(false).is_err());
+    }
+
+    #[test]
+    fn coordinator_gate_allows_only_coordinator_role() {
+        // The hard half of "only the coordinator can broadcast/prompt": the resolved
+        // CALLER pane role must be Coordinator. Everything else fails closed.
+        assert!(coordinator_gate(Some(roles::AgentRole::Coordinator)).is_ok());
+        // Every non-Coordinator role is refused.
+        assert!(coordinator_gate(Some(roles::AgentRole::Builder)).is_err());
+        assert!(coordinator_gate(Some(roles::AgentRole::Reviewer)).is_err());
+        assert!(coordinator_gate(Some(roles::AgentRole::Scout)).is_err());
+        assert!(coordinator_gate(Some(roles::AgentRole::Security)).is_err());
+        // An UNRESOLVED caller (external client / reparented dialer / untracked pane /
+        // homogeneous role:None pane) is refused — fail closed, never fail open.
+        assert!(coordinator_gate(None).is_err());
     }
 
     #[test]

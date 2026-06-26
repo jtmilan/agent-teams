@@ -1172,6 +1172,14 @@ impl Supervisor {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// OS pid of this pane's PTY child (the harness root). Used by the app's
+    /// coordinator-only socket gate to map a connecting socket peer's pid → owning
+    /// pane → role (the peer is a descendant of this harness). `None` if the pty
+    /// backend doesn't expose a pid.
+    pub fn process_id(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
     }
