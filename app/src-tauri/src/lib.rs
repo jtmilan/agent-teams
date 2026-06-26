@@ -893,6 +893,53 @@ fn stop_daemon_stream(state: &AppState, id: &str) {
     state.daemon_streams.lock().unwrap().remove(id);
 }
 
+/// Q4 attach-streaming: the per-id stream-buffer handle the read path serves a cursor delta
+/// from, lazily starting the `Attach` reader if absent — but ONLY if `id` is STILL daemon-owned,
+/// re-checked UNDER the `daemon_streams` lock. Returns `None` for an id that has no live reader
+/// and is no longer in `daemon_panes` (a concurrent `close_workspace` removed it): the caller
+/// then serves an empty delta and NO reader is resurrected.
+///
+/// TOCTOU close (the security-panel finding): `close_workspace` removes the id from
+/// `daemon_panes` FIRST, then `stop_daemon_stream` removes it from `daemon_streams`. A read that
+/// passed the `pane_owner_is_daemon` gate just before that close must NOT `or_insert_with` a NEW
+/// reader after `stop_daemon_stream` already ran — that reader would outlive the closed pane
+/// (leaked thread + map entry, reconnect-spinning on a non-`PANE_DIED` answer forever, untracked
+/// by any later close/read because `daemon_panes` no longer contains the id). Re-checking
+/// `daemon_panes` while holding the `daemon_streams` lock makes the start ATOMIC w.r.t. close: if
+/// close's `daemon_panes.remove` already ran we observe absent and refuse (no resurrection); if
+/// it has NOT, close's `stop_daemon_stream` runs strictly AFTER us (it needs this same
+/// `daemon_streams` lock we hold) and reaps whatever we insert. Either way no reader outlives the
+/// pane.
+///
+/// Lock order `daemon_streams → daemon_panes` is deadlock-free: NO path holds `daemon_panes`
+/// while acquiring `daemon_streams`. Every site that touches both maps (`do_spawn_via_daemon`,
+/// `reconcile_daemon_panes_inner`, `close_workspace`) acquires them SEQUENTIALLY (each map's
+/// guard is dropped before the next is taken), never nested, so this nested acquisition cannot
+/// close a wait-cycle.
+///
+/// INERT on a default build: only reachable for an id that passed `pane_owner_is_daemon` (the
+/// daemon read branch), i.e. an id in `daemon_panes`, which is empty unless `daemon_spawn` is ON.
+fn daemon_stream_handle(
+    state: &AppState,
+    id: &str,
+) -> Option<std::sync::Arc<Mutex<daemon_stream::StreamBuf>>> {
+    let mut m = state.daemon_streams.lock().unwrap();
+    if let Some(ds) = m.get(id) {
+        return Some(ds.handle()); // existing reader (started at spawn/adopt or a prior read)
+    }
+    // No reader yet: lazily start one ONLY if the id is STILL daemon-owned. The membership
+    // re-check happens WHILE we hold `m` (daemon_streams), so a concurrent close that already
+    // removed the id from `daemon_panes` is observed here and we refuse to resurrect it.
+    if state.daemon_panes.lock().unwrap().contains(id) {
+        let ds = m
+            .entry(id.to_string())
+            .or_insert_with(|| daemon_stream::start(state.state_root.clone(), id.to_string()));
+        Some(ds.handle())
+    } else {
+        None
+    }
+}
+
 /// Pure routing decision (testable without an `AppState`): the daemon owns a spawn ONLY when
 /// the routing flag is ON and the pane is a GUI-interactive one. `is_worker` (wire-rejected,
 /// C4) and `require_worktree` (the loop host `:6540` + delegate workers — output the app
@@ -1789,11 +1836,12 @@ async fn read_output_delta(
     // build (daemon_panes empty), so this branch is never entered and the app-resident path
     // below runs unchanged.
     if pane_owner_is_daemon(&state, &id) {
-        let handle = {
-            let mut m = state.daemon_streams.lock().unwrap();
-            m.entry(id.clone())
-                .or_insert_with(|| daemon_stream::start(state.state_root.clone(), id.clone()))
-                .handle()
+        // Lazily start (or reuse) the reader via the TOCTOU-safe helper: it re-verifies daemon
+        // ownership UNDER the `daemon_streams` lock, so a read racing a concurrent `close_workspace`
+        // can never resurrect a reader for a just-closed pane. `None` ⇒ closed concurrently → serve
+        // an empty, non-truncating delta (the pane is being torn down) WITHOUT spawning a reader.
+        let Some(handle) = daemon_stream_handle(&state, &id) else {
+            return Ok(delta_payload(since, since, &[]));
         };
         let (start, bytes) = handle.lock().unwrap().delta(since);
         return Ok(delta_payload(since, start, &bytes));
@@ -1853,23 +1901,17 @@ async fn read_output_delta_batch(
         reqs.into_iter().partition(|r| owned.contains(&r.id))
     };
     let mut out = Vec::with_capacity(daemon_reqs.len() + app_reqs.len());
-    // Daemon-owned: clone each per-id stream-buffer handle UNDER the daemon_streams lock, DROP
-    // it, then read each off-lock (try_lock; a buffer momentarily held by its reader thread is
-    // skipped this tick — same policy as the app path). Lazily start a missing reader.
+    // Daemon-owned: clone each per-id stream-buffer handle (each via the TOCTOU-safe helper,
+    // which re-verifies daemon ownership UNDER the daemon_streams lock then DROPS it), then read
+    // each off-lock (try_lock; a buffer momentarily held by its reader thread is skipped this
+    // tick — same policy as the app path). The helper lazily starts a missing reader ONLY if the
+    // id is still in `daemon_panes`, so a req racing a concurrent `close_workspace` is filtered
+    // out (`None`) instead of resurrecting a reader for a just-closed pane.
     if !daemon_reqs.is_empty() {
-        let dwork: Vec<_> = {
-            let mut m = state.daemon_streams.lock().unwrap();
-            daemon_reqs
-                .into_iter()
-                .map(|r| {
-                    let h = m
-                        .entry(r.id.clone())
-                        .or_insert_with(|| daemon_stream::start(state.state_root.clone(), r.id.clone()))
-                        .handle();
-                    (r.id, r.since, h)
-                })
-                .collect()
-        }; // daemon_streams lock dropped — only individual stream buffers are touched below
+        let dwork: Vec<_> = daemon_reqs
+            .into_iter()
+            .filter_map(|r| daemon_stream_handle(&state, &r.id).map(|h| (r.id, r.since, h)))
+            .collect(); // each helper call takes+drops daemon_streams — only buffers touched below
         for (id, since, h) in dwork {
             let delta = match h.try_lock() {
                 Ok(guard) => {
@@ -17194,6 +17236,57 @@ mod daemon_spawn_routing_tests {
         // Stopping an absent stream is a harmless no-op (Close on a never-attached id).
         stop_daemon_stream(&state, "ws-1");
         assert!(state.daemon_streams.lock().unwrap().is_empty());
+    }
+
+    /// TOCTOU close-vs-read (security-panel MED fix): once `close_workspace`'s teardown has run
+    /// (the id removed from `daemon_panes`, `stop_daemon_stream` removed the reader), a racing
+    /// read's lazy-start MUST NOT resurrect a reader. `daemon_stream_handle` re-checks
+    /// `daemon_panes` membership UNDER the `daemon_streams` lock, so a no-longer-owned id with no
+    /// live reader yields `None` and the map stays EMPTY — no leaked thread, no reconnect-spin,
+    /// no dangling map entry.
+    #[test]
+    fn read_does_not_resurrect_reader_after_close() {
+        let h = Harn::new("toctou-close");
+        let state = h.app_state();
+        // Post-close state: the id is NOT in `daemon_panes` (close removed it) and there is no
+        // live reader (`stop_daemon_stream` removed it). A racing read arrives now and must NOT
+        // re-create a reader for the closed pane.
+        assert!(
+            daemon_stream_handle(&state, "ws-closed").is_none(),
+            "a no-longer-owned id must not lazily start a reader"
+        );
+        assert!(
+            state.daemon_streams.lock().unwrap().is_empty(),
+            "no reader resurrected for a closed pane (no thread/map-entry leak)"
+        );
+    }
+
+    /// The legitimate lazy-start path the TOCTOU guard PRESERVES: a genuinely daemon-owned id with
+    /// no reader yet DOES get exactly one lazily started (only resurrection of a CLOSED id is
+    /// refused). A second call reuses the SAME reader — never a second thread per pane. The reader
+    /// (no daemon bound → harmless Disconnected backoff) is stopped when `state` drops at end of
+    /// test (`DaemonStream::drop` sets the stop flag → the reader exits within `READ_POLL`).
+    #[test]
+    fn read_lazily_starts_one_reader_for_owned_pane() {
+        let h = Harn::new("toctou-owned");
+        let state = h.app_state();
+        state.daemon_panes.lock().unwrap().insert("ws-1".to_string());
+        assert!(
+            daemon_stream_handle(&state, "ws-1").is_some(),
+            "an owned id with no reader lazily starts one"
+        );
+        assert!(
+            state.daemon_streams.lock().unwrap().contains_key("ws-1"),
+            "the lazily-started reader is tracked in daemon_streams"
+        );
+        let _ = daemon_stream_handle(&state, "ws-1"); // second read
+        assert_eq!(
+            state.daemon_streams.lock().unwrap().len(),
+            1,
+            "exactly one reader per pane (idempotent lazy-start, no duplicate thread)"
+        );
+        // Stop the reader explicitly so the thread exits promptly (Drop would also do this).
+        stop_daemon_stream(&state, "ws-1");
     }
 
     /// F1 XOR routing guard (pure): route to the daemon ONLY when the flag is ON, the pane is
