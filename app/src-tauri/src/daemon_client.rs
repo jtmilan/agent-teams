@@ -79,6 +79,49 @@ fn ok_or_err(resp: SocketResponse) -> Result<(), String> {
     }
 }
 
+/// Classify a `daemon_spawn`/`dial` error string by whether the daemon DEFINITIVELY did NOT
+/// create a pane for the id. The D6 write-ahead anchor must be dropped ONLY when this is `true`;
+/// on any other error the anchor is KEPT so the next reconcile's `ListLive` can adopt-or-drop a
+/// pane the daemon may (or does) own. This OWNS the inverse of [`dial`]/[`ok_or_err`]'s error
+/// formats and must track them.
+///
+/// `true` (definitively NO pane → safe to drop the anchor):
+///   - `DAEMON_UNREACHABLE` / `DAEMON_SERIALIZE` — connect refused, write failed, or the request
+///     was never serialized/sent: the daemon never received a complete Spawn line.
+///   - any structured `{ok:false}` pre-spawn rejection EXCEPT `ALREADY_LIVE` — `SPAWN_DISABLED`,
+///     `SPAWN_UNAVAILABLE`, `SPAWN_REJECTED`, `CAP_EXCEEDED`, `BAD_REQUEST`, `UNCOMMITTED_WORK`:
+///     the daemon refused BEFORE opening a PTY, so no pane exists.
+///
+/// `false` (the daemon MAY or DOES hold a live pane → KEEP the anchor):
+///   - `DAEMON_READ_TIMEOUT` / `DAEMON_MALFORMED` — the Spawn line was DELIVERED and only the
+///     reply was lost; the daemon may have already committed the spawn (the very race the
+///     write-ahead exists to survive).
+///   - `ALREADY_LIVE` — the daemon CONFIRMS a live pane already exists for this id (an app↔daemon
+///     desync, e.g. a prior lost-ack); dropping the anchor here would orphan that live pane, so
+///     it is KEPT for `reconcile`/`ListLive` to adopt authoritatively.
+///   - any unrecognized error — fail safe toward KEEPING the anchor.
+pub fn dial_error_is_definitive_no_spawn(err: &str) -> bool {
+    // Ambiguous post-send transport failures → daemon may hold a live pane → KEEP.
+    if err.starts_with("DAEMON_READ_TIMEOUT") || err.starts_with("DAEMON_MALFORMED") {
+        return false;
+    }
+    // ALREADY_LIVE confirms a live daemon pane for this id → KEEP (reconcile adopts it).
+    if err.contains(response_code::ALREADY_LIVE) {
+        return false;
+    }
+    // Pre-send transport failures (no complete request reached the daemon) → no pane → DROP.
+    if err.starts_with("DAEMON_UNREACHABLE") || err.starts_with("DAEMON_SERIALIZE") {
+        return true;
+    }
+    // A structured pre-spawn rejection (`daemon refused: <code> (...)`) or the `UNCOMMITTED_WORK:`
+    // sentinel — the daemon refused before opening a PTY → no pane → DROP.
+    if err.starts_with("daemon refused: ") || err.starts_with("UNCOMMITTED_WORK:") {
+        return true;
+    }
+    // Unrecognized → fail safe: KEEP the anchor (never silently orphan a possibly-live pane).
+    false
+}
+
 /// Spawn a workspace IN THE DAEMON (so the PTY master fd never enters the GUI). The daemon
 /// re-validates every field of `spec` independently of the app (the gates answer WHO, never
 /// WHAT). Returns `Ok` once the daemon owns the new pane; on refusal the caller FAILS SAFE
@@ -288,6 +331,48 @@ mod tests {
         let e = r.unwrap_err();
         assert!(e.starts_with("UNCOMMITTED_WORK:"), "sentinel prefix preserved: {e}");
         assert_eq!(e, detail, "detail passed through byte-for-byte");
+    }
+
+    #[test]
+    fn definitive_no_spawn_classifier_drops_only_pre_spawn_errors() {
+        // Pre-send transport failures: no complete request reached the daemon → DROP the anchor.
+        assert!(dial_error_is_definitive_no_spawn(
+            "DAEMON_UNREACHABLE: daemon socket absent/unreachable"
+        ));
+        assert!(dial_error_is_definitive_no_spawn("DAEMON_SERIALIZE: oops"));
+        // Structured pre-spawn rejections → no pane → DROP.
+        for code in [
+            response_code::SPAWN_DISABLED,
+            response_code::SPAWN_UNAVAILABLE,
+            response_code::SPAWN_REJECTED,
+            response_code::CAP_EXCEEDED,
+            response_code::BAD_REQUEST,
+        ] {
+            assert!(
+                dial_error_is_definitive_no_spawn(&format!("daemon refused: {code} (detail)")),
+                "{code} is a pre-spawn refusal → drop"
+            );
+        }
+        assert!(dial_error_is_definitive_no_spawn(
+            "UNCOMMITTED_WORK:ws-1:2 uncommitted change(s)"
+        ));
+
+        // AMBIGUOUS post-send / confirmed-live → KEEP the anchor (reconcile adopts authoritatively).
+        assert!(!dial_error_is_definitive_no_spawn(
+            "DAEMON_READ_TIMEOUT: read failed/timeout"
+        ));
+        assert!(!dial_error_is_definitive_no_spawn(
+            "DAEMON_MALFORMED: malformed daemon reply"
+        ));
+        assert!(
+            !dial_error_is_definitive_no_spawn(&format!(
+                "daemon refused: {} (id already live)",
+                response_code::ALREADY_LIVE
+            )),
+            "ALREADY_LIVE confirms a live pane → KEEP the anchor (never orphan it)"
+        );
+        // Unknown error → fail safe toward KEEP.
+        assert!(!dial_error_is_definitive_no_spawn("SOME_FUTURE_CODE: ???"));
     }
 
     #[test]

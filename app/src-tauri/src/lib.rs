@@ -867,14 +867,29 @@ fn daemon_owns_decision(daemon_spawn_flag: bool, is_worker: bool, require_worktr
     daemon_spawn_flag && !is_worker && !require_worktree
 }
 
+/// Full F1 routing guard (pure, testable): route a spawn to the daemon ONLY when
+/// [`daemon_owns_decision`] holds (flag ON + GUI-interactive pane) AND the id is NOT already
+/// App-resident in `sups`. The `id_in_sups` clause is the symmetric XOR guard: the flag is read
+/// FRESH per spawn (hot-flippable), so a re-spawn of a pane that spawned LOCALLY while the flag
+/// was OFF must STAY local even after an OFF→ON flip — else the daemon spawns a SECOND PTY for an
+/// id `sups` still owns (double-own). With the flag OFF this is always false → byte-identical.
+fn route_spawn_to_daemon_decision(
+    daemon_spawn_flag: bool,
+    is_worker: bool,
+    require_worktree: bool,
+    id_in_sups: bool,
+) -> bool {
+    daemon_owns_decision(daemon_spawn_flag, is_worker, require_worktree) && !id_in_sups
+}
+
 /// Should this spawn be routed to the daemon? Reads the `daemon_spawn` routing flag FRESH
-/// (mirrors `allow_mutations`) so flipping it never needs a restart.
+/// (mirrors `allow_mutations`) so flipping it never needs a restart, and consults live `sups`
+/// ownership so a hot flip never double-owns an existing App-resident pane. The leading `flag &&`
+/// SHORT-CIRCUITS the OFF/local path: when the flag is OFF (the default) the `sups` lock is never
+/// even acquired → the app-resident spawn path is byte-identical to today.
 fn daemon_owns_spawn(state: &AppState, ps: &PendingSpawn) -> bool {
-    daemon_owns_decision(
-        read_mcp_config(&state.state_root).daemon_spawn,
-        ps.is_worker,
-        ps.require_worktree,
-    )
+    let flag = read_mcp_config(&state.state_root).daemon_spawn;
+    flag && route_spawn_to_daemon_decision(flag, ps.is_worker, ps.require_worktree, state.sups.contains(&ps.id))
 }
 
 /// Build the wire [`SpawnSpec`] from a `PendingSpawn`. `is_worker` is forced FALSE (guaranteed
@@ -907,10 +922,21 @@ fn daemon_ahead_read(path: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Overwrite the write-ahead id list (best-effort; never fails the spawn on I/O).
+/// Overwrite the write-ahead id list (best-effort; never fails the spawn on I/O). ATOMIC:
+/// write a temp sibling then `rename` over `path`, so a crash mid-write can never leave the D6
+/// reconcile store truncated/partial — a partial JSON parse maps to an EMPTY vec
+/// (`daemon_ahead_read`), which would silently orphan EVERY live daemon pane on the next
+/// relaunch (reconcile would see no stored ids → return `[]` → never adopt). The temp name
+/// carries the pid so a crashed prior process's temp never collides with this one's rename.
 fn daemon_ahead_write(path: &std::path::Path, ids: &[String]) {
     if let Ok(json) = serde_json::to_string(ids) {
-        let _ = std::fs::write(path, json);
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("daemon-spawned.json");
+        let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp); // never leave a stray temp behind
+            }
+        }
     }
 }
 
@@ -932,12 +958,19 @@ fn daemon_ahead_remove(state: &AppState, id: &str) {
     daemon_ahead_write(&state.daemon_spawn_ahead, &ids);
 }
 
-/// AC-6 reconcile decision (pure): of the write-ahead `stored` ids, KEEP only those still in
-/// the daemon's authoritative `live` set — they are ADOPTED (marked Daemon-owned → the GUI
-/// Attaches, NEVER re-spawns). A stored id NOT live is dropped (stored-but-dead → the normal
-/// reopen path spawns it). The anti-double-spawn authority off `ListLive` (D7).
-fn reconcile_ahead(stored: &[String], live: &std::collections::HashSet<String>) -> Vec<String> {
-    stored.iter().filter(|id| live.contains(*id)).cloned().collect()
+/// AC-6 / D6 reconcile decision (pure): ADOPT every id in the daemon's authoritative `live` set
+/// (sorted for a deterministic on-disk store). Per design §7.3 ("reconciles `ListLive ≥
+/// stored_ids` — adopt unknown live ids"), the live set — NOT the write-ahead store — is the
+/// authority once obtained: a live daemon pane is adopted (marked Daemon-owned → the GUI
+/// Attaches, NEVER re-spawns) EVEN IF its id is missing from `stored` (a `live \ stored` orphan
+/// left by a lost-ack, store corruption, or a prior app version), so it is never left invisible
+/// pinning the daemon open. A stored id NOT live is implicitly dropped (it is simply absent from
+/// `live` → absent from the result, so the re-written store + reopen path handle it). The caller
+/// gates the DIAL on the store being non-empty; this function trusts `live` outright.
+fn reconcile_adopt(live: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut ids: Vec<String> = live.iter().cloned().collect();
+    ids.sort();
+    ids
 }
 
 /// Spawn a workspace VIA THE DAEMON (the `daemon_spawn` routing path). D6 order: write-ahead the
@@ -969,9 +1002,18 @@ fn do_spawn_via_daemon(state: &AppState, ps: &PendingSpawn) -> Result<(), String
             Ok(())
         }
         Err(e) => {
-            // No daemon pane was created → drop the write-ahead id. FAIL SAFE: surface the
-            // error (incl. the UNCOMMITTED_WORK sentinel passed through), never local-spawn.
-            daemon_ahead_remove(state, &ps.id);
+            // FAIL SAFE: surface the error (incl. the UNCOMMITTED_WORK sentinel passed through),
+            // NEVER local-spawn the same id. D6: drop the write-ahead anchor ONLY when the daemon
+            // DEFINITIVELY created no pane (pre-send transport failure or a structured pre-spawn
+            // refusal). On an AMBIGUOUS post-send failure (DAEMON_READ_TIMEOUT / DAEMON_MALFORMED —
+            // the Spawn line was delivered, only the reply was lost) or ALREADY_LIVE (the daemon
+            // CONFIRMS a live pane for this id), KEEP the anchor: the daemon may/does own a live
+            // pane, so the next relaunch's `reconcile_daemon_panes` must be able to adopt it off
+            // `ListLive` instead of orphaning it forever (the very window the write-ahead exists
+            // for). The daemon's own ALREADY_LIVE reject remains the no-double-spawn backstop.
+            if daemon_client::dial_error_is_definitive_no_spawn(&e) {
+                daemon_ahead_remove(state, &ps.id);
+            }
             Err(e)
         }
     }
@@ -986,6 +1028,11 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
     // pane, the DAEMON owns it — dial `Spawn` and return BEFORE any local worktree/PTY/insert
     // runs (the app must NOT also locally spawn a pane it asked the daemon to own). Flag OFF ⇒
     // this predicate is false ⇒ today's body runs byte-for-byte.
+    //
+    // `daemon_owns_spawn` is the full F1 guard: flag ON + GUI-interactive pane + the id NOT already
+    // App-resident in `sups` (the symmetric XOR guard to `spawn_workspace`'s `pane_owner_is_daemon`
+    // short-circuit, so a hot OFF→ON flip never double-owns an existing local pane). Flag OFF ⇒
+    // false ⇒ today's body runs byte-for-byte.
     if daemon_owns_spawn(state, ps) {
         return do_spawn_via_daemon(state, ps);
     }
@@ -1875,28 +1922,46 @@ fn dead_pane_ids(state: tauri::State<AppState>) -> Vec<String> {
 /// dials and returns `[]`, so the frontend's reopen loop behaves exactly as today.
 #[tauri::command]
 fn reconcile_daemon_panes(state: tauri::State<AppState>) -> Result<Vec<String>, String> {
-    if !read_mcp_config(&state.state_root).daemon_spawn {
+    reconcile_daemon_panes_inner(state.inner())
+}
+
+/// Testable body of [`reconcile_daemon_panes`] (the command is a thin `state.inner()` wrapper).
+fn reconcile_daemon_panes_inner(state: &AppState) -> Result<Vec<String>, String> {
+    // Gate on the DURABLE write-ahead store, NOT the live `daemon_spawn` routing flag. The daemon
+    // OUTLIVES the app (approach B), so on relaunch the flag can read OFF while the daemon still
+    // owns live panes from an earlier ON session; gating on the flag (the old bug) skipped
+    // reconcile entirely → the reopen loop then LOCAL-spawned a still-live daemon id → double-own
+    // + same-worktree collision. The write-ahead store is the persisted ownership record: a
+    // NON-empty store ⇒ a prior session asked the daemon to spawn ⇒ the daemon may still own live
+    // panes ⇒ we MUST `ListLive` + adopt. An EMPTY store ⇒ no daemon-spawn history ⇒ nothing to
+    // reconcile → return `[]` WITHOUT dialing — which preserves default-build INERTNESS (a default
+    // install never wrote the store, so this never touches the absent daemon socket).
+    let stored_empty = {
+        let _g = state.daemon_spawn_ahead_lock.lock().unwrap();
+        daemon_ahead_read(&state.daemon_spawn_ahead).is_empty()
+    };
+    if stored_empty {
         return Ok(vec![]);
     }
-    // ListLive is the AC-6 authority — a transport failure surfaces (never a silent empty set
+    // ListLive is the AC-6/D7 authority — a transport failure surfaces (never a silent empty set
     // that would let the reopen loop re-spawn a still-live daemon id).
     let live = daemon_client::daemon_list_live(&state.state_root)?;
     let live_set: std::collections::HashSet<String> = live.into_iter().collect();
-    // RMW the write-ahead store under its lock, then adopt the survivors into `daemon_panes`.
-    let kept = {
+    // D6: reconcile the write-ahead store to be EXACTLY `ListLive` — adopt every live daemon id
+    // (incl. any `live \ stored` id the store lost to a prior lost-ack / corruption), drop every
+    // stored-but-dead id. Re-anchor the store + mark ownership under the RMW lock.
+    let adopt = reconcile_adopt(&live_set);
+    {
         let _g = state.daemon_spawn_ahead_lock.lock().unwrap();
-        let stored = daemon_ahead_read(&state.daemon_spawn_ahead);
-        let kept = reconcile_ahead(&stored, &live_set);
-        daemon_ahead_write(&state.daemon_spawn_ahead, &kept);
-        kept
-    };
+        daemon_ahead_write(&state.daemon_spawn_ahead, &adopt);
+    }
     {
         let mut owned = state.daemon_panes.lock().unwrap();
-        for id in &kept {
+        for id in &adopt {
             owned.insert(id.clone());
         }
     }
-    Ok(kept)
+    Ok(adopt)
 }
 
 // ───────────────────────── live registry writer (Phase A→B seam, D37) ──────────
@@ -11367,7 +11432,15 @@ pub fn run() {
                     std::thread::sleep(std::time::Duration::from_millis(1000));
                     let live: std::collections::HashSet<String> = {
                         let st = timer_handle.state::<AppState>();
-                        st.sups.live_ids().into_iter().collect()
+                        let mut live: std::collections::HashSet<String> =
+                            st.sups.live_ids().into_iter().collect();
+                        // F1: a daemon-owned pane still occupies a working slot — union it into the
+                        // cap's live set so this tick's admission count matches the synchronous
+                        // spawn path (`spawn_workspace`, which already unions `daemon_panes`);
+                        // otherwise the tick UNDERCOUNTS working daemon panes and `admit_pending`
+                        // can breach `max_concurrent` (D33). INERT when OFF (daemon_panes empty).
+                        live.extend(st.daemon_panes.lock().unwrap().iter().cloned());
+                        live
                     };
                     let rows = compute_queue(&state_root_timer, Some(&live));
                     let needs: Vec<&QueueRow> = rows.iter().filter(|r| r.needs_human).collect();
@@ -16834,17 +16907,22 @@ mod daemon_spawn_routing_tests {
         assert!(!spec.is_worker, "is_worker is ALWAYS false over the wire (C4)");
     }
 
-    /// AC-6 reconcile: of the write-ahead ids, KEEP only the still-live ones (adopt → Attach,
-    /// never re-spawn); drop the stored-but-dead ones (the normal reopen path spawns them).
+    /// D6 reconcile: ADOPT every live daemon id (sorted), INCLUDING ids absent from the write-ahead
+    /// store (`live \ stored` — a lost-ack / corruption orphan), so a live daemon pane is never left
+    /// unadopted (design §7.3). Stored-but-dead ids are simply not live → not adopted.
     #[test]
-    fn reconcile_keeps_live_drops_dead() {
-        let stored = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    fn reconcile_adopts_all_live_including_unknown() {
+        // "z" is live but was never in the store (the orphan case) → still adopted.
         let live: std::collections::HashSet<String> =
-            ["a".to_string(), "c".to_string()].into_iter().collect();
-        assert_eq!(reconcile_ahead(&stored, &live), vec!["a".to_string(), "c".to_string()]);
+            ["a".to_string(), "c".to_string(), "z".to_string()].into_iter().collect();
+        assert_eq!(
+            reconcile_adopt(&live),
+            vec!["a".to_string(), "c".to_string(), "z".to_string()],
+            "every live id adopted, sorted; no dependence on the stored set"
+        );
         // No live ids → nothing adopted (every stored id is dead → reopen path spawns them).
         let none: std::collections::HashSet<String> = std::collections::HashSet::new();
-        assert!(reconcile_ahead(&stored, &none).is_empty());
+        assert!(reconcile_adopt(&none).is_empty());
     }
 
     /// Write-ahead store round-trips (idempotent add, remove, garbage ⇒ empty).
@@ -16929,6 +17007,28 @@ mod daemon_spawn_routing_tests {
             });
             std::thread::sleep(Duration::from_millis(30));
         }
+        /// Bind a one-shot daemon stand-in that writes RAW bytes (e.g. malformed JSON) as the
+        /// reply — used to exercise the DAEMON_MALFORMED ambiguous-failure classification.
+        fn serve_once_raw(&self, raw_reply: &'static str) {
+            let sock = socket_path(&self.state_root()).unwrap();
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut r = BufReader::new(stream.try_clone().unwrap());
+                    let mut req = String::new();
+                    let _ = r.read_line(&mut req);
+                    let _ = stream.write_all(raw_reply.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        /// Flip the `daemon_spawn` routing flag ON in the mcp-config sibling of state_root.
+        fn set_daemon_spawn_flag(&self, on: bool) {
+            let cfg = mcp_config_path(&self.state_root()).unwrap();
+            std::fs::write(&cfg, format!(r#"{{"daemon_spawn":{on}}}"#)).unwrap();
+        }
     }
     impl Drop for Harn {
         fn drop(&mut self) {
@@ -16976,5 +17076,124 @@ mod daemon_spawn_routing_tests {
         assert!(state.daemon_panes.lock().unwrap().is_empty());
         assert!(!state.sups.contains("ws-1"));
         assert!(daemon_ahead_read(&state.daemon_spawn_ahead).is_empty());
+    }
+
+    /// F1 XOR routing guard (pure): route to the daemon ONLY when the flag is ON, the pane is
+    /// GUI-interactive, AND the id is NOT already App-resident. A hot OFF→ON flip must keep a
+    /// re-spawn of an already-local pane LOCAL (else the daemon double-owns it).
+    #[test]
+    fn route_decision_skips_daemon_for_already_local_id() {
+        // flag ON, GUI pane, id NOT in sups → route to daemon.
+        assert!(route_spawn_to_daemon_decision(true, false, false, false));
+        // flag ON, GUI pane, but id ALREADY in sups (local pane open across a hot flip) → LOCAL.
+        assert!(!route_spawn_to_daemon_decision(true, false, false, true));
+        // flag OFF → never routes, regardless of sups membership (byte-identical).
+        assert!(!route_spawn_to_daemon_decision(false, false, false, false));
+        assert!(!route_spawn_to_daemon_decision(false, false, false, true));
+        // worker / worktree-required panes stay local even when the flag is ON.
+        assert!(!route_spawn_to_daemon_decision(true, true, false, false));
+        assert!(!route_spawn_to_daemon_decision(true, false, true, false));
+    }
+
+    /// `daemon_owns_spawn` reads the `daemon_spawn` flag FRESH from the mcp-config sibling: OFF by
+    /// default (byte-identical local path), flips ON when the operator toggles it (hot, no restart).
+    #[test]
+    fn daemon_owns_spawn_reads_live_flag() {
+        let h = Harn::new("flag");
+        let state = h.app_state();
+        // Default (no config / flag absent) → OFF → local.
+        assert!(!daemon_owns_spawn(&state, &pending("ws-1", false, false)));
+        // Operator flips it ON → routes (id not in sups, GUI pane).
+        h.set_daemon_spawn_flag(true);
+        assert!(daemon_owns_spawn(&state, &pending("ws-1", false, false)));
+        // ON but a worker stays local (C4).
+        assert!(!daemon_owns_spawn(&state, &pending("w-1", true, false)));
+        // Flip back OFF → local again (hot, no restart).
+        h.set_daemon_spawn_flag(false);
+        assert!(!daemon_owns_spawn(&state, &pending("ws-1", false, false)));
+    }
+
+    /// AMBIGUOUS ack-loss (DAEMON_MALFORMED — the Spawn line was delivered, the reply was lost):
+    /// the daemon MAY hold a live pane, so the write-ahead anchor is KEPT (NOT removed) for the
+    /// next relaunch's `reconcile` to adopt off `ListLive`. Still FAILS SAFE: Err, no local spawn.
+    #[test]
+    fn daemon_spawn_keeps_anchor_on_ambiguous_malformed() {
+        let h = Harn::new("malformed");
+        h.serve_once_raw("this is not json\n");
+        let state = h.app_state();
+        let r = do_spawn_via_daemon(&state, &pending("ws-1", false, false));
+        assert!(r.unwrap_err().contains("DAEMON_MALFORMED"), "ambiguous post-send failure");
+        // NOT adopted (no Ok), NO local fallback — but the anchor is KEPT for reconcile.
+        assert!(state.daemon_panes.lock().unwrap().is_empty());
+        assert!(!state.sups.contains("ws-1"));
+        assert_eq!(
+            daemon_ahead_read(&state.daemon_spawn_ahead),
+            vec!["ws-1".to_string()],
+            "write-ahead anchor KEPT on ambiguous ack-loss (reconcile adopts-or-drops it)"
+        );
+    }
+
+    /// ALREADY_LIVE (the daemon CONFIRMS a live pane already exists for this id — an app↔daemon
+    /// desync): the anchor is KEPT (not dropped) so reconcile re-adopts the live pane instead of
+    /// orphaning it. FAIL SAFE: Err, no local spawn (the daemon's reject is the no-double-spawn backstop).
+    #[test]
+    fn daemon_spawn_keeps_anchor_on_already_live() {
+        let h = Harn::new("alreadylive");
+        h.serve_once(SocketResponse::err(response_code::ALREADY_LIVE, "id already live"));
+        let state = h.app_state();
+        let r = do_spawn_via_daemon(&state, &pending("ws-1", false, false));
+        assert!(r.unwrap_err().contains(response_code::ALREADY_LIVE));
+        assert!(state.daemon_panes.lock().unwrap().is_empty());
+        assert!(!state.sups.contains("ws-1"));
+        assert_eq!(
+            daemon_ahead_read(&state.daemon_spawn_ahead),
+            vec!["ws-1".to_string()],
+            "ALREADY_LIVE confirms a live pane → KEEP the anchor (reconcile adopts it)"
+        );
+    }
+
+    /// Inertness: an EMPTY write-ahead store ⇒ reconcile returns `[]` WITHOUT dialing (no socket
+    /// bound here — a dial would error). A default install never wrote the store, so reconcile is
+    /// a no-op on a default build.
+    #[test]
+    fn reconcile_empty_store_is_inert_no_dial() {
+        let h = Harn::new("recon-empty");
+        let state = h.app_state(); // no daemon bound, no store seeded, flag default OFF
+        let r = reconcile_daemon_panes_inner(&state).expect("empty store → Ok([]) without dialing");
+        assert!(r.is_empty());
+        assert!(state.daemon_panes.lock().unwrap().is_empty());
+    }
+
+    /// HIGH fix + structural MED fix: with a NON-empty store, reconcile dials `ListLive` and adopts
+    /// EVEN WITH THE FLAG OFF (the daemon outlives the app; gating on the flag was the double-own
+    /// bug), AND adopts a `live \ stored` id (an orphan the store lost). The store is reconciled to
+    /// exactly `ListLive`; the dead stored id is dropped.
+    #[test]
+    fn reconcile_adopts_off_flag_including_unknown_live() {
+        let h = Harn::new("recon-adopt");
+        let state = h.app_state();
+        // Flag is OFF (default) — prove the adopt is flag-INDEPENDENT.
+        // Seed the store with a live id "a" and a DEAD id "dead"; the daemon is live for "a" + "z".
+        daemon_ahead_write(&state.daemon_spawn_ahead, &["a".to_string(), "dead".to_string()]);
+        h.serve_once(SocketResponse::ok("live").with_data(SocketData::LivePanes {
+            ids: vec!["a".to_string(), "z".to_string()],
+            workspaces: None,
+        }));
+        let adopted = reconcile_daemon_panes_inner(&state).expect("non-empty store → dials + adopts");
+        assert_eq!(
+            adopted,
+            vec!["a".to_string(), "z".to_string()],
+            "adopt every LIVE id (incl. unknown 'z'); drop the dead stored 'dead'"
+        );
+        let owned = state.daemon_panes.lock().unwrap();
+        assert!(owned.contains("a") && owned.contains("z"), "both live ids marked Daemon-owned");
+        assert!(!owned.contains("dead"), "the dead stored id is NOT adopted");
+        drop(owned);
+        // The write-ahead store is reconciled to exactly ListLive.
+        assert_eq!(
+            daemon_ahead_read(&state.daemon_spawn_ahead),
+            vec!["a".to_string(), "z".to_string()],
+            "store re-anchored to the live set (subset-of-ListLive per D6)"
+        );
     }
 }
