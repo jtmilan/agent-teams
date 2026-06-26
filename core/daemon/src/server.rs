@@ -93,8 +93,34 @@ const MAX_INFLIGHT_CONNS: usize = 128;
 /// PTY-ownership transfer lands — design Q4).
 pub fn serve<V>(listener: UnixListener, sups: Arc<DaemonSups<V>>, state_root: PathBuf)
 where
-    V: PaneWrite + PaneStream + Send + 'static,
+    V: PaneWrite + PaneStream + Send + SpawnRouteCap + 'static,
 {
+    // Q4: one process-global spawn-state (primed set / in-flight counter / child-pid map /
+    // worktree registry) shared by every connection thread. Feature-gated — the default
+    // build constructs nothing here.
+    #[cfg(feature = "daemon-spawn")]
+    let spawn_state = Arc::new(crate::spawn::DaemonSpawnState::new());
+    // Q4 reaper (D1/D2 + TTL): a background thread sweeps dead/expired daemon-owned panes
+    // (the app's frontend `dead_pane_ids` sweep, relocated daemon-side) so an exited/expired
+    // agent drops `count_live` and the live registry never returns a corpse. Feature-gated;
+    // detached for the daemon's lifetime.
+    #[cfg(feature = "daemon-spawn")]
+    {
+        let reap_sups = Arc::clone(&sups);
+        let reap_state = Arc::clone(&spawn_state);
+        let reap_root = state_root.clone();
+        std::thread::Builder::new()
+            .name("daemon-q4-reaper".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(30));
+                <V as crate::spawn::DaemonSpawnRoutable>::route_reap(
+                    &reap_sups,
+                    &reap_state,
+                    &reap_root,
+                );
+            })
+            .expect("spawn daemon-q4-reaper thread");
+    }
     // In-flight handler-thread count for the bounded concurrency cap (MF-A).
     let inflight = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
@@ -134,6 +160,8 @@ where
                 let s = Arc::clone(&sups);
                 let sr = state_root.clone();
                 let inflight_for_thread = Arc::clone(&inflight);
+                #[cfg(feature = "daemon-spawn")]
+                let spawn_state_for_thread = Arc::clone(&spawn_state);
                 // ONE THREAD PER CONNECTION (MF-A): a slow/wedged peer wedges only its
                 // own thread; the listener returns to `accept()` immediately.
                 std::thread::spawn(move || {
@@ -146,7 +174,15 @@ where
                         }
                     }
                     let _inflight_guard = InflightGuard(inflight_for_thread);
-                    handle_conn(stream, &sr, SupRouter { sups: s });
+                    #[cfg(not(feature = "daemon-spawn"))]
+                    let router = SupRouter { sups: s };
+                    #[cfg(feature = "daemon-spawn")]
+                    let router = SupRouter {
+                        sups: s,
+                        state_root: sr.clone(),
+                        spawn_state: spawn_state_for_thread,
+                    };
+                    handle_conn(stream, &sr, router);
                 });
             }
             Err(e) => {
@@ -205,11 +241,65 @@ impl<F: Fn(SocketRequest) -> SocketResponse> ConnRouter for F {
 /// the READER fan-out is forbidden from doing so).
 struct SupRouter<V> {
     sups: Arc<DaemonSups<V>>,
+    /// Q4 (feature only): the state_root for the FRESH `daemon_spawn_enabled` read + the
+    /// registry/audit writes inside the spawn handlers.
+    #[cfg(feature = "daemon-spawn")]
+    state_root: PathBuf,
+    /// Q4 (feature only): the shared spawn-state (primed set / in-flight / child-pid /
+    /// worktree registry).
+    #[cfg(feature = "daemon-spawn")]
+    spawn_state: Arc<crate::spawn::DaemonSpawnState>,
 }
 
-impl<V: PaneWrite + PaneStream> ConnRouter for SupRouter<V> {
+/// Feature-gating shim so the single `impl ConnRouter for SupRouter<V>` can require
+/// `V: DaemonSpawnRoutable` ONLY under the `daemon-spawn` feature without duplicating the
+/// whole impl. WITHOUT the feature it is a blanket no-op bound (all `V` qualify → the
+/// existing streaming tests' `SupRouter<StreamFakePane>` compile unchanged); WITH the
+/// feature it forces `V` to be spawn-routable (production `Supervisor`).
+#[cfg(feature = "daemon-spawn")]
+pub trait SpawnRouteCap: crate::spawn::DaemonSpawnRoutable {}
+#[cfg(feature = "daemon-spawn")]
+impl<T: crate::spawn::DaemonSpawnRoutable> SpawnRouteCap for T {}
+#[cfg(not(feature = "daemon-spawn"))]
+pub trait SpawnRouteCap {}
+#[cfg(not(feature = "daemon-spawn"))]
+impl<T> SpawnRouteCap for T {}
+
+impl<V: PaneWrite + PaneStream + SpawnRouteCap> ConnRouter for SupRouter<V> {
     fn one_shot(&self, req: SocketRequest) -> SocketResponse {
-        route_request(&self.sups, req)
+        // Q4 interception (feature only): `Spawn`/`Close` are routed to the gated daemon
+        // handlers AHEAD of `route_request` (which has no spawn-state and would only return
+        // the `SPAWN_UNAVAILABLE` fallback); the FIRST `SendInput` to a claude pane carries
+        // the C7 banner-prime. The euid + fresh `allow_mutations` gates have ALREADY passed
+        // upstream (`handle_request_line`); `handle_spawn` then checks `daemon_spawn_enabled`.
+        // One `let resp = …` per cfg branch is active; the other is compiled out.
+        #[cfg(feature = "daemon-spawn")]
+        let resp = match req {
+            SocketRequest::Spawn { spec } => <V as crate::spawn::DaemonSpawnRoutable>::route_spawn(
+                &self.sups,
+                &self.spawn_state,
+                &self.state_root,
+                spec,
+            ),
+            SocketRequest::Close { id } => <V as crate::spawn::DaemonSpawnRoutable>::route_close(
+                &self.sups,
+                &self.spawn_state,
+                &self.state_root,
+                &id,
+            ),
+            SocketRequest::SendInput { id, text } => {
+                crate::handlers::maybe_prime_claude(
+                    &self.sups,
+                    self.spawn_state.primed_handle(),
+                    &id,
+                );
+                route_request(&self.sups, SocketRequest::SendInput { id, text })
+            }
+            other => route_request(&self.sups, other),
+        };
+        #[cfg(not(feature = "daemon-spawn"))]
+        let resp = route_request(&self.sups, req);
+        resp
     }
 
     fn attach(&self, id: &str) -> AttachResult {
@@ -658,6 +748,15 @@ fn route_request<V: PaneWrite>(sups: &DaemonSups<V>, req: SocketRequest) -> Sock
             response_code::STREAMING_UNAVAILABLE,
             "streaming (Attach/Detach) is handled by the connection loop, not route_request",
         ),
+        // Q4 daemon-spawns-on-behalf (§5). With the `daemon-spawn` feature ON these are
+        // intercepted by [`SupRouter::one_shot`] AHEAD of this fallback (so it has the
+        // spawn-state + state_root the handlers need); this arm is reached only when the
+        // feature is COMPILED OUT (the default) → `SPAWN_UNAVAILABLE`, on which the GUI
+        // falls back to local spawn. Keeps the match EXHAUSTIVE either way.
+        SocketRequest::Spawn { .. } | SocketRequest::Close { .. } => SocketResponse::err(
+            response_code::SPAWN_UNAVAILABLE,
+            "daemon-spawn is not compiled into this build (feature off) — use local spawn",
+        ),
     }
 }
 
@@ -912,7 +1011,53 @@ mod tests {
         state_root: PathBuf,
         sups: Arc<DaemonSups<StreamFakePane>>,
     ) -> (UnixStream, thread::JoinHandle<()>) {
-        spawn_handler(state_root, SupRouter { sups })
+        #[cfg(not(feature = "daemon-spawn"))]
+        let router = SupRouter { sups };
+        #[cfg(feature = "daemon-spawn")]
+        let router = SupRouter {
+            sups,
+            state_root: state_root.clone(),
+            spawn_state: Arc::new(crate::spawn::DaemonSpawnState::new()),
+        };
+        spawn_handler(state_root, router)
+    }
+
+    // Q4 (feature build only): the streaming test double must satisfy the feature-on
+    // `SpawnRouteCap` bound. It never receives a `Spawn`, so its routing impl is a trivial
+    // stub — only needed so `cargo test --features daemon-spawn` compiles.
+    #[cfg(feature = "daemon-spawn")]
+    impl crate::spawn::DaemonPane for StreamFakePane {
+        fn kill(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+        fn child_pid(&self) -> Option<u32> {
+            None
+        }
+    }
+    #[cfg(feature = "daemon-spawn")]
+    impl crate::spawn::DaemonSpawnRoutable for StreamFakePane {
+        fn route_spawn(
+            _sups: &DaemonSups<Self>,
+            _state: &crate::spawn::DaemonSpawnState,
+            _state_root: &Path,
+            _spec: agent_teams_core::SpawnSpec,
+        ) -> SocketResponse {
+            SocketResponse::err(response_code::SPAWN_UNAVAILABLE, "test double")
+        }
+        fn route_close(
+            _sups: &DaemonSups<Self>,
+            _state: &crate::spawn::DaemonSpawnState,
+            _state_root: &Path,
+            _id: &str,
+        ) -> SocketResponse {
+            SocketResponse::ok("closed")
+        }
+        fn route_reap(
+            _sups: &DaemonSups<Self>,
+            _state: &crate::spawn::DaemonSpawnState,
+            _state_root: &Path,
+        ) {
+        }
     }
 
     /// A persistent newline-JSON line reader for the streaming tests — ONE `BufReader` for
@@ -1491,5 +1636,55 @@ mod tests {
         assert_eq!(r.code, response_code::UNKNOWN_WORKSPACE, "focus an absent pane → UNKNOWN_WORKSPACE");
         drop(client);
         h.join().unwrap();
+    }
+
+    // ── Q4 Spawn gate ordering + default-build inertness ──
+
+    fn sample_spawn_spec() -> agent_teams_core::SpawnSpec {
+        agent_teams_core::SpawnSpec {
+            id: "ws-1".into(),
+            harness: "claude".into(),
+            repo: "/repo".into(),
+            session_id: None,
+            resume: false,
+            role: None,
+            is_worker: false,
+            extra_dirs: vec![],
+            model: None,
+            fresh_from_main: false,
+            require_worktree: false,
+        }
+    }
+
+    #[test]
+    fn spawn_is_mutation_gated_and_unavailable_in_the_default_build() {
+        // Spawn is classified mutating → with allow_mutations=false the UPSTREAM gate
+        // (handle_request_line) refuses it with MUTATIONS_DISABLED BEFORE the router runs
+        // — the WHO axis. This holds for ANY router (here the closure router → route_request).
+        let state_root = temp_state_root_with_mutations(false);
+        let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
+        let s = Arc::clone(&sups);
+        let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
+        send_request(&mut client, &SocketRequest::Spawn { spec: sample_spawn_spec() });
+        let r = read_response(&client);
+        assert_eq!(r.code, response_code::MUTATIONS_DISABLED, "mutations off → refused before routing");
+        drop(client);
+        h.join().unwrap();
+
+        // With mutations ON but the daemon-spawn feature compiled OUT (this test binary),
+        // the request clears the mutation gate and reaches route_request, which returns the
+        // SPAWN_UNAVAILABLE fallback so the GUI falls back to local spawn. Nothing spawns.
+        let state_root2 = temp_state_root_with_mutations(true);
+        let sups2: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
+        let s2 = Arc::clone(&sups2);
+        let (mut client2, h2) = spawn_handler(state_root2, move |req| route_request(&s2, req));
+        send_request(&mut client2, &SocketRequest::Spawn { spec: sample_spawn_spec() });
+        let r2 = read_response(&client2);
+        #[cfg(not(feature = "daemon-spawn"))]
+        assert_eq!(r2.code, response_code::SPAWN_UNAVAILABLE, "feature off → SPAWN_UNAVAILABLE fallback");
+        assert_eq!(sups2.count_live(), 0, "no pane ever spawned through the closure-router fallback");
+        let _ = r2;
+        drop(client2);
+        h2.join().unwrap();
     }
 }

@@ -1175,6 +1175,18 @@ impl Supervisor {
     pub fn kill(&mut self) {
         let _ = self.child.kill();
     }
+
+    /// The spawned child's OS pid (portable-pty `Child::process_id`). `None` once the
+    /// child has been reaped (`process_id` returns `None` after exit). Q4 / approach B
+    /// only: the daemon IS the child's parent, so this is a real owned pid the daemon's
+    /// registry writer captures AT SPAWN (NOT lazily — `is_alive`/the reaper `try_wait`,
+    /// which reaps, would otherwise null it out) to stamp the live registry's real child
+    /// pid. `is_alive`/`kill` keep using the owned `Child` handle (kernel-tied,
+    /// PID-reuse-safe) — `child_pid` is purely the registry/audit/operator-kill value,
+    /// never the liveness or kill mechanism. Additive + dead unless called.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
 }
 
 /// Reset a (reused) worktree's branch back to `target` and remove untracked files,

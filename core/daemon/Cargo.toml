@@ -28,3 +28,19 @@ serde_json = "1"
 # FFI for launch_activate_socket (macOS launchd socket-activation, D45 / 08-T2).
 # Only used in `launch.rs` under `#[cfg(target_os = "macos")]`.
 libc = "0.2"
+# Q4 (feature `daemon-spawn` ONLY): the typed agent-role persona enum, used by
+# `RealSpawnExec` to map a wire `SpawnSpec.role` string into the supervisor `WorkspaceSpec`.
+# Optional so the DEFAULT + `cargo test` builds never link it (the role parse lives behind
+# the feature); pulled in by `daemon-spawn = ["dep:roles"]`.
+roles = { path = "../roles", optional = true }
+
+[features]
+# Q4 daemon-spawns-on-behalf (approach B). Compiled OUT by default (mirrors the app's
+# `delegate-live = []`): WITHOUT this feature the daemon-spawn handler, lifecycle reaper,
+# spawn-state, and the live `Spawn`/`Close` route wiring DO NOT EXIST in the binary —
+# `route_request` answers `SPAWN_UNAVAILABLE` and the daemon serves the empty map exactly
+# as today. Even WITH the feature compiled in, a `Spawn` still needs BOTH
+# `allow_mutations=true` AND `daemon_spawn_enabled=true` (both default OFF). Flip ON only
+# after the Q4 security review + AC-1 live-verify. The pure handler/validator logic +
+# its unit tests compile under `cfg(test)` so `cargo test` exercises them without this flag.
+daemon-spawn = ["dep:roles"]
