@@ -7705,16 +7705,16 @@ impl Drop for DelegateGuard {
 ///   • `emit_phase` → `beat_in_flight` (the HUD liveness/phase heartbeat say_back also fires),
 ///   • `emit_worker` → the rich `delegate-worker-status` payload (run_id/worker/status/repo/harness)
 ///     that `spawn_headless_worker` emitted as "running"; the UI keys on the event's presence,
-///   • `log` → stderr only (the controller's own `say_back` owns the parent-PTY lines, so emitting
-///     here too would double-write the PTY).
+///   • `log` → stderr only (the controller's own `say_back` owns most parent-PTY lines, so emitting
+///     here too would double-write the PTY),
+///   • `notice` → the parent-PTY pane (mirrors `say_back`) so user-facing settle progress — e.g. the
+///     deadline-extension line emitted from INSIDE `settle_streaming` — reaches the GUI, not stderr.
 #[cfg(feature = "delegate-live")]
 struct TauriEmitter {
     app: tauri::AppHandle,
-    // run_id + parent_id are carried for parity with the inline controller's emit payloads; the
-    // DynEmitter methods receive the run_id from RunContext (same value), so these aren't read.
-    #[allow(dead_code)]
+    // run_id + parent_id mirror the inline controller's emit payloads; `notice` routes to the parent
+    // pane (so both are now read), and emit_* take the run_id from RunContext (same value).
     run_id: String,
-    #[allow(dead_code)]
     parent_id: String,
     repo: String,
     harness_wire: String,
@@ -7739,6 +7739,16 @@ impl flywheel::runctx::DynEmitter for TauriEmitter {
     }
     fn log(&mut self, msg: &str) {
         eprintln!("[delegate] {msg}");
+    }
+    fn notice(&mut self, msg: &str) {
+        // A user-facing notice → the parent PTY pane (mirrors the controller's `say_back`), so the
+        // GUI conversation shows it. Also beats the HUD like say_back does. Used by settle_streaming
+        // for the deadline-extension line, which would otherwise be stderr-only post-RunContext.
+        beat_in_flight(&self.app, &self.run_id, msg);
+        if let Ok(line) = normalize_input(msg) {
+            let st = self.app.state::<AppState>();
+            let _ = write_to_pane(&st, &self.parent_id, line.as_bytes());
+        }
     }
 }
 
@@ -8577,9 +8587,10 @@ fn delegate_controller(
     // Settle loop, now owned by `RunContext::settle_streaming`: a worker is DONE when its report
     // carries the `## BOUNDARIES` sentinel OR its child exits; a worker still STREAMING at the
     // deadline (log mtime within the window) earns an extension up to the hard cap; a SILENT hang
-    // dies at the base; cancel → kill all. The autonomy-halt half of `cancelled()` (autonomy_ceiling
-    // → L0) is covered by the pre/post checks here; RunContext's own settle tracks `delegate_cancel`
-    // mid-loop (the shared kill-switch it adopted). PRD-FAST (`flywheel_prd_fast`) tightens base+cap.
+    // dies at the base; cancel → kill all. settle_streaming watches the shared `delegate_cancel` Arc
+    // AND the `should_cancel` predicate we pass below (the FULL `cancelled()` = autonomy_ceiling→L0
+    // too), so the FR-14 autonomy halt stops in-flight workers MID-settle, not just at the boundary
+    // checks. PRD-FAST (`flywheel_prd_fast`) tightens base+cap.
     if cancelled() {
         say_back("[delegate] cancelled — workers stopped");
         return;
@@ -8597,15 +8608,23 @@ fn delegate_controller(
         stream_window: std::time::Duration::from_secs(DELEGATE_STREAM_WINDOW_SECS),
         poll: std::time::Duration::from_secs(DELEGATE_POLL_SECS),
     };
-    let _ = ctx.settle_streaming(opts, |wid| {
-        std::fs::read_to_string(dirp.join(format!("{wid}.md")))
-            .unwrap_or_default()
-            .contains("## BOUNDARIES")
-    });
+    let _ = ctx.settle_streaming(
+        opts,
+        |wid| {
+            std::fs::read_to_string(dirp.join(format!("{wid}.md")))
+                .unwrap_or_default()
+                .contains("## BOUNDARIES")
+        },
+        // FR-14: re-read autonomy_ceiling (and delegate_cancel) every tick — restores the pre-#248
+        // per-tick autonomy halt that the RunContext settle had narrowed to the boundary checks.
+        || cancelled(),
+    );
     // Stop the live-log tailers (workers are done) → their pump senders drop → pumps flush + exit.
     tail_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     if cancelled() {
-        say_back("[delegate] cancelled before synthesis");
+        // Same parent-pane wording as the pre-settle cancel (and pre-#248): a cancel that fires while
+        // settle_streaming is running surfaces here — keep the operator-facing string identical.
+        say_back("[delegate] cancelled — workers stopped");
         return;
     }
 

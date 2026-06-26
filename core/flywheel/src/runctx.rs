@@ -32,6 +32,12 @@ pub trait DynEmitter: Send {
     fn emit_phase(&mut self, run_id: &str, phase: &str);
     fn emit_worker(&mut self, run_id: &str, wid: &str, event: &str);
     fn log(&mut self, msg: &str);
+    /// A user-facing progress NOTICE (vs `log`, which is a diagnostic). Hosts with a human-visible
+    /// surface (the GUI's parent PTY pane) override this to route there so the operator sees it; the
+    /// default forwards to `log`, so non-GUI hosts (the CLI's `StderrEmitter`) keep stderr behavior.
+    fn notice(&mut self, msg: &str) {
+        self.log(msg);
+    }
 }
 
 /// Default CLI emitter — everything to stderr (stdout stays reserved for machine output / verdict).
@@ -281,17 +287,23 @@ impl RunContext {
     /// a SILENT hang still dies at `base`. Cancel → kill all. Returns (wid, settled?) — `false` only
     /// for a straggler killed at the cap. `report_done` is a caller closure (RunContext is agnostic to
     /// the fan-in report path convention, e.g. `<run_dir>/<wid>.md`).
+    ///
+    /// `should_cancel` is an EXTRA caller predicate OR-ed into the per-tick kill check alongside the
+    /// shared `delegate_cancel` flag — the GUI passes its `autonomy_ceiling → L0` re-read here so the
+    /// FR-14 autonomy halt stops in-flight workers mid-settle (not just at the settle boundary). The
+    /// CLI passes `|| false`.
     pub fn settle_streaming(
         &mut self,
         opts: SettleStreaming,
         report_done: impl Fn(&str) -> bool,
+        should_cancel: impl Fn() -> bool,
     ) -> Vec<(String, bool)> {
         let start = Instant::now();
         let mut deadline = start + opts.base;
         let cap = start + opts.hard_cap;
         let mut done: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         loop {
-            if self.is_cancelled() {
+            if self.is_cancelled() || should_cancel() {
                 self.emitter.log("[settle] cancelled — killing workers");
                 for w in &self.workers {
                     kill_group(w.pgid);
@@ -330,7 +342,13 @@ impl RunContext {
                 });
                 if streaming && now < cap {
                     deadline = (now + opts.extend).min(cap);
-                    self.emitter.log("[settle] worker still streaming — extending deadline");
+                    // User-facing NOTICE (→ parent pane in the GUI), restoring the pre-RunContext
+                    // "deadline reached — extending while progress continues" line the operator saw.
+                    self.emitter.notice(&format!(
+                        "[delegate] {}m deadline reached but worker(s) still streaming — extending while progress continues (hard cap {}m)",
+                        opts.base.as_secs() / 60,
+                        opts.hard_cap.as_secs() / 60,
+                    ));
                 } else {
                     if now >= cap {
                         self.emitter.log("[settle] hard cap — killing stragglers");
@@ -531,7 +549,7 @@ mod tests {
             };
             // report "done" immediately → must NOT wait on the sleeping child.
             let t0 = Instant::now();
-            let res = ctx.settle_streaming(opts, |_wid| true);
+            let res = ctx.settle_streaming(opts, |_wid| true, || false);
             assert_eq!(res, vec![("w0".to_string(), true)], "settled true on the report sentinel");
             assert!(t0.elapsed() < Duration::from_secs(5), "short-circuited, did not wait the base");
         }
@@ -558,8 +576,39 @@ mod tests {
                 stream_window: Duration::from_millis(200),
                 poll: Duration::from_millis(50),
             };
-            let res = ctx.settle_streaming(opts, |_wid| false);
+            let res = ctx.settle_streaming(opts, |_wid| false, || false);
             assert_eq!(res, vec![("w1".to_string(), false)], "silent worker killed at base → false");
+        }
+        assert!(!wt_path.exists(), "Drop cleaned the worktree");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    // settle_streaming: the EXTRA `should_cancel` predicate (the GUI's autonomy_ceiling→L0 re-read)
+    // halts in-flight workers mid-settle, BEFORE the base deadline — the regression #248 introduced
+    // (settle then watched only the delegate_cancel Arc) and this fix restores.
+    #[test]
+    fn settle_streaming_honors_should_cancel_predicate() {
+        let repo = temp_git_repo();
+        let wt_path = repo.join(".agent-teams-worktrees").join("w2");
+        {
+            let mut ctx = RunContext::new("runS3", &repo, Box::new(StderrEmitter));
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "sleep 60"]);
+            ctx.spawn_worker("w2", |_wt| crate::worker::WorkerSpec { cmd, prompt_via_stdin: true }, None, None)
+                .expect("spawn");
+            // A LONG base so the worker would otherwise stream/sleep for a full minute; the external
+            // predicate must kill it on the first tick regardless of the shared `delegate_cancel` flag.
+            let opts = SettleStreaming {
+                base: Duration::from_secs(60),
+                extend: Duration::from_secs(60),
+                hard_cap: Duration::from_secs(120),
+                stream_window: Duration::from_millis(200),
+                poll: Duration::from_millis(50),
+            };
+            let t0 = Instant::now();
+            let res = ctx.settle_streaming(opts, |_wid| false, || true);
+            assert_eq!(res, vec![("w2".to_string(), false)], "should_cancel killed the worker → false");
+            assert!(t0.elapsed() < Duration::from_secs(5), "halted on should_cancel, did not wait the base");
         }
         assert!(!wt_path.exists(), "Drop cleaned the worktree");
         let _ = std::fs::remove_dir_all(&repo);
