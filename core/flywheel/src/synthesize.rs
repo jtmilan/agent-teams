@@ -2714,4 +2714,462 @@ mod tests {
         let p2 = build_synthesis_prompt("ship X", &docs, &truth, "t", BridgeVerdict::Pass, &[], false);
         assert!(!p2.contains("omni-conflicts"), "no manifest rule when emit=false");
     }
+
+    // ════════ recovered white-box tests (restored from pre-#242 app/src-tauri/src/lib.rs) ════════
+    // These target private flywheel synthesize fns whose app-side regression guard was deleted when
+    // the subsystem was delegated to flywheel::synthesize but never re-added. Ported VERBATIM.
+
+    fn finding(domain: CritiqueDomain, severity: Severity, claim: &str) -> Finding {
+        Finding { domain, severity, claim: claim.into(), ..Default::default() }
+    }
+
+    fn rf(severity: &str, domain: &str, why: &str) -> ReviewFinding {
+        ReviewFinding { severity: severity.into(), domain: domain.into(), why: why.into(), cite: "x.rs:1".into() }
+    }
+
+    // The never-false-pass gate: a non-success exit — incl. a non-compiling tree that emits no
+    // "test result:" line — must read as CONTRADICTED, NEVER as a pass.
+    #[test]
+    fn verdict_from_exit_never_false_passes() {
+        assert!(verdict_from_exit(true).contains("SUCCESS"));
+        assert!(verdict_from_exit(false).contains("FAILURE"));
+        assert!(verdict_from_exit(false).contains("CONTRADICTED"));
+        assert!(!verdict_from_exit(false).contains("SUCCESS"));
+    }
+
+    // AC-2: the pure gate is never-false-pass. The ONLY Pass input is (Pass test AND every
+    // pane truth clean). A fresh committed-on-main pane is clean (R3 — no false HOLD).
+    #[test]
+    fn bridge_verdict_never_false_passes() {
+        let clean = vec![clean_truth("p0"), clean_truth("p1")];
+
+        // Fail dominates regardless of pane truth.
+        assert_eq!(bridge_verdict(TestVerdict::Fail, &[]), BridgeVerdict::Reject);
+        assert_eq!(bridge_verdict(TestVerdict::Fail, &clean), BridgeVerdict::Reject);
+
+        // Unverified → Hold (needs human), never Pass.
+        assert_eq!(bridge_verdict(TestVerdict::Unverified, &clean), BridgeVerdict::Hold);
+        assert_eq!(bridge_verdict(TestVerdict::Unverified, &[]), BridgeVerdict::Hold);
+
+        // Pass + all-clean → Pass (the ONLY Pass path). Fresh committed-on-main is clean.
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &clean), BridgeVerdict::Pass);
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &[]), BridgeVerdict::Pass);
+
+        // Pass + worktree NOT FOUND → Hold.
+        let mut gone = clean_truth("p2");
+        gone.worktree_found = false;
+        gone.base_vs_main = "worktree NOT FOUND — this pane's file/test claims are UNVERIFIABLE".into();
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &[clean_truth("p0"), gone]), BridgeVerdict::Hold);
+
+        // Pass + STALE BASE stamp → Hold.
+        let mut stale = clean_truth("p3");
+        stale.base_vs_main = "STALE BASE — 5 commits behind main def5678 (HEAD abc1234, merge-base 000); treat as SUSPECT".into();
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &[stale]), BridgeVerdict::Hold);
+
+        // Pass + base UNKNOWN → Hold.
+        let mut unknown = clean_truth("p4");
+        unknown.base_vs_main = "base UNKNOWN — could not resolve the 'main' ref; do NOT assume fresh".into();
+        assert_eq!(bridge_verdict(TestVerdict::Pass, &[unknown]), BridgeVerdict::Hold);
+
+        // Exhaustive: across every (test × {clean, contradicted}) combination, the result is
+        // Pass IFF (test==Pass AND no contradiction). No other input may yield Pass.
+        let mut dirty = clean_truth("d");
+        dirty.worktree_found = false;
+        for test in [TestVerdict::Pass, TestVerdict::Fail, TestVerdict::Unverified] {
+            for truth in [vec![], vec![clean_truth("c")], vec![dirty.clone()]] {
+                let v = bridge_verdict(test, &truth);
+                let is_pass_input =
+                    test == TestVerdict::Pass && !truth.iter().any(pane_truth_contradicted);
+                assert_eq!(
+                    v == BridgeVerdict::Pass,
+                    is_pass_input,
+                    "Pass IFF (Pass test AND clean truth): test={test:?} truth_len={}",
+                    truth.len()
+                );
+            }
+        }
+    }
+
+    // §6-v2: classify_hold maps the SAME (test, truth) bridge_verdict keys on into the granular
+    // HoldKind the remediation loop branches on. StaleBase is the ONLY auto-fixable Pass-hold, and
+    // ONLY when every contradicted pane is contradicted SOLELY by a stale base.
+    #[test]
+    fn classify_hold_only_calls_pure_stale_base_fixable() {
+        let stale = |p: &str| {
+            let mut t = clean_truth(p);
+            t.base_vs_main = "STALE BASE — 5 commits behind main def5678 (HEAD abc1234, merge-base 000); SUSPECT".into();
+            t
+        };
+        let gone = |p: &str| {
+            let mut t = clean_truth(p);
+            t.worktree_found = false;
+            t.base_vs_main = "worktree NOT FOUND — this pane's file/test claims are UNVERIFIABLE".into();
+            t
+        };
+        let unknown = |p: &str| {
+            let mut t = clean_truth(p);
+            t.base_vs_main = "base UNKNOWN — could not resolve the 'main' ref; do NOT assume fresh".into();
+            t
+        };
+
+        // Reject dominates — a real test failure is never auto-fixable.
+        assert_eq!(classify_hold(TestVerdict::Fail, &[clean_truth("p")]), HoldKind::Reject);
+        // Unverified → UncollectedEvidence (the recoverable-evidence class).
+        assert_eq!(classify_hold(TestVerdict::Unverified, &[]), HoldKind::UncollectedEvidence);
+        // Pass + all clean → None (not held).
+        assert_eq!(classify_hold(TestVerdict::Pass, &[clean_truth("a"), clean_truth("b")]), HoldKind::None);
+        // Pass + PURELY stale → StaleBase (the incident class, the single auto-fixable Pass-hold).
+        assert_eq!(classify_hold(TestVerdict::Pass, &[stale("p0"), stale("p1")]), HoldKind::StaleBase);
+        assert_eq!(classify_hold(TestVerdict::Pass, &[clean_truth("ok"), stale("p1")]), HoldKind::StaleBase);
+        // A vanished worktree DOMINATES — never mislabeled stale (non-fixable).
+        assert_eq!(classify_hold(TestVerdict::Pass, &[stale("p0"), gone("p1")]), HoldKind::WorktreeGone);
+        // An unresolved base → BaseUnknown (non-fixable in v1).
+        assert_eq!(classify_hold(TestVerdict::Pass, &[stale("p0"), unknown("p1")]), HoldKind::BaseUnknown);
+    }
+
+    // The report-only predicate: TRUE only when every worktree was found AND left clean (no
+    // porcelain status, no diff). This is what lets `delegate_synthesize` skip the authoritative
+    // test gate on an audit that shipped no code (else a clean audit reads as a confusing HOLD).
+    #[test]
+    fn delegate_report_only_pins_clean_no_change() {
+        // a found-and-clean pane: worktree_found, empty status, empty diff.
+        let clean = |pane: &str| PaneTruth {
+            pane: pane.into(),
+            worktree_found: true,
+            head: "abc1234".into(),
+            base_vs_main: "base is current — 0 commits behind main def5678 (HEAD abc1234) — fresh".into(),
+            diff_stat: String::new(),
+            status: String::new(),
+        };
+
+        // all panes clean → report-only.
+        assert!(delegate_report_only(&[clean("p0"), clean("p1")]));
+
+        // a DIRTY working tree (porcelain status) → NOT report-only (it changed code).
+        let mut dirty = clean("p2");
+        dirty.status = " M src/lib.rs".into();
+        assert!(!delegate_report_only(&[clean("p0"), dirty]));
+
+        // a non-empty diff vs merge-base → NOT report-only (it committed a change).
+        let mut diffed = clean("p3");
+        diffed.diff_stat = " src/lib.rs | 3 +".into();
+        assert!(!delegate_report_only(&[diffed]));
+
+        // a worktree NOT FOUND → NOT report-only (unverifiable, not "clean").
+        let mut gone = clean("p4");
+        gone.worktree_found = false;
+        gone.diff_stat = "—".into();
+        gone.status = "—".into();
+        assert!(!delegate_report_only(&[gone]));
+
+        // empty truth (no panes) → NOT report-only (nothing ran → not an advisory report).
+        assert!(!delegate_report_only(&[]));
+
+        // DOCUMENTED EDGE (the heuristic's known conflation): a pane that committed on an
+        // UNRESOLVABLE base shows an empty `diff --stat HEAD` for its clean tree, so it reads as
+        // report-only even though it produced a commit. This is SAFE TODAY only because the
+        // single-wave DelegateGuard sweeps that commit; a merge-back that applies worker code must
+        // revisit `delegate_report_only` (see its doc comment).
+        let mut committed_unknown_base = clean("p5");
+        committed_unknown_base.base_vs_main =
+            "base UNKNOWN — could not resolve the 'main' ref; do NOT assume fresh".into();
+        assert!(
+            delegate_report_only(&[committed_unknown_base]),
+            "documented edge: clean-tree commit on an unresolvable base reads as report-only"
+        );
+    }
+
+    // AC-3 / §170: route_synthesis gates the FILENAME on the verdict — final.md is NEVER
+    // written on a non-Pass verdict, and the held doc carries its banner. The named probe:
+    // a Fail verdict → Reject → final.HELD.md, never final.md.
+    #[test]
+    fn route_synthesis_gates_filename_on_verdict() {
+        let dir = std::path::Path::new("/tmp/bridge-run-xyz");
+
+        // Pass → final.md, no banner.
+        let (p, body) = route_synthesis(BridgeVerdict::Pass, "DOC", "", dir);
+        assert_eq!(p.file_name().unwrap(), "final.md");
+        assert_eq!(body, "DOC", "Pass body is the doc verbatim, no banner");
+
+        // Hold → final.HELD.md + HOLD banner; NOT final.md.
+        let (p, body) = route_synthesis(BridgeVerdict::Hold, "DOC", "stale pane", dir);
+        assert_eq!(p.file_name().unwrap(), "final.HELD.md");
+        assert_ne!(p.file_name().unwrap(), "final.md");
+        assert!(body.starts_with("> [BRIDGE HOLD"), "HOLD banner prepended: {body}");
+        assert!(body.contains("stale pane") && body.contains("DOC"));
+
+        // Reject → final.HELD.md + REJECT banner; NOT final.md.
+        let (p, body) = route_synthesis(BridgeVerdict::Reject, "DOC", "tests FAILED", dir);
+        assert_eq!(p.file_name().unwrap(), "final.HELD.md");
+        assert_ne!(p.file_name().unwrap(), "final.md");
+        assert!(body.starts_with("> [BRIDGE REJECT"), "REJECT banner prepended: {body}");
+        assert!(body.contains("tests FAILED") && body.contains("DOC"));
+
+        // the named probe: a Fail authoritative test verdict routes to final.HELD.md.
+        let v = bridge_verdict(TestVerdict::Fail, &[]);
+        assert_eq!(v, BridgeVerdict::Reject);
+        let (p, _) = route_synthesis(v, "DOC", "x", dir);
+        assert_eq!(p.file_name().unwrap(), "final.HELD.md");
+        assert_ne!(p.file_name().unwrap(), "final.md");
+    }
+
+    // pytest exit map: 1 = real failures (Fail) UNLESS the output shows pytest itself was
+    // missing from the env (Unverified); 5 = no tests collected and 2/3/4 = infra
+    // (Unverified, never a false Fail); 0 = pass. Command/Cargo stay binary.
+    #[test]
+    fn suite_disposition_pytest_exit_map_never_false_passes() {
+        let py = TestSuite::Pytest(vec!["pytest".into()]);
+        let (f, u, _) = suite_disposition(&py, true, Some(0), "");
+        assert!(!f && !u, "exit 0 = pass");
+        let (f, u, _) = suite_disposition(&py, false, Some(1), "1 failed, 3 passed");
+        assert!(f && !u, "exit 1 = real test failures");
+        let (f, u, line) = suite_disposition(
+            &py,
+            false,
+            Some(1),
+            "/x/.venv/bin/python3: No module named pytest",
+        );
+        assert!(
+            !f && u && line.contains("UNVERIFIED"),
+            "missing-pytest exit 1 = unverified, not a false fail"
+        );
+        let (f, u, line) = suite_disposition(&py, false, Some(5), "");
+        assert!(!f && u && line.contains("NO TESTS COLLECTED"), "exit 5 = unverified");
+        let (f, u, _) = suite_disposition(&py, false, Some(2), "");
+        assert!(!f && u, "infra exit = unverified, not a false fail");
+        let (f, u, _) = suite_disposition(&py, false, None, "");
+        assert!(!f && u, "killed/no-code = unverified");
+        // command gates are binary — the operator's gate said no.
+        let c = TestSuite::Command(vec!["true".into()]);
+        let (f, u, _) = suite_disposition(&c, false, Some(5), "");
+        assert!(f && !u, "non-zero command gate = Fail regardless of code");
+    }
+
+    // Cold-compile honesty (the false-HOLD fix): a pytest suite that TIMES OUT cold but exits 0
+    // on the warm retry MUST record Pass — never Unverified. PURE — hand-built SuiteRun values,
+    // no subprocess; the retry/verdict DECISION is isolated in `suite_run_disposition`.
+    #[test]
+    fn cold_timeout_then_warm_exit0_is_pass_not_unverified() {
+        let py = TestSuite::Pytest(vec![
+            "uv".into(), "run".into(), "--all-extras".into(),
+            "python".into(), "-m".into(), "pytest".into(),
+            "-q".into(), "--color=no".into(), "-o".into(), "addopts=".into(),
+        ]);
+        let cold = SuiteRun { timed_out: true, success: false, code: None, output: String::new() };
+
+        // cold timeout, warm retry exits 0 → Pass (NOT Unverified). The whole fix.
+        let warm_ok = SuiteRun { timed_out: false, success: true, code: Some(0), output: "1280 passed".into() };
+        let (fail, unverified, line) = suite_run_disposition(&py, &cold, Some(&warm_ok), 240);
+        assert!(!fail, "warm exit 0 is not a failure");
+        assert!(!unverified, "warm exit 0 after a cold timeout must NOT be Unverified (the false-HOLD bug)");
+        assert!(line.contains("SUCCESS"), "verdict line reflects the warm pass, got: {line}");
+
+        // and the loop's final fold lands on Pass.
+        let any_fail = fail;
+        let any_unverified = unverified;
+        let all_success = !fail && !unverified;
+        let verdict = if any_fail { TestVerdict::Fail }
+            else if any_unverified || !all_success { TestVerdict::Unverified }
+            else { TestVerdict::Pass };
+        assert_eq!(verdict, TestVerdict::Pass, "cold-timeout→warm-pass must be Pass");
+
+        // honesty floor: cold timeout with NO retry stays Unverified, naming the budget.
+        let (f2, u2, l2) = suite_run_disposition(&py, &cold, None, 240);
+        assert!(!f2 && u2, "cold timeout, no retry => Unverified (not pass, not fail)");
+        assert!(l2.contains("240") && l2.contains("UNVERIFIED"), "timeout line names the budget: {l2}");
+
+        // a WARM retry that exits 1 is a REAL Fail — never laundered to Unverified.
+        let warm_fail = SuiteRun { timed_out: false, success: false, code: Some(1), output: "1 failed, 5 passed".into() };
+        let (f3, u3, _) = suite_run_disposition(&py, &cold, Some(&warm_fail), 240);
+        assert!(f3 && !u3, "warm retry exit 1 = real Fail");
+
+        // double timeout (cold + warm both killed) = honest Unverified, never a false pass —
+        // and for Cargo the timeout-first branch must NOT fall through to the `_` Fail arm.
+        let cargo = TestSuite::Cargo(std::path::PathBuf::from("Cargo.toml"));
+        let (f4, u4, l4) = suite_run_disposition(&cargo, &cold, Some(&cold), 240);
+        assert!(!f4 && u4 && l4.contains("UNVERIFIED"), "double timeout = Unverified, never Fail/Pass");
+    }
+
+    // prewarm_command: the cold env/compile build is hoisted out of the timed window. A uv pytest
+    // suite reuses the SAME argv (no detection duplication) + `--collect-only`; a uv command gate
+    // that invokes pytest gets the same `--collect-only` warm, any other opaque uv command gets
+    // `uv sync --frozen`; a cargo suite warms its test-binary compile via `cargo build --tests`;
+    // plain `python3 -m pytest` / non-uv commands need no prewarm. PURE — no subprocess.
+    #[test]
+    fn prewarm_command_warms_uv_and_cargo_not_plain() {
+        let uv_py = TestSuite::Pytest(vec![
+            "uv".into(), "run".into(), "--all-extras".into(),
+            "python".into(), "-m".into(), "pytest".into(),
+            "-q".into(), "--color=no".into(), "-o".into(), "addopts=".into(),
+        ]);
+        let pw = prewarm_command(&uv_py).expect("uv pytest suite should prewarm");
+        assert_eq!(pw[0], "uv", "prewarm reuses the original uv argv head");
+        assert!(
+            pw.starts_with(&["uv".to_string(), "run".to_string(), "--all-extras".to_string()]),
+            "prewarm keeps the original argv prefix, got: {pw:?}"
+        );
+        assert_eq!(pw.last().map(String::as_str), Some("--collect-only"), "prewarm collects, runs nothing: {pw:?}");
+
+        // uv command gate that IS pytest → warm the same entrypoint with --collect-only.
+        let uv_pytest_cmd = TestSuite::Command(vec!["uv".into(), "run".into(), "pytest".into(), "-q".into()]);
+        assert_eq!(
+            prewarm_command(&uv_pytest_cmd),
+            Some(vec!["uv".into(), "run".into(), "pytest".into(), "-q".into(), "--collect-only".into()]),
+            "uv pytest command gate warms via the same entrypoint + --collect-only"
+        );
+
+        // opaque uv command (not pytest) → env-only warm via uv sync --frozen.
+        let uv_opaque = TestSuite::Command(vec!["uv".into(), "run".into(), "mypy".into()]);
+        assert_eq!(
+            prewarm_command(&uv_opaque),
+            Some(vec!["uv".into(), "sync".into(), "--all-extras".into(), "--frozen".into()]),
+            "opaque uv command gate prewarms via uv sync --frozen"
+        );
+
+        // cargo → warm the test-binary compile (the cold cost) without running tests.
+        assert_eq!(
+            prewarm_command(&TestSuite::Cargo(std::path::PathBuf::from("crate/Cargo.toml"))),
+            Some(vec![
+                "cargo".into(), "build".into(), "--tests".into(),
+                "--manifest-path".into(), "crate/Cargo.toml".into(),
+            ]),
+            "cargo suite warms its test-binary compile"
+        );
+
+        // non-uv python + non-uv command → no prewarm (interpreter present / opaque).
+        let plain = TestSuite::Pytest(vec!["python3".into(), "-m".into(), "pytest".into(), "-q".into()]);
+        assert_eq!(prewarm_command(&plain), None, "python3 suite needs no prewarm");
+        assert_eq!(prewarm_command(&TestSuite::Command(vec!["make".into(), "test".into()])), None);
+    }
+
+    // critique-gate STRICTER-ONLY: a critique can only downgrade a Pass (never upgrade a Hold/Reject),
+    // and only block-class domains at block/major severity force the downgrade.
+    #[test]
+    fn critique_downgrade_is_stricter_only() {
+        // Pass + a security BLOCK → HOLD, with a reason naming the finding.
+        let (v, reason) = critique_verdict_downgrade(
+            BridgeVerdict::Pass,
+            &[finding(CritiqueDomain::Security, Severity::Block, "authz bypass")],
+        );
+        assert_eq!(v, BridgeVerdict::Hold);
+        assert!(reason.unwrap().contains("authz bypass"));
+
+        // Pass + a tests MAJOR → HOLD (tests can block; MAJOR forces revision).
+        let (v, _) = critique_verdict_downgrade(
+            BridgeVerdict::Pass,
+            &[finding(CritiqueDomain::Tests, Severity::Major, "no edge-case test")],
+        );
+        assert_eq!(v, BridgeVerdict::Hold);
+
+        // Pass + a PERF block → still PASS (perf is advisory — domain can't block).
+        let (v, reason) = critique_verdict_downgrade(
+            BridgeVerdict::Pass,
+            &[finding(CritiqueDomain::Perf, Severity::Block, "O(n^2) loop")],
+        );
+        assert_eq!(v, BridgeVerdict::Pass, "perf is advisory, never blocks");
+        assert!(reason.is_none());
+
+        // Pass + a security MINOR → still PASS (minor is not revise-forcing).
+        let (v, _) = critique_verdict_downgrade(
+            BridgeVerdict::Pass,
+            &[finding(CritiqueDomain::Security, Severity::Minor, "nit")],
+        );
+        assert_eq!(v, BridgeVerdict::Pass);
+
+        // Pass + no findings → PASS.
+        assert_eq!(critique_verdict_downgrade(BridgeVerdict::Pass, &[]).0, BridgeVerdict::Pass);
+
+        // NEVER upgrades: a HOLD stays HOLD even with a clean critique; a REJECT stays REJECT
+        // even with a security BLOCK that "agrees" — there is no path to PASS.
+        assert_eq!(critique_verdict_downgrade(BridgeVerdict::Hold, &[]), (BridgeVerdict::Hold, None));
+        let (v, reason) = critique_verdict_downgrade(
+            BridgeVerdict::Reject,
+            &[finding(CritiqueDomain::Security, Severity::Block, "x")],
+        );
+        assert_eq!(v, BridgeVerdict::Reject);
+        assert!(reason.is_none(), "a critique never produces a reason on a non-Pass (can't upgrade)");
+    }
+
+    #[test]
+    fn p5_review_verdict_downgrade_is_stricter_only() {
+        let approve = ReviewVerdict { decision: "approve".into(), findings: vec![], calibrated: true, crap_delta: None };
+        let req_block = ReviewVerdict {
+            decision: "request_changes".into(),
+            findings: vec![rf("block", "security", "sqli")],
+            calibrated: true,
+            crap_delta: None,
+        };
+        let req_simplify = ReviewVerdict {
+            decision: "approve".into(), // already approve since simplify can't block
+            findings: vec![rf("major", "simplify", "over-engineered")],
+            calibrated: true,
+            crap_delta: None,
+        };
+
+        // Pass + approve → Pass.
+        assert_eq!(review_verdict_downgrade(BridgeVerdict::Pass, &approve).0, BridgeVerdict::Pass);
+        // Pass + request_changes w/ a surviving block → HOLD (stricter).
+        let (v, reason) = review_verdict_downgrade(BridgeVerdict::Pass, &req_block);
+        assert_eq!(v, BridgeVerdict::Hold);
+        assert!(reason.unwrap().contains("security"));
+        // Pass + a simplify-only "request_changes-shaped" verdict that is actually approve → Pass.
+        assert_eq!(review_verdict_downgrade(BridgeVerdict::Pass, &req_simplify).0, BridgeVerdict::Pass);
+        // NEVER upgrades: Hold/Reject pass through unchanged even on approve.
+        assert_eq!(review_verdict_downgrade(BridgeVerdict::Hold, &approve), (BridgeVerdict::Hold, None));
+        assert_eq!(review_verdict_downgrade(BridgeVerdict::Reject, &req_block).0, BridgeVerdict::Reject);
+    }
+
+    #[test]
+    fn p5_uncalibrated_reviewer_holds_fail_closed() {
+        // An uncalibrated reviewer coerced to request_changes with NO findings still HOLDS a Pass —
+        // it is signalling it does not trust the merge (fail-closed), and the reason says so.
+        let coerced = ReviewVerdict { decision: "request_changes".into(), findings: vec![], calibrated: false, crap_delta: None };
+        let (v, reason) = review_verdict_downgrade(BridgeVerdict::Pass, &coerced);
+        assert_eq!(v, BridgeVerdict::Hold);
+        assert!(reason.unwrap().contains("UNTRUSTED"));
+    }
+
+    #[test]
+    fn p5_reviewer_calibration_ranking_pure_with_injected_verdicts() {
+        // CALIBRATED: bad has a block, good approves.
+        let bad = ReviewVerdict { decision: "request_changes".into(), findings: vec![rf("block", "tests", "no asserts")], calibrated: false, crap_delta: None };
+        let good = ReviewVerdict { decision: "approve".into(), findings: vec![], calibrated: false, crap_delta: None };
+        assert!(reviewer_is_calibrated(&bad, &good));
+
+        // UNTRUSTED: bad rubber-stamped (no block).
+        let bad_stamp = ReviewVerdict { decision: "approve".into(), findings: vec![], calibrated: false, crap_delta: None };
+        assert!(!reviewer_is_calibrated(&bad_stamp, &good));
+
+        // UNTRUSTED: good wrongly rejected.
+        let good_reject = ReviewVerdict { decision: "request_changes".into(), findings: vec![rf("block", "security", "x")], calibrated: false, crap_delta: None };
+        assert!(!reviewer_is_calibrated(&bad, &good_reject));
+    }
+
+    #[test]
+    fn p5_advisory_default_leaves_verdict_unchanged() {
+        // With the gates OFF (default), neither downgrade is ever invoked. We model that here: an
+        // approve review + no crap artifact, run through both folds, must leave a Pass a Pass — the
+        // SAME outcome as today (zero behavior change). (The synthesize_core branch only RUNS these
+        // when review_on/crap_on; this asserts the folds themselves are no-ops on the clean path.)
+        let approve = ReviewVerdict { decision: "approve".into(), findings: vec![rf("info", "simplify", "Lean already. Ship.")], calibrated: true, crap_delta: None };
+        let (after_review, rr) = review_verdict_downgrade(BridgeVerdict::Pass, &approve);
+        assert_eq!(after_review, BridgeVerdict::Pass);
+        assert!(rr.is_none());
+        let (after_crap, cr) = crap_verdict_downgrade(after_review, None);
+        assert_eq!(after_crap, BridgeVerdict::Pass, "gates-off advisory path = verdict UNCHANGED");
+        assert!(cr.is_none());
+    }
+
+    #[test]
+    fn p5_review_prompt_carries_contract_goal_diff_and_crap_evidence() {
+        let p = build_pr_review_prompt("CONTRACT-HERE", "the goal", "diff +x", "pr body", "{crap}");
+        assert!(p.contains("CONTRACT-HERE"));
+        assert!(p.contains("<<<GOAL") && p.contains("the goal"));
+        assert!(p.contains("<<<DIFF") && p.contains("diff +x"));
+        assert!(p.contains("<<<CRAP") && p.contains("{crap}"));
+        assert!(p.contains("<<<PR") && p.contains("pr body"));
+        // Empty crap evidence → the placeholder, not an empty fence.
+        let p2 = build_pr_review_prompt("C", "g", "d", "", "");
+        assert!(p2.contains("(no CRAP delta available)"));
+    }
 }
