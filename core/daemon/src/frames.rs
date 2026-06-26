@@ -9,11 +9,15 @@
 //! `base64` is implemented locally (a few lines, no dependency) so the gated-OFF daemon
 //! adds no third-party crate for this slice.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One output-stream frame for a subscription. `id` tags every frame so ONE connection
 /// can multiplex several subscriptions (design §5 Q1).
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+///
+/// `Deserialize` is additive (the DAEMON only serializes these; the app's Q4 attach-streaming
+/// CLIENT, `app/.../daemon_stream.rs`, deserializes them). Keeping ONE wire definition here is
+/// the SSOT — dead in any build that does not deserialize a frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum StreamFrame {
     /// Sent ONCE right after `Attach` succeeds: the retained scrollback window

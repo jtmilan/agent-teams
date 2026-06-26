@@ -52,6 +52,13 @@ mod insforge_emit;
 // UDS instead of spawning the PTY in-process. With the flag OFF nothing here is ever called.
 mod daemon_client;
 
+// 08 Q4 attach-streaming: the app-side CLIENT of a daemon-owned pane's `Attach` output stream.
+// For a daemon-owned id (one in `AppState.daemon_panes`, only filled when `daemon_spawn` is ON),
+// a long-lived reader thread dials `Attach{id}`, reads the snapshot + delta frames, and appends
+// them into a per-id buffer that `read_output_delta` serves a cursor delta from. With the flag
+// OFF there are no daemon-owned panes → no reader is ever started → byte-identical to today.
+mod daemon_stream;
+
 /// A delegation run is considered STALE (possibly a hung controller thread) when this many ms pass
 /// with NO heartbeat (no `say_back` progress line AND no worker-stdout flush). The HUD surfaces it and
 /// offers a human force-clear; nothing auto-kills. Generous so a long-but-live worker edit (no stdout)
@@ -119,6 +126,14 @@ struct AppState {
     // Serializes the read-modify-write of `daemon_spawn_ahead` (do_spawn on command threads +
     // the HUD admission tick; reconcile at startup) — same class as `worktree_registry_lock`.
     daemon_spawn_ahead_lock: Mutex<()>,
+    // ── Q4 attach-streaming (gated on `daemon_spawn`, default OFF) ──
+    // Per daemon-owned id: the long-lived `Attach` reader + the per-id buffer it streams the
+    // daemon's snapshot+delta frames into. Keyed identically to `daemon_panes` (a daemon pane
+    // gets exactly one reader); `read_output_delta`/`_batch` serve a cursor delta from the
+    // buffer. Started when a daemon pane is spawned/adopted (or lazily on first read), stopped
+    // on Close/drop (the reader thread terminates — no leak). Empty unless `daemon_spawn` is ON
+    // → NO reader thread on a default build, so the read path is byte-identical to today.
+    daemon_streams: Mutex<HashMap<String, daemon_stream::DaemonStream>>,
     // Plan 05-02 scheduler (D33): proactive admission cap on the `working` signal.
     // `max_concurrent` working agents may run at once; over-cap fresh spawns wait in
     // `pending` (no PTY) and are auto-admitted by the HUD timer as slots free.
@@ -859,6 +874,72 @@ fn pane_owner_is_daemon(state: &AppState, id: &str) -> bool {
     state.daemon_panes.lock().unwrap().contains(id)
 }
 
+/// Q4 attach-streaming: ensure the long-lived `Attach` reader for a daemon-owned `id` is
+/// running (idempotent — keyed on `daemon_streams` presence so spawn/adopt/lazy-read all
+/// converge on ONE reader per pane). The reader streams the daemon's snapshot+delta frames
+/// into the per-id buffer `read_output_delta` serves. INERT on a default build: only ever
+/// called for an id in `daemon_panes`, which is empty unless `daemon_spawn` is ON.
+fn ensure_daemon_stream(state: &AppState, id: &str) {
+    let mut m = state.daemon_streams.lock().unwrap();
+    if !m.contains_key(id) {
+        m.insert(id.to_string(), daemon_stream::start(state.state_root.clone(), id.to_string()));
+    }
+}
+
+/// Stop + drop the `Attach` reader for `id` (the `DaemonStream` Drop sets the stop flag; the
+/// reader wakes within its read-poll, best-effort `Detach`es, and exits — no thread leak, no
+/// blocking in the caller). No-op if absent.
+fn stop_daemon_stream(state: &AppState, id: &str) {
+    state.daemon_streams.lock().unwrap().remove(id);
+}
+
+/// Q4 attach-streaming: the per-id stream-buffer handle the read path serves a cursor delta
+/// from, lazily starting the `Attach` reader if absent — but ONLY if `id` is STILL daemon-owned,
+/// re-checked UNDER the `daemon_streams` lock. Returns `None` for an id that has no live reader
+/// and is no longer in `daemon_panes` (a concurrent `close_workspace` removed it): the caller
+/// then serves an empty delta and NO reader is resurrected.
+///
+/// TOCTOU close (the security-panel finding): `close_workspace` removes the id from
+/// `daemon_panes` FIRST, then `stop_daemon_stream` removes it from `daemon_streams`. A read that
+/// passed the `pane_owner_is_daemon` gate just before that close must NOT `or_insert_with` a NEW
+/// reader after `stop_daemon_stream` already ran — that reader would outlive the closed pane
+/// (leaked thread + map entry, reconnect-spinning on a non-`PANE_DIED` answer forever, untracked
+/// by any later close/read because `daemon_panes` no longer contains the id). Re-checking
+/// `daemon_panes` while holding the `daemon_streams` lock makes the start ATOMIC w.r.t. close: if
+/// close's `daemon_panes.remove` already ran we observe absent and refuse (no resurrection); if
+/// it has NOT, close's `stop_daemon_stream` runs strictly AFTER us (it needs this same
+/// `daemon_streams` lock we hold) and reaps whatever we insert. Either way no reader outlives the
+/// pane.
+///
+/// Lock order `daemon_streams → daemon_panes` is deadlock-free: NO path holds `daemon_panes`
+/// while acquiring `daemon_streams`. Every site that touches both maps (`do_spawn_via_daemon`,
+/// `reconcile_daemon_panes_inner`, `close_workspace`) acquires them SEQUENTIALLY (each map's
+/// guard is dropped before the next is taken), never nested, so this nested acquisition cannot
+/// close a wait-cycle.
+///
+/// INERT on a default build: only reachable for an id that passed `pane_owner_is_daemon` (the
+/// daemon read branch), i.e. an id in `daemon_panes`, which is empty unless `daemon_spawn` is ON.
+fn daemon_stream_handle(
+    state: &AppState,
+    id: &str,
+) -> Option<std::sync::Arc<Mutex<daemon_stream::StreamBuf>>> {
+    let mut m = state.daemon_streams.lock().unwrap();
+    if let Some(ds) = m.get(id) {
+        return Some(ds.handle()); // existing reader (started at spawn/adopt or a prior read)
+    }
+    // No reader yet: lazily start one ONLY if the id is STILL daemon-owned. The membership
+    // re-check happens WHILE we hold `m` (daemon_streams), so a concurrent close that already
+    // removed the id from `daemon_panes` is observed here and we refuse to resurrect it.
+    if state.daemon_panes.lock().unwrap().contains(id) {
+        let ds = m
+            .entry(id.to_string())
+            .or_insert_with(|| daemon_stream::start(state.state_root.clone(), id.to_string()));
+        Some(ds.handle())
+    } else {
+        None
+    }
+}
+
 /// Pure routing decision (testable without an `AppState`): the daemon owns a spawn ONLY when
 /// the routing flag is ON and the pane is a GUI-interactive one. `is_worker` (wire-rejected,
 /// C4) and `require_worktree` (the loop host `:6540` + delegate workers — output the app
@@ -986,6 +1067,9 @@ fn do_spawn_via_daemon(state: &AppState, ps: &PendingSpawn) -> Result<(), String
         Ok(()) => {
             // F1: ONLY `daemon_panes` (the daemon owns the worktree, live registry, child).
             state.daemon_panes.lock().unwrap().insert(ps.id.clone());
+            // Q4 attach-streaming: open the long-lived Attach reader so the new daemon pane
+            // renders (snapshot + live deltas → the per-id buffer read_output_delta serves).
+            ensure_daemon_stream(state, &ps.id);
             // App-side run log only (best-effort; the daemon owns agent-teams-live.json).
             let now = now_millis();
             append_run(
@@ -1433,6 +1517,9 @@ fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), Stri
     if pane_owner_is_daemon(&state, &id) {
         daemon_client::daemon_close(&state.state_root, &id)?;
         state.daemon_panes.lock().unwrap().remove(&id);
+        // Q4 attach-streaming: stop the Attach reader (Drop sets the stop flag; the reader
+        // best-effort Detaches + exits — no thread leak).
+        stop_daemon_stream(&state, &id);
         daemon_ahead_remove(&state, &id);
         return Ok(());
     }
@@ -1739,12 +1826,25 @@ async fn read_output_delta(
     id: String,
     since: u64,
 ) -> Result<DeltaOut, String> {
-    // F1 (Q4 Stage-4): a Daemon-owned pane's output is DEFERRED (it needs `Attach` streaming —
-    // the daemon holds the master fd, the app holds no buffer). Return an empty delta AT the
-    // caller's cursor so the frontend renders no scrollback WITHOUT the "no such workspace"
-    // error it would get from the in-process buffer lookup below.
+    // F1 (Q4 attach-streaming): a Daemon-owned pane's output comes from the daemon's `Attach`
+    // stream (the daemon holds the master fd). Serve a cursor delta from the per-id buffer the
+    // reader thread fills with snapshot+delta frames — mirroring the app-resident PaneBuffer
+    // path. Clone the buffer handle UNDER the map lock, DROP the map lock, then lock the buffer
+    // alone (never hold the buffer lock across the map lock or a socket read — slice-3 rule).
+    // Lazily start the reader if not yet attached (covers a hot OFF→ON flip / a missed start
+    // site). OFF byte-identical: `pane_owner_is_daemon` is false for every id on a default
+    // build (daemon_panes empty), so this branch is never entered and the app-resident path
+    // below runs unchanged.
     if pane_owner_is_daemon(&state, &id) {
-        return Ok(DeltaOut { base: since, next: since, data: String::new(), truncated: false });
+        // Lazily start (or reuse) the reader via the TOCTOU-safe helper: it re-verifies daemon
+        // ownership UNDER the `daemon_streams` lock, so a read racing a concurrent `close_workspace`
+        // can never resurrect a reader for a just-closed pane. `None` ⇒ closed concurrently → serve
+        // an empty, non-truncating delta (the pane is being torn down) WITHOUT spawning a reader.
+        let Some(handle) = daemon_stream_handle(&state, &id) else {
+            return Ok(delta_payload(since, since, &[]));
+        };
+        let (start, bytes) = handle.lock().unwrap().delta(since);
+        return Ok(delta_payload(since, start, &bytes));
     }
     // Clone the pane's buffer handle UNDER the registry lock (O(1)), then the lock is
     // released when `with_snapshot` returns — so the per-pane delta copy below never holds
@@ -1792,17 +1892,49 @@ async fn read_output_delta_batch(
     state: tauri::State<'_, AppState>,
     reqs: Vec<DeltaReq>,
 ) -> Result<Vec<DeltaBatchOut>, String> {
-    // snapshot (id, since, handle) under ONE registry lock (O(1) lookups), then DROP it.
-    // compute the handle BEFORE moving r.id into the tuple (the borrow must outlive neither).
+    // F1 (Q4 attach-streaming): partition by ownership BEFORE the sups read. Daemon-owned ids
+    // read from the per-id Attach-stream buffer; app-resident ids read from `sups` exactly as
+    // before. OFF byte-identical: with `daemon_spawn` OFF `daemon_panes` is empty ⇒ the daemon
+    // partition is empty ⇒ EVERY req falls to the unchanged `sups` block below.
+    let (daemon_reqs, app_reqs): (Vec<DeltaReq>, Vec<DeltaReq>) = {
+        let owned = state.daemon_panes.lock().unwrap();
+        reqs.into_iter().partition(|r| owned.contains(&r.id))
+    };
+    let mut out = Vec::with_capacity(daemon_reqs.len() + app_reqs.len());
+    // Daemon-owned: clone each per-id stream-buffer handle (each via the TOCTOU-safe helper,
+    // which re-verifies daemon ownership UNDER the daemon_streams lock then DROPS it), then read
+    // each off-lock (try_lock; a buffer momentarily held by its reader thread is skipped this
+    // tick — same policy as the app path). The helper lazily starts a missing reader ONLY if the
+    // id is still in `daemon_panes`, so a req racing a concurrent `close_workspace` is filtered
+    // out (`None`) instead of resurrecting a reader for a just-closed pane.
+    if !daemon_reqs.is_empty() {
+        let dwork: Vec<_> = daemon_reqs
+            .into_iter()
+            .filter_map(|r| daemon_stream_handle(&state, &r.id).map(|h| (r.id, r.since, h)))
+            .collect(); // each helper call takes+drops daemon_streams — only buffers touched below
+        for (id, since, h) in dwork {
+            let delta = match h.try_lock() {
+                Ok(guard) => {
+                    let (start, bytes) = guard.delta(since);
+                    delta_payload(since, start, &bytes)
+                }
+                Err(_) => continue, // busy buffer → omit; frontend keeps cursor, retries next tick
+            };
+            out.push(DeltaBatchOut { id, delta });
+        }
+    }
+    // App-resident: snapshot (id, since, handle) under ONE registry lock (O(1) lookups), then
+    // DROP it. compute the handle BEFORE moving r.id into the tuple (the borrow must outlive
+    // neither). UNCHANGED from the pre-Q4 path.
     let work: Vec<_> = state.sups.with_map(|m| {
-        reqs.into_iter()
+        app_reqs
+            .into_iter()
             .map(|r| {
                 let handle = m.get(&r.id).map(|s| s.output_handle());
                 (r.id, r.since, handle)
             })
             .collect()
     }); // registry lock dropped — only individual pane buffers are touched below
-    let mut out = Vec::with_capacity(work.len());
     for (id, since, handle) in work {
         let Some(h) = handle else { continue }; // pane gone → omit; cursor held, retried
         // try_lock, never block: a buffer contended by its reader thread is skipped this
@@ -1960,6 +2092,12 @@ fn reconcile_daemon_panes_inner(state: &AppState) -> Result<Vec<String>, String>
         for id in &adopt {
             owned.insert(id.clone());
         }
+    }
+    // Q4 attach-streaming: open an Attach reader for each adopted (relaunch-surviving) daemon
+    // pane so it re-renders — the daemon's snapshot re-syncs the recent window, then live
+    // deltas flow. Idempotent per id.
+    for id in &adopt {
+        ensure_daemon_stream(state, id);
     }
     Ok(adopt)
 }
@@ -11300,6 +11438,9 @@ pub fn run() {
                 daemon_panes: Mutex::new(std::collections::HashSet::new()),
                 daemon_spawn_ahead,
                 daemon_spawn_ahead_lock: Mutex::new(()),
+                // Q4 attach-streaming: no attach readers at launch (started only on the
+                // daemon_spawn routing path).
+                daemon_streams: Mutex::new(HashMap::new()),
                 // Plan 05-02 scheduler: cap of working agents; empty queue; run-log as a
                 // sibling of state_root (survives the startup wipe). P2: the default now
                 // auto-scales from the host core count (floor 3, hard ceiling 8) instead of
@@ -16976,6 +17117,7 @@ mod daemon_spawn_routing_tests {
                 daemon_panes: Mutex::new(std::collections::HashSet::new()),
                 daemon_spawn_ahead: self.dir.join("daemon-spawned.json"),
                 daemon_spawn_ahead_lock: Mutex::new(()),
+                daemon_streams: Mutex::new(HashMap::new()),
                 max_concurrent: Mutex::new(8),
                 pending: Mutex::new(VecDeque::new()),
                 runs_log: self.dir.join("runs.jsonl"),
@@ -17076,6 +17218,75 @@ mod daemon_spawn_routing_tests {
         assert!(state.daemon_panes.lock().unwrap().is_empty());
         assert!(!state.sups.contains("ws-1"));
         assert!(daemon_ahead_read(&state.daemon_spawn_ahead).is_empty());
+    }
+
+    /// Q4 attach-streaming OFF anchor: on a default build NO id is daemon-owned, so the read
+    /// path's daemon branch (`pane_owner_is_daemon`) is unreachable and NO Attach reader is
+    /// ever started → `read_output_delta`/`_batch` execute the byte-identical app-resident path.
+    #[test]
+    fn read_path_off_daemon_branch_unreachable_and_no_reader() {
+        let h = Harn::new("read-off");
+        let state = h.app_state();
+        // daemon_panes empty (default) → pane_owner_is_daemon false for any id → the read
+        // path never enters the daemon branch.
+        assert!(!pane_owner_is_daemon(&state, "ws-1"));
+        assert!(!pane_owner_is_daemon(&state, "anything"));
+        // No Attach reader exists on a default build (none is started until a daemon pane spawns).
+        assert!(state.daemon_streams.lock().unwrap().is_empty(), "no reader thread on a default build");
+        // Stopping an absent stream is a harmless no-op (Close on a never-attached id).
+        stop_daemon_stream(&state, "ws-1");
+        assert!(state.daemon_streams.lock().unwrap().is_empty());
+    }
+
+    /// TOCTOU close-vs-read (security-panel MED fix): once `close_workspace`'s teardown has run
+    /// (the id removed from `daemon_panes`, `stop_daemon_stream` removed the reader), a racing
+    /// read's lazy-start MUST NOT resurrect a reader. `daemon_stream_handle` re-checks
+    /// `daemon_panes` membership UNDER the `daemon_streams` lock, so a no-longer-owned id with no
+    /// live reader yields `None` and the map stays EMPTY — no leaked thread, no reconnect-spin,
+    /// no dangling map entry.
+    #[test]
+    fn read_does_not_resurrect_reader_after_close() {
+        let h = Harn::new("toctou-close");
+        let state = h.app_state();
+        // Post-close state: the id is NOT in `daemon_panes` (close removed it) and there is no
+        // live reader (`stop_daemon_stream` removed it). A racing read arrives now and must NOT
+        // re-create a reader for the closed pane.
+        assert!(
+            daemon_stream_handle(&state, "ws-closed").is_none(),
+            "a no-longer-owned id must not lazily start a reader"
+        );
+        assert!(
+            state.daemon_streams.lock().unwrap().is_empty(),
+            "no reader resurrected for a closed pane (no thread/map-entry leak)"
+        );
+    }
+
+    /// The legitimate lazy-start path the TOCTOU guard PRESERVES: a genuinely daemon-owned id with
+    /// no reader yet DOES get exactly one lazily started (only resurrection of a CLOSED id is
+    /// refused). A second call reuses the SAME reader — never a second thread per pane. The reader
+    /// (no daemon bound → harmless Disconnected backoff) is stopped when `state` drops at end of
+    /// test (`DaemonStream::drop` sets the stop flag → the reader exits within `READ_POLL`).
+    #[test]
+    fn read_lazily_starts_one_reader_for_owned_pane() {
+        let h = Harn::new("toctou-owned");
+        let state = h.app_state();
+        state.daemon_panes.lock().unwrap().insert("ws-1".to_string());
+        assert!(
+            daemon_stream_handle(&state, "ws-1").is_some(),
+            "an owned id with no reader lazily starts one"
+        );
+        assert!(
+            state.daemon_streams.lock().unwrap().contains_key("ws-1"),
+            "the lazily-started reader is tracked in daemon_streams"
+        );
+        let _ = daemon_stream_handle(&state, "ws-1"); // second read
+        assert_eq!(
+            state.daemon_streams.lock().unwrap().len(),
+            1,
+            "exactly one reader per pane (idempotent lazy-start, no duplicate thread)"
+        );
+        // Stop the reader explicitly so the thread exits promptly (Drop would also do this).
+        stop_daemon_stream(&state, "ws-1");
     }
 
     /// F1 XOR routing guard (pure): route to the daemon ONLY when the flag is ON, the pane is
