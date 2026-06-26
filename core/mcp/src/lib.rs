@@ -1068,6 +1068,15 @@ pub struct McpConfig {
     /// spawns nothing. File-only, not LLM-settable; flip ON only after the Q4 security review.
     #[serde(default)]
     pub daemon_spawn_enabled: bool,
+    /// Q4 GUI ROUTING flag (Stage 4 / F1): when `true` the APP DIALS the daemon's
+    /// `Spawn`/`Close` ops over the UDS instead of spawning the PTY in-process. SEPARATE
+    /// axis from `daemon_spawn_enabled` (the DAEMON's own accept-side gate) and from
+    /// `allow_mutations` — this flag only steers WHICH side of the socket owns the new pane.
+    /// DEFAULT `false` ⇒ `do_spawn` is byte-identical to the app-resident path (the routing
+    /// branch is never taken). Read FRESH per spawn (mirrors `allow_mutations`/
+    /// `daemon_spawn_enabled`) so flipping it never needs a restart. File-only, not LLM-settable.
+    #[serde(default)]
+    pub daemon_spawn: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -1079,7 +1088,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false, daemon_spawn: false }
     }
 }
 
@@ -1943,6 +1952,29 @@ mod tests {
         // Malformed ⇒ STILL the locked-down default (never fail open).
         fs::write(&p, "{ not json").unwrap();
         assert!(!read_mcp_config(s.path()).daemon_spawn_enabled);
+    }
+
+    #[test]
+    fn daemon_spawn_routing_flag_defaults_off_and_reads_fresh() {
+        // Stage-4 GUI ROUTING flag — SEPARATE axis from the daemon's `daemon_spawn_enabled`
+        // accept-side gate. Default OFF ⇒ `do_spawn` stays byte-identical to the local path.
+        assert!(!McpConfig::default().daemon_spawn);
+        let s = Scratch::new("daemon-spawn-routing");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent ⇒ OFF; missing field ⇒ serde default OFF.
+        assert!(!read_mcp_config(s.path()).daemon_spawn);
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).daemon_spawn, "absent routing field defaults OFF");
+        // The two axes are INDEPENDENT: the daemon gate ON does not imply the GUI routes.
+        fs::write(&p, r#"{"daemon_spawn_enabled":true}"#).unwrap();
+        let cfg = read_mcp_config(s.path());
+        assert!(cfg.daemon_spawn_enabled && !cfg.daemon_spawn, "routing flag is its own axis");
+        // Only an explicit true steers the GUI to the daemon dial.
+        fs::write(&p, r#"{"daemon_spawn":true}"#).unwrap();
+        assert!(read_mcp_config(s.path()).daemon_spawn);
+        // Malformed ⇒ STILL the locked-down default (never fail open).
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).daemon_spawn);
     }
 
     #[test]
