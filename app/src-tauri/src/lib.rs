@@ -12,7 +12,7 @@ use agent_teams_core::{
 // 06-03 Context Router: the structured payload + per-op timeout SSOT.
 use agent_teams_core::{
     op_timeout, read_mcp_config, response_code, socket_path, DispatchEntry, PaneVerdictWire,
-    SocketData, SocketRequest, SocketResponse,
+    SocketData, SocketRequest, SocketResponse, SpawnSpec,
 };
 // 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
 // NO peer euid (macOS gives no clean TCP peer-cred), so the Bearer token + Host/Origin
@@ -46,9 +46,10 @@ use tauri::{Emitter, Manager};
 #[cfg(feature = "delegate-live")]
 mod insforge_emit;
 
-// 08-T4: the GUI's dial-the-daemon seam. STUBS in this slice (the daemon is not yet the
-// socket server — Sub-build 3); each fn errors so a caller falls back to the in-process
-// `DaemonSups`. Present now so Sub-build 3 fills the bodies, not the call sites.
+// 08-T4 / Q4 Stage-4: the GUI's dial-the-daemon seam. Filled in for the app-client slice —
+// when the `daemon_spawn` routing flag (mcp-config, default OFF) is ON, `do_spawn` routes to
+// `daemon_client::daemon_spawn`/`daemon_close`/`daemon_send_input`/`daemon_list_live` over the
+// UDS instead of spawning the PTY in-process. With the flag OFF nothing here is ever called.
 mod daemon_client;
 
 /// A delegation run is considered STALE (possibly a hung controller thread) when this many ms pass
@@ -102,6 +103,22 @@ struct AppState {
     // persistent record of live worktrees (sibling of state_root so it survives
     // the startup wipe) — lets us sweep orphans left by crashes/restarts.
     worktree_registry: PathBuf,
+    // ── Q4 Stage-4 daemon-spawns-on-behalf (gated on `daemon_spawn`, default OFF) ──
+    // F1 per-pane ownership XOR: an id is in `sups` (App-resident) XOR here (Daemon-owned),
+    // NEVER both. App-resident panes are NOT tracked (absence ⇒ App, since they live in
+    // `sups`); ONLY Daemon-owned ids are inserted (by `do_spawn_via_daemon`) and consulted
+    // at every type/close/resize/read/list site to route to the OWNER. Empty unless the
+    // `daemon_spawn` routing flag is ON → byte-identical to today on a default build.
+    daemon_panes: Mutex<std::collections::HashSet<String>>,
+    // D6 write-ahead store: a DURABLE sibling of state_root (survives the startup wipe) holding
+    // the ids the app intends to (or has asked the daemon to) spawn. Persisted BEFORE the dial
+    // so a crash between request and ack does not double-spawn; reconciled against the daemon's
+    // authoritative `ListLive` on relaunch (`reconcile_daemon_panes`) — adopt-or-drop, never
+    // re-spawn a live id (AC-6). A JSON array of ids; empty/absent unless `daemon_spawn` is ON.
+    daemon_spawn_ahead: PathBuf,
+    // Serializes the read-modify-write of `daemon_spawn_ahead` (do_spawn on command threads +
+    // the HUD admission tick; reconcile at startup) — same class as `worktree_registry_lock`.
+    daemon_spawn_ahead_lock: Mutex<()>,
     // Plan 05-02 scheduler (D33): proactive admission cap on the `working` signal.
     // `max_concurrent` working agents may run at once; over-cap fresh spawns wait in
     // `pending` (no PTY) and are auto-admitted by the HUD timer as slots free.
@@ -830,11 +847,148 @@ fn working_count(
         .count()
 }
 
+// ─────────────── Q4 Stage-4 daemon-spawns-on-behalf: routing + ownership ───────────────
+//
+// All of this is INERT on a default build: `daemon_owns_spawn` is false whenever the
+// `daemon_spawn` routing flag is unset (the common case), so `do_spawn` takes today's local
+// body byte-for-byte and none of the dial/ownership code below runs.
+
+/// F1: is pane `id` owned by the DAEMON (daemon-spawned)? `id` is in `sups` (App) XOR
+/// `daemon_panes` (Daemon); absence ⇒ App. Consulted at every type/close/resize/read site.
+fn pane_owner_is_daemon(state: &AppState, id: &str) -> bool {
+    state.daemon_panes.lock().unwrap().contains(id)
+}
+
+/// Pure routing decision (testable without an `AppState`): the daemon owns a spawn ONLY when
+/// the routing flag is ON and the pane is a GUI-interactive one. `is_worker` (wire-rejected,
+/// C4) and `require_worktree` (the loop host `:6540` + delegate workers — output the app
+/// consumes IN-PROCESS) stay LOCAL. With the flag OFF this is always false → byte-identical.
+fn daemon_owns_decision(daemon_spawn_flag: bool, is_worker: bool, require_worktree: bool) -> bool {
+    daemon_spawn_flag && !is_worker && !require_worktree
+}
+
+/// Should this spawn be routed to the daemon? Reads the `daemon_spawn` routing flag FRESH
+/// (mirrors `allow_mutations`) so flipping it never needs a restart.
+fn daemon_owns_spawn(state: &AppState, ps: &PendingSpawn) -> bool {
+    daemon_owns_decision(
+        read_mcp_config(&state.state_root).daemon_spawn,
+        ps.is_worker,
+        ps.require_worktree,
+    )
+}
+
+/// Build the wire [`SpawnSpec`] from a `PendingSpawn`. `is_worker` is forced FALSE (guaranteed
+/// by the `daemon_owns_spawn` predicate AND wire-rejected by the daemon, C4); `force_fresh` is
+/// structurally ABSENT from the wire DTO (C5 — the destructive freshen is never socket-triggerable).
+/// Every other field copies 1:1; the daemon RE-VALIDATES each one independently of the app.
+fn spawn_spec_from_pending(ps: &PendingSpawn) -> SpawnSpec {
+    SpawnSpec {
+        id: ps.id.clone(),
+        harness: ps.harness.clone(),
+        repo: ps.repo.clone(),
+        session_id: ps.session_id.clone(),
+        resume: ps.resume,
+        role: ps.role.clone(),
+        is_worker: false,
+        extra_dirs: ps.extra_dirs.clone(),
+        model: ps.model.clone(),
+        fresh_from_main: ps.fresh_from_main,
+        require_worktree: ps.require_worktree,
+    }
+}
+
+// ── D6 write-ahead store (a JSON array of intended ids; sibling of state_root) ──
+
+/// Read the write-ahead id list (best-effort; absent/garbage ⇒ empty).
+fn daemon_ahead_read(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Overwrite the write-ahead id list (best-effort; never fails the spawn on I/O).
+fn daemon_ahead_write(path: &std::path::Path, ids: &[String]) {
+    if let Ok(json) = serde_json::to_string(ids) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Add `id` to the write-ahead store (idempotent) under the RMW lock.
+fn daemon_ahead_add(state: &AppState, id: &str) {
+    let _g = state.daemon_spawn_ahead_lock.lock().unwrap();
+    let mut ids = daemon_ahead_read(&state.daemon_spawn_ahead);
+    if !ids.iter().any(|x| x == id) {
+        ids.push(id.to_string());
+    }
+    daemon_ahead_write(&state.daemon_spawn_ahead, &ids);
+}
+
+/// Drop `id` from the write-ahead store under the RMW lock.
+fn daemon_ahead_remove(state: &AppState, id: &str) {
+    let _g = state.daemon_spawn_ahead_lock.lock().unwrap();
+    let mut ids = daemon_ahead_read(&state.daemon_spawn_ahead);
+    ids.retain(|x| x != id);
+    daemon_ahead_write(&state.daemon_spawn_ahead, &ids);
+}
+
+/// AC-6 reconcile decision (pure): of the write-ahead `stored` ids, KEEP only those still in
+/// the daemon's authoritative `live` set — they are ADOPTED (marked Daemon-owned → the GUI
+/// Attaches, NEVER re-spawns). A stored id NOT live is dropped (stored-but-dead → the normal
+/// reopen path spawns it). The anti-double-spawn authority off `ListLive` (D7).
+fn reconcile_ahead(stored: &[String], live: &std::collections::HashSet<String>) -> Vec<String> {
+    stored.iter().filter(|id| live.contains(*id)).cloned().collect()
+}
+
+/// Spawn a workspace VIA THE DAEMON (the `daemon_spawn` routing path). D6 order: write-ahead the
+/// id BEFORE the dial (closes the crash window), dial `Spawn`, and on success record F1 Daemon
+/// ownership (insert ONLY into `daemon_panes`, NEVER `sups` → XOR preserved) + an app-side run
+/// log. On ANY failure FAIL SAFE: drop the write-ahead id and surface the error — NEVER fall
+/// through to a local spawn of the same id (that would double-own → break F1/AC-6). The
+/// `UNCOMMITTED_WORK` sentinel is surfaced VERBATIM so the existing frontend confirm dialog fires.
+fn do_spawn_via_daemon(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
+    daemon_ahead_add(state, &ps.id);
+    let spec = spawn_spec_from_pending(ps);
+    match daemon_client::daemon_spawn(&state.state_root, &spec) {
+        Ok(()) => {
+            // F1: ONLY `daemon_panes` (the daemon owns the worktree, live registry, child).
+            state.daemon_panes.lock().unwrap().insert(ps.id.clone());
+            // App-side run log only (best-effort; the daemon owns agent-teams-live.json).
+            let now = now_millis();
+            append_run(
+                &state.runs_log,
+                &RunRecord {
+                    id: ps.id.clone(),
+                    harness: ps.harness.clone(),
+                    model: ps.model.clone(),
+                    enqueued_at: ps.enqueued_at,
+                    admitted_at: now,
+                    queued_ms: now.saturating_sub(ps.enqueued_at),
+                },
+            );
+            Ok(())
+        }
+        Err(e) => {
+            // No daemon pane was created → drop the write-ahead id. FAIL SAFE: surface the
+            // error (incl. the UNCOMMITTED_WORK sentinel passed through), never local-spawn.
+            daemon_ahead_remove(state, &ps.id);
+            Err(e)
+        }
+    }
+}
+
 /// Real spawn: create a (best-effort) worktree, launch the harness PTY, register the
 /// supervisor + worktree meta, and append a run-log record. The ONE spawn body —
 /// shared by the `spawn_workspace` command (under-cap path), the admission tick, and
 /// `run_now`. `ps.enqueued_at` vs now drives `queued_ms` (0 for an immediate spawn).
 fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
+    // Q4 Stage-4 routing (F1): when the `daemon_spawn` flag is ON and this is a GUI-interactive
+    // pane, the DAEMON owns it — dial `Spawn` and return BEFORE any local worktree/PTY/insert
+    // runs (the app must NOT also locally spawn a pane it asked the daemon to own). Flag OFF ⇒
+    // this predicate is false ⇒ today's body runs byte-for-byte.
+    if daemon_owns_spawn(state, ps) {
+        return do_spawn_via_daemon(state, ps);
+    }
     let h = parse_harness(&ps.harness).ok_or("unknown harness")?;
     // Phase-16 defensive guard: only claude has the unattended-worker permission model
     // (worker_args). A non-claude worker would get ZERO restrictions (worker_args → []),
@@ -1046,7 +1200,16 @@ fn spawn_workspace(
     force_fresh: Option<bool>,
 ) -> Result<SpawnResult, String> {
     let is_reopen = resume.unwrap_or(false);
-    let already_live = state.sups.contains(&id);
+    // F1/AC-6 (Q4 Stage-4): an id ALREADY Daemon-owned is live in the daemon — a (re)open must
+    // route to Attach, NEVER reach `do_spawn` (which would dial `Spawn` → the daemon's
+    // reject-over-live-id `ALREADY_LIVE`). Short-circuit to success here; the frontend renders it
+    // via Attach (the reconcile already adopted it). INERT with `daemon_spawn` OFF (set empty).
+    if pane_owner_is_daemon(&state, &id) {
+        return Ok(SpawnResult { queued: false, position: 0 });
+    }
+    // F1: a Daemon-owned id is ALSO "already live" — the cap gate must treat it as occupied
+    // (this union is defensive; the short-circuit above already returns for daemon-owned ids).
+    let already_live = state.sups.contains(&id) || pane_owner_is_daemon(&state, &id);
 
     // Admission gate (D33): only fresh creates (not reopen-of-live) are capped. At or
     // over the cap → enqueue and return the queue position instead of spawning. A
@@ -1062,8 +1225,11 @@ fn spawn_workspace(
                 return Ok(SpawnResult { queued: true, position: i + 1 });
             }
         }
-        let live: std::collections::HashSet<String> =
+        // F1: the cap count is over App-resident AND Daemon-owned panes (a daemon pane still
+        // occupies a working slot). Union the two ownership sets.
+        let mut live: std::collections::HashSet<String> =
             state.sups.live_ids().into_iter().collect();
+        live.extend(state.daemon_panes.lock().unwrap().iter().cloned());
         let wc = working_count(&state.state_root, &live);
         let max = *state.max_concurrent.lock().unwrap();
         if !admit_decision(wc, max) {
@@ -1212,6 +1378,17 @@ fn mcp_http_reveal_token(state: tauri::State<AppState>) -> Result<String, String
 /// (async): `remove_worktree` is a git subprocess + `remove_dir_all` is disk I/O.
 #[tauri::command(async)]
 fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), String> {
+    // F1 (Q4 Stage-4): a Daemon-owned pane is closed via the daemon's `Close` op (the daemon
+    // owns the child kill + worktree removal + live registry + audit-log). SKIP every local
+    // cleanup — the app holds none of it. Only on a SUCCESSFUL close drop the F1 ownership +
+    // write-ahead id; a transport failure surfaces (`?`) and KEEPS the pane tracked so a retry
+    // (or a relaunch reconcile off the daemon's authoritative ListLive) still owns it.
+    if pane_owner_is_daemon(&state, &id) {
+        daemon_client::daemon_close(&state.state_root, &id)?;
+        state.daemon_panes.lock().unwrap().remove(&id);
+        daemon_ahead_remove(&state, &id);
+        return Ok(());
+    }
     if let Some(mut sup) = state.sups.remove(&id) {
         sup.kill();
     }
@@ -1312,6 +1489,12 @@ fn reveal_path(path: String) -> Result<(), String> {
 /// check, no second write path. Errors: `"no such workspace"` (unknown id) /
 /// `"workspace is no longer alive"` (dead PTY) / the underlying write error.
 fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> {
+    // F1 (Q4 Stage-4): a Daemon-owned pane is typed via the daemon's gated `SendInput` op —
+    // the daemon owns the C7 claude prime + the paste/Ink split-submit + the D30 alive gate.
+    // Route + return BEFORE any local prime/lock/write runs (the app holds no PTY for this id).
+    if pane_owner_is_daemon(state, id) {
+        return daemon_client::daemon_send_input(&state.state_root, id, data);
+    }
     // 06-06 claude banner prime: claude Code v2.1.181 shows a "N setup issues: MCP" startup
     // banner that INTERCEPTS Enter, so the first dispatched line buffers but never submits
     // (observed: re-sends just glue more text onto the unsent line). An Esc dismisses it
@@ -1464,6 +1647,12 @@ fn set_pane_roles(state: tauri::State<AppState>, roles: Vec<(String, String)>) -
 /// Resize a session's PTY to match the UI terminal (rows/cols).
 #[tauri::command]
 fn resize_pty(state: tauri::State<AppState>, id: String, rows: u16, cols: u16) -> Result<(), String> {
+    // F1 (Q4 Stage-4): resize-over-wire for a Daemon-owned pane is DEFERRED (there is NO
+    // `ResizePty` wire op; a daemon pane renders via `Attach` streaming, also deferred). No-op
+    // OK so the frontend's per-render resize never errors on a daemon pane.
+    if pane_owner_is_daemon(&state, &id) {
+        return Ok(());
+    }
     // resize takes &self → an immutable snapshot borrow suffices; absent id → error.
     state
         .sups
@@ -1503,6 +1692,13 @@ async fn read_output_delta(
     id: String,
     since: u64,
 ) -> Result<DeltaOut, String> {
+    // F1 (Q4 Stage-4): a Daemon-owned pane's output is DEFERRED (it needs `Attach` streaming —
+    // the daemon holds the master fd, the app holds no buffer). Return an empty delta AT the
+    // caller's cursor so the frontend renders no scrollback WITHOUT the "no such workspace"
+    // error it would get from the in-process buffer lookup below.
+    if pane_owner_is_daemon(&state, &id) {
+        return Ok(DeltaOut { base: since, next: since, data: String::new(), truncated: false });
+    }
     // Clone the pane's buffer handle UNDER the registry lock (O(1)), then the lock is
     // released when `with_snapshot` returns — so the per-pane delta copy below never holds
     // the registry mutex (the A2 lock-shedding that keeps typing off the read path).
@@ -1669,6 +1865,38 @@ fn dead_pane_ids(state: tauri::State<AppState>) -> Vec<String> {
             .filter_map(|(id, sup)| (!sup.is_alive()).then(|| id.clone()))
             .collect()
     })
+}
+
+/// D6 reconcile-on-startup (Q4 Stage-4): the relaunched GUI calls this BEFORE its localStorage
+/// reopen loop. The daemon's `ListLive` is the authoritative live set (D7); for each write-ahead
+/// id STILL live, mark it Daemon-owned + return it so the frontend renders it via Attach (never
+/// re-spawns — AC-6). Every write-ahead id NOT in the live set is dropped (stored-but-dead → the
+/// normal reopen path spawns it). INERT on a default build: with `daemon_spawn` OFF this never
+/// dials and returns `[]`, so the frontend's reopen loop behaves exactly as today.
+#[tauri::command]
+fn reconcile_daemon_panes(state: tauri::State<AppState>) -> Result<Vec<String>, String> {
+    if !read_mcp_config(&state.state_root).daemon_spawn {
+        return Ok(vec![]);
+    }
+    // ListLive is the AC-6 authority — a transport failure surfaces (never a silent empty set
+    // that would let the reopen loop re-spawn a still-live daemon id).
+    let live = daemon_client::daemon_list_live(&state.state_root)?;
+    let live_set: std::collections::HashSet<String> = live.into_iter().collect();
+    // RMW the write-ahead store under its lock, then adopt the survivors into `daemon_panes`.
+    let kept = {
+        let _g = state.daemon_spawn_ahead_lock.lock().unwrap();
+        let stored = daemon_ahead_read(&state.daemon_spawn_ahead);
+        let kept = reconcile_ahead(&stored, &live_set);
+        daemon_ahead_write(&state.daemon_spawn_ahead, &kept);
+        kept
+    };
+    {
+        let mut owned = state.daemon_panes.lock().unwrap();
+        for id in &kept {
+            owned.insert(id.clone());
+        }
+    }
+    Ok(kept)
 }
 
 // ───────────────────────── live registry writer (Phase A→B seam, D37) ──────────
@@ -10961,6 +11189,9 @@ pub fn run() {
         .setup(|app| {
             let state_root = default_state_root();
             let worktree_registry = default_registry_path();
+            // Q4 Stage-4 D6 write-ahead store: a sibling of state_root (survives the startup
+            // wipe) so an id we asked the daemon to spawn is reconcilable after a crash/relaunch.
+            let daemon_spawn_ahead = state_sibling(&state_root, "daemon-spawned.json");
             // sweep worktrees orphaned by a prior crash/restart (sessions don't
             // survive restart — D7 — so recorded worktrees are dead). Dirty ones
             // are kept; run before the state-dir wipe (the registry is a sibling,
@@ -10999,6 +11230,11 @@ pub fn run() {
                 sidecar_bin,
                 state_root,
                 worktree_registry,
+                // Q4 Stage-4: no daemon-owned panes at launch (filled only on the daemon_spawn
+                // routing path); write-ahead store resolved as a sibling above.
+                daemon_panes: Mutex::new(std::collections::HashSet::new()),
+                daemon_spawn_ahead,
+                daemon_spawn_ahead_lock: Mutex::new(()),
                 // Plan 05-02 scheduler: cap of working agents; empty queue; run-log as a
                 // sibling of state_root (survives the startup wipe). P2: the default now
                 // auto-scales from the host core count (floor 3, hard ceiling 8) instead of
@@ -11283,6 +11519,9 @@ pub fn run() {
             list_workspaces,
             list_queue,
             dead_pane_ids,
+            // Q4 Stage-4: D6 reconcile of daemon-owned panes against the daemon's ListLive,
+            // called by the frontend BEFORE its reopen loop. Inert with `daemon_spawn` OFF.
+            reconcile_daemon_panes,
             orchestrate,
             bridge_new_run,
             bridge_synthesize,
@@ -16535,5 +16774,207 @@ mod loop_p3_tests {
         assert_eq!(scheduler_decide(&h1, 5, false, true), SchedulerAction::Fire { iter: 1 });
         let h2 = vec![loop_rec("l", "hold", "HOLD (StaleBase)"), loop_rec("l", "hold", "HOLD (StaleBase)")];
         assert_eq!(scheduler_decide(&h2, 5, false, true), SchedulerAction::Fire { iter: 2 });
+    }
+}
+
+// ─────────────── Q4 Stage-4 daemon-spawns-on-behalf: app-client routing tests ───────────────
+#[cfg(test)]
+mod daemon_spawn_routing_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    fn pending(id: &str, is_worker: bool, require_worktree: bool) -> PendingSpawn {
+        PendingSpawn {
+            id: id.to_string(),
+            harness: "claude".to_string(),
+            repo: "/repo".to_string(),
+            session_id: Some("sess-1".to_string()),
+            resume: false,
+            role: Some("builder".to_string()),
+            enqueued_at: 0,
+            fresh_from_main: false,
+            force_fresh: false,
+            require_worktree,
+            is_worker,
+            extra_dirs: vec!["/repo/.runs/r1".to_string()],
+            model: Some("sonnet".to_string()),
+        }
+    }
+
+    /// OFF byte-identical: the routing predicate is FALSE whenever the flag is unset → `do_spawn`
+    /// takes today's local body and never dials. ON only routes GUI-interactive panes; workers +
+    /// loop-host (require_worktree) panes stay LOCAL even with the flag ON.
+    #[test]
+    fn routing_predicate_off_is_local_on_routes_only_gui_panes() {
+        // flag OFF → always local (byte-identical), regardless of the pane kind.
+        assert!(!daemon_owns_decision(false, false, false));
+        assert!(!daemon_owns_decision(false, true, false));
+        assert!(!daemon_owns_decision(false, false, true));
+        // flag ON: GUI-interactive pane (is_worker=false, require_worktree=false) → daemon.
+        assert!(daemon_owns_decision(true, false, false));
+        // flag ON but a worker (C4) or a worktree-required pane (loop host / delegate) → LOCAL.
+        assert!(!daemon_owns_decision(true, true, false));
+        assert!(!daemon_owns_decision(true, false, true));
+    }
+
+    /// The wire spec copies the pending fields 1:1 EXCEPT `is_worker` (forced false / C4); there is
+    /// no `force_fresh` on the wire DTO (C5 — it cannot even be constructed here).
+    #[test]
+    fn spawn_spec_forces_is_worker_false_and_copies_fields() {
+        let spec = spawn_spec_from_pending(&pending("ws-1", false, false));
+        assert_eq!(spec.id, "ws-1");
+        assert_eq!(spec.harness, "claude");
+        assert_eq!(spec.repo, "/repo");
+        assert_eq!(spec.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(spec.role.as_deref(), Some("builder"));
+        assert_eq!(spec.extra_dirs, vec!["/repo/.runs/r1".to_string()]);
+        assert_eq!(spec.model.as_deref(), Some("sonnet"));
+        assert!(!spec.is_worker, "is_worker is ALWAYS false over the wire (C4)");
+    }
+
+    /// AC-6 reconcile: of the write-ahead ids, KEEP only the still-live ones (adopt → Attach,
+    /// never re-spawn); drop the stored-but-dead ones (the normal reopen path spawns them).
+    #[test]
+    fn reconcile_keeps_live_drops_dead() {
+        let stored = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let live: std::collections::HashSet<String> =
+            ["a".to_string(), "c".to_string()].into_iter().collect();
+        assert_eq!(reconcile_ahead(&stored, &live), vec!["a".to_string(), "c".to_string()]);
+        // No live ids → nothing adopted (every stored id is dead → reopen path spawns them).
+        let none: std::collections::HashSet<String> = std::collections::HashSet::new();
+        assert!(reconcile_ahead(&stored, &none).is_empty());
+    }
+
+    /// Write-ahead store round-trips (idempotent add, remove, garbage ⇒ empty).
+    #[test]
+    fn write_ahead_store_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "at-ahead-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon-spawned.json");
+        assert!(daemon_ahead_read(&path).is_empty(), "absent ⇒ empty");
+        daemon_ahead_write(&path, &["x".to_string(), "y".to_string()]);
+        assert_eq!(daemon_ahead_read(&path), vec!["x".to_string(), "y".to_string()]);
+        // garbage ⇒ empty (never fail open)
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(daemon_ahead_read(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── AppState-backed tests: prove the dial routes (not local) + F1 XOR + fail-safe ──
+
+    // A SHORT unique dir name keeps `<dir>/agent-teams-mcp.sock` under the macOS AF_UNIX
+    // ~104-byte path limit (temp_dir ~48 + the 21-char socket name).
+    static HN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    struct Harn {
+        dir: std::path::PathBuf,
+    }
+    impl Harn {
+        fn new(_tag: &str) -> Self {
+            let n = HN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("q4h{:x}_{n:x}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+        // state_root is a CHILD of `dir` so socket_path = <dir>/agent-teams-mcp.sock.
+        fn state_root(&self) -> std::path::PathBuf {
+            self.dir.join("s")
+        }
+        fn app_state(&self) -> AppState {
+            AppState {
+                sups: DaemonSups::new(),
+                meta: Mutex::new(HashMap::new()),
+                claude_primed: Mutex::new(std::collections::HashSet::new()),
+                hooks_dir: self.dir.join("hooks"),
+                sidecar_bin: self.dir.join("sidecar"),
+                state_root: self.state_root(),
+                worktree_registry: self.dir.join("worktrees.jsonl"),
+                daemon_panes: Mutex::new(std::collections::HashSet::new()),
+                daemon_spawn_ahead: self.dir.join("daemon-spawned.json"),
+                daemon_spawn_ahead_lock: Mutex::new(()),
+                max_concurrent: Mutex::new(8),
+                pending: Mutex::new(VecDeque::new()),
+                runs_log: self.dir.join("runs.jsonl"),
+                live_registry_lock: Mutex::new(()),
+                worktree_registry_lock: Mutex::new(()),
+                dictation: Mutex::new(None),
+                http_port: Mutex::new(None),
+                delegation_in_flight: Mutex::new(None),
+                delegate_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delegate_critique: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delegate_loop_id: Mutex::new(String::new()),
+            }
+        }
+        /// Bind a one-shot daemon stand-in at socket_path(state_root) that replies `reply`.
+        fn serve_once(&self, reply: SocketResponse) {
+            let sock = socket_path(&self.state_root()).unwrap();
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut r = BufReader::new(stream.try_clone().unwrap());
+                    let mut req = String::new();
+                    let _ = r.read_line(&mut req);
+                    let mut line = serde_json::to_string(&reply).unwrap();
+                    line.push('\n');
+                    let _ = stream.write_all(line.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    impl Drop for Harn {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// ON success: `do_spawn_via_daemon` dials the daemon and records F1 DAEMON ownership ONLY in
+    /// `daemon_panes` — NEVER in `sups` (the XOR invariant; no local spawn of a daemon-owned id).
+    #[test]
+    fn daemon_spawn_records_daemon_ownership_not_sups() {
+        let h = Harn::new("own");
+        h.serve_once(SocketResponse::ok("spawned"));
+        let state = h.app_state();
+        let r = do_spawn_via_daemon(&state, &pending("ws-1", false, false));
+        assert!(r.is_ok(), "ok daemon reply → Ok: {r:?}");
+        assert!(state.daemon_panes.lock().unwrap().contains("ws-1"), "marked Daemon-owned");
+        assert!(!state.sups.contains("ws-1"), "F1: NEVER inserted into the app-resident map");
+        // write-ahead id is KEPT as the reconcile anchor.
+        assert_eq!(daemon_ahead_read(&state.daemon_spawn_ahead), vec!["ws-1".to_string()]);
+    }
+
+    /// Dial-failure FAIL SAFE: a refused `Spawn` surfaces the error and touches NEITHER ownership
+    /// map (no local fallback of the same id), and the write-ahead id is dropped (no orphan).
+    #[test]
+    fn daemon_spawn_failure_fails_safe_no_local_fallback() {
+        let h = Harn::new("disabled");
+        h.serve_once(SocketResponse::err(response_code::SPAWN_DISABLED, "gate off"));
+        let state = h.app_state();
+        let r = do_spawn_via_daemon(&state, &pending("ws-1", false, false));
+        assert!(r.is_err(), "refused spawn surfaces an error");
+        assert!(r.unwrap_err().contains(response_code::SPAWN_DISABLED));
+        assert!(state.daemon_panes.lock().unwrap().is_empty(), "no daemon ownership on failure");
+        assert!(!state.sups.contains("ws-1"), "NO local fallback spawn of the same id");
+        assert!(daemon_ahead_read(&state.daemon_spawn_ahead).is_empty(), "write-ahead id dropped");
+    }
+
+    /// An unreachable daemon (no server) FAILS SAFE too — Err, no ownership, no local spawn.
+    #[test]
+    fn daemon_unreachable_fails_safe() {
+        let h = Harn::new("unreachable");
+        let state = h.app_state(); // no serve_once → connect refused
+        let r = do_spawn_via_daemon(&state, &pending("ws-1", false, false));
+        assert!(r.unwrap_err().contains("DAEMON_UNREACHABLE"));
+        assert!(state.daemon_panes.lock().unwrap().is_empty());
+        assert!(!state.sups.contains("ws-1"));
+        assert!(daemon_ahead_read(&state.daemon_spawn_ahead).is_empty());
     }
 }
