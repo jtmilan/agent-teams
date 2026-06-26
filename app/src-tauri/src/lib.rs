@@ -8282,11 +8282,43 @@ fn delegate_controller(
     //   • AHEAD of main (a feature branch) → an auto-PR to main would re-propose the WHOLE branch
     //     delta as a "fix" (live-fired: a feature-branch flywheel opened a no-op PR duplicating the
     //     branch). BLOCK ship/remediate (report-only locally) — done at the ship gate below.
-    //   • BEHIND main (stale) → the §6-v2 remediation rebases onto fresh origin/main (if armed).
+    //   • BEHIND main (stale) → the PREVENTIVE sync below fast-forwards a clean main so workers fork
+    //     fresh; an off-main/dirty/diverged checkout falls through to the §6-v2 remediation rebase.
     //   • Equal / at main's tip → the clean flywheel base; ship as normal.
     let head_branch = git_capture(Path::new(&repo), &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| "?".into());
+    // PREVENTIVE stale-base sync (automates the manual preflight): workers fork from the repo's
+    // HEAD, so a local `main` left behind origin/main (PRs merged on GitHub, never pulled) makes
+    // every worker diff read as a MASS-REVERT of those merges → the critique HOLDs (live-fired).
+    // When HEAD is on a CLEAN `main` that fast-forwards to a freshly-fetched origin/main, advance it
+    // so workers fork fresh. Non-destructive: `merge --ff-only`, gated on a clean tree + local-main-
+    // ancestor-of-origin/main (resolve_fresh_origin_main's check). A feature branch / dirty tree /
+    // diverged or remote-less repo is LEFT ALONE (the posture + ship gate + remediation handle those).
+    if let Some(target) = resolve_fresh_origin_main(Path::new(&repo)) {
+        let clean = git_capture(Path::new(&repo), &["status", "--porcelain"])
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(false);
+        let behind_origin = git_capture(Path::new(&repo), &["rev-list", "--count", "HEAD..origin/main"])
+            .and_then(|c| c.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if should_ff_to_fresh_base(head_branch == "main", clean, behind_origin) {
+            let ff = std::process::Command::new("git")
+                .arg("-C").arg(&repo)
+                .args(["merge", "--ff-only", &target])
+                .env("PATH", supervisor::harness_path())
+                .output();
+            if ff.map(|o| o.status.success()).unwrap_or(false) {
+                say_back(&format!("[flywheel] synced local main to origin/main ({behind_origin} behind) — workers fork fresh"));
+            } else {
+                say_back(&format!("[flywheel] could not fast-forward main to origin/main ({behind_origin} behind); workers fork from HEAD — sync manually if a stale-base HOLD appears"));
+            }
+        } else if head_branch != "main" && behind_origin > 0 {
+            say_back(&format!("[flywheel] HEAD is on '{head_branch}', not main — skipping origin/main sync; workers fork from HEAD"));
+        } else if !clean && behind_origin > 0 {
+            say_back("[flywheel] working tree dirty — skipping origin/main sync; commit or stash, then re-run to fork fresh");
+        }
+    }
     let head_ahead_of_main = git_capture(Path::new(&repo), &["rev-list", "--count", "main..HEAD"])
         .and_then(|c| c.trim().parse::<u32>().ok())
         .map(|n| n > 0)
@@ -8702,15 +8734,29 @@ enum Remediation {
     Provisioned,
 }
 
-/// Resolve the SAFE target for a remediation wave: fetch `origin main`, resolve `origin/main` to a
+/// Decide whether to fast-forward the workspace to a freshly-fetched origin/main BEFORE spawning
+/// workers. ONLY when HEAD is on a CLEAN `main` that is genuinely behind: a feature branch (HEAD
+/// off main), a dirty working tree, or an already-fresh base is left untouched — and a DIVERGED
+/// local main is excluded upstream by `resolve_fresh_origin_main`'s ancestor check. This automates
+/// the manual stale-base preflight: workers fork from HEAD (`add_worktree` `-B`, no start-point), so
+/// a checkout left behind origin/main (PRs merged on GitHub, never pulled) makes every worker diff
+/// read as a MASS-REVERT of those merges → the critique HOLDs (live-fired). PURE → unit-tested.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn should_ff_to_fresh_base(on_main: bool, clean_tree: bool, behind_origin_main: u32) -> bool {
+    on_main && clean_tree && behind_origin_main > 0
+}
+
+/// Resolve a SAFE fresh `origin/main` target: fetch `origin main`, resolve `origin/main` to a
 /// concrete SHA, and require LOCAL `main` to be an ANCESTOR of it (a clean fast-forward relation).
-/// `Some(sha)` only when all hold — else `None` (→ caller fails closed to HELD). NEVER moves a ref
-/// (`git fetch` only updates `refs/remotes`). Targeting origin/main (not the lagging local `main`)
-/// is load-bearing: `gather_pane_truth` measures freshness as `HEAD..main` against LOCAL `main`, and
-/// a worker rebased onto origin/main (⊇ local main, given the ancestor check) is non-behind → the
-/// STALE-BASE stamp clears on the genuine re-truth.
+/// `Some(sha)` only when all hold — else `None`. NEVER moves a ref (`git fetch` only updates
+/// `refs/remotes`). Targeting origin/main (not the lagging local `main`) is load-bearing:
+/// `gather_pane_truth` measures freshness as `HEAD..main` against LOCAL `main`, so a base advanced
+/// to origin/main (⊇ local main, given the ancestor check) is non-behind → the STALE-BASE stamp
+/// clears. Two callers: the PREVENTIVE pre-spawn sync (fast-forward a clean `main` so workers fork
+/// fresh) and the §6-v2 remediation wave (rebase a HELD worker onto it). A diverged local `main`
+/// (not an ancestor) or a missing `origin` yields `None` → the caller leaves the checkout untouched.
 #[cfg(feature = "delegate-live")]
-fn resolve_remediation_target(repo: &Path) -> Option<String> {
+fn resolve_fresh_origin_main(repo: &Path) -> Option<String> {
     git_capture(repo, &["remote", "get-url", "origin"]).filter(|s| !s.is_empty())?;
     let _ = std::process::Command::new("git")
         .arg("-C").arg(repo)
@@ -8922,7 +8968,7 @@ fn flywheel_remediate_wave(
     res: &DelegateResult,
     say_back: &dyn Fn(&str),
 ) -> Remediation {
-    let target = match resolve_remediation_target(repo) {
+    let target = match resolve_fresh_origin_main(repo) {
         Some(t) => t,
         None => {
             say_back("[flywheel] remediation: could not fetch/resolve origin/main (or local main diverged) — HELD");
@@ -13258,6 +13304,18 @@ mod integration_tests {
     // security-sensitive surface or (b) tampered the authoritative gate — on REAL git plumbing, no LLM,
     // no arming. A clean fix passes both. (The wave returns Remediation::Failed → terminal HELD on any
     // trip; a fix can NEVER smuggle a gate-tamper or a security-surface change through unreviewed.)
+    #[test]
+    fn ff_to_fresh_base_only_when_on_clean_main_and_behind() {
+        // Preventive stale-base sync gate: advance ONLY a clean main that is genuinely behind;
+        // a feature branch, a dirty tree, or an already-fresh base is left untouched (a diverged
+        // main is excluded upstream by resolve_fresh_origin_main's ancestor check).
+        assert!(should_ff_to_fresh_base(true, true, 3), "clean main, 3 behind → fast-forward");
+        assert!(!should_ff_to_fresh_base(true, true, 0), "already fresh → no-op");
+        assert!(!should_ff_to_fresh_base(false, true, 3), "feature branch (off main) → leave alone");
+        assert!(!should_ff_to_fresh_base(true, false, 3), "dirty tree → leave alone");
+        assert!(!should_ff_to_fresh_base(false, false, 5), "off-main + dirty → leave alone");
+    }
+
     #[test]
     fn p6_post_fix_security_rescan_holds_fail_closed_on_tamper_or_surface() {
         let root = fixture(); // main @ base (shared.txt, a.txt, b.txt)
