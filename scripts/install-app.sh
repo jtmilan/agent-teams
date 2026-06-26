@@ -207,22 +207,32 @@ echo "==> installed v$VER"
 _DAEMON_BINARY="$DEST/Contents/MacOS/agent-teams-daemon"
 if [[ "$TESTING" == "1" ]]; then
   : # --testing dev variant: no daemon plist (see the note above)
-elif [[ ! -x "$_DAEMON_BINARY" ]]; then
-  # GATED-OFF (security review): the daemon binary is intentionally ABSENT from
-  # tauri.conf externalBin, so it is NEVER bundled. Registering its LaunchAgent anyway is
-  # pure downside — on `launchctl bootstrap`, launchd binds SockPathName (the SAME
-  # agent-teams-mcp.sock the running app's MCP server binds → a socket-ownership race) yet
-  # could never exec the missing binary. Register the LaunchAgent ONLY when the binary
-  # actually exists in the bundle (i.e. the daemon feature was intentionally turned ON and
-  # added to externalBin). Until role-inversion socket handover lands this is always
-  # skipped — keeping the daemon gated OFF at the launchd layer too, not just at bundling.
-  echo "==> daemon binary not bundled (gated OFF) — skipping daemon LaunchAgent registration"
+elif [[ ! -x "$_DAEMON_BINARY" || "${AGENT_TEAMS_DAEMON_LAUNCHAGENT:-0}" != "1" ]]; then
+  # GATED-OFF (security review). As of 08-T9 the daemon binary IS bundled in
+  # tauri.conf externalBin (so the packaged AC-1..6 GUI-verify is runnable). Bundling is
+  # NOT un-gating: registration is now DECOUPLED from mere binary-PRESENCE. The old gate
+  # was `[[ ! -x "$_DAEMON_BINARY" ]]`, which was only ever true because the binary was
+  # absent — so the moment the binary shipped it would have silently flipped TRUE and
+  # auto-registered the LaunchAgent. On `launchctl bootstrap`, launchd binds SockPathName
+  # (the SAME agent-teams-mcp.sock the running app's MCP server binds → a socket-ownership
+  # race). To keep production INERT, registration now ALSO requires an explicit,
+  # security-reviewed opt-in: AGENT_TEAMS_DAEMON_LAUNCHAGENT=1. Default installs land HERE
+  # and skip — the daemon stays gated OFF at the launchd layer (no plist, no bootstrap, no
+  # socket bind), exactly as before, even though the Mach-O is now present in the bundle.
+  # Flipping the opt-in is the deliberate role-inversion/socket-handover enablement (still
+  # owed a security review of the live PTY-ownership transfer, design Q4).
+  echo "==> daemon LaunchAgent registration gated OFF (set AGENT_TEAMS_DAEMON_LAUNCHAGENT=1 to enable) — skipping"
 else
-  _DAEMON_STATE_DIR="${AGENT_TEAMS_STATE_DIR:-$HOME/Library/Application Support/agent-teams}"
-  # Socket path mirrors agent_teams_core::socket_path: state_root-sibling named
-  # agent-teams-mcp.sock. state_root itself is state_dir/agent-teams (the nested dir
-  # the app creates); the socket sits one level up, beside it.
-  _DAEMON_STATE_ROOT="$_DAEMON_STATE_DIR/agent-teams"
+  # AGENT_TEAMS_STATE_DIR (default ~/Library/Application Support/agent-teams) IS
+  # state_root — the SAME value the app's default_state_root() (app/src-tauri/src/lib.rs)
+  # and the daemon's resolve_state_root() (core/daemon/src/main.rs) both resolve. Do NOT
+  # append /agent-teams: that would double-nest state_root and place the socket INSIDE it
+  # (the inside path is wiped on every app launch — see state_sibling()).
+  _DAEMON_STATE_ROOT="${AGENT_TEAMS_STATE_DIR:-$HOME/Library/Application Support/agent-teams}"
+  # Socket path mirrors agent_teams_core::socket_path EXACTLY:
+  #   socket_path(state_root) = state_root.parent()/agent-teams-mcp.sock
+  # i.e. a SIBLING of state_root, one level up (NOT inside it). This is the same UDS the
+  # running app's MCP server binds and the daemon_client dialer reaches.
   _DAEMON_SOCK_PATH="$(dirname "$_DAEMON_STATE_ROOT")/agent-teams-mcp.sock"
   _DAEMON_LABEL="com.agent-teams.daemon"
   _DAEMON_PLIST_DIR="$HOME/Library/LaunchAgents"
