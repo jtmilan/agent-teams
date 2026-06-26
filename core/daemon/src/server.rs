@@ -121,6 +121,26 @@ where
             })
             .expect("spawn daemon-q4-reaper thread");
     }
+    // Q4 AC-4 idle-shutdown (D4): start the idle ticker HERE so the in-flight-spawn hold
+    // (`pending`) is actually consumed. The decision count is `count_live() + pending_count()`
+    // — the design's `count_live ≥ 1 OR pending > 0 → HoldOpen` — so a first-spawn-after-grace
+    // tick that fires BETWEEN the `PendingGuard` increment and the map insert never sees 0 live
+    // and SIGHUPs the fresh agent (D4 was built but, until now, wired to NOTHING — the OR-term
+    // was unreachable). Held for the daemon's lifetime (the accept loop below never returns).
+    // Feature-gated: the DEFAULT build starts no ticker (byte-inert, unchanged lifecycle) and
+    // never constructs `spawn_state`.
+    #[cfg(feature = "daemon-spawn")]
+    let _idle_handle = {
+        let idle_sups = Arc::clone(&sups);
+        let idle_state = Arc::clone(&spawn_state);
+        crate::idle_tick::IdleTicker::default().spawn(
+            // The OR-term made reachable: pending in-flight spawns hold the daemon open.
+            move || idle_sups.count_live() + idle_state.pending_count(),
+            // gui_attached has NO effect on the AC-4 decision (idle = zero live, not "no GUI").
+            || false,
+            || std::process::exit(0),
+        )
+    };
     // In-flight handler-thread count for the bounded concurrency cap (MF-A).
     let inflight = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {

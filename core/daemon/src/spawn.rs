@@ -34,8 +34,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use agent_teams_core::{
-    extra_dir_in_repo_scope, read_mcp_config, response_code, validate_spawn_id, SocketResponse,
-    SpawnSpec,
+    extra_dir_in_repo_scope, read_mcp_config, response_code, validate_model, validate_session_id,
+    validate_spawn_id, SocketResponse, SpawnSpec,
 };
 
 use crate::audit;
@@ -147,6 +147,19 @@ pub struct DaemonSpawnState {
     child_pids: Mutex<HashMap<String, u32>>,
     /// Durable per-id worktree record (id → `(git_root, root, spawned_at)`).
     worktrees: Mutex<HashMap<String, WorktreeRecord>>,
+    /// Per-id spawn/reap/close SERIALIZATION set (anti-double-spawn TOCTOU, must-fix). An id
+    /// present here is being SPAWNED, REAPED, or CLOSED by some connection/reaper thread; any
+    /// concurrent op on the same id must defer. This is the per-id MUTEX the review requires
+    /// spanning two critical sections that the per-connection-thread model otherwise races:
+    /// * spawn — held from the liveness check THROUGH the map insert, so two concurrent
+    ///   `Spawn{id}` can no longer BOTH pass `contains()`, double fork/exec, and then kill the
+    ///   loser (the reject-over-live-id D5 / no-double-spawn invariant, which §6 wrongly claimed
+    ///   held "by construction").
+    /// * reap/close — held from the map removal THROUGH the worktree removal, so a concurrent
+    ///   `Spawn{id}` cannot re-claim the just-freed id and reuse the on-disk worktree while the
+    ///   reaper/close is still `git worktree remove`-ing it (the reaper-vs-respawn corruption
+    ///   race). Distinct from `pending` (the GLOBAL in-flight COUNT for the idle hold — D4).
+    inflight_ids: Mutex<HashSet<String>>,
 }
 
 impl Default for DaemonSpawnState {
@@ -162,6 +175,7 @@ impl DaemonSpawnState {
             pending: AtomicUsize::new(0),
             child_pids: Mutex::new(HashMap::new()),
             worktrees: Mutex::new(HashMap::new()),
+            inflight_ids: Mutex::new(HashSet::new()),
         }
     }
 
@@ -169,6 +183,43 @@ impl DaemonSpawnState {
     /// tick never sees 0 live and exits.
     pub fn pending_count(&self) -> usize {
         self.pending.load(Ordering::SeqCst)
+    }
+
+    /// Atomically CLAIM `id` for a SPAWN (anti-double-spawn TOCTOU, must-fix). Returns an
+    /// [`InflightGuard`] iff `id` is NEITHER already live (`sups.contains`) NOR already
+    /// claimed by a concurrent spawn/reap/close. The check + the set-insert happen under ONE
+    /// `inflight_ids` lock acquisition, and the returned guard is held by `handle_spawn`
+    /// across the whole worktree-prep + fork/exec + map-insert window — so two concurrent
+    /// `Spawn{id}` can never both observe the id absent, double fork/exec, and kill the loser
+    /// (the precise D5 DoS the §6 "anti-double-spawn correct BY CONSTRUCTION" claim missed).
+    /// Lock order: `inflight_ids` → `sups` map (NEVER the reverse — see `try_claim_id`).
+    fn claim_spawn_id<'a, V>(
+        &'a self,
+        id: &str,
+        sups: &DaemonSups<V>,
+    ) -> Option<InflightGuard<'a>> {
+        let mut set = self.inflight_ids.lock().unwrap_or_else(|e| e.into_inner());
+        if set.contains(id) || sups.contains(id) {
+            return None;
+        }
+        set.insert(id.to_string());
+        Some(InflightGuard { set: &self.inflight_ids, id: id.to_string() })
+    }
+
+    /// Atomically CLAIM `id` for a REAP/CLOSE — an op on an ALREADY-LIVE id (so, unlike
+    /// [`claim_spawn_id`], liveness is NOT a bar). Returns a guard iff `id` is not already
+    /// claimed by a concurrent spawn/reap/close. Held across the map-removal + worktree-removal
+    /// so a concurrent `Spawn{id}` (which calls `claim_spawn_id` and sees the id still claimed)
+    /// cannot re-claim the freed id and reuse the worktree mid-cleanup. Locks ONLY `inflight_ids`
+    /// (never the map) so it can be called WHILE the map lock is free, keeping the single global
+    /// order `inflight_ids → map` (no deadlock with `claim_spawn_id`).
+    fn try_claim_id<'a>(&'a self, id: &str) -> Option<InflightGuard<'a>> {
+        let mut set = self.inflight_ids.lock().unwrap_or_else(|e| e.into_inner());
+        if set.contains(id) {
+            return None;
+        }
+        set.insert(id.to_string());
+        Some(InflightGuard { set: &self.inflight_ids, id: id.to_string() })
     }
 
     /// The primed-set handle for the C7 banner-prime ([`crate::handlers::maybe_prime_claude`]).
@@ -247,6 +298,20 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+/// RAII per-id claim release (anti-double-spawn TOCTOU, must-fix). Removes `id` from the
+/// `inflight_ids` set on drop, so EVERY exit path of the claiming handler (gate refusal,
+/// validation reject, spawn error, success, or a reaper `continue`) frees the claim. Locks
+/// ONLY `inflight_ids` on drop (never the map) — preserves the `inflight_ids → map` order.
+struct InflightGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
 /// The single atomic worktree+spawn+rollback handler (decision 1 + must-fixes). Returns a
 /// refusal [`SocketResponse`] and spawns NOTHING unless every gate + re-validation passes.
 pub fn handle_spawn<X: SpawnExec>(
@@ -284,13 +349,46 @@ pub fn handle_spawn<X: SpawnExec>(
     if supervisor::Harness::from_wire(&spec.harness).is_none() {
         return SocketResponse::err(response_code::SPAWN_REJECTED, "unknown harness");
     }
-    // 6. REJECT-OVER-LIVE-ID (D5) — never kill-on-replace over the wire.
-    if sups.contains(&spec.id) {
-        return SocketResponse::err(
-            response_code::ALREADY_LIVE,
-            "id already live (Close then Spawn to reopen)",
-        );
+    // 5b. session_id / model — re-validated INDEPENDENTLY (C6, the WHO-not-WHAT lesson
+    //     extended past id/extra_dirs to the two fields that flow VERBATIM into the harness
+    //     argv). A leading-`-` session_id on claude's optional-value `--resume` path injects
+    //     a standalone flag (`--resume --dangerously-skip-permissions` → YOLO mode), nullifying
+    //     the C3 repo-scope; a leading-`-` model is the same class. Both are rejected here so
+    //     the daemon never maps an injected flag through `RealSpawnExec::spawn`.
+    if let Some(sid) = spec.session_id.as_deref() {
+        if !validate_session_id(sid) {
+            return SocketResponse::err(
+                response_code::SPAWN_REJECTED,
+                "invalid session_id (charset/length or leading '-' flag-injection)",
+            );
+        }
     }
+    if let Some(m) = spec.model.as_deref() {
+        // An empty model is "account default" (mapped to no flag) — only a non-empty value
+        // reaches the harness argv, so only that is validated.
+        if !m.is_empty() && !validate_model(m) {
+            return SocketResponse::err(
+                response_code::SPAWN_REJECTED,
+                "invalid model (whitespace/control or leading '-' flag-injection)",
+            );
+        }
+    }
+    // 6. REJECT-OVER-LIVE-ID (D5) + ANTI-DOUBLE-SPAWN HOLD: claim the id ATOMICALLY (one
+    //    `inflight_ids` lock spans the liveness check AND the set-insert) and HOLD the claim
+    //    through the map insert below. This closes the TOCTOU the per-connection-thread model
+    //    opened — two concurrent `Spawn{id}` can no longer both pass `contains()`, fork/exec
+    //    two children, and have the loser's insert kill the winner's running agent (the precise
+    //    D5 DoS). Released on EVERY exit path via the guard's Drop. A claim failure means the id
+    //    is already live OR a concurrent spawn is mid-flight for it → reject (NEVER kill).
+    let _id_claim = match state.claim_spawn_id(&spec.id, sups) {
+        Some(g) => g,
+        None => {
+            return SocketResponse::err(
+                response_code::ALREADY_LIVE,
+                "id already live or a spawn is in flight (Close then Spawn to reopen)",
+            )
+        }
+    };
     // 7. MAX-CAP (decision 4) — refuse BEFORE any worktree op.
     if sups.count_live() >= MAX_DAEMON_PANES {
         return SocketResponse::err(response_code::CAP_EXCEEDED, "daemon live-pane cap reached");
@@ -358,9 +456,12 @@ pub fn handle_spawn<X: SpawnExec>(
     };
     // 13a. CAPTURE child_pid BEFORE insert (D3) — `process_id` is None after reap.
     let child_pid = pane.child_pid();
-    // 12. INSERT (reject-over-live-id guaranteed absence) + reset the primed set (C7).
+    // 12. INSERT (id-absence guaranteed: the step-6 `_id_claim` is STILL HELD here, so no
+    //     concurrent spawn could have claimed+inserted this id, and only `handle_spawn`
+    //     inserts) + reset the primed set (C7).
     if let Some(mut old) = sups.insert(spec.id.clone(), pane) {
-        // Unreachable given step 6, but defensive: never orphan a live child.
+        // Truly unreachable now that the per-id claim spans contains..insert, but kept
+        // defensive: never orphan a live child if that invariant ever regresses.
         old.kill();
     }
     state.forget_primed(&spec.id);
@@ -401,6 +502,15 @@ pub fn handle_close<X: SpawnExec>(
     id: &str,
     exec: &X,
 ) -> SocketResponse {
+    // Serialize against a concurrent Spawn/reap of the same id (same claim as the reaper): hold
+    // the per-id claim across the map removal + worktree removal so a racing `Spawn{id}` cannot
+    // re-claim the freed id and reuse the worktree mid-cleanup. A claim failure means a spawn is
+    // mid-flight for this id (it is not yet live) → close is a no-op OK (idempotent, like an
+    // absent id; the caller re-Closes after the spawn settles).
+    let _claim = match state.try_claim_id(id) {
+        Some(g) => g,
+        None => return SocketResponse::ok("closed"),
+    };
     match sups.remove(id) {
         Some(mut pane) => {
             pane.kill();
@@ -435,25 +545,51 @@ pub fn reaper_sweep<X: SpawnExec>(
     let ttl_ms = ttl.as_millis() as u64;
     // Snapshot spawn times OUTSIDE the map lock (no nested locks).
     let times = state.spawned_at_times();
-    // Under the map lock: find + REMOVE dead/expired entries, returning the owned values.
-    let removed: Vec<(String, X::Pane)> = sups.with_map_mut(|m| {
-        let doomed: Vec<String> = m
-            .iter_mut()
-            .filter_map(|(id, pane)| {
-                let dead = !pane.is_alive();
-                let expired = times
-                    .get(id)
-                    .map(|t| now_ms.saturating_sub(*t) >= ttl_ms)
-                    .unwrap_or(false);
-                (dead || expired).then(|| id.clone())
-            })
-            .collect();
-        doomed.into_iter().filter_map(|id| m.remove(&id).map(|p| (id, p))).collect()
+    let is_doomed = |id: &str, pane: &mut X::Pane| -> bool {
+        let dead = !pane.is_alive();
+        let expired =
+            times.get(id).map(|t| now_ms.saturating_sub(*t) >= ttl_ms).unwrap_or(false);
+        dead || expired
+    };
+    // Phase 1 (map lock): IDENTIFY dead/expired candidate ids — do NOT remove them yet.
+    // Removing-then-cleaning-up-unlocked is the reaper-vs-respawn race: a `Spawn{id}` in the
+    // window between the map removal and `take_worktree(id)` re-claims the freed id, reuses
+    // the on-disk worktree, and inserts a fresh live pane — which the reaper then
+    // `git worktree remove --force`s out from under (orphan + registry desync). We close it
+    // by holding the per-id claim ACROSS removal + cleanup (Phase 2), exactly as `handle_spawn`
+    // holds it across contains..insert.
+    let candidates: Vec<String> = sups.with_map_mut(|m| {
+        m.iter_mut()
+            .filter_map(|(id, pane)| is_doomed(id, pane).then(|| id.clone()))
+            .collect()
     });
-    if removed.is_empty() {
+    if candidates.is_empty() {
         return;
     }
-    for (id, mut pane) in removed {
+    let mut any_removed = false;
+    for id in candidates {
+        // Claim the id so a concurrent `Spawn{id}` (which would see it claimed in
+        // `claim_spawn_id`) cannot re-claim + reuse the worktree while we remove it. If a spawn
+        // already holds the claim, the id is becoming a FRESH live pane — skip reaping it this
+        // sweep (a later sweep reaps it if it is still dead/expired). The guard frees the claim
+        // on each loop iteration (drop at end of the iteration scope).
+        let _claim = match state.try_claim_id(&id) {
+            Some(g) => g,
+            None => continue,
+        };
+        // Phase 2 (map lock, UNDER the claim): re-confirm still-present AND still-doomed, then
+        // remove + take the owned pane. Nothing can have re-spawned the id (we hold the claim);
+        // a `Close`/`kill_all` may have removed it (→ None) or it may have produced output and
+        // gone live-again is impossible without a spawn — so the re-check only guards Close.
+        let removed = sups.with_map_mut(|m| {
+            let still_doomed = m.get_mut(&id).map(|pane| is_doomed(&id, pane)).unwrap_or(false);
+            if still_doomed {
+                m.remove(&id)
+            } else {
+                None
+            }
+        });
+        let Some(mut pane) = removed else { continue };
         // Kill an expired-but-alive child (a no-op error on an already-dead one, ignored).
         pane.kill();
         if let Some(rec) = state.take_worktree(&id) {
@@ -462,10 +598,13 @@ pub fn reaper_sweep<X: SpawnExec>(
         state.remove_child_pid(&id);
         state.forget_primed(&id);
         audit::audit_event(state_root, "reap", &id);
+        any_removed = true;
     }
     // Rewrite the registry to exclude the reaped ids (D2) + the durable mirror.
-    write_live_registry(state_root, &state.child_pid_map());
-    state.persist_worktrees(state_root);
+    if any_removed {
+        write_live_registry(state_root, &state.child_pid_map());
+        state.persist_worktrees(state_root);
+    }
 }
 
 /// Production reaper entry: sweep with the real clock + [`DAEMON_PANE_TTL`].
@@ -1006,6 +1145,62 @@ mod tests {
         assert!(!existing.was_killed(), "reject-over-live-id must NOT kill the running pane");
     }
 
+    // ── anti-double-spawn TOCTOU (D5 hardening) + flag-injection (C6) ──
+
+    #[test]
+    fn concurrent_same_id_spawn_is_rejected_not_double_spawned() {
+        // While one spawn HOLDS the per-id claim (the window between the liveness check and the
+        // map insert), a SECOND `Spawn{id}` for the same id must be refused ALREADY_LIVE — never
+        // fork a second child or kill the first. This is the TOCTOU the per-connection-thread
+        // model opened (`contains` and `insert` are separate map locks); the claim closes it.
+        let s = Scratch::new("double-spawn");
+        s.set_gates(true, true);
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        let state = DaemonSpawnState::new();
+        let exec = FakeExec::ok();
+        // Hold the claim for "ws-1" (models the in-flight first spawn mid-fork/exec).
+        let held = state.claim_spawn_id("ws-1", &sups).expect("first claim succeeds");
+        let r = handle_spawn(&sups, &state, s.state_root(), spec("ws-1"), &exec);
+        assert_eq!(r.code, response_code::ALREADY_LIVE);
+        assert_eq!(sups.count_live(), 0, "the racing spawn inserted no child");
+        assert!(exec.removed_ids().is_empty(), "no worktree op for the racing spawn");
+        // Once the first spawn's claim releases, a fresh Spawn for ws-1 proceeds.
+        drop(held);
+        let r2 = handle_spawn(&sups, &state, s.state_root(), spec("ws-1"), &exec);
+        assert!(r2.ok, "{r2:?}");
+        assert_eq!(sups.count_live(), 1);
+    }
+
+    #[test]
+    fn flag_injection_session_id_and_model_are_rejected() {
+        // C6: session_id / model flow VERBATIM into the harness argv. A leading-`-` value on
+        // claude's optional-value `--resume` path (or `--model`) injects a standalone flag
+        // (`--resume --dangerously-skip-permissions` → permission-bypass), nullifying the C3
+        // repo-scope. The daemon re-validates both fields and rejects the injection.
+        let s = Scratch::new("flag-inj");
+        s.set_gates(true, true);
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        let state = DaemonSpawnState::new();
+        let exec = FakeExec::ok();
+        let mut sp = spec("ws-1");
+        sp.session_id = Some("--dangerously-skip-permissions".into());
+        let r = handle_spawn(&sups, &state, s.state_root(), sp, &exec);
+        assert_eq!(r.code, response_code::SPAWN_REJECTED, "leading-'-' session_id rejected");
+        assert_eq!(sups.count_live(), 0);
+        let mut sp2 = spec("ws-2");
+        sp2.model = Some("--dangerously-skip-permissions".into());
+        let r2 = handle_spawn(&sups, &state, s.state_root(), sp2, &exec);
+        assert_eq!(r2.code, response_code::SPAWN_REJECTED, "leading-'-' model rejected");
+        assert_eq!(sups.count_live(), 0);
+        // A legit UUID session_id + a real model id proceed (no false-positive).
+        let mut sp3 = spec("ws-3");
+        sp3.session_id = Some("3f2504e0-4f89-41d3-9a0c-0305e82c3301".into());
+        sp3.model = Some("claude-haiku-4-5".into());
+        let r3 = handle_spawn(&sups, &state, s.state_root(), sp3, &exec);
+        assert!(r3.ok, "{r3:?}");
+        assert_eq!(sups.count_live(), 1);
+    }
+
     // ── max-cap (decision 4) ──
 
     #[test]
@@ -1107,6 +1302,30 @@ mod tests {
         assert_eq!(sups.count_live(), 0, "TTL-expired pane removed");
         assert!(pane.was_killed(), "an expired-but-alive pane is killed");
         assert!(exec.removed_ids().contains(&"old".to_string()));
+    }
+
+    #[test]
+    fn reaper_defers_an_id_held_by_a_concurrent_claim() {
+        // Reaper-vs-respawn race: if a Spawn/Close holds the per-id claim, the reaper must NOT
+        // remove that id's pane + worktree out from under it (else it `git worktree remove`s a
+        // just-respawned live pane's cwd). It defers to a later sweep.
+        let s = Scratch::new("reaper-claim");
+        s.set_gates(true, true);
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        let state = DaemonSpawnState::new();
+        let exec = FakeExec::ok();
+        assert!(handle_spawn(&sups, &state, s.state_root(), spec("ws-1"), &exec).ok);
+        sups.with_mut("ws-1", |p| p.alive.store(false, Ordering::SeqCst)); // looks dead
+        // Hold the per-id claim (models a concurrent spawn/close mid-flight for ws-1).
+        let held = state.try_claim_id("ws-1").expect("claim a free id");
+        reaper_sweep(&sups, &state, s.state_root(), &exec, now_millis(), DAEMON_PANE_TTL);
+        assert_eq!(sups.count_live(), 1, "a claimed id is NOT reaped");
+        assert!(exec.removed_ids().is_empty(), "a claimed id's worktree is NOT removed");
+        // Once the claim releases, the next sweep reaps the dead pane normally.
+        drop(held);
+        reaper_sweep(&sups, &state, s.state_root(), &exec, now_millis(), DAEMON_PANE_TTL);
+        assert_eq!(sups.count_live(), 0, "dead pane reaped after the claim releases");
+        assert!(exec.removed_ids().contains(&"ws-1".to_string()));
     }
 
     // ── kill-all (decision 4) ──

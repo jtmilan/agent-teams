@@ -685,6 +685,41 @@ pub fn extra_dir_in_repo_scope(repo_root: &Path, extra_dir: &Path) -> bool {
     extra_dir.starts_with(repo_root)
 }
 
+/// Validate a peer-supplied `session_id` BEFORE it flows VERBATIM into the harness argv
+/// (claude `session_args` emits `["--resume", id]` / `["--session-id", id]`). `--resume`
+/// takes an OPTIONAL value, so a session_id that is itself a flag token
+/// (e.g. `--dangerously-skip-permissions`) is NOT consumed as the resume value — a
+/// clap-style parser reads it as a STANDALONE FLAG and the spawned agent runs in
+/// permission-bypass/YOLO mode (flag injection that nullifies the C3 extra_dirs repo-scope).
+/// `true` iff non-empty, within the length cap, ASCII `[A-Za-z0-9_-]` only (covers UUIDs —
+/// claude's session id form), and NOT leading with `-` (the load-bearing anti-injection
+/// check). The wire-attacker-influenced session_id is the `Spawn` analogue of `id`
+/// ([`validate_spawn_id`]) — the daemon re-validates it (C6: gates answer WHO, never WHAT).
+pub fn validate_session_id(id: &str) -> bool {
+    const MAX_SESSION_ID_LEN: usize = 128;
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID_LEN
+        && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validate a peer-supplied `model` override BEFORE it flows VERBATIM into the harness argv
+/// (`model_args` emits `["--model", m]` / `["-m", m]`). A model that is itself a flag token
+/// (leading `-`, e.g. `--dangerously-skip-permissions`) is the same flag-injection class as
+/// [`validate_session_id`]; interior whitespace / control bytes have no place in a model id.
+/// `true` iff non-empty, within the length cap, NOT leading with `-` (the load-bearing
+/// check), and free of whitespace/control bytes. The charset is intentionally LOOSER than
+/// `session_id` because model ids legitimately contain `/` and `.`
+/// (opencode `provider/model`, dated snapshots like `claude-3-5-sonnet-20241022`). An empty
+/// model is handled by the caller as "account default" (never reaches this validator).
+pub fn validate_model(m: &str) -> bool {
+    const MAX_MODEL_LEN: usize = 128;
+    !m.is_empty()
+        && m.len() <= MAX_MODEL_LEN
+        && !m.starts_with('-')
+        && !m.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
 /// One `{id, task}` entry in an `Orchestrate{dispatch:false}` preview mapping. The
 /// core mirror of the app's private `Dispatch` row — defined HERE so the structured
 /// [`SocketResponse::data`] payload crosses the wire through the shared SSOT and the
@@ -1850,6 +1885,43 @@ mod tests {
         // Relative paths (either side) are rejected (the daemon passes canonical absolutes).
         assert!(!extra_dir_in_repo_scope(repo, Path::new("relative/dir")));
         assert!(!extra_dir_in_repo_scope(Path::new("repo"), Path::new("/repo/x")));
+    }
+
+    #[test]
+    fn validate_session_id_accepts_uuids_and_rejects_flag_injection() {
+        // A claude session id is a UUID — accepted.
+        assert!(validate_session_id("3f2504e0-4f89-41d3-9a0c-0305e82c3301"));
+        assert!(validate_session_id("ws28901x0-p3"));
+        assert!(validate_session_id("a_b-C9"));
+        // The load-bearing anti-injection check: a leading `-` (a flag token on the
+        // optional-value `--resume` path) is REJECTED.
+        assert!(!validate_session_id("--dangerously-skip-permissions"));
+        assert!(!validate_session_id("-m"));
+        // Empty / whitespace / separators / control bytes are rejected (no argv mischief).
+        assert!(!validate_session_id(""));
+        assert!(!validate_session_id("a b"));
+        assert!(!validate_session_id("a/b"));
+        assert!(!validate_session_id("a.b"));
+        assert!(!validate_session_id("a\nb"));
+        assert!(!validate_session_id(&"x".repeat(129)), "over the 128-char cap");
+        assert!(validate_session_id(&"x".repeat(128)), "exactly at the cap is allowed");
+    }
+
+    #[test]
+    fn validate_model_accepts_real_ids_and_rejects_flag_injection() {
+        // Real model ids (incl. opencode provider/model + dated snapshots) are accepted.
+        assert!(validate_model("claude-haiku-4-5"));
+        assert!(validate_model("claude-3-5-sonnet-20241022"));
+        assert!(validate_model("anthropic/claude-opus-4"));
+        // The load-bearing anti-injection check: a leading `-` is REJECTED.
+        assert!(!validate_model("--dangerously-skip-permissions"));
+        assert!(!validate_model("-m"));
+        // Empty / whitespace / control bytes are rejected.
+        assert!(!validate_model(""));
+        assert!(!validate_model("foo bar"));
+        assert!(!validate_model("foo\tbar"));
+        assert!(!validate_model("foo\nbar"));
+        assert!(!validate_model(&"x".repeat(129)), "over the 128-char cap");
     }
 
     #[test]
