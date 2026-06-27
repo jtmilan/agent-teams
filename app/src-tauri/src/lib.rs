@@ -1505,6 +1505,24 @@ fn mcp_http_set_enabled(state: tauri::State<AppState>, enabled: bool) -> Result<
     Ok(())
 }
 
+/// Arm/disarm the NARROW agent→agent send-input gate (`send_input_enabled`) from the Settings UI.
+/// Unlike the broad `allow_mutations` (file-only by design — its blast radius covers the whole
+/// mutation surface), this axis is intentionally UI-flippable: it permits ONLY `team_send_input`
+/// (a Coordinator pane routing one line into another pane's PTY), still behind the coordinator
+/// peer-pid hard gate + `normalize_input` + the live-pane gate. Read-modify-write the WHOLE config
+/// so every other gate survives untouched. Takes effect on the NEXT request (the handler re-reads
+/// fresh) — no respawn. Disarm is immediate (safe direction).
+#[tauri::command]
+fn set_send_input_enabled(state: tauri::State<AppState>, enabled: bool) -> Result<(), String> {
+    let mut cfg: McpConfig = read_mcp_config(&state.state_root);
+    cfg.send_input_enabled = enabled;
+    let path = mcp_config_path(&state.state_root)
+        .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
+    let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Generate a fresh 32-byte token (0600 file), returning the hex for ONE-TIME display
 /// in the UI. The old token is overwritten — any prior caller must be re-issued.
 #[cfg(unix)]
@@ -5876,12 +5894,24 @@ fn handle_socket_request(
     req: SocketRequest,
     caller_role: Option<roles::AgentRole>,
 ) -> SocketResponse {
-    // Capability gate (authoritative; absent/malformed config ⇒ off, fail safe).
-    let allow = {
+    // Capability gate (authoritative; absent/malformed config ⇒ off, fail safe). `SendInput`
+    // (agent→agent PTY prompting) has its OWN narrow axis `send_input_enabled`, DECOUPLED from the
+    // broad `allow_mutations`: arming it from the Settings toggle enables ONLY send-input, never the
+    // rest of the mutation surface (orchestrate/broadcast/delegate/spawn stay behind allow_mutations).
+    // Both are read FRESH from the file → flipping either off refuses the next call (no respawn). The
+    // coordinator HARD gate below ALSO applies to SendInput (it's in op_requires_mutations).
+    let cfg = {
         let st = app.state::<AppState>();
-        read_mcp_config(&st.state_root).allow_mutations
+        read_mcp_config(&st.state_root)
     };
-    if mutation_gate(allow).is_err() {
+    if matches!(req, SocketRequest::SendInput { .. }) {
+        if !cfg.send_input_enabled {
+            return SocketResponse::err(
+                response_code::SEND_INPUT_DISABLED,
+                "send_input_enabled is false in mcp-config.json (arm it in Settings → agent→agent send-input)",
+            );
+        }
+    } else if mutation_gate(cfg.allow_mutations).is_err() {
         return SocketResponse::err(
             response_code::MUTATIONS_DISABLED,
             "allow_mutations is false in mcp-config.json",
@@ -7715,6 +7745,10 @@ fn delegate_gate_status(state: tauri::State<AppState>) -> serde_json::Value {
         // Phase 3 SHIP opt-in (push integration branch + open a PR on a clean Pass) — SEPARATE so
         // the contained write half can be live-verified before the outward push is enabled.
         "flywheel_ship": cfg.flywheel_ship,
+        // Agent→agent send-input arm (narrow axis, UI-flippable via set_send_input_enabled). The UI
+        // paints the toggle from this. Note: tool PRESENCE is a separate spawn-time axis — on a build
+        // without the coordinator phase-b sidecar, this can read armed while no pane can actually send.
+        "send_input_enabled": cfg.send_input_enabled,
     })
 }
 
@@ -12039,6 +12073,7 @@ pub fn run() {
             mcp_http_status,
             #[cfg(unix)]
             mcp_http_set_enabled,
+            set_send_input_enabled,
             #[cfg(unix)]
             mcp_http_regenerate_token,
             #[cfg(unix)]

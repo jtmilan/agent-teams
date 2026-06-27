@@ -556,16 +556,31 @@ fn handle_request_line<R: ConnRouter>(
             ),
         );
     }
-    // MF-C/MF-D: read `allow_mutations` FRESH per MUTATING request. Read ops
-    // (ListLive/Attach/Detach) skip this gate.
-    if op_requires_mutations(&req) && !read_mcp_config(state_root).allow_mutations {
-        return write_resp(
-            stream,
-            &SocketResponse::err(
-                response_code::MUTATIONS_DISABLED,
-                "allow_mutations is false in mcp-config.json",
-            ),
-        );
+    // MF-C/MF-D: read the capability gate FRESH per MUTATING request. Read ops
+    // (ListLive/Attach/Detach) skip this gate. `SendInput` has its OWN narrow axis
+    // `send_input_enabled` (decoupled from the broad `allow_mutations`), kept in lock-step with the
+    // app-side handler in app/src-tauri/src/lib.rs so the two fresh-reads can never drift.
+    if op_requires_mutations(&req) {
+        let cfg = read_mcp_config(state_root);
+        if matches!(req, SocketRequest::SendInput { .. }) {
+            if !cfg.send_input_enabled {
+                return write_resp(
+                    stream,
+                    &SocketResponse::err(
+                        response_code::SEND_INPUT_DISABLED,
+                        "send_input_enabled is false in mcp-config.json (arm it in Settings)",
+                    ),
+                );
+            }
+        } else if !cfg.allow_mutations {
+            return write_resp(
+                stream,
+                &SocketResponse::err(
+                    response_code::MUTATIONS_DISABLED,
+                    "allow_mutations is false in mcp-config.json",
+                ),
+            );
+        }
     }
 
     match req {
@@ -943,6 +958,24 @@ mod tests {
         state_root
     }
 
+    // SendInput is gated by its OWN narrow `send_input_enabled` axis (decoupled from
+    // `allow_mutations`). This writes a config arming/disarming ONLY that axis.
+    fn temp_state_root_with_send_input(enabled: bool) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "at-daemon-srv-si-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state_root = base.join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let cfg = agent_teams_core::mcp_config_path(&state_root).unwrap();
+        std::fs::write(&cfg, format!(r#"{{"send_input_enabled":{enabled}}}"#)).unwrap();
+        state_root
+    }
+
     /// Spawn a connection-handler thread over a socketpair (same-user by construction →
     /// the euid ACCEPT path), returning the client end + a join handle. `router` routes
     /// requests (a plain closure for the gate/panic tests via the blanket [`ConnRouter`]
@@ -1152,10 +1185,10 @@ mod tests {
     // ── MF-C: SendInput refused when mutations off, accepted+normalized when on ──
 
     #[test]
-    fn send_input_refused_when_mutations_off() {
-        // MF-C: a mutating op with allow_mutations=false ⇒ MUTATIONS_DISABLED, and the
-        // pane receives NO bytes (the gate fires before the handler).
-        let state_root = temp_state_root_with_mutations(false);
+    fn send_input_refused_when_send_input_disabled() {
+        // The narrow gate: SendInput with send_input_enabled=false ⇒ SEND_INPUT_DISABLED, and the
+        // pane receives NO bytes (the gate fires before the handler). Decoupled from allow_mutations.
+        let state_root = temp_state_root_with_send_input(false);
         let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
         sups.insert("ws", FakePane::new("claude"));
         let s = Arc::clone(&sups);
@@ -1167,21 +1200,21 @@ mod tests {
         });
         let resp = read_response(&client);
         assert!(!resp.ok);
-        assert_eq!(resp.code, response_code::MUTATIONS_DISABLED);
+        assert_eq!(resp.code, response_code::SEND_INPUT_DISABLED);
         assert!(
             sups.with_snapshot("ws", |p| p.writes.clone()).unwrap().is_empty(),
-            "a refused mutation must write no bytes"
+            "a refused send-input must write no bytes"
         );
         drop(client);
         h.join().unwrap();
     }
 
     #[test]
-    fn send_input_accepted_and_normalized_when_mutations_on() {
-        // MF-C + slice-1 reuse: allow_mutations=true ⇒ the op routes through
-        // handle_send_input (normalize → split-submit), so a claude pane gets the body
-        // then the lone \r as SEPARATE writes (the normalize-appended submit).
-        let state_root = temp_state_root_with_mutations(true);
+    fn send_input_accepted_and_normalized_when_send_input_enabled() {
+        // send_input_enabled=true ⇒ the op routes through handle_send_input (normalize →
+        // split-submit), so a claude pane gets the body then the lone \r as SEPARATE writes
+        // (the normalize-appended submit). Armed via the narrow axis, NOT allow_mutations.
+        let state_root = temp_state_root_with_send_input(true);
         let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
         sups.insert("ws", FakePane::new("claude"));
         let s = Arc::clone(&sups);

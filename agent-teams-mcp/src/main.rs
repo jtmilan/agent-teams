@@ -485,8 +485,21 @@ impl TeamServer {
         use agent_teams_core::{read_mcp_config, socket_path};
         use phase_b::mutations::{map_reply, MutationError};
 
-        // (1) Capability gate. SAFE default: absent/malformed config ⇒ mutations off.
-        if !read_mcp_config(&self.state_dir).allow_mutations {
+        // (1) Capability gate (UX pre-check; the app re-enforces authoritatively). SAFE default:
+        //     absent/malformed config ⇒ off. `SendInput` (agent→agent prompting) uses its OWN narrow
+        //     axis `send_input_enabled`, DECOUPLED from the broad `allow_mutations` — kept in lock-step
+        //     with the app/daemon handlers so a sidecar pre-gate can't refuse an armed send-input.
+        let cfg = read_mcp_config(&self.state_dir);
+        let is_send_input = matches!(req, phase_b::socket::SocketRequest::SendInput { .. });
+        if is_send_input && !cfg.send_input_enabled {
+            return Err(ErrorData::invalid_request(
+                "SEND_INPUT_DISABLED: agent→agent send-input is off (arm it in Settings → \
+                 set send_input_enabled=true). The app also enforces this gate."
+                    .to_string(),
+                None,
+            ));
+        }
+        if !is_send_input && !cfg.allow_mutations {
             return Err(ErrorData::invalid_request(
                 "MUTATIONS_DISABLED: mutations are off (set allow_mutations=true in mcp-config.json, \
                  sibling of the state dir). The app also enforces this gate."

@@ -68,3 +68,28 @@ if ! file "$DEST" | grep -q "Mach-O"; then
   exit 1
 fi
 echo "==> OK: agent-write sidecar bundled (memory-notes + task-tools). Commit binaries/agent-teams-mcp-$TRIPLE alongside the source."
+
+# ── COORDINATOR sidecar: the SAME crate built ALSO with phase-b-mutations (the gated PTY/Model-A
+# axis: team_send_input / team_orchestrate). This is the ONLY binary permitted to carry phase-b.
+# A Coordinator-ROLE pane gets it (capability-by-role; resolve_coordinator_sidecar_bin); every other
+# pane keeps the read-only $DEST above. Runtime stays gated: team_send_input needs send_input_enabled
+# (the narrow UI toggle) + the coordinator peer-pid hard gate + a live target + normalize_input. The
+# pane externalBin guard above (refusing phase-b in $FEATURES) is intentionally NOT relaxed — only
+# this explicit, separately-named coordinator binary carries it.
+COORD_FEATURES="$FEATURES phase-b-mutations"
+COORD_DEST="$REPO/app/src-tauri/binaries/agent-teams-mcp-coordinator-$TRIPLE"
+echo "==> building agent-teams-mcp COORDINATOR (--features \"$COORD_FEATURES\" — phase-b PTY axis ON)"
+cargo build --release -p agent-teams-mcp --features "$COORD_FEATURES" --manifest-path "$REPO/Cargo.toml"
+# (this overwrites target/release/agent-teams-mcp — the read-only pane binary was already cp'd to $DEST)
+if [[ ! -x "$SRC" ]]; then
+  echo "ERROR: expected coordinator binary not found at $SRC" >&2
+  exit 1
+fi
+cp "$SRC" "$COORD_DEST"
+chmod 755 "$COORD_DEST"
+if ! file "$COORD_DEST" | grep -q "Mach-O"; then
+  echo "ERROR: $COORD_DEST is not a Mach-O executable" >&2
+  exit 1
+fi
+echo "==> installed coordinator externalBin: $COORD_DEST ($(du -h "$COORD_DEST" | cut -f1)) — phase-b ON"
+echo "==> OK: coordinator sidecar bundled. Commit binaries/agent-teams-mcp-coordinator-$TRIPLE too."
