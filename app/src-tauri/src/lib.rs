@@ -2209,6 +2209,9 @@ fn stage_hooks(src: &std::path::Path) -> Option<PathBuf> {
         "cursor-mcp.tmpl.json",
         // commandcode's project-local .mcp.json template (inject_commandcode_mcp).
         "commandcode-mcp.tmpl.json",
+        // cline's per-pane config-root template (inject_cline_mcp → <cline_home>/data/
+        // settings/cline_mcp_settings.json, transport-nested schema).
+        "cline-mcp.tmpl.json",
     ] {
         std::fs::copy(src.join(name), dest.join(name)).ok()?;
     }
