@@ -59,6 +59,18 @@ DEST="/Applications/$DEST_NAME.app"
 MODEL_SRC="$REPO/app/src-tauri/models/ggml-tiny.en.bin"
 
 if [[ "$DO_BUILD" == "1" ]]; then
+  # Sentry DSN (crash monitoring) is baked at BUILD time via option_env!("AGENT_TEAMS_SENTRY_DSN")
+  # in app_lib::init_sentry — NEVER committed. Load it from a gitignored secrets file (or the
+  # already-exported env) so the build can pick it up; absent ⇒ Sentry builds inert (default-off).
+  if [[ -z "${AGENT_TEAMS_SENTRY_DSN:-}" && -f "$REPO/.sentry-dsn" ]]; then
+    AGENT_TEAMS_SENTRY_DSN="$(tr -d '[:space:]' < "$REPO/.sentry-dsn")"
+  fi
+  export AGENT_TEAMS_SENTRY_DSN="${AGENT_TEAMS_SENTRY_DSN:-}"
+  if [[ -n "$AGENT_TEAMS_SENTRY_DSN" ]]; then
+    echo "==> Sentry: DSN present → crash monitoring will be ARMED in this build"
+  else
+    echo "==> Sentry: no DSN (.sentry-dsn / env) → building INERT (no crash reporting)"
+  fi
   # Plan 05-04: fetch the ~74 MB ggml-tiny.en whisper model (gitignored, NOT committed).
   echo "==> fetching whisper model (build-time, not committed)…"
   bash "$REPO/scripts/fetch-whisper-model.sh"
