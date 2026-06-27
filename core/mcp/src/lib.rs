@@ -850,6 +850,9 @@ pub mod response_code {
     pub const FORBIDDEN: &str = "FORBIDDEN";
     /// `allow_mutations` is off — the capability gate denied the op.
     pub const MUTATIONS_DISABLED: &str = "MUTATIONS_DISABLED";
+    /// `send_input_enabled` is off — the NARROW agent→agent send-input gate denied the op
+    /// (its own axis, decoupled from `allow_mutations`; armed via the Settings UI toggle).
+    pub const SEND_INPUT_DISABLED: &str = "SEND_INPUT_DISABLED";
     /// The request line was not a valid [`SocketRequest`].
     pub const BAD_REQUEST: &str = "BAD_REQUEST";
     /// `autonomy_ceiling` is L0 (default) — autonomous delegation refused (suggest-only).
@@ -1079,6 +1082,19 @@ pub struct McpConfig {
     /// `daemon_spawn_enabled`) so flipping it never needs a restart. File-only, not LLM-settable.
     #[serde(default)]
     pub daemon_spawn: bool,
+    /// AGENT→AGENT SEND-INPUT gate: when `true`, a COORDINATOR pane's `team_send_input` mutation
+    /// (route one line of text into another live pane's PTY) is permitted. SEPARATE, NARROWER axis
+    /// than `allow_mutations` ON PURPOSE — arming agent→agent prompting must NOT blanket-enable the
+    /// rest of the mutation surface (orchestrate/broadcast/delegate/spawn stay behind
+    /// `allow_mutations`). `SendInput` is permitted only when `send_input_enabled=true` AND the
+    /// calling pane is `AgentRole::Coordinator` (peer-pid hard gate) AND the target pane is alive.
+    /// DEFAULT `false` — a fresh install never lets one agent write into another. Unlike the broad
+    /// gate this one IS operator-flippable from the Settings UI (a confirm-gated danger toggle), and
+    /// is read FRESH per request in `handle_socket_request` (app AND daemon), so flipping it off
+    /// refuses the next call with no respawn. Tool PRESENCE is a separate spawn-time axis (only a
+    /// Coordinator pane built with the phase-b sidecar even HAS the tool).
+    #[serde(default)]
+    pub send_input_enabled: bool,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -1090,7 +1106,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false, daemon_spawn: false }
+        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false, daemon_spawn: false, send_input_enabled: false }
     }
 }
 
@@ -1977,6 +1993,27 @@ mod tests {
         // Malformed ⇒ STILL the locked-down default (never fail open).
         fs::write(&p, "{ not json").unwrap();
         assert!(!read_mcp_config(s.path()).daemon_spawn);
+    }
+
+    #[test]
+    fn send_input_enabled_defaults_off_is_its_own_axis_and_reads_fresh() {
+        // The agent→agent send-input gate — a NARROW axis, decoupled from allow_mutations.
+        assert!(!McpConfig::default().send_input_enabled, "default OFF");
+        let s = Scratch::new("send-input-gate");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent ⇒ OFF; missing field ⇒ serde default OFF.
+        assert!(!read_mcp_config(s.path()).send_input_enabled);
+        // INDEPENDENT of allow_mutations: the broad gate ON does NOT arm send-input.
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        let cfg = read_mcp_config(s.path());
+        assert!(cfg.allow_mutations && !cfg.send_input_enabled, "send-input is its own axis");
+        // And vice-versa: arming send-input does NOT enable the broad mutation surface.
+        fs::write(&p, r#"{"send_input_enabled":true}"#).unwrap();
+        let cfg = read_mcp_config(s.path());
+        assert!(cfg.send_input_enabled && !cfg.allow_mutations, "narrow arm doesn't widen the surface");
+        // Malformed ⇒ STILL locked down (never fail open).
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).send_input_enabled);
     }
 
     #[test]

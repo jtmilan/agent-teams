@@ -5665,6 +5665,15 @@ async function refreshDelegateGate() {
   const armToggle = document.getElementById("dl-arm-toggle");
   if (armToggle) armToggle.checked = armed;
 
+  // agent→agent send-input arm (narrow axis, independent of the autonomy/mutations gates above).
+  const si = !!(g && g.send_input_enabled);
+  const siToggle = document.getElementById("si-arm-toggle");
+  if (siToggle) siToggle.checked = si;
+  const siStat = document.getElementById("si-gate-status");
+  if (siStat) siStat.textContent =
+    `agent→agent send-input ${si ? "ARMED" : "off"}` +
+    "   ·   coordinator-only · single-line · live-target";
+
   const strip = document.getElementById("dl-gate");
   if (strip) {
     // Plain status — say what's READY or what's blocking, not "gates — mutations ✓ · …" jargon.
@@ -5777,6 +5786,23 @@ async function armSetAutonomy(arm) {
   try {
     await invoke("delegate_set_autonomy", { ceiling: arm ? 1 : 0 });
     showToast(arm ? "Autonomous delegation armed (autonomy_ceiling = 1)." : "Autonomous delegation disarmed.");
+  } catch (e) { showToast(String(e)); }
+  await refreshDelegateGate(); // re-paint from backend truth (reverts the toggle if the write failed)
+}
+
+// agent→agent send-input arm (narrow axis). Mirrors the autonomy arm: turning ON reveals a
+// confirm step; turning OFF disarms immediately (safe direction).
+function siHideConfirm() { document.getElementById("si-arm-confirm")?.classList.add("hidden"); }
+function onSendInputToggle(checked) {
+  if (checked) document.getElementById("si-arm-confirm")?.classList.remove("hidden");
+  else { siHideConfirm(); setSendInputEnabled(false); }
+}
+async function setSendInputEnabled(enabled) {
+  siHideConfirm();
+  if (!hasTauri()) { showToast("Tauri API unavailable"); await refreshDelegateGate(); return; }
+  try {
+    await invoke("set_send_input_enabled", { enabled });
+    showToast(enabled ? "Agent→agent send-input ARMED (coordinator-only)." : "Agent→agent send-input disarmed.");
   } catch (e) { showToast(String(e)); }
   await refreshDelegateGate(); // re-paint from backend truth (reverts the toggle if the write failed)
 }
@@ -7166,6 +7192,63 @@ function buildSettings() {
   armToggle.addEventListener("change", () => onArmToggle(armToggle.checked));
   armConfirmBtn.addEventListener("click", () => armSetAutonomy(true));
   armCancelBtn.addEventListener("click", () => { armToggle.checked = false; hideArmConfirm(); });
+
+  // --- agent→agent send-input arm (narrow, confirm-gated; NARROWER than allow_mutations) ---
+  const siStatus = document.createElement("p");
+  siStatus.id = "si-gate-status";
+  siStatus.className = "modal-sub";
+  siStatus.style.cssText =
+    "background:var(--surface-2);border-radius:var(--r-2);padding:var(--s-2) var(--s-3);" +
+    "margin:var(--s-3) 0 var(--s-2);font-family:var(--font-mono);";
+  siStatus.textContent = "Loading…";
+  card.appendChild(siStatus);
+
+  const siRow = document.createElement("label");
+  siRow.style.cssText = "display:flex;align-items:center;gap:var(--s-2);";
+  const siToggle = document.createElement("input");
+  siToggle.type = "checkbox";
+  siToggle.id = "si-arm-toggle";
+  siToggle.style.cssText = "width:auto;margin:0;";
+  const siText = document.createElement("span");
+  siText.textContent = "Enable agent→agent send-input (a Coordinator pane prompts another pane)";
+  siText.style.cssText = "color:var(--fg);font-size:13px;";
+  siRow.append(siToggle, siText);
+  card.appendChild(siRow);
+
+  const siConfirm = document.createElement("div");
+  siConfirm.id = "si-arm-confirm";
+  siConfirm.className = "hidden";
+  siConfirm.style.cssText = "display:flex;align-items:center;gap:var(--s-2);margin:var(--s-2) 0;";
+  const siConfirmBtn = document.createElement("button");
+  siConfirmBtn.id = "si-arm-confirm-btn";
+  siConfirmBtn.type = "button";
+  siConfirmBtn.textContent = "Confirm — arm send-input";
+  siConfirmBtn.style.cssText =
+    "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--danger);" +
+    "background:var(--danger);color:var(--on-accent);cursor:pointer;font-size:12px;font-weight:var(--fw-medium);";
+  const siCancelBtn = document.createElement("button");
+  siCancelBtn.id = "si-arm-cancel-btn";
+  siCancelBtn.type = "button";
+  siCancelBtn.textContent = "Cancel";
+  siCancelBtn.style.cssText =
+    "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--line);" +
+    "background:var(--bg);color:var(--fg);cursor:pointer;font-size:12px;";
+  siConfirm.append(siConfirmBtn, siCancelBtn);
+  card.appendChild(siConfirm);
+
+  const siTrust = document.createElement("p");
+  siTrust.className = "modal-sub";
+  siTrust.style.cssText = "color:var(--warning);margin:var(--s-1) 0 var(--s-3);";
+  siTrust.textContent =
+    "Lets a Coordinator-role pane write one line into ANOTHER live pane's input (cross-agent prompting). " +
+    "Still gated: only a Coordinator can send, the line is single-line/no-control-bytes, the target must be " +
+    "alive. Narrower than allow_mutations (does NOT enable orchestrate/broadcast/delegate). Takes effect on " +
+    "the next call — no respawn. A Coordinator pane needs the coordinator build to actually have the tool.";
+  card.appendChild(siTrust);
+
+  siToggle.addEventListener("change", () => onSendInputToggle(siToggle.checked));
+  siConfirmBtn.addEventListener("click", () => setSendInputEnabled(true));
+  siCancelBtn.addEventListener("click", () => { siToggle.checked = false; siHideConfirm(); });
 
   // --- error + close ---
   const errP = document.createElement("p");
