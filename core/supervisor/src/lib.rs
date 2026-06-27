@@ -10,8 +10,8 @@
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use state_adapter::inject::{
-    inject, inject_commandcode_mcp, inject_cursor_role, inject_mcp_config, InjectConfig,
-    InjectHarness,
+    inject, inject_cline_mcp, inject_commandcode_mcp, inject_cursor_role, inject_mcp_config,
+    InjectConfig, InjectHarness,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -189,6 +189,17 @@ fn model_args(harness: Harness, model: Option<&str>) -> Vec<String> {
         Harness::Claude | Harness::Cursor => vec!["--model".into(), m.into()],
         Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => vec!["-m".into(), m.into()],
         Harness::Bash => vec![],
+    }
+}
+
+/// cline ONLY: the `--config <root>` GLOBAL flag pointing cline at its per-pane config root (so it
+/// loads the injected `cline_mcp_settings.json`). Pure → unit-tested. `[]` when `cline_home` is None
+/// (every non-cline harness, or cline if inject failed → it falls back to ~/.cline, no agent-teams
+/// MCP). MUST be composed FIRST in the argv — `--config` is global and must precede `-i`/model flags.
+fn cline_config_args(cline_home: Option<&Path>) -> Vec<String> {
+    match cline_home {
+        Some(home) => vec!["--config".into(), home.to_string_lossy().into_owned()],
+        None => vec![],
     }
 }
 
@@ -588,6 +599,20 @@ pub struct Supervisor {
 /// (`watch::parse_latest_line`) + `normalize` map it to `Working` — the same baseline
 /// claude/cursor get from their real `SessionStart`.
 ///
+/// A SIBLING of `state_root`, named `<state-name>-<suffix>` (mirrors the app's `state_sibling`),
+/// so it SURVIVES the startup state-dir wipe. The cline per-pane config root MUST live here, NOT
+/// inside `state_root` (which is wiped every launch) — else the seeded auth + MCP settings vanish.
+fn state_sibling(state_root: &Path, suffix: &str) -> PathBuf {
+    let name = state_root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agent-teams".to_string());
+    state_root
+        .parent()
+        .map(|p| p.join(format!("{name}-{suffix}")))
+        .unwrap_or_else(|| PathBuf::from(format!("agent-teams-{suffix}")))
+}
+
 /// Best-effort: a write failure must NEVER fail the spawn (parity with the inject
 /// blocks). `wire` is the harness's `descriptor().wire` string ("codex" etc.).
 fn write_spawn_ready_event(state_root: &Path, wsid: &str, wire: &str) -> std::io::Result<()> {
@@ -846,6 +871,11 @@ impl Supervisor {
         // Per-pane MCP config path for claude (set by the inject block below; None
         // for cursor/bash or if inject fails → mcp_args degrades to no flag, AC-6).
         let mut claude_mcp_cfg: Option<PathBuf> = None;
+
+        // Per-pane cline config ROOT (set by the inject_cline_mcp block below; None for
+        // every other harness or if inject fails). When Some, the spawn argv prepends
+        // `--config <root>` so cline reads the injected `cline_mcp_settings.json`.
+        let mut cline_home: Option<PathBuf> = None;
         if let Some(ih) = spec.harness.inject_harness() {
             let cfg = InjectConfig {
                 workspace_id: spec.id.clone(),
@@ -953,6 +983,26 @@ impl Supervisor {
             }
         }
 
+        // cline MCP injection. Like commandcode, cline is state-blind but a first-class MCP CLIENT.
+        // UNLIKE commandcode it does NOT auto-discover a per-cwd `.mcp.json` (its only MCP file is
+        // `<config-root>/data/settings/cline_mcp_settings.json`), so we materialize a PER-PANE config
+        // root (a state SIBLING — survives the startup state_root wipe) and the argv block below
+        // prepends `cline --config <root>`. Auth (`providers.json`) is seeded from the user's
+        // ~/.cline by inject_cline_mcp. Gated `!is_worker` (cline workers are headless one-shots that
+        // don't need the coordination MCP). Best-effort — a failure never fails the spawn.
+        if !spec.is_worker && matches!(spec.harness, Harness::Cline) {
+            let home = state_sibling(state_root, "cline-homes").join(&spec.id);
+            let user_home = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cline");
+            match inject_cline_mcp(
+                &home, &user_home, hooks_dir, sidecar_bin, state_root, &spec.id, &ws_key,
+            ) {
+                Ok(_) => cline_home = Some(home),
+                Err(e) => eprintln!(
+                    "[agent-teams] inject_cline_mcp failed (cline pane will have no MCP): {e}"
+                ),
+            }
+        }
+
         // State-blind harnesses (codex/commandcode/opencode) have no native SessionStart
         // hook → they'd produce no events and be invisible to the ranked queue. Write a
         // synthetic ready event at spawn so the adapter sees them (as Working, like
@@ -1006,6 +1056,13 @@ impl Supervisor {
         } else {
             CommandBuilder::new(spec.harness.descriptor().command)
         };
+        // cline ONLY: point it at the per-pane config root so it loads the injected
+        // `cline_mcp_settings.json`. `--config` is a GLOBAL flag and MUST precede the rest of the
+        // argv (`-i`, model flags) — composed FIRST, before session_args. [] for every other
+        // harness / if inject failed (then cline runs against ~/.cline with no agent-teams MCP).
+        for arg in cline_config_args(cline_home.as_deref()) {
+            cmd.arg(arg);
+        }
         // create dictates a session id; reopen resumes it (Plan 04-02)
         for arg in session_args(spec.harness, spec.session_id.as_deref(), spec.resume) {
             cmd.arg(arg);
@@ -1603,6 +1660,30 @@ mod tests {
             assert_eq!(model_args(h, None), Vec::<String>::new(), "{h:?} None → []");
             assert_eq!(model_args(h, Some("")), Vec::<String>::new(), "{h:?} empty → []");
         }
+    }
+
+    #[test]
+    fn cline_config_args_emits_global_config_flag_only_when_home_set() {
+        // None (every non-cline harness, or cline if inject failed) → no flag, argv unchanged.
+        assert_eq!(cline_config_args(None), Vec::<String>::new());
+        // Some(home) → the global `--config <root>` pair (composed FIRST in the argv).
+        let home = std::path::Path::new("/state-sib/agent-teams-dev-cline-homes/ws-cl-p0");
+        assert_eq!(
+            cline_config_args(Some(home)),
+            vec!["--config".to_string(), "/state-sib/agent-teams-dev-cline-homes/ws-cl-p0".to_string()],
+        );
+    }
+
+    #[test]
+    fn state_sibling_is_a_surviving_sibling_of_state_root() {
+        // sibling of state_root named `<state-name>-<suffix>` (survives the startup wipe).
+        let sr = std::path::Path::new("/Users/x/Library/Application Support/agent-teams-dev");
+        assert_eq!(
+            state_sibling(sr, "cline-homes"),
+            std::path::PathBuf::from("/Users/x/Library/Application Support/agent-teams-dev-cline-homes"),
+        );
+        // it is NOT inside state_root (else it would be wiped each launch).
+        assert!(!state_sibling(sr, "cline-homes").starts_with(sr));
     }
 
     #[test]
