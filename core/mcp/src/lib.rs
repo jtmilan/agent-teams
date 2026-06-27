@@ -61,6 +61,7 @@ fn harness_str(h: Harness) -> &'static str {
         Harness::Codex => "codex",
         Harness::CommandCode => "commandcode",
         Harness::OpenCode => "opencode",
+        Harness::Cline => "cline",
     }
 }
 
@@ -578,6 +579,7 @@ pub fn split_settle_ms(wire: &str, payload_len: usize) -> u64 {
         "cursor" => 150,      // Ink stdin batching
         "opencode" => 180,    // joined the coalescing set (06-08)
         "commandcode" => 200, // Ink, slowest batching observed
+        "cline" => 200,       // Ink TUI, slowest-batch class (= commandcode)
         "bash" => return 0,   // never splits (harness_needs_split_submit=false)
         _ => 100,             // unknown harness → claude-equivalent safe default
     };
@@ -2000,7 +2002,7 @@ mod tests {
 
     #[test]
     fn harness_needs_split_submit_true_for_all_but_bash() {
-        for wire in ["claude", "cursor", "codex", "commandcode", "opencode"] {
+        for wire in ["claude", "cursor", "codex", "commandcode", "opencode", "cline"] {
             assert!(harness_needs_split_submit(wire), "{wire} must split-submit");
         }
         assert!(!harness_needs_split_submit("bash"), "bash submits on a single write");
@@ -2022,6 +2024,7 @@ mod tests {
         assert_eq!(split_settle_ms("cursor", 0), 150);
         assert_eq!(split_settle_ms("opencode", 0), 180);
         assert_eq!(split_settle_ms("commandcode", 0), 200);
+        assert_eq!(split_settle_ms("cline", 0), 200);
     }
 
     #[test]

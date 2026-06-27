@@ -1218,9 +1218,9 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
                     do_resume = false; // → session_args = [] (fresh chat)
                 }
             }
-            // bash + codex + commandcode + opencode never resume (session_args is always []
-            // for them) → no safety-net downgrade needed; a fresh spawn is the only path.
-            Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode => {}
+            // bash + codex + commandcode + opencode + cline never resume (session_args is
+            // always [] for them) → no safety-net downgrade needed; a fresh spawn is the only path.
+            Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => {}
         }
     }
 
@@ -2209,6 +2209,9 @@ fn stage_hooks(src: &std::path::Path) -> Option<PathBuf> {
         "cursor-mcp.tmpl.json",
         // commandcode's project-local .mcp.json template (inject_commandcode_mcp).
         "commandcode-mcp.tmpl.json",
+        // cline's per-pane config-root template (inject_cline_mcp → <cline_home>/data/
+        // settings/cline_mcp_settings.json, transport-nested schema).
+        "cline-mcp.tmpl.json",
     ] {
         std::fs::copy(src.join(name), dest.join(name)).ok()?;
     }

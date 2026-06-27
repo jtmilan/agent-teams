@@ -134,6 +134,7 @@ fn parse_latest_line(line: &str) -> Option<(Harness, AgentState)> {
         "codex" => Harness::Codex,
         "commandcode" => Harness::CommandCode,
         "opencode" => Harness::OpenCode,
+        "cline" => Harness::Cline,
         _ => return None,
     };
     let event = str_field(line, "event")?.to_string();
