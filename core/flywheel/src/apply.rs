@@ -1085,6 +1085,7 @@ diff --git a/k b/k
             ("codex", "codex"),
             ("opencode", "opencode"),
             ("commandcode", "commandcode"),
+            ("cline", "cline"),
             // unknown harness → claude fallback (preserves today's behavior, never a silent push path)
             ("totally-unknown", "claude"),
         ];

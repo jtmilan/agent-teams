@@ -127,7 +127,7 @@ fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec
         // codex + commandcode: no settable session id + no resume flag wired → fresh
         // spawn each time (like bash). Conversation-level resume is a deferred follow-up.
         // (commandcode HAS -r/-c, but wiring it needs an on-disk safety net like cursor's.)
-        Harness::Cursor | Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode => {
+        Harness::Cursor | Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => {
             vec![]
         }
     }
@@ -168,7 +168,7 @@ fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
         Harness::Cursor => vec!["--approve-mcps".into()],
         // codex + commandcode + opencode: no read-only sidecar wired today (each consumes MCP
         // via its own config / `mcp` subcommand, not a CLI flag) → none, like bash.
-        Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode => vec![],
+        Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => vec![],
     }
 }
 
@@ -187,7 +187,7 @@ fn model_args(harness: Harness, model: Option<&str>) -> Vec<String> {
     }
     match harness {
         Harness::Claude | Harness::Cursor => vec!["--model".into(), m.into()],
-        Harness::Codex | Harness::CommandCode | Harness::OpenCode => vec!["-m".into(), m.into()],
+        Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => vec!["-m".into(), m.into()],
         Harness::Bash => vec![],
     }
 }
@@ -1597,6 +1597,7 @@ mod tests {
         assert_eq!(model_args(Harness::Codex, Some("gpt-5.4-mini")), vec!["-m", "gpt-5.4-mini"]);
         assert_eq!(model_args(Harness::CommandCode, Some("k3.5")), vec!["-m", "k3.5"]);
         assert_eq!(model_args(Harness::OpenCode, Some("openai/gpt-5.4-mini")), vec!["-m", "openai/gpt-5.4-mini"]);
+        assert_eq!(model_args(Harness::Cline, Some("anthropic/claude-sonnet-4")), vec!["-m", "anthropic/claude-sonnet-4"]);
         assert_eq!(model_args(Harness::Bash, Some("anything")), Vec::<String>::new());
         for h in Harness::all() {
             assert_eq!(model_args(h, None), Vec::<String>::new(), "{h:?} None → []");
@@ -1672,14 +1673,21 @@ mod tests {
     #[test]
     fn harness_catalog_includes_codex_and_is_internally_consistent() {
         let all = Harness::all();
-        assert_eq!(all.len(), 6, "Claude, Cursor, Bash, Codex, CommandCode, OpenCode");
+        assert_eq!(all.len(), 7, "Claude, Cursor, Bash, Codex, CommandCode, OpenCode, Cline");
         assert!(all.contains(&Harness::Codex));
         assert!(all.contains(&Harness::CommandCode));
         assert!(all.contains(&Harness::OpenCode));
+        assert!(all.contains(&Harness::Cline));
         let oc = Harness::OpenCode.descriptor();
         assert_eq!(oc.command, "opencode");
         assert_eq!(oc.wire, "opencode");
         assert!(oc.inject.is_none(), "opencode is state-blind today (no hook injection)");
+        let cl = Harness::Cline.descriptor();
+        assert_eq!(cl.command, "cline");
+        assert_eq!(cl.wire, "cline");
+        assert_eq!(cl.display, "Cline");
+        assert_eq!(cl.spawn_args, &["-i"]);
+        assert!(cl.inject.is_none(), "cline is state-blind (no hook injection)");
         // every descriptor is complete, wires are unique, and each round-trips through
         // the wire id (the table-driven parse_harness keys on exactly this).
         let mut wires: Vec<&str> = all.iter().map(|h| h.descriptor().wire).collect();

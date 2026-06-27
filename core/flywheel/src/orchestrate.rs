@@ -159,6 +159,11 @@ fn harness_capability(harness: &str) -> Option<&'static str> {
              feature work where consistency with the surrounding code matters. Prefer \
              commandcode for \"build this the way the codebase already does it\" work.",
         ),
+        "cline" => Some(
+            "autonomous act-mode coding agent with built-in auto-approve; broad provider/model \
+             choice. Use cline for general implement/edit work where an always-on autonomous \
+             loop is wanted.",
+        ),
         _ => None,
     }
 }

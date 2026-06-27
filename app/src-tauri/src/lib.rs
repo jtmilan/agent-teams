@@ -1218,9 +1218,9 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
                     do_resume = false; // → session_args = [] (fresh chat)
                 }
             }
-            // bash + codex + commandcode + opencode never resume (session_args is always []
-            // for them) → no safety-net downgrade needed; a fresh spawn is the only path.
-            Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode => {}
+            // bash + codex + commandcode + opencode + cline never resume (session_args is
+            // always [] for them) → no safety-net downgrade needed; a fresh spawn is the only path.
+            Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => {}
         }
     }
 
