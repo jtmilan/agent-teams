@@ -111,6 +111,43 @@ pub fn inject(cfg: &InjectConfig, harness: InjectHarness, env_block: &str) -> io
 /// `sidecar_bin` is the resolved absolute path to the bundled binary. A failed
 /// resolution is the caller's concern (degrade to "no MCP in the pane"); this fn
 /// is only called with a real path.
+/// The optional **BridgeAgent** MCP server binary, injected into every (non-worker) pane ALONGSIDE
+/// agent-teams so any harness can reach it for cross-agent communication. Auto-detected — portable
+/// + default-off: `$AGENT_TEAMS_BRIDGEAGENT_BIN` if set and a real file, else the canonical
+/// BRIDGE_HOME path `$HOME/.bridgeagent/bin/bridge`. `None` when BridgeAgent isn't installed → only
+/// agent-teams is injected (nothing forced on machines without it; no hardcoded path in the repo).
+fn bridgeagent_bin() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("AGENT_TEAMS_BRIDGEAGENT_BIN") {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    let home = std::env::var("HOME").ok()?;
+    // Candidates in priority order: BridgeAgent's documented home-bin, then the uv-tool PATH symlink
+    // (where `uv tool install bridgeagent` actually lands the `bridge` entrypoint). `is_file()`
+    // follows symlinks → a uv-tool symlink to the launcher resolves true. First hit wins.
+    [".bridgeagent/bin/bridge", ".local/bin/bridge"]
+        .into_iter()
+        .map(|rel| PathBuf::from(&home).join(rel))
+        .find(|p| p.is_file())
+}
+
+/// The `{{BRIDGEAGENT}}` template fragment — a leading-comma JSON entry adding the `bridgeagent`
+/// server right after agent-teams, or `""` when BridgeAgent isn't installed (default-off). `nested`
+/// selects cline's transport-nested schema (`transport.{type,command,args}`); `false` is the flat
+/// claude/cursor/commandcode shape (`{command,args}`). PURE → unit-tested. Kept as string templating
+/// (not serde) so the SHIPPED lib stays std-only — the templates are placeholder-rendered, never
+/// JSON-parsed at runtime. `bridge mcp serve` is the stdio command (BridgeAgent's own client snippet).
+fn bridgeagent_fragment(nested: bool, bin: Option<&Path>) -> String {
+    let Some(bin) = bin else { return String::new() };
+    // Minimal JSON-string escaping of the path value (macOS paths rarely need it — be safe anyway).
+    let cmd = bin.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    if nested {
+        format!(",\n      \"bridgeagent\": {{ \"transport\": {{ \"type\": \"stdio\", \"command\": \"{cmd}\", \"args\": [\"mcp\", \"serve\"] }} }}")
+    } else {
+        format!(",\n      \"bridgeagent\": {{ \"command\": \"{cmd}\", \"args\": [\"mcp\", \"serve\"] }}")
+    }
+}
+
 pub fn inject_mcp_config(
     cfg: &InjectConfig,
     harness: InjectHarness,
@@ -135,7 +172,10 @@ pub fn inject_mcp_config(
         .replace("{{STATE_DIR}}", &cfg.state_root.to_string_lossy())
         .replace("{{PANE_ID}}", &cfg.pane_id)
         .replace("{{REPO_KEY}}", &cfg.repo_key)
-        .replace("{{TASK_SCOPE}}", &cfg.task_scope);
+        .replace("{{TASK_SCOPE}}", &cfg.task_scope)
+        // Cross-agent comms: add the BridgeAgent server alongside agent-teams (flat schema; "" if
+        // BridgeAgent isn't installed).
+        .replace("{{BRIDGEAGENT}}", &bridgeagent_fragment(false, bridgeagent_bin().as_deref()));
 
     match write_target {
         McpTarget::StagedSibling => {
@@ -224,7 +264,9 @@ pub fn inject_commandcode_mcp(
         .replace("{{STATE_DIR}}", &state_root.to_string_lossy())
         .replace("{{PANE_ID}}", pane_id)
         .replace("{{REPO_KEY}}", repo_key)
-        .replace("{{TASK_SCOPE}}", pane_id); // 4c: own-task transition scope = pane id
+        .replace("{{TASK_SCOPE}}", pane_id) // 4c: own-task transition scope = pane id
+        // Cross-agent comms: add BridgeAgent alongside agent-teams (flat schema; "" if not installed).
+        .replace("{{BRIDGEAGENT}}", &bridgeagent_fragment(false, bridgeagent_bin().as_deref()));
 
     let out = repo_dir.join(REL);
     if let Some(parent) = out.parent() {
@@ -287,7 +329,10 @@ pub fn inject_cline_mcp(
         .replace("{{STATE_DIR}}", &state_root.to_string_lossy())
         .replace("{{PANE_ID}}", pane_id)
         .replace("{{REPO_KEY}}", repo_key)
-        .replace("{{TASK_SCOPE}}", pane_id); // own-task transition scope = pane id (mirrors commandcode)
+        .replace("{{TASK_SCOPE}}", pane_id) // own-task transition scope = pane id (mirrors commandcode)
+        // Cross-agent comms: add BridgeAgent alongside agent-teams in cline's TRANSPORT-NESTED schema
+        // ("" if not installed).
+        .replace("{{BRIDGEAGENT}}", &bridgeagent_fragment(true, bridgeagent_bin().as_deref()));
 
     let out = settings_dir.join("cline_mcp_settings.json");
     fs::write(&out, rendered)?;
@@ -697,5 +742,58 @@ mod mcp_tests {
         assert!(again.is_file(), "settings still written without an auth source");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // BridgeAgent cross-agent comms: the fragment is "" without BridgeAgent (default-off), and the
+    // RENDERED real templates (agent-teams + bridgeagent) stay VALID JSON with the correct per-schema
+    // shape — the comma placement is the risky part, so parse the actual templates end-to-end.
+    #[test]
+    fn bridgeagent_fragment_keeps_templates_valid_json_per_schema_and_noops_when_absent() {
+        let bridge = std::path::Path::new("/Users/x/.bridgeagent/bin/bridge");
+
+        // default-off: no bin → empty fragment → template renders with ONLY agent-teams, valid JSON.
+        assert_eq!(bridgeagent_fragment(false, None), "", "no bin → empty fragment");
+        assert_eq!(bridgeagent_fragment(true, None), "", "no bin → empty fragment (nested)");
+
+        // helper: render a real template's placeholders + the bridgeagent fragment.
+        let render = |name: &str, nested: bool, bin: Option<&std::path::Path>| -> serde_json::Value {
+            let tmpl = fs::read_to_string(templates_dir().join(name)).unwrap();
+            let s = tmpl
+                .replace("{{SIDECAR}}", "/sc")
+                .replace("{{STATE_DIR}}", "/st")
+                .replace("{{PANE_ID}}", "p0")
+                .replace("{{REPO_KEY}}", "rk")
+                .replace("{{TASK_SCOPE}}", "p0")
+                .replace("{{BRIDGEAGENT}}", &bridgeagent_fragment(nested, bin));
+            serde_json::from_str(&s).unwrap_or_else(|e| panic!("{name} not valid JSON: {e}\n{s}"))
+        };
+
+        // flat harnesses: agent-teams preserved + bridgeagent = {command, args:[mcp,serve]}.
+        for name in ["claude-mcp.tmpl.json", "cursor-mcp.tmpl.json", "commandcode-mcp.tmpl.json"] {
+            // no bin → only agent-teams, still valid JSON.
+            let off = render(name, false, None);
+            assert!(off["mcpServers"]["agent-teams"].is_object(), "{name}: agent-teams present");
+            assert!(off["mcpServers"]["bridgeagent"].is_null(), "{name}: no bridgeagent when absent");
+            // with bin → both servers, agent-teams untouched.
+            let on = render(name, false, Some(bridge));
+            assert!(on["mcpServers"]["agent-teams"].is_object(), "{name}: agent-teams preserved");
+            let ba = &on["mcpServers"]["bridgeagent"];
+            assert_eq!(ba["command"], "/Users/x/.bridgeagent/bin/bridge", "{name}: bridge command");
+            assert_eq!(ba["args"][0], "mcp");
+            assert_eq!(ba["args"][1], "serve");
+            assert!(ba.get("transport").is_none(), "{name}: flat schema, no transport");
+        }
+
+        // cline: transport-nested bridgeagent, agent-teams preserved.
+        let on = render("cline-mcp.tmpl.json", true, Some(bridge));
+        assert!(on["mcpServers"]["agent-teams"]["transport"].is_object(), "cline agent-teams preserved");
+        let ban = &on["mcpServers"]["bridgeagent"];
+        assert_eq!(ban["transport"]["type"], "stdio");
+        assert_eq!(ban["transport"]["command"], "/Users/x/.bridgeagent/bin/bridge");
+        assert_eq!(ban["transport"]["args"][1], "serve");
+        assert!(ban.get("command").is_none(), "cline nests command under transport");
+        // cline default-off still valid JSON.
+        let cloff = render("cline-mcp.tmpl.json", true, None);
+        assert!(cloff["mcpServers"]["bridgeagent"].is_null(), "cline: no bridgeagent when absent");
     }
 }
