@@ -11607,6 +11607,33 @@ fn prewarm_whisper(app: &tauri::AppHandle) {
     });
 }
 
+/// Initialize Sentry crash/error monitoring for the GUI app. Returns a guard that MUST be held
+/// for the whole process lifetime (its Drop flushes pending events on exit) — `main()` binds it.
+///
+/// DEFAULT-OFF / public-repo-clean: the DSN is read at COMPILE time from
+/// `AGENT_TEAMS_SENTRY_DSN` (`option_env!`), so it is NEVER committed. With no DSN baked at build
+/// (the default), this returns `None` and Sentry does nothing — zero network, no init. The build
+/// script (install-app.sh) exports the var to arm it. A runtime `AGENT_TEAMS_SENTRY_DSN` env also
+/// works as a fallback for `cargo run` / dev.
+///
+/// `send_default_pii: false` — we do NOT send user IPs / request headers / PII (this tool handles
+/// user code, paths, and prompts). Panics + error events are still captured. `release` is stamped
+/// from the crate version so Sentry groups by build.
+pub fn init_sentry() -> Option<sentry::ClientInitGuard> {
+    let dsn = option_env!("AGENT_TEAMS_SENTRY_DSN")
+        .map(str::to_string)
+        .or_else(|| std::env::var("AGENT_TEAMS_SENTRY_DSN").ok())
+        .filter(|s| !s.trim().is_empty())?;
+    Some(sentry::init((
+        dsn,
+        sentry::ClientOptions {
+            release: sentry::release_name!(),
+            send_default_pii: false,
+            ..Default::default()
+        },
+    )))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // A Bash ("Shell") pane should render the user's REAL shell + prompt (zsh/starship, aliases,

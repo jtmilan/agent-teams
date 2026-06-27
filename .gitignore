@@ -22,3 +22,6 @@ core/hooks/*-claude-mcp.json
 .superdesign/
 
 .claude/worktrees/
+
+# Sentry DSN (crash monitoring) — baked at build time, never committed
+.sentry-dsn
