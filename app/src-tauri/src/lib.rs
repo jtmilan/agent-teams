@@ -5633,7 +5633,7 @@ fn audit_external_mutation(app: &tauri::AppHandle, req: &SocketRequest, peer_pid
                 })]
             };
             let total: u32 = if !panes.is_empty() {
-                panes.iter().map(|p| p.count.max(1)).sum()
+                panes.iter().fold(0u32, |a, p| a.saturating_add(p.count.max(1)))
             } else {
                 *count
             };
@@ -6229,11 +6229,11 @@ fn handle_socket_request(
                 }
             }
             // Cap on the SUM across all groups (never per-entry — N valid entries can't flood).
-            let total: u32 = groups.iter().map(|g| g.count).sum();
+            let total: u32 = groups.iter().fold(0u32, |a, g| a.saturating_add(g.count));
             if total == 0 || total > EXTERNAL_SPAWN_MAX_PANES {
                 return SocketResponse::err(
                     response_code::BAD_REQUEST,
-                    "external spawn: total panes out of range (1..=4 across all specs)",
+                    "external spawn: total panes out of range (1..=8 across all specs)",
                 );
             }
             let st = app.state::<AppState>();

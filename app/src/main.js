@@ -7604,12 +7604,15 @@ function externalSpawnConfirm(title, lines) {
 function resolveExternalTarget(target) {
   if (!target) return null;
   const t = String(target).trim();
+  // Exact wsId match wins (ids are unique).
   if (workspaces[t] && !workspaces[t].dormant) return t;
-  for (const wsId of Object.keys(workspaces)) {
+  // Else match by tag — but DECLINE if the tag is ambiguous (≥2 live workspaces share
+  // it), rather than silently picking the first enumerated one.
+  const byTag = Object.keys(workspaces).filter((wsId) => {
     const ws = workspaces[wsId];
-    if (ws && !ws.dormant && ws.tag && String(ws.tag) === t) return wsId;
-  }
-  return null;
+    return ws && !ws.dormant && ws.tag && String(ws.tag) === t;
+  });
+  return byTag.length === 1 ? byTag[0] : null;
 }
 
 // Max panes an EXTERNAL caller may grow a single workspace to (via add_pane) + the
