@@ -115,38 +115,39 @@ pub fn resolve(state_dir: &Path, id: &str, max_bytes: Option<u32>) -> PaneOutput
         };
     }
 
-    // 2) claude transcript — the pane's own conversation (claude panes only).
-    if harness.as_deref() == Some("claude") {
-        if let Some((path, body)) = newest_claude_transcript(id) {
-            let text = extract_claude_text(&body);
-            let (content, truncated) = tail_to(&text, cap);
-            audit_read(state_dir, id, content.len(), "claude_transcript");
-            return PaneOutputResult {
-                id: id.to_string(),
-                harness,
-                source: "claude_transcript".into(),
-                path: Some(path),
-                content: Some(content),
-                truncated,
-                note: None,
-            };
-        }
+    // 2) harness transcript — the pane's own conversation. The pane id is embedded
+    //    VERBATIM in the encoded project dir for BOTH claude (~/.claude/projects/*<id>)
+    //    and cursor (~/.cursor/projects/*<id>/agent-transcripts). Try both locators
+    //    regardless of the registry's harness label (robust to a missing/mislabeled
+    //    harness); each returns None when absent.
+    let transcript = newest_claude_transcript(id)
+        .map(|t| ("claude_transcript", t))
+        .or_else(|| newest_cursor_transcript(id).map(|t| ("cursor_transcript", t)));
+    if let Some((source, (path, body))) = transcript {
+        let text = extract_transcript_text(&body);
+        let (content, truncated) = tail_to(&text, cap);
+        audit_read(state_dir, id, content.len(), source);
+        return PaneOutputResult {
+            id: id.to_string(),
+            harness,
+            source: source.into(),
+            path: Some(path),
+            content: Some(content),
+            truncated,
+            note: None,
+        };
     }
 
-    // 3) honest "none" — say what isn't readable and why.
+    // 3) honest "none" — nothing on disk for this pane (NOT a permission/gate issue).
     let note = match harness.as_deref() {
-        Some("claude") => format!(
-            "No orchestrate report and no Claude transcript found for {id} yet — the pane \
-             may not have produced output, or wasn't dispatched a report task."
-        ),
         Some(h) => format!(
-            "No durable report for {id} (harness={h}). Interactive {h} panes don't persist a \
-             readable transcript on disk — ask the pane to write a report via team_orchestrate, \
-             or read it live in the Agent Teams app."
+            "No report or transcript found on disk for {id} (harness={h}) — it may not have \
+             produced output yet, or this harness keeps no on-disk transcript. Read it live in \
+             the Agent Teams app, or ask the pane to write a report via team_orchestrate."
         ),
         None => format!(
-            "Pane {id} is not in the live registry and has no report on disk — check the id \
-             (list panes with team_get_queue)."
+            "Pane {id} is not in the live registry and has no report/transcript on disk — \
+             check the id (list panes with team_get_queue)."
         ),
     };
     audit_read(state_dir, id, 0, "none");
@@ -249,17 +250,66 @@ fn newest_claude_transcript(id: &str) -> Option<(String, String)> {
     Some((path.to_string_lossy().into_owned(), body))
 }
 
-/// Render a Claude transcript JSONL into readable `[role] text` lines, keeping only
-/// user/assistant text blocks (drops tool-call/result noise). Defensive: any line that
-/// doesn't parse is skipped.
-fn extract_claude_text(jsonl: &str) -> String {
+/// Locate the newest Cursor agent transcript for a pane. Under `~/.cursor/projects/`, the
+/// project dir is the worktree cwd slugified and ENDS with the pane id; the transcript lives
+/// at `<proj>/agent-transcripts/<session>/<session>.jsonl`. Suffix match on the dir name
+/// (avoids `p4` vs `p40`). This is the CLEAN agent-transcripts JSONL — NOT the
+/// `~/.cursor/chats/<md5(cwd)>/store.db` protobuf store (md5-keyed, drifts, often absent).
+fn newest_cursor_transcript(id: &str) -> Option<(String, String)> {
+    let home = std::env::var_os("HOME")?;
+    let projects = Path::new(&home).join(".cursor").join("projects");
+    let entries = fs::read_dir(&projects).ok()?;
+
+    let mut best: Option<(PathBuf, SystemTime)> = None;
+    for proj in entries.flatten() {
+        if !proj.file_name().to_string_lossy().ends_with(id) {
+            continue;
+        }
+        let sessions = match fs::read_dir(proj.path().join("agent-transcripts")) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        for session in sessions.flatten() {
+            let files = match fs::read_dir(session.path()) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            for f in files.flatten() {
+                let fp = f.path();
+                if fp.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                if let Ok(md) = f.metadata() {
+                    let mt = md.modified().unwrap_or(UNIX_EPOCH);
+                    if best.as_ref().map_or(true, |(_, bt)| mt > *bt) {
+                        best = Some((fp, mt));
+                    }
+                }
+            }
+        }
+    }
+
+    let (path, _) = best?;
+    let body = fs::read_to_string(&path).ok()?;
+    Some((path.to_string_lossy().into_owned(), body))
+}
+
+/// Render a harness transcript JSONL (claude OR cursor) into readable `[role] text`
+/// lines, keeping only user/assistant text blocks (drops tool-call/result noise). Both
+/// stores share the `{role-or-type, message.content[]}` shape — claude carries the role in
+/// `type`, cursor in `role`. Defensive: any line that doesn't parse is skipped.
+fn extract_transcript_text(jsonl: &str) -> String {
     let mut out = String::new();
     for line in jsonl.lines() {
         let v: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => continue,
         };
-        let role = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let role = v
+            .get("role")
+            .or_else(|| v.get("type"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
         if role != "user" && role != "assistant" {
             continue;
         }
@@ -370,19 +420,26 @@ mod tests {
     }
 
     #[test]
-    fn extract_claude_text_keeps_user_assistant_text_only() {
+    fn extract_transcript_text_handles_both_claude_and_cursor_shapes() {
+        // Claude: role in `type`. Cursor: role in `role`. Both: message.content[] text blocks.
         let jsonl = [
+            // claude-shape
             r#"{"type":"user","message":{"content":"hi there"}}"#,
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"},{"type":"tool_use","name":"Read"}]}}"#,
             r#"{"type":"summary","message":{"content":[{"type":"text","text":"IGNORED"}]}}"#,
+            // cursor-shape (top-level role)
+            r#"{"role":"assistant","message":{"content":[{"type":"text","text":"I am Auto in pane p5"}]}}"#,
+            r#"{"role":"tool","message":{"content":[{"type":"text","text":"TOOLNOISE"}]}}"#,
             "not json at all",
         ]
         .join("\n");
-        let out = extract_claude_text(&jsonl);
+        let out = extract_transcript_text(&jsonl);
         assert!(out.contains("[user] hi there"));
         assert!(out.contains("[assistant] hello"));
+        assert!(out.contains("[assistant] I am Auto in pane p5"), "cursor role shape parsed");
         assert!(!out.contains("IGNORED"), "non user/assistant roles dropped");
         assert!(!out.contains("tool_use"), "tool blocks dropped");
+        assert!(!out.contains("TOOLNOISE"), "tool role dropped");
     }
 
     #[test]
