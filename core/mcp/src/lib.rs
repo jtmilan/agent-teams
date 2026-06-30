@@ -1792,6 +1792,23 @@ mod tests {
         assert!(read_registry(s.path()).is_none());
     }
 
+    #[test]
+    fn registry_active_field_roundtrips_and_is_omitted_when_none() {
+        // The frontend's active-workspace prefix parses + round-trips (the contract
+        // GlikaAgents' live block + Team-Grid depend on).
+        let with_active: LiveRegistry = serde_json::from_str(
+            r#"{"schema":1,"active":"ws50144x0","workspaces":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_active.active.as_deref(), Some("ws50144x0"));
+        let back: LiveRegistry = serde_json::from_str(&serde_json::to_string(&with_active).unwrap()).unwrap();
+        assert_eq!(back, with_active);
+        // Absent → None; and None is skipped on serialize (no `"active":null` noise).
+        let no_active: LiveRegistry = serde_json::from_str(r#"{"schema":1,"workspaces":[]}"#).unwrap();
+        assert!(no_active.active.is_none());
+        assert!(!serde_json::to_string(&no_active).unwrap().contains("active"));
+    }
+
     // ───────────────── Phase-B mutation seam shared types (06-02) ───────────────
 
     #[test]
