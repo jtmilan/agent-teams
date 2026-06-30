@@ -27,6 +27,16 @@ function invoke(cmd, args) {
   return f ? f(cmd, args) : Promise.reject(new Error("Tauri API unavailable"));
 }
 
+// Record the active workspace into the live registry so external tooling (GlikaAgents)
+// can name "the workspace we're on". Best-effort, fire-and-forget; debounced by identity.
+let _lastPersistedActiveWs;
+function persistActiveWs() {
+  if (typeof activeWs === "undefined") return;
+  if (activeWs === _lastPersistedActiveWs) return;
+  _lastPersistedActiveWs = activeWs;
+  try { invoke("set_active_workspace", { id: activeWs || null }).catch(() => {}); } catch (_) {}
+}
+
 // Build an inline Lucide icon (<svg class="icon"><use href="#id"/></svg>) via DOM —
 // SVG needs its namespace + xlink for <use>, and this keeps icon markup off innerHTML.
 function svgIcon(symbolId) {
@@ -800,6 +810,7 @@ function setActive(id) {
   }
   resetQueueSig();  // belt+braces: active row highlight repaints next tick even if a path forgot
   pollRevealNow();  // the focused pane may have been in the hidden poll lane — catch it up instantly
+  persistActiveWs();
 }
 
 // Lay out the terminal host for the ACTIVE workspace only: grid (its panes
@@ -3261,6 +3272,7 @@ function setActiveWs(wsId) {
   }
   resetQueueSig();  // workspace switch: force the next queue tick to repaint
   pollRevealNow();  // its panes were in the hidden ~750ms lane — read them NOW so reveal is instant
+  persistActiveWs();
 }
 
 // ---- Workspace DISPLAY-name rename (2026-06-18) — mutates ws.name (a display field, NEVER

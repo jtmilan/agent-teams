@@ -192,6 +192,11 @@ pub struct LiveRegistry {
     /// When the registry was last rewritten (unix millis), if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<u64>,
+    /// The frontend's currently-active workspace prefix (`wsNNNNNxK`), if any. Written
+    /// by the app on `setActive`; read by external tooling (GlikaAgents) to name "the
+    /// workspace we're on". Serde-additive (older readers ignore it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
     /// The currently-live workspaces.
     #[serde(default)]
     pub workspaces: Vec<LiveWorkspace>,

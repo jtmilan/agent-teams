@@ -2157,6 +2157,7 @@ fn reconcile_daemon_panes_inner(state: &AppState) -> Result<Vec<String>, String>
 fn live_registry_write(
     state_root: &std::path::Path,
     app_pid: Option<u32>,
+    active: Option<String>,
     workspaces: Vec<LiveWorkspace>,
 ) {
     let Some(path) = registry_path(state_root) else { return };
@@ -2164,6 +2165,7 @@ fn live_registry_write(
         schema: LIVE_REGISTRY_SCHEMA,
         app_pid,
         updated_at: Some(now_millis()),
+        active,
         workspaces,
     };
     if let Ok(json) = serde_json::to_string(&reg) {
@@ -2179,9 +2181,27 @@ fn live_registry_update(state: &AppState, f: impl FnOnce(&mut Vec<LiveWorkspace>
     let _guard = state.live_registry_lock.lock().unwrap();
     let existing = read_registry(&state.state_root);
     let app_pid = existing.as_ref().and_then(|r| r.app_pid);
+    let active = existing.as_ref().and_then(|r| r.active.clone()); // preserve across rewrites
     let mut workspaces = existing.map(|r| r.workspaces).unwrap_or_default();
     f(&mut workspaces);
-    live_registry_write(&state.state_root, app_pid, workspaces);
+    live_registry_write(&state.state_root, app_pid, active, workspaces);
+}
+
+/// Record the frontend's active workspace into the live registry (preserving the live
+/// workspace set + app_pid). Called by the frontend on `setActive` so external tooling
+/// (GlikaAgents) can name "the workspace we're on". Best-effort.
+#[tauri::command]
+fn set_active_workspace(state: tauri::State<AppState>, id: Option<String>) {
+    let st = state.inner();
+    let _guard = st.live_registry_lock.lock().unwrap();
+    let existing = read_registry(&st.state_root);
+    let app_pid = existing.as_ref().and_then(|r| r.app_pid);
+    let workspaces = existing.map(|r| r.workspaces).unwrap_or_default();
+    let active = id.and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() { None } else { Some(t.to_string()) }
+    });
+    live_registry_write(&st.state_root, app_pid, active, workspaces);
 }
 
 fn default_state_root() -> PathBuf {
@@ -11986,7 +12006,7 @@ pub fn run() {
             // D37): stamp our pid + an EMPTY workspace set, which CLEARS any stale
             // entries a prior run left behind. Sibling of state_root, so it outlives the
             // wipe above. Single-threaded here (timer/commands not yet running) → no lock.
-            live_registry_write(&state_root, Some(std::process::id()), Vec::new());
+            live_registry_write(&state_root, Some(std::process::id()), None, Vec::new());
             app.manage(AppState {
                 sups: DaemonSups::new(),
                 meta: Mutex::new(HashMap::new()),
@@ -12259,6 +12279,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             spawn_workspace,
             close_workspace,
+            set_active_workspace,
             default_folder,
             path_is_dir,
             capture_region,
@@ -14944,6 +14965,7 @@ mod scheduler_tests {
         live_registry_write(
             &state,
             Some(111),
+            None,
             vec![LiveWorkspace {
                 id: "stale".into(),
                 pid: None,
@@ -14953,7 +14975,7 @@ mod scheduler_tests {
             }],
         );
         // ...startup rewrites with our pid + an EMPTY set (the "clear stale" contract).
-        live_registry_write(&state, Some(999), Vec::new());
+        live_registry_write(&state, Some(999), None, Vec::new());
         let reg = read_registry(&state).expect("startup registry parses");
         assert_eq!(reg.schema, LIVE_REGISTRY_SCHEMA);
         assert_eq!(reg.app_pid, Some(999));
