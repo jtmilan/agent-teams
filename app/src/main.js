@@ -7554,6 +7554,38 @@ if (tauriEvent && tauriEvent.listen) {
 // bash], count cap). This listener adds the load-bearing HUMAN CONFIRM the pid-pin cannot
 // provide (a prompt-injected brain IS the binary), then runs the SAME createWorkspace /
 // addAgentsToWorkspace the in-app launcher uses — so panes render in the grid.
+// Plain-DOM confirm overlay (window.confirm is a no-op in wry/WKWebView — see the
+// other call sites that avoid it). Returns a Promise<bool>. Allow defaults to focus.
+function externalSpawnConfirm(title, lines) {
+  return new Promise((resolve) => {
+    const ov = document.createElement("div");
+    ov.style.cssText = "position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.55);";
+    const card = document.createElement("div");
+    card.style.cssText = "max-width:440px;width:90%;background:var(--bg,#1c1c1c);color:var(--fg,#eaeaea);border:1px solid var(--line,#444);border-radius:10px;padding:18px 20px;font:13px/1.5 ui-monospace,monospace;box-shadow:0 8px 40px rgba(0,0,0,.5);";
+    const h = document.createElement("div");
+    h.textContent = title;
+    h.style.cssText = "font-weight:600;margin-bottom:10px;";
+    const body = document.createElement("div");
+    body.textContent = lines;
+    body.style.cssText = "white-space:pre-wrap;opacity:.9;margin-bottom:16px;";
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:10px;justify-content:flex-end;";
+    const cancel = document.createElement("button");
+    cancel.textContent = "Cancel";
+    cancel.style.cssText = "padding:7px 14px;border-radius:7px;border:1px solid var(--line,#555);background:transparent;color:inherit;cursor:pointer;";
+    const allow = document.createElement("button");
+    allow.textContent = "Allow";
+    allow.style.cssText = "padding:7px 14px;border-radius:7px;border:1px solid #c33;background:#a22;color:#fff;cursor:pointer;font-weight:600;";
+    const done = (v) => { try { document.body.removeChild(ov); } catch (_) {} resolve(v); };
+    cancel.onclick = () => done(false);
+    allow.onclick = () => done(true);
+    row.appendChild(cancel); row.appendChild(allow);
+    card.appendChild(h); card.appendChild(body); card.appendChild(row);
+    ov.appendChild(card); document.body.appendChild(ov);
+    setTimeout(() => allow.focus(), 0);
+  });
+}
+
 if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("external-spawn", async (e) => {
     const p = (e && e.payload) || {};
@@ -7563,10 +7595,10 @@ if (tauriEvent && tauriEvent.listen) {
         const harness = p.harness || "claude";
         const count = Math.max(1, Math.min(4, Number(p.count) || 1));
         if (!repo) return;
-        const ok = window.confirm(
-          "GlikaAgents wants to OPEN a new workspace:\n\n" +
+        const ok = await externalSpawnConfirm(
+          "GlikaAgents wants to OPEN a new workspace",
           "• repo: " + repo + "\n• harness: " + harness + "\n• panes: " + count +
-          "\n\nThis spawns " + count + " live agent session(s). Allow?"
+          "\n\nThis spawns " + count + " live agent session(s)."
         );
         if (!ok) { try { showToast("External spawn declined"); } catch (_) {} return; }
         const name = (p.tag ? p.tag + " · " : "") + (repo.split("/").filter(Boolean).pop() || "workspace");
@@ -7574,14 +7606,17 @@ if (tauriEvent && tauriEvent.listen) {
         const models = p.model ? Array(count).fill(p.model) : undefined;
         const roles = p.role ? Array(count).fill(p.role) : undefined;
         await createWorkspace({ name, color, repo, harness, count, models, roles });
+        try { showToast("Spawned " + count + " pane(s) on " + name); } catch (_) {}
       } else if (p.op === "add_pane") {
         if (!activeWs) { try { showToast("External add-pane: no active workspace"); } catch (_) {} return; }
         const harness = p.harness || (workspaces[activeWs] && workspaces[activeWs].harness) || "claude";
-        const ok = window.confirm(
-          "GlikaAgents wants to ADD a pane to the active workspace:\n\n• harness: " + harness + "\n\nAllow?"
+        const ok = await externalSpawnConfirm(
+          "GlikaAgents wants to ADD a pane to the active workspace",
+          "• harness: " + harness
         );
         if (!ok) { try { showToast("External add-pane declined"); } catch (_) {} return; }
         await addAgentsToWorkspace(activeWs, { harness, count: 1, role: p.role || undefined });
+        try { showToast("Added a pane to the active workspace"); } catch (_) {}
       }
     } catch (err) {
       try { showToast("External spawn failed: " + err); } catch (_) {}
