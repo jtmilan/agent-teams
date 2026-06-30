@@ -6177,6 +6177,7 @@ fn handle_socket_request(
             let payload = serde_json::json!({
                 "op": "create_workspace", "repo": repo, "harness": harness,
                 "count": count, "role": role, "model": model, "tag": tag,
+                "no_confirm": cfg.external_spawn_no_confirm,
             });
             let _ = app.emit("external-spawn", payload);
             SocketResponse::ok("spawn requested — confirm in Agent Teams, then re-list workspaces to see it")
@@ -6193,6 +6194,7 @@ fn handle_socket_request(
             }
             let payload = serde_json::json!({
                 "op": "add_pane", "harness": harness, "role": role, "model": model,
+                "no_confirm": cfg.external_spawn_no_confirm,
             });
             let _ = app.emit("external-spawn", payload);
             SocketResponse::ok("pane spawn requested — confirm in Agent Teams, then re-list workspaces to see it")

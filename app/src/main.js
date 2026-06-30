@@ -7595,7 +7595,7 @@ if (tauriEvent && tauriEvent.listen) {
         const harness = p.harness || "claude";
         const count = Math.max(1, Math.min(4, Number(p.count) || 1));
         if (!repo) return;
-        const ok = await externalSpawnConfirm(
+        const ok = p.no_confirm ? true : await externalSpawnConfirm(
           "GlikaAgents wants to OPEN a new workspace",
           "• repo: " + repo + "\n• harness: " + harness + "\n• panes: " + count +
           "\n\nThis spawns " + count + " live agent session(s)."
@@ -7610,7 +7610,7 @@ if (tauriEvent && tauriEvent.listen) {
       } else if (p.op === "add_pane") {
         if (!activeWs) { try { showToast("External add-pane: no active workspace"); } catch (_) {} return; }
         const harness = p.harness || (workspaces[activeWs] && workspaces[activeWs].harness) || "claude";
-        const ok = await externalSpawnConfirm(
+        const ok = p.no_confirm ? true : await externalSpawnConfirm(
           "GlikaAgents wants to ADD a pane to the active workspace",
           "• harness: " + harness
         );

@@ -1051,6 +1051,13 @@ pub struct McpConfig {
     /// frontend human-confirm still apply. File-only; not LLM-settable.
     #[serde(default)]
     pub allow_external_spawn: bool,
+    /// EXTERNAL-SPAWN confirm bypass (#262 ext): default `false` ⇒ the Agent Teams app pops a
+    /// human Allow/Cancel before creating panes (the out-of-band intent gate the pid-pin can't
+    /// give). Set `true` to spawn STRAIGHT THROUGH once `allow_external_spawn` is armed — the
+    /// other guards (trusted-repo allowlist, no-bash harness allowlist, count cap, pid-pin,
+    /// audit, + the brain's own in-chat confirm) still apply. File-only opt-out.
+    #[serde(default)]
+    pub external_spawn_no_confirm: bool,
     /// Absolute executable path of the authorized external orchestrator app (e.g. the
     /// GlikaAgents binary). The UDS gate admits an external caller ONLY if the connecting
     /// process's parent-pid ancestry includes a process whose executable path equals this
@@ -1216,7 +1223,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, allow_external_orchestrator: false, allow_external_spawn: false, external_orchestrator_path: None, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false, daemon_spawn: false, send_input_enabled: false }
+        Self { allow_mutations: false, allow_external_orchestrator: false, allow_external_spawn: false, external_spawn_no_confirm: false, external_orchestrator_path: None, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false, daemon_spawn: false, send_input_enabled: false }
     }
 }
 
