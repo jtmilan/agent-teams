@@ -474,26 +474,40 @@ impl TeamServer {
 
     #[tool(
         name = "team_create_workspace",
-        description = "Open a NEW VISIBLE workspace in the running Agent Teams grid: spawns \
-            `count` panes of `harness` rooted at `repo`, renders them, and makes the workspace \
-            active. This is CREATE, not control (see team_send_input for prompting existing \
-            panes), and is NOT autonomous (that is team_delegate, which you never have). Requires \
-            the app running AND allow_external_spawn=true. The app ENFORCES: harness allowlist \
-            (agent harnesses only — NO bash/shell), repo must be in the trusted-repos allowlist, \
-            count 1..=4, and a HUMAN CONFIRM in the Agent Teams app before any pane is created. \
-            ASYNC: returns SPAWN_REQUESTED immediately — the new workspace id is minted by the UI \
-            and is NOT in this reply; call list_workspaces to discover it (filter by your `tag`)."
+        description = "Open ONE NEW VISIBLE workspace in the running Agent Teams grid and spawn its \
+            panes in a single call. For a MIXED team, pass `panes` — a per-pane spec list like \
+            [{\"harness\":\"claude\",\"role\":\"builder\",\"count\":2},{\"harness\":\"codex\",\"role\":\"reviewer\"}] \
+            — and ALL panes land in the SAME workspace. For a simple homogeneous team, omit `panes` and \
+            pass scalar `harness`/`count`/`role`. `role` is a persona (e.g. coordinator/reviewer/builder/ \
+            tester) stamped into the pane's prompt. This is CREATE, not control (see team_send_input), and \
+            NOT autonomous (that is team_delegate, which you never have). NEVER call this more than once for \
+            one logical team — each call opens a SEPARATE workspace. Requires the app running AND \
+            allow_external_spawn=true. The app ENFORCES: harness allowlist (agent harnesses only — NO \
+            bash/shell), each role must be a known agent role, repo in the trusted-repos allowlist, TOTAL \
+            panes 1..=4, and (unless opted out) a human confirm. ASYNC: returns SPAWN_REQUESTED; the new \
+            workspace id is minted by the UI and is NOT in this reply."
     )]
     async fn team_create_workspace(
         &self,
         Parameters(args): Parameters<phase_b::mutations::CreateWorkspaceArgs>,
     ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        let panes = args
+            .panes
+            .into_iter()
+            .map(|p| phase_b::socket::PaneSpec {
+                harness: p.harness,
+                role: p.role,
+                model: p.model,
+                count: p.count.unwrap_or(1),
+            })
+            .collect();
         self.run_spawn_op(phase_b::socket::SocketRequest::CreateWorkspace {
             repo: args.repo,
             harness: args.harness.unwrap_or_else(|| "claude".into()),
             count: args.count.unwrap_or(1),
             role: args.role,
             model: args.model,
+            panes,
             tag: args.tag,
         })
         .await
@@ -501,11 +515,12 @@ impl TeamServer {
 
     #[tool(
         name = "team_add_pane",
-        description = "Add ONE pane to the CURRENTLY ACTIVE workspace in the running grid \
-            (harness defaults to that workspace's). CREATE, not control; not autonomous. Requires \
-            the app running AND allow_external_spawn=true; the app enforces the harness allowlist \
-            (no bash/shell) and a human confirm. ASYNC: returns SPAWN_REQUESTED — call \
-            list_workspaces to see the new pane."
+        description = "Add ONE pane to an EXISTING workspace in the running grid. Name the destination \
+            with `target_workspace` (a workspace id OR the `tag` you used when creating it); if omitted it \
+            adds to whatever workspace is currently ACTIVE (less reliable — prefer naming it). Use this to \
+            give a workspace panes with DIFFERENT roles after creating it. CREATE, not control; not \
+            autonomous. Requires the app running AND allow_external_spawn=true; the app enforces the harness \
+            + role allowlists (no bash/shell) and a human confirm. ASYNC: returns SPAWN_REQUESTED."
     )]
     async fn team_add_pane(
         &self,
@@ -515,6 +530,7 @@ impl TeamServer {
             harness: args.harness,
             role: args.role,
             model: args.model,
+            target_workspace: args.target_workspace,
         })
         .await
     }

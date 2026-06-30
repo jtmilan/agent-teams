@@ -3166,7 +3166,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
 // L4b: freshFromMain is an optional opt-in (default undefined = omit). Only the Bridge
 // auto-spawn path passes it (when the "Fresh from main" toggle is on); all other create
 // paths are unaffected (the arg is absent → spawnPane omits it → backend gets default false).
-async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models, freshFromMain }) {
+async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models, freshFromMain, tag }) {
   const perPane = (Array.isArray(harnesses) && harnesses.length === count) ? harnesses : Array(count).fill(harness);
   // 17-01: per-pane roles (wizard) take precedence; map "none"/"" → undefined
   // (homogeneous). Fall back to the single `role` (add-agent) for every pane.
@@ -3179,7 +3179,7 @@ async function createWorkspace({ name, color, repo, harness, count, prompt, role
     ? models.map((m) => m || undefined)
     : Array(count).fill(undefined);
   const wsId = newWsId();
-  workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], models: [], counter: 0, count, dormant: false };
+  workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, tag: tag || undefined, paneIds: [], sessionIds: [], harnesses: [], roles: [], models: [], counter: 0, count, dormant: false };
   // Per-pane harness (wizard presets) + per-pane role compose: harness from perPane[i],
   // role from perRole[i]. spawnPane persists each into ws.harnesses[]/ws.roles[].
   // L4b: freshFromMain is threaded per-pane — each Bridge worker gets the reset flag.
@@ -7586,37 +7586,86 @@ function externalSpawnConfirm(title, lines) {
   });
 }
 
+// Resolve an external add_pane target: match a live workspace by id (key) OR by the
+// `tag` stamped at create time. Returns the wsId or null (caller declines on null when a
+// target was explicitly named — never silently lands on the wrong/active workspace).
+function resolveExternalTarget(target) {
+  if (!target) return null;
+  const t = String(target).trim();
+  if (workspaces[t] && !workspaces[t].dormant) return t;
+  for (const wsId of Object.keys(workspaces)) {
+    const ws = workspaces[wsId];
+    if (ws && !ws.dormant && ws.tag && String(ws.tag) === t) return wsId;
+  }
+  return null;
+}
+
+// Max panes an EXTERNAL caller may grow a single workspace to (via add_pane). The brain
+// is the binary (prompt-injection class); cap unbounded growth that the in-app human path
+// doesn't need to fear.
+const EXTERNAL_WS_PANE_CEILING = 6;
+
 if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("external-spawn", async (e) => {
     const p = (e && e.payload) || {};
     try {
       if (p.op === "create_workspace") {
         const repo = String(p.repo || "").trim();
-        const harness = p.harness || "claude";
-        const count = Math.max(1, Math.min(4, Number(p.count) || 1));
         if (!repo) return;
+        // Expand the per-pane spec list → flat parallel arrays createWorkspace consumes.
+        // Back-compat: a scalar payload (no `panes`) becomes a single homogeneous group.
+        const groups = (Array.isArray(p.panes) && p.panes.length)
+          ? p.panes
+          : [{ harness: p.harness || "claude", role: p.role, model: p.model, count: p.count || 1 }];
+        const harnesses = [], roles = [], models = [];
+        for (const g of groups) {
+          const n = Math.max(1, Number(g.count) || 1);
+          for (let i = 0; i < n && harnesses.length < 4; i++) {
+            harnesses.push(g.harness || "claude");
+            roles.push(g.role || "none");
+            models.push(g.model || undefined);
+          }
+        }
+        const count = harnesses.length;
+        if (count === 0) return;
+        const planLines = groups.map((g) => {
+          const n = Math.max(1, Number(g.count) || 1);
+          return "   – " + n + "× " + (g.harness || "claude") + (g.role ? " (" + g.role + ")" : "");
+        }).join("\n");
         const ok = p.no_confirm ? true : await externalSpawnConfirm(
           "GlikaAgents wants to OPEN a new workspace",
-          "• repo: " + repo + "\n• harness: " + harness + "\n• panes: " + count +
+          "• repo: " + repo + "\n• panes:\n" + planLines +
           "\n\nThis spawns " + count + " live agent session(s)."
         );
         if (!ok) { try { showToast("External spawn declined"); } catch (_) {} return; }
         const name = (p.tag ? p.tag + " · " : "") + (repo.split("/").filter(Boolean).pop() || "workspace");
         const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
-        const models = p.model ? Array(count).fill(p.model) : undefined;
-        const roles = p.role ? Array(count).fill(p.role) : undefined;
-        await createWorkspace({ name, color, repo, harness, count, models, roles });
+        await createWorkspace({ name, color, repo, count, harnesses, roles, models, tag: p.tag || undefined });
         try { showToast("Spawned " + count + " pane(s) on " + name); } catch (_) {}
       } else if (p.op === "add_pane") {
-        if (!activeWs) { try { showToast("External add-pane: no active workspace"); } catch (_) {} return; }
-        const harness = p.harness || (workspaces[activeWs] && workspaces[activeWs].harness) || "claude";
+        // Target by id/tag when named; fall back to active only if nothing was named.
+        let wsId;
+        if (p.target_workspace) {
+          wsId = resolveExternalTarget(p.target_workspace);
+          if (!wsId) { try { showToast("External add-pane: workspace '" + p.target_workspace + "' not found"); } catch (_) {} return; }
+        } else {
+          wsId = activeWs;
+          if (!wsId) { try { showToast("External add-pane: no active workspace (name a target)"); } catch (_) {} return; }
+        }
+        const ws = workspaces[wsId];
+        if (ws && Array.isArray(ws.paneIds) && ws.paneIds.length >= EXTERNAL_WS_PANE_CEILING) {
+          try { showToast("External add-pane: workspace already at pane ceiling (" + EXTERNAL_WS_PANE_CEILING + ")"); } catch (_) {} return;
+        }
+        const harness = p.harness || (ws && ws.harness) || "claude";
+        const wsName = (ws && ws.name) || wsId;
         const ok = p.no_confirm ? true : await externalSpawnConfirm(
-          "GlikaAgents wants to ADD a pane to the active workspace",
-          "• harness: " + harness
+          "GlikaAgents wants to ADD a pane",
+          "• workspace: " + wsName + " (" + wsId + ")\n• harness: " + harness +
+          (p.role ? "\n• role: " + p.role : "")
         );
         if (!ok) { try { showToast("External add-pane declined"); } catch (_) {} return; }
-        await addAgentsToWorkspace(activeWs, { harness, count: 1, role: p.role || undefined });
-        try { showToast("Added a pane to the active workspace"); } catch (_) {}
+        await addAgentsToWorkspace(wsId, { harness, count: 1, role: p.role || undefined });
+        try { showToast("Added a pane to " + wsName); } catch (_) {}
       }
     } catch (err) {
       try { showToast("External spawn failed: " + err); } catch (_) {}

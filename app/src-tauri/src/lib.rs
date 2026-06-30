@@ -11,7 +11,8 @@ use agent_teams_core::{
 // 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
 // 06-03 Context Router: the structured payload + per-op timeout SSOT.
 use agent_teams_core::{
-    external_spawn_harness_allowed, op_external_orchestrator_allowed, op_external_spawn_allowed,
+    external_spawn_harness_allowed, external_spawn_role_allowed, op_external_orchestrator_allowed,
+    op_external_spawn_allowed,
     op_requires_mutations, op_timeout, read_mcp_config, response_code, socket_path,
     DispatchEntry, PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
     EXTERNAL_SPAWN_MAX_PANES,
@@ -5588,26 +5589,48 @@ fn audit_external_mutation(app: &tauri::AppHandle, req: &SocketRequest, peer_pid
     let st = app.state::<AppState>();
     let Some(parent) = st.state_root.parent() else { return };
     let path = parent.join("agent-teams-external-mutations.jsonl");
-    let (op, target, text): (&str, Option<String>, Option<String>) = match req {
-        SocketRequest::SendInput { id, text } => ("send_input", Some(id.clone()), Some(text.clone())),
-        SocketRequest::Broadcast { text } => ("broadcast", None, Some(text.clone())),
+    // `details` carries op-specific structured fields (per-pane role/model/count for spawns)
+    // so the forensic trail records the SECURITY-relevant role, not just harness×count.
+    let (op, target, text, details): (&str, Option<String>, Option<String>, serde_json::Value) = match req {
+        SocketRequest::SendInput { id, text } => ("send_input", Some(id.clone()), Some(text.clone()), serde_json::Value::Null),
+        SocketRequest::Broadcast { text } => ("broadcast", None, Some(text.clone()), serde_json::Value::Null),
         SocketRequest::Orchestrate { goal, dispatch } => (
             if *dispatch { "orchestrate_dispatch" } else { "orchestrate_preview" },
             None,
             Some(goal.clone()),
+            serde_json::Value::Null,
         ),
-        SocketRequest::Focus { id } => ("focus", Some(id.clone()), None),
-        SocketRequest::CreateWorkspace { repo, harness, count, .. } => (
-            "create_workspace",
-            Some(format!("{harness}×{count}")),
-            Some(repo.clone()),
-        ),
-        SocketRequest::AddPane { harness, .. } => (
+        SocketRequest::Focus { id } => ("focus", Some(id.clone()), None, serde_json::Value::Null),
+        SocketRequest::CreateWorkspace { repo, harness, count, role, model, panes, tag } => {
+            // Normalize to the effective per-pane list so the audit reflects what is spawned.
+            let groups: Vec<serde_json::Value> = if !panes.is_empty() {
+                panes.iter().map(|p| serde_json::json!({
+                    "harness": p.harness, "role": p.role, "model": p.model, "count": p.count,
+                })).collect()
+            } else {
+                vec![serde_json::json!({
+                    "harness": harness, "role": role, "model": model, "count": count,
+                })]
+            };
+            let total: u32 = if !panes.is_empty() {
+                panes.iter().map(|p| p.count.max(1)).sum()
+            } else {
+                *count
+            };
+            (
+                "create_workspace",
+                Some(format!("{total} pane(s)")),
+                Some(repo.clone()),
+                serde_json::json!({ "panes": groups, "pane_count": total, "tag": tag }),
+            )
+        }
+        SocketRequest::AddPane { harness, role, model, target_workspace } => (
             "add_pane",
-            harness.clone(),
+            target_workspace.clone(),
             None,
+            serde_json::json!({ "harness": harness, "role": role, "model": model }),
         ),
-        _ => ("other", None, None),
+        _ => ("other", None, None, serde_json::Value::Null),
     };
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5621,6 +5644,7 @@ fn audit_external_mutation(app: &tauri::AppHandle, req: &SocketRequest, peer_pid
         "op": op,
         "target": target,
         "text": text_snip,
+        "details": details,
     });
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         use std::io::Write;
@@ -6154,17 +6178,42 @@ fn handle_socket_request(
         // EMIT to the frontend (the only path that mints the wsId + renders the grid), which ALSO
         // pops a human confirm before spawning. Fire-and-ack: the wsId is minted async, so we
         // return SpawnRequested + the echoed tag; the brain re-lists to find its panes.
-        SocketRequest::CreateWorkspace { repo, harness, count, role, model, tag } => {
-            if !external_spawn_harness_allowed(&harness) {
-                return SocketResponse::err(
-                    response_code::BAD_REQUEST,
-                    "external spawn: harness not allowed (agent harnesses only; no bash/shell)",
-                );
+        SocketRequest::CreateWorkspace { repo, harness, count, role, model, panes, tag } => {
+            // Normalize: an explicit per-pane `panes` list OVERRIDES the scalar fields, so one
+            // op opens a mixed-harness/mixed-role team in ONE workspace. Empty panes → the
+            // legacy single homogeneous group (back-compat). Validate EVERY group before emit
+            // (all-or-nothing — never partial-spawn the valid prefix).
+            struct Group { harness: String, role: Option<String>, model: Option<String>, count: u32 }
+            let groups: Vec<Group> = if !panes.is_empty() {
+                panes
+                    .into_iter()
+                    .map(|p| Group { harness: p.harness, role: p.role, model: p.model, count: p.count.max(1) })
+                    .collect()
+            } else {
+                vec![Group { harness, role, model, count: count.max(1) }]
+            };
+            for g in &groups {
+                if !external_spawn_harness_allowed(&g.harness) {
+                    return SocketResponse::err(
+                        response_code::BAD_REQUEST,
+                        "external spawn: harness not allowed (agent harnesses only; no bash/shell)",
+                    );
+                }
+                if let Some(r) = g.role.as_deref() {
+                    if !external_spawn_role_allowed(r) {
+                        return SocketResponse::err(
+                            response_code::BAD_REQUEST,
+                            "external spawn: role not recognized (use a known agent role, or omit it)",
+                        );
+                    }
+                }
             }
-            if count == 0 || count > EXTERNAL_SPAWN_MAX_PANES {
+            // Cap on the SUM across all groups (never per-entry — N valid entries can't flood).
+            let total: u32 = groups.iter().map(|g| g.count).sum();
+            if total == 0 || total > EXTERNAL_SPAWN_MAX_PANES {
                 return SocketResponse::err(
                     response_code::BAD_REQUEST,
-                    "external spawn: count out of range (1..=4)",
+                    "external spawn: total panes out of range (1..=4 across all specs)",
                 );
             }
             let st = app.state::<AppState>();
@@ -6174,16 +6223,22 @@ fn handle_socket_request(
                     "external spawn: repo is not in the trusted-repos allowlist (trust it in Agent Teams first)",
                 );
             }
+            let panes_json: Vec<serde_json::Value> = groups
+                .iter()
+                .map(|g| serde_json::json!({
+                    "harness": g.harness, "role": g.role, "model": g.model, "count": g.count,
+                }))
+                .collect();
             let payload = serde_json::json!({
-                "op": "create_workspace", "repo": repo, "harness": harness,
-                "count": count, "role": role, "model": model, "tag": tag,
+                "op": "create_workspace", "repo": repo,
+                "panes": panes_json, "total": total, "tag": tag.clone(),
                 "no_confirm": cfg.external_spawn_no_confirm,
             });
             let _ = app.emit("external-spawn", payload);
             SocketResponse::ok("spawn requested — confirm in Agent Teams, then re-list workspaces to see it")
                 .with_data(SocketData::SpawnRequested { op: "create_workspace".into(), tag })
         }
-        SocketRequest::AddPane { harness, role, model } => {
+        SocketRequest::AddPane { harness, role, model, target_workspace } => {
             if let Some(h) = harness.as_deref() {
                 if !external_spawn_harness_allowed(h) {
                     return SocketResponse::err(
@@ -6192,8 +6247,17 @@ fn handle_socket_request(
                     );
                 }
             }
+            if let Some(r) = role.as_deref() {
+                if !external_spawn_role_allowed(r) {
+                    return SocketResponse::err(
+                        response_code::BAD_REQUEST,
+                        "external spawn: role not recognized (use a known agent role, or omit it)",
+                    );
+                }
+            }
             let payload = serde_json::json!({
                 "op": "add_pane", "harness": harness, "role": role, "model": model,
+                "target_workspace": target_workspace,
                 "no_confirm": cfg.external_spawn_no_confirm,
             });
             let _ = app.emit("external-spawn", payload);

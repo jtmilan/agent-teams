@@ -388,10 +388,21 @@ pub enum SocketRequest {
         role: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// #262 ext ATOMIC: a per-pane spec list. When NON-EMPTY it OVERRIDES the scalar
+        /// `harness`/`count`/`role`/`model` above, so a single op opens ONE workspace with a
+        /// mixed-harness / mixed-role team (e.g. 2 claude builders + 1 codex reviewer). The
+        /// app sums every spec's `count` against [`EXTERNAL_SPAWN_MAX_PANES`] and validates
+        /// EACH spec's harness + role before emitting (all-or-nothing — never partial-spawn).
+        /// Empty (the default) preserves the legacy scalar behaviour byte-for-byte on the wire.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        panes: Vec<PaneSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
     },
-    /// Add ONE pane to the frontend's ACTIVE workspace (same app-served event model).
+    /// Add ONE pane to a TARGET workspace (same app-served event model). `target_workspace`
+    /// names the destination by wsId OR by the `tag` stamped at create time; when absent the
+    /// app falls back to the frontend's ACTIVE workspace (legacy behaviour). Naming the target
+    /// removes the activeWs race that scattered panes across workspaces.
     AddPane {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         harness: Option<String>,
@@ -399,7 +410,31 @@ pub enum SocketRequest {
         role: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_workspace: Option<String>,
     },
+}
+
+/// One pane group in an atomic multi-pane [`SocketRequest::CreateWorkspace`] (#262 ext).
+/// `count` replicates this exact `(harness, role, model)` triple N times, so a mixed team is
+/// a short list — `[{claude, builder, x2}, {codex, reviewer, x1}]`. Every field is
+/// app-side re-validated (harness + role allowlists); `count` contributes to the SUMMED cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PaneSpec {
+    /// Harness wire string. App rejects anything outside [`external_spawn_harness_allowed`].
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Replication count for THIS spec. Default 1. The SUM across specs must be ≤ the cap.
+    #[serde(default = "pane_spec_count_default")]
+    pub count: u32,
+}
+
+fn pane_spec_count_default() -> u32 {
+    1
 }
 
 /// The wire SSOT for a Q4 [`SocketRequest::Spawn`] — constrained fields ONLY, never
@@ -680,6 +715,31 @@ pub fn external_spawn_harness_allowed(harness: &str) -> bool {
     matches!(
         harness.trim().to_ascii_lowercase().as_str(),
         "claude" | "cursor" | "codex" | "opencode" | "commandcode" | "cline"
+    )
+}
+
+/// External-spawn ROLE allowlist (pure → unit-tested). A role string sets a pane's persona
+/// AND (for `coordinator`) the privileged sidecar that passes the #262 coordinator gate — so
+/// an UNPARSEABLE role must be REJECTED, never silently dropped to "no role". This is the
+/// allowlist of the KNOWN [`core/roles`] variants (kept in sync with `AgentRole`); the
+/// operator has opted to permit `coordinator` on this path (their machine; pid-pin + audit +
+/// confirm are the backstops), so it is included. Case/space tolerant; unknown → false
+/// (fail closed). `None`/omitted role is fine — that means a plain pane with no persona.
+pub fn external_spawn_role_allowed(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "coordinator"
+            | "builder"
+            | "coder"
+            | "scout"
+            | "reviewer"
+            | "tester"
+            | "performance"
+            | "perf"
+            | "security"
+            | "db-migration"
+            | "dbmigration"
+            | "migration"
     )
 }
 
@@ -1904,14 +1964,14 @@ mod tests {
     #[test]
     fn op_external_spawn_subset_and_disjoint_from_control() {
         // Spawn subset = CreateWorkspace + AddPane ONLY.
-        assert!(op_external_spawn_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, tag: None }));
-        assert!(op_external_spawn_allowed(&SocketRequest::AddPane { harness: None, role: None, model: None }));
+        assert!(op_external_spawn_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, panes: vec![], tag: None }));
+        assert!(op_external_spawn_allowed(&SocketRequest::AddPane { harness: None, role: None, model: None, target_workspace: None }));
         // Control ops are NOT spawn ops (disjoint axes), and lifecycle/autonomous stay out.
         assert!(!op_external_spawn_allowed(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
         assert!(!op_external_spawn_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
         assert!(!op_external_spawn_allowed(&SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 }));
         // ...and the spawn ops are NOT in the control subset.
-        assert!(!op_external_orchestrator_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, tag: None }));
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, panes: vec![], tag: None }));
     }
 
     #[test]
@@ -1924,6 +1984,62 @@ mod tests {
         assert!(!external_spawn_harness_allowed("sh"));
         assert!(!external_spawn_harness_allowed("zsh"));
         assert!(!external_spawn_harness_allowed("")); // unknown → fail closed
+    }
+
+    #[test]
+    fn external_spawn_role_allowlist_known_roles_only() {
+        // All known core/roles variants (+ aliases) are accepted, case/space tolerant.
+        for r in [
+            "coordinator", "builder", "coder", "scout", "reviewer", "tester",
+            "performance", "perf", "security", "db-migration", "dbmigration", "migration",
+        ] {
+            assert!(external_spawn_role_allowed(r), "expected allowed: {r}");
+        }
+        assert!(external_spawn_role_allowed("  Coordinator  ")); // trim + case
+        // Operator opted to permit coordinator on this path (pid-pin + audit + confirm backstop).
+        assert!(external_spawn_role_allowed("coordinator"));
+        // Garbage / injection strings fail CLOSED — never silently dropped to "no role".
+        assert!(!external_spawn_role_allowed("root"));
+        assert!(!external_spawn_role_allowed("admin"));
+        assert!(!external_spawn_role_allowed("'; rm -rf /"));
+        assert!(!external_spawn_role_allowed(""));
+    }
+
+    #[test]
+    fn pane_spec_count_defaults_to_one() {
+        // A panes-spec without an explicit count deserializes to 1 (the replication default).
+        let p: PaneSpec = serde_json::from_str(r#"{"harness":"claude"}"#).unwrap();
+        assert_eq!(p.count, 1);
+        assert_eq!(p.harness, "claude");
+        assert!(p.role.is_none());
+    }
+
+    #[test]
+    fn create_workspace_panes_is_wire_additive() {
+        // A legacy scalar message (no `panes`) still round-trips, and `panes` defaults empty.
+        let legacy = r#"{"op":"create_workspace","repo":"/r","harness":"claude","count":2}"#;
+        let req: SocketRequest = serde_json::from_str(legacy).unwrap();
+        match req {
+            SocketRequest::CreateWorkspace { ref panes, count, .. } => {
+                assert!(panes.is_empty());
+                assert_eq!(count, 2);
+            }
+            _ => panic!("expected CreateWorkspace"),
+        }
+        // A panes message overrides the scalar shape.
+        let atomic = r#"{"op":"create_workspace","repo":"/r","harness":"claude","count":1,
+            "panes":[{"harness":"claude","role":"builder","count":2},
+                     {"harness":"codex","role":"reviewer"}]}"#;
+        let req: SocketRequest = serde_json::from_str(atomic).unwrap();
+        match req {
+            SocketRequest::CreateWorkspace { panes, .. } => {
+                assert_eq!(panes.len(), 2);
+                assert_eq!(panes[0].count, 2);
+                assert_eq!(panes[1].count, 1);
+                assert_eq!(panes[1].role.as_deref(), Some("reviewer"));
+            }
+            _ => panic!("expected CreateWorkspace"),
+        }
     }
 
     #[test]

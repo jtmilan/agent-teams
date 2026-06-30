@@ -166,22 +166,47 @@ pub struct OrchestrateArgs {
     pub dispatch: bool,
 }
 
+/// One pane group in an atomic `team_create_workspace` (#262 ext). `count` replicates this
+/// exact harness/role/model triple, so a mixed team is a short list:
+/// `[{harness:"claude",role:"builder",count:2},{harness:"codex",role:"reviewer"}]`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PaneSpecArg {
+    /// Harness wire string ("claude"/"cursor"/"codex"/"commandcode"/"opencode"/"cline"). NO bash/shell.
+    pub harness: String,
+    /// Optional role/persona for this pane group (e.g. "coordinator"/"reviewer"/"builder"/"tester").
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Optional per-pane model override (verbatim CLI model flag).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// How many panes of THIS spec to open. Default 1. The SUM across specs must be ≤ 4.
+    #[serde(default)]
+    pub count: Option<u32>,
+}
+
 /// Args for `team_create_workspace` (#262 ext: external visible-grid spawn).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateWorkspaceArgs {
     /// Absolute repo path the workspace's worktrees derive under. MUST be in the
     /// trusted-repos allowlist (the app rejects otherwise).
     pub repo: String,
+    /// PREFERRED for mixed teams: a per-pane spec list. When provided it OVERRIDES the scalar
+    /// harness/count/role/model below, opening ONE workspace with all the panes. Total panes
+    /// (sum of each spec's count) must be 1..=4. Example:
+    /// `[{"harness":"claude","role":"builder","count":2},{"harness":"codex","role":"reviewer"}]`.
+    #[serde(default)]
+    pub panes: Vec<PaneSpecArg>,
     /// Harness wire string ("claude"/"cursor"/"codex"/…). Default "claude". NO bash/shell.
+    /// Ignored when `panes` is provided.
     #[serde(default)]
     pub harness: Option<String>,
-    /// Panes to open. Default 1; the app caps to 1..=4.
+    /// Panes to open (homogeneous). Default 1; the app caps total to 1..=4. Ignored when `panes` is provided.
     #[serde(default)]
     pub count: Option<u32>,
-    /// Optional typed role for every pane.
+    /// Optional typed role for every pane (homogeneous). Ignored when `panes` is provided.
     #[serde(default)]
     pub role: Option<String>,
-    /// Optional per-pane model override (verbatim CLI model flag).
+    /// Optional per-pane model override (verbatim CLI model flag). Ignored when `panes` is provided.
     #[serde(default)]
     pub model: Option<String>,
     /// Optional correlation tag stamped into the workspace name so you can find YOUR
@@ -190,16 +215,21 @@ pub struct CreateWorkspaceArgs {
     pub tag: Option<String>,
 }
 
-/// Args for `team_add_pane` (add one pane to the ACTIVE workspace).
+/// Args for `team_add_pane` (add one pane to a TARGET workspace).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AddPaneArgs {
-    /// Harness for the new pane; default = the active workspace's harness. NO bash/shell.
+    /// Harness for the new pane; default = the target workspace's harness. NO bash/shell.
     #[serde(default)]
     pub harness: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Which workspace to add the pane to: a workspace id (wsNNNNN…) OR the `tag` you passed
+    /// to team_create_workspace. When omitted, adds to whatever workspace is currently ACTIVE
+    /// in the app (less reliable — prefer naming the target).
+    #[serde(default)]
+    pub target_workspace: Option<String>,
 }
 
 /// Args for `team_broadcast`. The operator's text, delivered VERBATIM to every live
