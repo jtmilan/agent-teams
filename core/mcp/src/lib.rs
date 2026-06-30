@@ -612,6 +612,23 @@ pub fn op_requires_mutations(req: &SocketRequest) -> bool {
     }
 }
 
+/// External-orchestrator op allowlist (pure → unit-tested). The NARROW subset of mutating
+/// ops a trusted EXTERNAL caller (e.g. GlikaAgents, opt-in + pid-pinned) may drive against
+/// the VISIBLE pane grid: prompt one pane, broadcast to all, orchestrate a goal (preview
+/// or dispatch), focus a pane. DELIBERATELY EXCLUDES `Handoff` / `Synthesize` / `Delegate`
+/// / `Spawn` / `Close` — those keep requiring a real Coordinator pane (Delegate also stays
+/// behind autonomy_ceiling + the delegate-live build). Scoping by OP, never by granting the
+/// Coordinator role, is what keeps the autonomous/lifecycle surface closed to externals.
+pub fn op_external_orchestrator_allowed(req: &SocketRequest) -> bool {
+    matches!(
+        req,
+        SocketRequest::SendInput { .. }
+            | SocketRequest::Broadcast { .. }
+            | SocketRequest::Orchestrate { .. }
+            | SocketRequest::Focus { .. }
+    )
+}
+
 /// MF-D ROUTING classifier (pure → unit-tested). `true` for the synthesis/orchestration
 /// ops (`Orchestrate`/`Broadcast`/`Handoff`/`Synthesize`/`Delegate`) that WRAP the in-app
 /// synthesizer (design §7) and are therefore NEVER served by the daemon — its accept loop
@@ -947,6 +964,20 @@ pub struct McpConfig {
     /// all? Default `false` — fail SAFE, never fail open.
     #[serde(default)]
     pub allow_mutations: bool,
+    /// EXTERNAL-ORCHESTRATOR gate (#262 unblock): when `true`, a trusted external caller
+    /// (not a Coordinator pane) may drive the NARROW visible-pane op subset
+    /// (`op_external_orchestrator_allowed`) over the UDS socket — ADDITIVE to the existing
+    /// coordinator path, never replacing it. Default `false` (fail safe). Meaningful ONLY
+    /// when the caller's pid ancestry resolves to `external_orchestrator_path` AND
+    /// `allow_mutations`/`send_input_enabled` are armed. Never opens Delegate/Spawn/lifecycle.
+    #[serde(default)]
+    pub allow_external_orchestrator: bool,
+    /// Absolute executable path of the authorized external orchestrator app (e.g. the
+    /// GlikaAgents binary). The UDS gate admits an external caller ONLY if the connecting
+    /// process's parent-pid ancestry includes a process whose executable path equals this
+    /// (kernel-reported, unforgeable). `None`/empty ⇒ no external caller is ever admitted.
+    #[serde(default)]
+    pub external_orchestrator_path: Option<String>,
     /// Transport gate: should the app BIND the opt-in loopback-HTTP listener
     /// (127.0.0.1 only, ephemeral port, Bearer + Origin/Host gated)? Default
     /// `false` — no listener, nothing reachable over TCP. Independent of
@@ -1106,7 +1137,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false, daemon_spawn: false, send_input_enabled: false }
+        Self { allow_mutations: false, allow_external_orchestrator: false, external_orchestrator_path: None, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false, daemon_spawn: false, send_input_enabled: false }
     }
 }
 
@@ -1767,6 +1798,21 @@ mod tests {
         assert!(op_requires_mutations(&SocketRequest::Delegate {
             parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1
         }));
+    }
+
+    #[test]
+    fn op_external_orchestrator_allowed_is_visible_pane_subset_only() {
+        // The trusted-external subset: prompt one pane / broadcast / orchestrate / focus.
+        assert!(op_external_orchestrator_allowed(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Broadcast { text: "t".into() }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Focus { id: "w".into() }));
+        // Autonomous / multi-hop / lifecycle are EXCLUDED — they stay coordinator-only.
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "i".into() }));
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 }));
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::ListLive));
     }
 
     #[test]

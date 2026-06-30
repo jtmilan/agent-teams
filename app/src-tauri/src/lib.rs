@@ -11,8 +11,9 @@ use agent_teams_core::{
 // 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
 // 06-03 Context Router: the structured payload + per-op timeout SSOT.
 use agent_teams_core::{
-    op_requires_mutations, op_timeout, read_mcp_config, response_code, socket_path, DispatchEntry,
-    PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
+    op_external_orchestrator_allowed, op_requires_mutations, op_timeout, read_mcp_config,
+    response_code, socket_path, DispatchEntry, PaneVerdictWire, SocketData, SocketRequest,
+    SocketResponse, SpawnSpec,
 };
 // 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
 // NO peer euid (macOS gives no clean TCP peer-cred), so the Bearer token + Host/Origin
@@ -5516,6 +5517,99 @@ fn caller_pane_role(app: &tauri::AppHandle, peer_pid: u32) -> Option<roles::Agen
     None
 }
 
+/// Absolute executable path of `pid` (macOS) via `proc_pidpath`. `None` on any error.
+/// Kernel-reported, unforgeable from an agent prompt (argv[0] tricks don't change it) —
+/// the load-bearing signal for pinning the authorized EXTERNAL orchestrator binary.
+#[cfg(all(unix, target_os = "macos"))]
+fn peer_exe_path(pid: u32) -> Option<String> {
+    const MAXSIZE: usize = 4096;
+    let mut buf = vec![0u8; MAXSIZE];
+    // SAFETY: proc_pidpath writes up to buf.len() bytes and returns the path length (>0) on
+    // success, <=0 on error; we own the buffer.
+    let n = unsafe {
+        libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32)
+    };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    String::from_utf8(buf).ok()
+}
+
+/// Whether the socket peer's pid ancestry includes the configured authorized external
+/// orchestrator executable (e.g. GlikaAgents). The external twin of `caller_pane_role`:
+/// walk parent-pid up to 32 hops and match each ancestor's `proc_pidpath` against
+/// `configured` (exact, non-empty). Unforgeable kernel identity, NOT a wire field. Fail
+/// closed: no config / no match / any error ⇒ false.
+#[cfg(all(unix, target_os = "macos"))]
+fn caller_is_external_orchestrator(peer_pid: u32, configured: Option<&str>) -> bool {
+    let want = match configured.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(w) => w,
+        None => return false,
+    };
+    let mut cur = peer_pid;
+    for _ in 0..32 {
+        if peer_exe_path(cur).as_deref() == Some(want) {
+            return true;
+        }
+        match parent_pid(cur) {
+            None => break,
+            Some(p) if p == cur || p == 0 => break,
+            Some(p) => cur = p,
+        }
+    }
+    false
+}
+#[cfg(not(all(unix, target_os = "macos")))]
+fn caller_is_external_orchestrator(_peer_pid: u32, _configured: Option<&str>) -> bool {
+    false
+}
+
+/// Pure admit decision (unit-tested) for the external-orchestrator path: ALL three must
+/// hold — operator opted in, the op is in the visible-pane subset, AND the caller's pid
+/// ancestry resolved to the authorized external binary. Default-OFF: any false ⇒ refuse.
+fn external_orchestrator_admit(allow_external: bool, op_allowed: bool, ancestry_match: bool) -> bool {
+    allow_external && op_allowed && ancestry_match
+}
+
+/// Append-only audit of every externally-driven mutation (the #18 run-log for the
+/// external-orchestrator path — the single forensic trail of what the external brain
+/// dispatched). Best-effort: a failed write never blocks the op. Sibling of the state
+/// root, mirroring the live registry / socket file placement.
+fn audit_external_mutation(app: &tauri::AppHandle, req: &SocketRequest, peer_pid: Option<u32>) {
+    let st = app.state::<AppState>();
+    let Some(parent) = st.state_root.parent() else { return };
+    let path = parent.join("agent-teams-external-mutations.jsonl");
+    let (op, target, text): (&str, Option<String>, Option<String>) = match req {
+        SocketRequest::SendInput { id, text } => ("send_input", Some(id.clone()), Some(text.clone())),
+        SocketRequest::Broadcast { text } => ("broadcast", None, Some(text.clone())),
+        SocketRequest::Orchestrate { goal, dispatch } => (
+            if *dispatch { "orchestrate_dispatch" } else { "orchestrate_preview" },
+            None,
+            Some(goal.clone()),
+        ),
+        SocketRequest::Focus { id } => ("focus", Some(id.clone()), None),
+        _ => ("other", None, None),
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let text_snip = text.map(|t| t.chars().take(200).collect::<String>());
+    let rec = serde_json::json!({
+        "ts": ts,
+        "source": "external_orchestrator",
+        "peer_pid": peer_pid,
+        "op": op,
+        "target": target,
+        "text": text_snip,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{rec}");
+    }
+}
+
 /// Raise + focus the main window and tell the frontend to select a workspace by id
 /// (06-02). Distinct from `raise_and_jump` (which jumps to the queue TOP): this
 /// focuses a SPECIFIC id via the `focus-workspace` event → main.js `setActive(id)`.
@@ -5893,6 +5987,7 @@ fn handle_socket_request(
     app: &tauri::AppHandle,
     req: SocketRequest,
     caller_role: Option<roles::AgentRole>,
+    peer_pid: Option<u32>,
 ) -> SocketResponse {
     // Capability gate (authoritative; absent/malformed config ⇒ off, fail safe). `SendInput`
     // (agent→agent PTY prompting) has its OWN narrow axis `send_input_enabled`, DECOUPLED from the
@@ -5928,10 +6023,29 @@ fn handle_socket_request(
     // Detach) stay role-ungated (euid-only). Gating the full mutating set (not just the 4
     // broadcast/prompt ops) closes the Synthesize/Delegate input-injection + spawn bypass.
     if op_requires_mutations(&req) && coordinator_gate(caller_role).is_err() {
-        return SocketResponse::err(
-            response_code::FORBIDDEN,
-            "coordinator-only: the calling pane is not an AgentRole::Coordinator",
-        );
+        // #262 UNBLOCK — trusted EXTERNAL orchestrator path (additive OR; coordinator panes
+        // are unaffected above). Admit a NON-pane caller for ONLY the visible-pane op subset
+        // (`op_external_orchestrator_allowed`) when (1) the operator opted in
+        // (`allow_external_orchestrator`, default OFF), (2) the op is in that subset, and
+        // (3) the caller's pid ancestry resolves to the configured authorized binary
+        // (kernel-reported, unforgeable). Delegate/Synthesize/Spawn stay refused (not in the
+        // subset) → autonomous-worker + lifecycle surface remains coordinator-only. UDS-only:
+        // the HTTP path passes peer_pid None → never admitted. Every admit is audited.
+        let ancestry_match = peer_pid
+            .map(|p| caller_is_external_orchestrator(p, cfg.external_orchestrator_path.as_deref()))
+            .unwrap_or(false);
+        if external_orchestrator_admit(
+            cfg.allow_external_orchestrator,
+            op_external_orchestrator_allowed(&req),
+            ancestry_match,
+        ) {
+            audit_external_mutation(app, &req, peer_pid);
+        } else {
+            return SocketResponse::err(
+                response_code::FORBIDDEN,
+                "coordinator-only: the calling pane is not an AgentRole::Coordinator",
+            );
+        }
     }
     match req {
         SocketRequest::SendInput { id, text } => {
@@ -10671,12 +10785,15 @@ fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::Uni
                         // closed (None ⇒ mutating ops refused) on any non-macOS target
                         // or unresolved peer.
                         #[cfg(target_os = "macos")]
-                        let caller_role =
-                            socket_peer_pid(&stream).and_then(|pid| caller_pane_role(app, pid));
+                        let peer_pid = socket_peer_pid(&stream);
+                        #[cfg(not(target_os = "macos"))]
+                        let peer_pid: Option<u32> = None;
+                        #[cfg(target_os = "macos")]
+                        let caller_role = peer_pid.and_then(|pid| caller_pane_role(app, pid));
                         #[cfg(not(target_os = "macos"))]
                         let caller_role: Option<roles::AgentRole> = None;
                         match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            handle_socket_request(app, req, caller_role)
+                            handle_socket_request(app, req, caller_role, peer_pid)
                         })) {
                             Ok(resp) => resp,
                             Err(payload) => {
@@ -10965,7 +11082,10 @@ fn serve_http_request(
             // the coordinator-only gate refuses mutating ops over HTTP (fail closed). The
             // loopback-HTTP path is for read/observability; pane-driven mutations come over
             // the UDS socket where the peer pid binds the caller to its pane.
-            let resp = handle_socket_request(app, parsed, None);
+            // HTTP transport: no Unix peer pid → caller_role None AND peer_pid None, so both
+            // the coordinator gate and the external-orchestrator path refuse mutating ops
+            // (external admission is UDS-only by construction). Fail closed.
+            let resp = handle_socket_request(app, parsed, None, None);
             let body = serde_json::to_string(&resp).unwrap_or_else(|_| {
                 r#"{"ok":false,"code":"INTERNAL","message":"serialize failed"}"#.to_string()
             });
@@ -15637,6 +15757,41 @@ mod socket_seam_tests {
         // An UNRESOLVED caller (external client / reparented dialer / untracked pane /
         // homogeneous role:None pane) is refused — fail closed, never fail open.
         assert!(coordinator_gate(None).is_err());
+    }
+
+    #[test]
+    fn external_orchestrator_admit_requires_all_three() {
+        // #262 unblock: admit ONLY when opted-in AND op-in-subset AND pid-ancestry matched.
+        assert!(external_orchestrator_admit(true, true, true));
+        // Any single gate off ⇒ refuse (default-OFF, fail closed).
+        assert!(!external_orchestrator_admit(false, true, true)); // not opted in
+        assert!(!external_orchestrator_admit(true, false, true)); // op not in subset (e.g. Delegate)
+        assert!(!external_orchestrator_admit(true, true, false)); // caller not the authorized binary
+        assert!(!external_orchestrator_admit(false, false, false));
+    }
+
+    #[test]
+    fn external_orchestrator_op_subset_excludes_delegate_and_lifecycle() {
+        use agent_teams_core::op_external_orchestrator_allowed as ext_ok;
+        // visible-pane control IS allowed
+        assert!(ext_ok(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(ext_ok(&SocketRequest::Broadcast { text: "y".into() }));
+        assert!(ext_ok(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
+        assert!(ext_ok(&SocketRequest::Focus { id: "w".into() }));
+        // autonomous / lifecycle / multi-hop stay coordinator-only (NOT external)
+        assert!(!ext_ok(&SocketRequest::Delegate {
+            parent_id: "p".into(),
+            goal: "g".into(),
+            max_workers: 1,
+            depth: 1,
+        }));
+        assert!(!ext_ok(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
+        assert!(!ext_ok(&SocketRequest::Handoff {
+            from: "a".into(),
+            to: "b".into(),
+            instruction: "i".into(),
+        }));
+        assert!(!ext_ok(&SocketRequest::ListLive));
     }
 
     #[test]
