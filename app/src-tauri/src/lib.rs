@@ -5922,16 +5922,12 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
             ..Default::default()
         })
         .collect();
-    let dispatched_ids: Vec<String> = with_report.iter().map(|d| d.id.clone()).collect();
     // Persist the CLEAN planned prompts (from `to_write`, pre report-path-append) so the PRD
     // fan-in can record what each pane was ASKED, not only what it reported back.
     let plan: Vec<PlanEntry> = to_write
         .iter()
         .map(|d| PlanEntry { id: d.id.clone(), role: d.role.clone(), task: d.task.clone() })
         .collect();
-    // Manifest = the authoritative dispatched-id set `team_synthesize` fans in (atomic write).
-    // Persist the goal too; no planner prompt on the headless path (delegate doesn't plan roles).
-    let _ = bridge_write_manifest(run_dir_str.clone(), dispatched_ids, Some(plan), Some(goal.to_string()), None);
     // A task that fails normalize (interior newline / control char) is folded into `skipped`,
     // never silently dropped (send_to_panes' contract).
     let (targets, dropped) = partition_normalizable(&with_report);
@@ -5940,6 +5936,13 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
         _ => (Vec::new(), Vec::new()),
     };
     skipped.extend(dropped);
+    // Manifest = the authoritative dispatched-id set `team_synthesize` fans in (atomic write).
+    // Built from the panes ACTUALLY sent (post normalize-partition + send), NOT the pre-send
+    // planned set: a dropped/skipped pane never wrote a `<id>.md`, so listing it would make it a
+    // permanent `missing` verdict — and a misleading 404 for any reader (incl. a brain reading
+    // a pane's report). Only panes that received the task can produce a report. Persist the goal
+    // too; no planner prompt on the headless path (delegate doesn't plan roles).
+    let _ = bridge_write_manifest(run_dir_str.clone(), sent.clone(), Some(plan), Some(goal.to_string()), None);
     SocketResponse::ok(format!(
         "dispatched {} task(s) — fan in with team_synthesize{{dir:\"{}\"}}",
         sent.len(),

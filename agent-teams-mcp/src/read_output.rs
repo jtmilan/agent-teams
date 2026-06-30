@@ -1,0 +1,443 @@
+//! `team_read_output` — read a pane's produced OUTPUT (its report / transcript),
+//! the missing read primitive an orchestrating brain needs to "go read what p4
+//! produced". Always-on (registered in the base read router, like `team_get_queue`):
+//! pure, ungated local file I/O over artifacts the user already produced on disk.
+//!
+//! ## Why this exists
+//! The read tools (`team_get_queue` / `get_workspace`) expose STATUS rows only —
+//! `{id, harness, state, reason, …}` — never the text a pane produced. An external
+//! brain that wanted a pane's report had no tool, so it GUESSED a filesystem path and
+//! 404'd (it hallucinated `agent-team/s-orchestrate` for the real single segment
+//! `agent-teams-orchestrate`). This tool closes that gap: the caller passes a PANE ID
+//! and the SERVER resolves the source — the brain never constructs a path.
+//!
+//! ## Safe-read contract (the security posture for this NEW exfil surface)
+//! - **id-in, server-resolves-path.** Validate with [`validate_spawn_id`] (rejects
+//!   `..` / `/` / `\` / whitespace; len-capped) → traversal is structurally
+//!   impossible. A raw filesystem path from the caller is NEVER accepted.
+//! - **Confined to AT-controlled artifacts.** Only the orchestrate/bridge `<id>.md`
+//!   reports and the pane's OWN harness transcript — never arbitrary repo files.
+//! - **Tail-capped.** `max_bytes` clamped server-side; the newest tail is returned
+//!   with a `truncated` flag.
+//! - **Audited.** Every read appends `{ts,op,id,source,bytes}` (NOT the content) to
+//!   `agent-teams-external-reads.jsonl` (sibling of the state root), best-effort.
+//!
+//! ## Source precedence (per the harness-output investigation, 2026-06-30)
+//! 1. **orchestrate/bridge report** `<run_dir>/<id>.md` — harness-agnostic, the
+//!    cleanest "what this pane produced"; the primary answer to "give me p4's report".
+//! 2. **claude transcript** `~/.claude/projects/*<id>/<session>.jsonl` — for claude
+//!    panes when no report exists (the pane id is embedded verbatim in the encoded
+//!    worktree dir name, so it is locatable without a session id).
+//! 3. **honest "none"** — interactive cursor/codex/commandcode/opencode/cline panes do
+//!    NOT persist a readable transcript on disk; say so rather than fabricate.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use agent_teams_core::{read_registry, validate_spawn_id};
+
+/// Default + hard cap on returned content bytes (the newest tail is kept).
+const DEFAULT_MAX_BYTES: usize = 65_536;
+const HARD_MAX_BYTES: usize = 262_144;
+
+/// Arguments for `team_read_output`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReadOutputArgs {
+    /// The FULL pane id, e.g. `ws50144x0-p4` (matches `QueueRow.id` / the live
+    /// registry). NOT a short `p4`, and NOT a filesystem path — the server resolves
+    /// the source from this id.
+    pub id: String,
+    /// Max bytes of content to return (default 65536, clamped to 262144). When the
+    /// artifact is larger, the NEWEST tail is returned and `truncated` is true.
+    pub max_bytes: Option<u32>,
+}
+
+/// Output of `team_read_output`. Object-rooted (MCP `outputSchema` requires a root
+/// object).
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct PaneOutputResult {
+    /// The pane id that was requested (echoed back).
+    pub id: String,
+    /// The pane's harness from the live registry (`claude`/`cursor`/…), if known.
+    pub harness: Option<String>,
+    /// Where the content came from: `orchestrate_report` | `claude_transcript` | `none`.
+    pub source: String,
+    /// Absolute path of the artifact read, if any.
+    pub path: Option<String>,
+    /// The content (a tail of at most `max_bytes`), if any was found.
+    pub content: Option<String>,
+    /// True when the artifact was larger than the cap and only its tail is returned.
+    pub truncated: bool,
+    /// Human-readable explanation when `source == "none"` (or the id is invalid) —
+    /// tells the brain WHY there's nothing and what to do instead.
+    pub note: Option<String>,
+}
+
+/// Resolve a pane id to its produced output, applying the safe-read contract.
+/// Read-only and best-effort: any IO failure degrades to a `source:"none"` result
+/// with a note rather than an error, so the brain always gets a usable answer.
+pub fn resolve(state_dir: &Path, id: &str, max_bytes: Option<u32>) -> PaneOutputResult {
+    let cap = (max_bytes.map(|m| m as usize).unwrap_or(DEFAULT_MAX_BYTES)).min(HARD_MAX_BYTES);
+
+    if !validate_spawn_id(id) {
+        return PaneOutputResult {
+            id: id.to_string(),
+            harness: None,
+            source: "none".into(),
+            path: None,
+            content: None,
+            truncated: false,
+            note: Some(
+                "invalid pane id — pass the FULL id like \"ws50144x0-p4\" (only \
+                 [A-Za-z0-9_-]; never a filesystem path)"
+                    .into(),
+            ),
+        };
+    }
+
+    let (harness, repo) = registry_lookup(state_dir, id);
+
+    // 1) orchestrate/bridge report — harness-agnostic, the primary "what p4 produced".
+    if let Some((path, body)) = newest_report_md(state_dir, repo.as_deref(), id) {
+        let (content, truncated) = tail_to(&body, cap);
+        audit_read(state_dir, id, content.len(), "orchestrate_report");
+        return PaneOutputResult {
+            id: id.to_string(),
+            harness,
+            source: "orchestrate_report".into(),
+            path: Some(path),
+            content: Some(content),
+            truncated,
+            note: None,
+        };
+    }
+
+    // 2) claude transcript — the pane's own conversation (claude panes only).
+    if harness.as_deref() == Some("claude") {
+        if let Some((path, body)) = newest_claude_transcript(id) {
+            let text = extract_claude_text(&body);
+            let (content, truncated) = tail_to(&text, cap);
+            audit_read(state_dir, id, content.len(), "claude_transcript");
+            return PaneOutputResult {
+                id: id.to_string(),
+                harness,
+                source: "claude_transcript".into(),
+                path: Some(path),
+                content: Some(content),
+                truncated,
+                note: None,
+            };
+        }
+    }
+
+    // 3) honest "none" — say what isn't readable and why.
+    let note = match harness.as_deref() {
+        Some("claude") => format!(
+            "No orchestrate report and no Claude transcript found for {id} yet — the pane \
+             may not have produced output, or wasn't dispatched a report task."
+        ),
+        Some(h) => format!(
+            "No durable report for {id} (harness={h}). Interactive {h} panes don't persist a \
+             readable transcript on disk — ask the pane to write a report via team_orchestrate, \
+             or read it live in the Agent Teams app."
+        ),
+        None => format!(
+            "Pane {id} is not in the live registry and has no report on disk — check the id \
+             (list panes with team_get_queue)."
+        ),
+    };
+    audit_read(state_dir, id, 0, "none");
+    PaneOutputResult {
+        id: id.to_string(),
+        harness,
+        source: "none".into(),
+        path: None,
+        content: None,
+        truncated: false,
+        note: Some(note),
+    }
+}
+
+/// Look up `(harness, repo)` for a pane id from the live registry. `(None, None)` when
+/// the registry is absent/malformed or the id isn't live.
+fn registry_lookup(state_dir: &Path, id: &str) -> (Option<String>, Option<String>) {
+    if let Some(reg) = read_registry(state_dir) {
+        if let Some(ws) = reg.workspaces.iter().find(|w| w.id == id) {
+            return (ws.harness.clone(), ws.repo.clone());
+        }
+    }
+    (None, None)
+}
+
+/// Find the newest `<id>.md` report across the orchestrate/bridge run dirs. The
+/// orchestrate dir is the hardcoded single segment `agent-teams-orchestrate` directly
+/// under the state root's parent (NOT dev/prod-suffixed); bridge runs live under
+/// `agent-teams-bridge/` and, when a repo is known, `<repo>/bridge/`.
+fn newest_report_md(state_dir: &Path, repo: Option<&str>, id: &str) -> Option<(String, String)> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = state_dir.parent() {
+        roots.push(parent.join("agent-teams-orchestrate"));
+        roots.push(parent.join("agent-teams-bridge"));
+    }
+    if let Some(r) = repo {
+        roots.push(Path::new(r).join("bridge"));
+    }
+
+    let fname = format!("{id}.md");
+    let mut best: Option<(PathBuf, SystemTime)> = None;
+    for root in roots {
+        let run_dirs = match fs::read_dir(&root) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for run in run_dirs.flatten() {
+            let candidate = run.path().join(&fname);
+            if let Ok(md) = fs::metadata(&candidate) {
+                if md.is_file() && md.len() > 0 {
+                    let mt = md.modified().unwrap_or(UNIX_EPOCH);
+                    if best.as_ref().map_or(true, |(_, bt)| mt > *bt) {
+                        best = Some((candidate, mt));
+                    }
+                }
+            }
+        }
+    }
+
+    let (path, _) = best?;
+    let body = fs::read_to_string(&path).ok()?;
+    Some((path.to_string_lossy().into_owned(), body))
+}
+
+/// Locate the newest Claude transcript JSONL for a pane: the encoded worktree dir
+/// under `~/.claude/projects/` ends with the pane id (the worktree cwd is
+/// `<repo>/.agent-teams-worktrees/<id>`, and the encoder replaces `/`+`.` with `-`).
+/// Matching on the suffix avoids `p4` colliding with `p40`.
+fn newest_claude_transcript(id: &str) -> Option<(String, String)> {
+    let home = std::env::var_os("HOME")?;
+    let projects = Path::new(&home).join(".claude").join("projects");
+    let entries = fs::read_dir(&projects).ok()?;
+
+    let mut best: Option<(PathBuf, SystemTime)> = None;
+    for proj in entries.flatten() {
+        let pname = proj.file_name();
+        if !pname.to_string_lossy().ends_with(id) {
+            continue;
+        }
+        let jsonls = match fs::read_dir(proj.path()) {
+            Ok(j) => j,
+            Err(_) => continue,
+        };
+        for f in jsonls.flatten() {
+            let fp = f.path();
+            if fp.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if let Ok(md) = f.metadata() {
+                let mt = md.modified().unwrap_or(UNIX_EPOCH);
+                if best.as_ref().map_or(true, |(_, bt)| mt > *bt) {
+                    best = Some((fp, mt));
+                }
+            }
+        }
+    }
+
+    let (path, _) = best?;
+    let body = fs::read_to_string(&path).ok()?;
+    Some((path.to_string_lossy().into_owned(), body))
+}
+
+/// Render a Claude transcript JSONL into readable `[role] text` lines, keeping only
+/// user/assistant text blocks (drops tool-call/result noise). Defensive: any line that
+/// doesn't parse is skipped.
+fn extract_claude_text(jsonl: &str) -> String {
+    let mut out = String::new();
+    for line in jsonl.lines() {
+        let v: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let role = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let text = match v.pointer("/message/content") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()).map(str::to_string))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        if !text.trim().is_empty() {
+            out.push('[');
+            out.push_str(role);
+            out.push_str("] ");
+            out.push_str(text.trim());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Keep at most `cap` bytes from the END (most recent) of `s`, aligned to a char
+/// boundary. Returns `(tail, truncated)`.
+fn tail_to(s: &str, cap: usize) -> (String, bool) {
+    if s.len() <= cap {
+        return (s.to_string(), false);
+    }
+    let mut start = s.len() - cap;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    (s[start..].to_string(), true)
+}
+
+/// Append a best-effort read-audit line (id + size + source, NEVER the content) to
+/// `agent-teams-external-reads.jsonl` beside the state root. A failed write never
+/// blocks the read.
+fn audit_read(state_dir: &Path, id: &str, bytes: usize, source: &str) {
+    let _ = (|| -> Option<()> {
+        let parent = state_dir.parent()?;
+        let path = parent.join("agent-teams-external-reads.jsonl");
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+        let line = serde_json::json!({
+            "ts": ts,
+            "op": "read_output",
+            "id": id,
+            "source": source,
+            "bytes": bytes,
+        })
+        .to_string();
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
+        f.write_all(line.as_bytes()).ok()?;
+        f.write_all(b"\n").ok()?;
+        Some(())
+    })();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_root(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "at-mcp-readout-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn invalid_id_is_rejected_without_io() {
+        let state = unique_root("badid").join("state");
+        for bad in ["../escape", "/etc/passwd", "ws..-p0", "a b", ""] {
+            let r = resolve(&state, bad, None);
+            assert_eq!(r.source, "none", "{bad:?} must not resolve");
+            assert!(r.content.is_none());
+            assert!(
+                r.note.as_deref().unwrap_or("").contains("invalid pane id"),
+                "{bad:?} → note should flag the id: {:?}",
+                r.note
+            );
+        }
+    }
+
+    #[test]
+    fn tail_to_caps_on_char_boundary() {
+        let (whole, trunc) = tail_to("hello", 10);
+        assert_eq!(whole, "hello");
+        assert!(!trunc, "under cap → not truncated");
+
+        let (tail, trunc) = tail_to("abcdefghij", 4);
+        assert_eq!(tail, "ghij", "keeps the newest 4 bytes");
+        assert!(trunc);
+
+        // Multibyte: 'é' is 2 bytes; a cap that would split it slides forward to a boundary.
+        let s = "aébc"; // bytes: a(1) é(2) b(1) c(1) = 5
+        let (tail, trunc) = tail_to(s, 3);
+        assert!(trunc);
+        assert!(s.ends_with(&tail), "tail is a valid suffix: {tail:?}");
+        assert!(tail.is_char_boundary(0));
+    }
+
+    #[test]
+    fn extract_claude_text_keeps_user_assistant_text_only() {
+        let jsonl = [
+            r#"{"type":"user","message":{"content":"hi there"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"},{"type":"tool_use","name":"Read"}]}}"#,
+            r#"{"type":"summary","message":{"content":[{"type":"text","text":"IGNORED"}]}}"#,
+            "not json at all",
+        ]
+        .join("\n");
+        let out = extract_claude_text(&jsonl);
+        assert!(out.contains("[user] hi there"));
+        assert!(out.contains("[assistant] hello"));
+        assert!(!out.contains("IGNORED"), "non user/assistant roles dropped");
+        assert!(!out.contains("tool_use"), "tool blocks dropped");
+    }
+
+    #[test]
+    fn resolve_finds_newest_orchestrate_report() {
+        let root = unique_root("report");
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let id = "ws9-p4";
+
+        // older report
+        let old = root.join("agent-teams-orchestrate").join("run-1");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join(format!("{id}.md")), "OLD report").unwrap();
+        // newer report (written second → newer mtime)
+        let new = root.join("agent-teams-orchestrate").join("run-2");
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join(format!("{id}.md")), "# Coordinator Status\nNEW report body").unwrap();
+
+        let r = resolve(&state, id, None);
+        assert_eq!(r.source, "orchestrate_report");
+        assert!(r.content.as_deref().unwrap().contains("NEW report body"));
+        assert!(r.path.as_deref().unwrap().contains("run-2"), "newest run wins");
+        assert!(!r.truncated);
+
+        // the read was audited (id + source, not content)
+        let audit = fs::read_to_string(root.join("agent-teams-external-reads.jsonl")).unwrap();
+        assert!(audit.contains("\"op\":\"read_output\""));
+        assert!(audit.contains(id));
+        assert!(!audit.contains("NEW report body"), "audit must NOT carry content");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_honest_none_for_state_blind_harness() {
+        let root = unique_root("blind");
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let id = "ws9-p2";
+
+        // a live registry that says this pane is a cursor pane, but no report on disk
+        let reg = serde_json::json!({
+            "schema": 1,
+            "workspaces": [ { "id": id, "harness": "cursor", "repo": "/tmp/none" } ]
+        });
+        fs::write(root.join("agent-teams-live.json"), reg.to_string()).unwrap();
+
+        let r = resolve(&state, id, None);
+        assert_eq!(r.source, "none");
+        assert_eq!(r.harness.as_deref(), Some("cursor"));
+        assert!(r.content.is_none());
+        let note = r.note.unwrap();
+        assert!(note.contains("cursor"), "names the harness: {note}");
+        assert!(note.contains("team_orchestrate"), "tells the brain what to do: {note}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

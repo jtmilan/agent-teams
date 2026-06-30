@@ -49,6 +49,12 @@ use agent_teams_core::{compute_queue, list_workspaces, read_registry, QueueRow};
 #[cfg(feature = "phase-b-mutations")]
 mod phase_b;
 
+/// `team_read_output` — read a pane's produced report/transcript off disk. ALWAYS-ON
+/// (registered in the base read router), ungated local file I/O. The caller passes a
+/// pane id; the server resolves the source (orchestrate `.md` → claude transcript →
+/// honest "none"). See the module header for the safe-read contract.
+mod read_output;
+
 /// PHASE 10 — Mem-1 BridgeMemory note tools (ungated, inert-first). Compiled only
 /// under `--features memory-notes`; a separate `memory_tool_router` merged in `new()`.
 #[cfg(feature = "memory-notes")]
@@ -222,6 +228,27 @@ impl TeamServer {
             .find(|row| row.id == id);
         Ok(Json(WorkspaceResult { workspace }))
     }
+
+    #[tool(
+        name = "team_read_output",
+        description = "Read the OUTPUT a pane produced — its report or transcript, the \
+            answer to 'go read what p4 wrote'. Pass the FULL pane id (e.g. \
+            \"ws50144x0-p4\" as it appears in team_get_queue) — NOT a short 'p4', and \
+            NOT a filesystem path; the server resolves the source from the id and reads \
+            only Agent-Teams-controlled artifacts. Source precedence: (1) the \
+            orchestrate/bridge <id>.md report (harness-agnostic — what a dispatched pane \
+            wrote); (2) for claude panes, the pane's own transcript; (3) otherwise a \
+            'none' result with a note (interactive cursor/codex/etc. panes don't persist \
+            a readable transcript on disk). Returns {id, harness, source, path, content, \
+            truncated, note}; content is the newest tail capped at max_bytes (default \
+            65536). Read-only, ungated; every read is audited (id+size, not content)."
+    )]
+    async fn team_read_output(
+        &self,
+        Parameters(args): Parameters<read_output::ReadOutputArgs>,
+    ) -> Result<Json<read_output::PaneOutputResult>, ErrorData> {
+        Ok(Json(read_output::resolve(&self.state_dir, &args.id, args.max_bytes)))
+    }
 }
 
 // ───────────── Developer-guide prompt (Phase 13 / D52) ──────────────────────────
@@ -262,7 +289,12 @@ Order: needs_human (approval/question) first, then turn_end > rate_limit, tie-br
 wait (smallest 'since').\n\
 - list_workspaces -> all discovered workspace ids (any dir with an events.jsonl), sorted. Pure \
 on-disk discovery; it can disagree with the live queue by design (the app-down introspection tool).\n\
-- get_workspace {id} -> that workspace's current queue row, or null.\n\n\
+- get_workspace {id} -> that workspace's current queue row, or null.\n\
+- team_read_output {id, max_bytes?} -> the OUTPUT a pane produced (its report/transcript), \
+NOT just status. Pass the FULL pane id; the server resolves the source (orchestrate <id>.md \
+report first, then a claude pane's transcript) and reads only AT-controlled artifacts — you \
+NEVER pass a path. {source, path, content, truncated, note}; source='none' (with a note) when \
+the harness keeps no on-disk transcript.\n\n\
 RESOURCES (mirror the tools): team://queue, team://workspaces, team://workspace/{id}.\n\n\
 APP-UP vs APP-DOWN: when the Agent Teams app is running, team_get_queue / get_workspace reflect the \
 LIVE set; when it is down they fall back to the discovered on-disk superset (which may include stale \
