@@ -166,6 +166,42 @@ pub struct OrchestrateArgs {
     pub dispatch: bool,
 }
 
+/// Args for `team_create_workspace` (#262 ext: external visible-grid spawn).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateWorkspaceArgs {
+    /// Absolute repo path the workspace's worktrees derive under. MUST be in the
+    /// trusted-repos allowlist (the app rejects otherwise).
+    pub repo: String,
+    /// Harness wire string ("claude"/"cursor"/"codex"/…). Default "claude". NO bash/shell.
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// Panes to open. Default 1; the app caps to 1..=4.
+    #[serde(default)]
+    pub count: Option<u32>,
+    /// Optional typed role for every pane.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Optional per-pane model override (verbatim CLI model flag).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional correlation tag stamped into the workspace name so you can find YOUR
+    /// new workspace on a subsequent list_workspaces (the spawn reply is async).
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
+/// Args for `team_add_pane` (add one pane to the ACTIVE workspace).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AddPaneArgs {
+    /// Harness for the new pane; default = the active workspace's harness. NO bash/shell.
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
 /// Args for `team_broadcast`. The operator's text, delivered VERBATIM to every live
 /// pane (Model A — never an auto-approve).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

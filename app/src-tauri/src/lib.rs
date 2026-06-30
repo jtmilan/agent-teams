@@ -11,9 +11,10 @@ use agent_teams_core::{
 // 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
 // 06-03 Context Router: the structured payload + per-op timeout SSOT.
 use agent_teams_core::{
-    op_external_orchestrator_allowed, op_requires_mutations, op_timeout, read_mcp_config,
-    response_code, socket_path, DispatchEntry, PaneVerdictWire, SocketData, SocketRequest,
-    SocketResponse, SpawnSpec,
+    external_spawn_harness_allowed, op_external_orchestrator_allowed, op_external_spawn_allowed,
+    op_requires_mutations, op_timeout, read_mcp_config, response_code, socket_path,
+    DispatchEntry, PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
+    EXTERNAL_SPAWN_MAX_PANES,
 };
 // 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
 // NO peer euid (macOS gives no clean TCP peer-cred), so the Bearer token + Host/Origin
@@ -5572,6 +5573,13 @@ fn external_orchestrator_admit(allow_external: bool, op_allowed: bool, ancestry_
     allow_external && op_allowed && ancestry_match
 }
 
+/// Pure admit decision (unit-tested) for the external-SPAWN path — a SEPARATE axis from
+/// `external_orchestrator_admit`: all three must hold (its own `allow_external_spawn` opt-in,
+/// op in the spawn subset, AND the caller pid-pinned to the authorized binary). Default-OFF.
+fn external_spawn_admit(allow_external_spawn: bool, op_allowed: bool, ancestry_match: bool) -> bool {
+    allow_external_spawn && op_allowed && ancestry_match
+}
+
 /// Append-only audit of every externally-driven mutation (the #18 run-log for the
 /// external-orchestrator path — the single forensic trail of what the external brain
 /// dispatched). Best-effort: a failed write never blocks the op. Sibling of the state
@@ -5589,6 +5597,16 @@ fn audit_external_mutation(app: &tauri::AppHandle, req: &SocketRequest, peer_pid
             Some(goal.clone()),
         ),
         SocketRequest::Focus { id } => ("focus", Some(id.clone()), None),
+        SocketRequest::CreateWorkspace { repo, harness, count, .. } => (
+            "create_workspace",
+            Some(format!("{harness}×{count}")),
+            Some(repo.clone()),
+        ),
+        SocketRequest::AddPane { harness, .. } => (
+            "add_pane",
+            harness.clone(),
+            None,
+        ),
         _ => ("other", None, None),
     };
     let ts = std::time::SystemTime::now()
@@ -6034,11 +6052,21 @@ fn handle_socket_request(
         let ancestry_match = peer_pid
             .map(|p| caller_is_external_orchestrator(p, cfg.external_orchestrator_path.as_deref()))
             .unwrap_or(false);
-        if external_orchestrator_admit(
+        // Two SEPARATE external axes, both pid-pinned, both default-OFF: CONTROL of visible
+        // panes (`allow_external_orchestrator`) and CREATION of visible panes
+        // (`allow_external_spawn`). Spawn is gated on its own op-subset + flag so it can't ride
+        // the control opt-in. WHAT-validation for spawn (trusted repo, harness allowlist, count
+        // cap) happens in the CreateWorkspace/AddPane arms below — this only answers WHO.
+        let admitted = external_orchestrator_admit(
             cfg.allow_external_orchestrator,
             op_external_orchestrator_allowed(&req),
             ancestry_match,
-        ) {
+        ) || external_spawn_admit(
+            cfg.allow_external_spawn,
+            op_external_spawn_allowed(&req),
+            ancestry_match,
+        );
+        if admitted {
             audit_external_mutation(app, &req, peer_pid);
         } else {
             return SocketResponse::err(
@@ -6118,6 +6146,58 @@ fn handle_socket_request(
             response_code::BAD_REQUEST,
             "daemon-spawn op is served by the daemon, not the app socket",
         ),
+
+        // #262 ext: EXTERNAL visible-grid spawn. Already WHO-gated above (external_spawn_admit:
+        // allow_external_spawn + pid-pin). Here we enforce WHAT — the validations the GUI gets
+        // for free from a human at a folder-picker/dropdown but an external+LLM caller does not:
+        // harness allowlist (NO bash/shell), per-request count cap, trusted-repo allowlist. Then
+        // EMIT to the frontend (the only path that mints the wsId + renders the grid), which ALSO
+        // pops a human confirm before spawning. Fire-and-ack: the wsId is minted async, so we
+        // return SpawnRequested + the echoed tag; the brain re-lists to find its panes.
+        SocketRequest::CreateWorkspace { repo, harness, count, role, model, tag } => {
+            if !external_spawn_harness_allowed(&harness) {
+                return SocketResponse::err(
+                    response_code::BAD_REQUEST,
+                    "external spawn: harness not allowed (agent harnesses only; no bash/shell)",
+                );
+            }
+            if count == 0 || count > EXTERNAL_SPAWN_MAX_PANES {
+                return SocketResponse::err(
+                    response_code::BAD_REQUEST,
+                    "external spawn: count out of range (1..=4)",
+                );
+            }
+            let st = app.state::<AppState>();
+            if !is_trusted_repo(&trusted_repos_path(&st.state_root), std::path::Path::new(&repo)) {
+                return SocketResponse::err(
+                    response_code::FORBIDDEN,
+                    "external spawn: repo is not in the trusted-repos allowlist (trust it in Agent Teams first)",
+                );
+            }
+            let payload = serde_json::json!({
+                "op": "create_workspace", "repo": repo, "harness": harness,
+                "count": count, "role": role, "model": model, "tag": tag,
+            });
+            let _ = app.emit("external-spawn", payload);
+            SocketResponse::ok("spawn requested — confirm in Agent Teams, then re-list workspaces to see it")
+                .with_data(SocketData::SpawnRequested { op: "create_workspace".into(), tag })
+        }
+        SocketRequest::AddPane { harness, role, model } => {
+            if let Some(h) = harness.as_deref() {
+                if !external_spawn_harness_allowed(h) {
+                    return SocketResponse::err(
+                        response_code::BAD_REQUEST,
+                        "external spawn: harness not allowed (agent harnesses only; no bash/shell)",
+                    );
+                }
+            }
+            let payload = serde_json::json!({
+                "op": "add_pane", "harness": harness, "role": role, "model": model,
+            });
+            let _ = app.emit("external-spawn", payload);
+            SocketResponse::ok("pane spawn requested — confirm in Agent Teams, then re-list workspaces to see it")
+                .with_data(SocketData::SpawnRequested { op: "add_pane".into(), tag: None })
+        }
     }
 }
 
@@ -15768,6 +15848,15 @@ mod socket_seam_tests {
         assert!(!external_orchestrator_admit(true, false, true)); // op not in subset (e.g. Delegate)
         assert!(!external_orchestrator_admit(true, true, false)); // caller not the authorized binary
         assert!(!external_orchestrator_admit(false, false, false));
+    }
+
+    #[test]
+    fn external_spawn_admit_is_its_own_axis_all_three_required() {
+        // Spawn admit is a SEPARATE flag from orchestrator — all three still required.
+        assert!(external_spawn_admit(true, true, true));
+        assert!(!external_spawn_admit(false, true, true)); // allow_external_spawn off
+        assert!(!external_spawn_admit(true, false, true)); // op not a spawn op
+        assert!(!external_spawn_admit(true, true, false)); // not pid-pinned
     }
 
     #[test]

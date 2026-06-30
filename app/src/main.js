@@ -7549,6 +7549,46 @@ if (tauriEvent && tauriEvent.listen) {
   });
 }
 
+// #262 ext: EXTERNAL visible-grid spawn. The socket handler already gated WHO (pid-pin to
+// the authorized GlikaAgents binary) + WHAT (trusted-repo allowlist, harness allowlist [no
+// bash], count cap). This listener adds the load-bearing HUMAN CONFIRM the pid-pin cannot
+// provide (a prompt-injected brain IS the binary), then runs the SAME createWorkspace /
+// addAgentsToWorkspace the in-app launcher uses — so panes render in the grid.
+if (tauriEvent && tauriEvent.listen) {
+  tauriEvent.listen("external-spawn", async (e) => {
+    const p = (e && e.payload) || {};
+    try {
+      if (p.op === "create_workspace") {
+        const repo = String(p.repo || "").trim();
+        const harness = p.harness || "claude";
+        const count = Math.max(1, Math.min(4, Number(p.count) || 1));
+        if (!repo) return;
+        const ok = window.confirm(
+          "GlikaAgents wants to OPEN a new workspace:\n\n" +
+          "• repo: " + repo + "\n• harness: " + harness + "\n• panes: " + count +
+          "\n\nThis spawns " + count + " live agent session(s). Allow?"
+        );
+        if (!ok) { try { showToast("External spawn declined"); } catch (_) {} return; }
+        const name = (p.tag ? p.tag + " · " : "") + (repo.split("/").filter(Boolean).pop() || "workspace");
+        const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+        const models = p.model ? Array(count).fill(p.model) : undefined;
+        const roles = p.role ? Array(count).fill(p.role) : undefined;
+        await createWorkspace({ name, color, repo, harness, count, models, roles });
+      } else if (p.op === "add_pane") {
+        if (!activeWs) { try { showToast("External add-pane: no active workspace"); } catch (_) {} return; }
+        const harness = p.harness || (workspaces[activeWs] && workspaces[activeWs].harness) || "claude";
+        const ok = window.confirm(
+          "GlikaAgents wants to ADD a pane to the active workspace:\n\n• harness: " + harness + "\n\nAllow?"
+        );
+        if (!ok) { try { showToast("External add-pane declined"); } catch (_) {} return; }
+        await addAgentsToWorkspace(activeWs, { harness, count: 1, role: p.role || undefined });
+      }
+    } catch (err) {
+      try { showToast("External spawn failed: " + err); } catch (_) {}
+    }
+  });
+}
+
 // ---- dev self-updater: "Update Available" card + persistent sidebar pill ----
 // The backend (1s timer) emits `update-available` once per fresh dev build when
 // a dev-source pointer exists. We surface a card + a sidebar pill; the user

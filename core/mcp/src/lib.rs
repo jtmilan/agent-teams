@@ -372,6 +372,34 @@ pub enum SocketRequest {
     /// (kernel-tied, PID-reuse-safe), remove the worktree, rewrite the live registry, and
     /// audit-log. Idempotent-OK for an absent id (like [`SocketRequest::Detach`]).
     Close { id: String },
+
+    // ───────── #262 ext: EXTERNAL visible-grid spawn (app-served, event→frontend) ─────────
+    /// Open a NEW VISIBLE workspace in the running app's grid. Served by the APP (not the
+    /// daemon): the handler validates + emits a Tauri event the FRONTEND consumes to mint
+    /// the wsId, spawn `count` panes, render + persist (the only path that makes panes
+    /// appear). Gated by `allow_external_spawn` + pid-pin + WHAT-validation (trusted repo,
+    /// harness allowlist [no bash], count cap). Fire-and-ack: the reply is `SpawnRequested`
+    /// (the wsId is minted async by the webview, unknown at reply time).
+    CreateWorkspace {
+        repo: String,
+        harness: String,
+        count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
+    /// Add ONE pane to the frontend's ACTIVE workspace (same app-served event model).
+    AddPane {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
 }
 
 /// The wire SSOT for a Q4 [`SocketRequest::Spawn`] — constrained fields ONLY, never
@@ -608,7 +636,10 @@ pub fn op_requires_mutations(req: &SocketRequest) -> bool {
         // `allow_mutations` (a default install refuses them). The daemon ALSO checks the
         // separate `daemon_spawn_enabled` gate inside `handle_spawn` — both default OFF.
         | SocketRequest::Spawn { .. }
-        | SocketRequest::Close { .. } => true,
+        | SocketRequest::Close { .. }
+        // #262 ext: external visible-grid spawn — mutates the grid (creates panes).
+        | SocketRequest::CreateWorkspace { .. }
+        | SocketRequest::AddPane { .. } => true,
     }
 }
 
@@ -629,6 +660,33 @@ pub fn op_external_orchestrator_allowed(req: &SocketRequest) -> bool {
     )
 }
 
+/// External-SPAWN op allowlist (pure → unit-tested). The NARROW subset a pid-pinned
+/// external caller may use to OPEN visible panes (`CreateWorkspace` / `AddPane`) when
+/// `allow_external_spawn` is armed. A SEPARATE axis from `op_external_orchestrator_allowed`
+/// (creation vs. control) so spawning — strictly more powerful — is independently opt-in.
+/// Excludes everything else, including `Spawn`/`Close`/`Delegate` (daemon/autonomous).
+pub fn op_external_spawn_allowed(req: &SocketRequest) -> bool {
+    matches!(
+        req,
+        SocketRequest::CreateWorkspace { .. } | SocketRequest::AddPane { .. }
+    )
+}
+
+/// External-spawn harness allowlist (pure → unit-tested). An external caller may spawn ONLY
+/// agent harnesses whose own permission models gate shell exec — NEVER `bash`/raw shells
+/// (a shell PTY + the already-granted SendInput = arbitrary command execution). Case/space
+/// tolerant; unknown → false (fail closed).
+pub fn external_spawn_harness_allowed(harness: &str) -> bool {
+    matches!(
+        harness.trim().to_ascii_lowercase().as_str(),
+        "claude" | "cursor" | "codex" | "opencode" | "commandcode" | "cline"
+    )
+}
+
+/// Hard per-request cap on panes an external `CreateWorkspace` may open (refuse above it —
+/// never enqueue a flood). Small on purpose; the operator confirms each spawn anyway.
+pub const EXTERNAL_SPAWN_MAX_PANES: u32 = 4;
+
 /// MF-D ROUTING classifier (pure → unit-tested). `true` for the synthesis/orchestration
 /// ops (`Orchestrate`/`Broadcast`/`Handoff`/`Synthesize`/`Delegate`) that WRAP the in-app
 /// synthesizer (design §7) and are therefore NEVER served by the daemon — its accept loop
@@ -648,7 +706,11 @@ pub fn op_served_by_app(req: &SocketRequest) -> bool {
         | SocketRequest::Broadcast { .. }
         | SocketRequest::Handoff { .. }
         | SocketRequest::Synthesize { .. }
-        | SocketRequest::Delegate { .. } => true,
+        | SocketRequest::Delegate { .. }
+        // #262 ext: external spawn is APP-served — only the app's webview owns the grid +
+        // `createWorkspace`. The daemon answers SERVED_BY_APP so the GUI reroutes to the app.
+        | SocketRequest::CreateWorkspace { .. }
+        | SocketRequest::AddPane { .. } => true,
         SocketRequest::ListLive
         | SocketRequest::SendInput { .. }
         | SocketRequest::Focus { .. }
@@ -790,6 +852,14 @@ pub enum SocketData {
     /// `Delegate` accepted: the controller is running detached. `run_id` is the bridge
     /// run dir name; `workers` is the admitted worker count after the fairness clamp.
     Delegate { run_id: String, workers: u32 },
+    /// `CreateWorkspace`/`AddPane` accepted (#262 ext): the spawn was REQUESTED of the
+    /// frontend. The wsId is minted async by the webview, so it is NOT known at reply time;
+    /// `tag` echoes the caller's correlation tag for `list_workspaces` disambiguation.
+    SpawnRequested {
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
     /// `Orchestrate{dispatch:true}` with fan-in (06-07): tasks were dispatched AND a run dir
     /// was stamped — its `manifest.json` holds the dispatched ids and each pane was told to
     /// write `<run_dir>/<id>.md` (ending `## BOUNDARIES`). Pass `run_dir` straight to
@@ -972,6 +1042,15 @@ pub struct McpConfig {
     /// `allow_mutations`/`send_input_enabled` are armed. Never opens Delegate/Spawn/lifecycle.
     #[serde(default)]
     pub allow_external_orchestrator: bool,
+    /// EXTERNAL-SPAWN gate (#262 ext): when `true`, a pid-pinned external caller (same
+    /// `external_orchestrator_path`) may request VISIBLE workspace/pane spawns
+    /// (`CreateWorkspace`/`AddPane`). Its OWN opt-in axis, ORTHOGONAL to
+    /// `allow_external_orchestrator` (control) — spawning is strictly more powerful (it
+    /// opens panes/processes), so it gets its own deliberate flag. Default `false`. Even
+    /// when on, the harness allowlist (no bash), trusted-repo check, count cap, and the
+    /// frontend human-confirm still apply. File-only; not LLM-settable.
+    #[serde(default)]
+    pub allow_external_spawn: bool,
     /// Absolute executable path of the authorized external orchestrator app (e.g. the
     /// GlikaAgents binary). The UDS gate admits an external caller ONLY if the connecting
     /// process's parent-pid ancestry includes a process whose executable path equals this
@@ -1137,7 +1216,7 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, allow_external_orchestrator: false, external_orchestrator_path: None, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false, daemon_spawn: false, send_input_enabled: false }
+        Self { allow_mutations: false, allow_external_orchestrator: false, allow_external_spawn: false, external_orchestrator_path: None, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false, daemon_spawn: false, send_input_enabled: false }
     }
 }
 
@@ -1813,6 +1892,31 @@ mod tests {
         assert!(!op_external_orchestrator_allowed(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
         assert!(!op_external_orchestrator_allowed(&SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 }));
         assert!(!op_external_orchestrator_allowed(&SocketRequest::ListLive));
+    }
+
+    #[test]
+    fn op_external_spawn_subset_and_disjoint_from_control() {
+        // Spawn subset = CreateWorkspace + AddPane ONLY.
+        assert!(op_external_spawn_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, tag: None }));
+        assert!(op_external_spawn_allowed(&SocketRequest::AddPane { harness: None, role: None, model: None }));
+        // Control ops are NOT spawn ops (disjoint axes), and lifecycle/autonomous stay out.
+        assert!(!op_external_spawn_allowed(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(!op_external_spawn_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
+        assert!(!op_external_spawn_allowed(&SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 }));
+        // ...and the spawn ops are NOT in the control subset.
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, tag: None }));
+    }
+
+    #[test]
+    fn external_spawn_harness_allowlist_forbids_bash() {
+        assert!(external_spawn_harness_allowed("claude"));
+        assert!(external_spawn_harness_allowed("Cursor")); // case-insensitive
+        assert!(external_spawn_harness_allowed("codex"));
+        // Raw shells are RCE primitives → never allowed for an external spawner.
+        assert!(!external_spawn_harness_allowed("bash"));
+        assert!(!external_spawn_harness_allowed("sh"));
+        assert!(!external_spawn_harness_allowed("zsh"));
+        assert!(!external_spawn_harness_allowed("")); // unknown → fail closed
     }
 
     #[test]

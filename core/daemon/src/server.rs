@@ -774,7 +774,11 @@ fn route_request<V: PaneWrite>(sups: &DaemonSups<V>, req: SocketRequest) -> Sock
         | SocketRequest::Broadcast { .. }
         | SocketRequest::Handoff { .. }
         | SocketRequest::Synthesize { .. }
-        | SocketRequest::Delegate { .. } => SocketResponse::err(
+        | SocketRequest::Delegate { .. }
+        // #262 ext: external visible-grid spawn is APP-served (only the app's webview owns
+        // the grid + createWorkspace) — same SERVED_BY_APP reroute as the synthesis ops.
+        | SocketRequest::CreateWorkspace { .. }
+        | SocketRequest::AddPane { .. } => SocketResponse::err(
             response_code::SERVED_BY_APP,
             "synthesis/orchestration ops are served by the app, not the daemon",
         ),

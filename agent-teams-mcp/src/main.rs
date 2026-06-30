@@ -471,6 +471,53 @@ impl TeamServer {
         })
         .await
     }
+
+    #[tool(
+        name = "team_create_workspace",
+        description = "Open a NEW VISIBLE workspace in the running Agent Teams grid: spawns \
+            `count` panes of `harness` rooted at `repo`, renders them, and makes the workspace \
+            active. This is CREATE, not control (see team_send_input for prompting existing \
+            panes), and is NOT autonomous (that is team_delegate, which you never have). Requires \
+            the app running AND allow_external_spawn=true. The app ENFORCES: harness allowlist \
+            (agent harnesses only — NO bash/shell), repo must be in the trusted-repos allowlist, \
+            count 1..=4, and a HUMAN CONFIRM in the Agent Teams app before any pane is created. \
+            ASYNC: returns SPAWN_REQUESTED immediately — the new workspace id is minted by the UI \
+            and is NOT in this reply; call list_workspaces to discover it (filter by your `tag`)."
+    )]
+    async fn team_create_workspace(
+        &self,
+        Parameters(args): Parameters<phase_b::mutations::CreateWorkspaceArgs>,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        self.run_spawn_op(phase_b::socket::SocketRequest::CreateWorkspace {
+            repo: args.repo,
+            harness: args.harness.unwrap_or_else(|| "claude".into()),
+            count: args.count.unwrap_or(1),
+            role: args.role,
+            model: args.model,
+            tag: args.tag,
+        })
+        .await
+    }
+
+    #[tool(
+        name = "team_add_pane",
+        description = "Add ONE pane to the CURRENTLY ACTIVE workspace in the running grid \
+            (harness defaults to that workspace's). CREATE, not control; not autonomous. Requires \
+            the app running AND allow_external_spawn=true; the app enforces the harness allowlist \
+            (no bash/shell) and a human confirm. ASYNC: returns SPAWN_REQUESTED — call \
+            list_workspaces to see the new pane."
+    )]
+    async fn team_add_pane(
+        &self,
+        Parameters(args): Parameters<phase_b::mutations::AddPaneArgs>,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        self.run_spawn_op(phase_b::socket::SocketRequest::AddPane {
+            harness: args.harness,
+            role: args.role,
+            model: args.model,
+        })
+        .await
+    }
 }
 
 /// Phase-B mutation plumbing on `TeamServer` (plain `impl`, no `#[tool]` methods).
@@ -588,6 +635,49 @@ impl TeamServer {
             }
         }
     }
+
+    // #262 ext: external visible-grid SPAWN. Its own UX pre-gate axis (`allow_external_spawn`),
+    // distinct from `allow_mutations` — the app re-enforces authoritatively (pid-pin + harness/
+    // repo/count validation), so this pre-check only avoids dialing when the spawn axis is off.
+    async fn run_spawn_op(
+        &self,
+        req: phase_b::socket::SocketRequest,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        use agent_teams_core::{read_mcp_config, socket_path};
+        use phase_b::mutations::{map_router_reply, MutationError};
+
+        if !read_mcp_config(&self.state_dir).allow_external_spawn {
+            return Err(ErrorData::invalid_request(
+                "EXTERNAL_SPAWN_DISABLED: external spawn is off (set allow_external_spawn=true in \
+                 mcp-config.json, sibling of the state dir). The app also enforces this gate."
+                    .to_string(),
+                None,
+            ));
+        }
+        let Some(sock) = socket_path(&self.state_dir) else {
+            return Err(ErrorData::internal_error(
+                "no parent for state dir — cannot resolve the mutation socket path".to_string(),
+                None,
+            ));
+        };
+        let state_dir = self.state_dir.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            phase_b::dial_selected(&sock, &state_dir, &req, true)
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("dial task join: {e}"), None))?;
+        match map_router_reply(reply) {
+            Ok(ack) => Ok(Json(ack)),
+            Err(e) => {
+                let msg = phase_b::mutations::mutation_error_message(&e);
+                match e {
+                    MutationError::AppNotRunning => Err(ErrorData::internal_error(msg, None)),
+                    _ => Err(ErrorData::invalid_request(msg, None)),
+                }
+            }
+        }
+    }
+
 }
 
 #[tool_handler(router = self.tool_router)]
