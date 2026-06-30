@@ -484,7 +484,7 @@ impl TeamServer {
             one logical team — each call opens a SEPARATE workspace. Requires the app running AND \
             allow_external_spawn=true. The app ENFORCES: harness allowlist (agent harnesses only — NO \
             bash/shell), each role must be a known agent role, repo in the trusted-repos allowlist, TOTAL \
-            panes 1..=4, and (unless opted out) a human confirm. ASYNC: returns SPAWN_REQUESTED; the new \
+            panes 1..=8, and (unless opted out) a human confirm. ASYNC: returns SPAWN_REQUESTED; the new \
             workspace id is minted by the UI and is NOT in this reply."
     )]
     async fn team_create_workspace(

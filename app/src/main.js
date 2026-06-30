@@ -7600,10 +7600,11 @@ function resolveExternalTarget(target) {
   return null;
 }
 
-// Max panes an EXTERNAL caller may grow a single workspace to (via add_pane). The brain
-// is the binary (prompt-injection class); cap unbounded growth that the in-app human path
-// doesn't need to fear.
-const EXTERNAL_WS_PANE_CEILING = 6;
+// Max panes an EXTERNAL caller may grow a single workspace to (via add_pane) + the
+// per-create clamp. The brain is the binary (prompt-injection class); cap unbounded growth
+// that the in-app human path doesn't need to fear. Keep in sync with core EXTERNAL_SPAWN_MAX_PANES.
+const EXTERNAL_SPAWN_MAX_PANES_FE = 8;
+const EXTERNAL_WS_PANE_CEILING = 8;
 
 if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("external-spawn", async (e) => {
@@ -7620,7 +7621,7 @@ if (tauriEvent && tauriEvent.listen) {
         const harnesses = [], roles = [], models = [];
         for (const g of groups) {
           const n = Math.max(1, Number(g.count) || 1);
-          for (let i = 0; i < n && harnesses.length < 4; i++) {
+          for (let i = 0; i < n && harnesses.length < EXTERNAL_SPAWN_MAX_PANES_FE; i++) {
             harnesses.push(g.harness || "claude");
             roles.push(g.role || "none");
             models.push(g.model || undefined);

@@ -744,8 +744,9 @@ pub fn external_spawn_role_allowed(role: &str) -> bool {
 }
 
 /// Hard per-request cap on panes an external `CreateWorkspace` may open (refuse above it —
-/// never enqueue a flood). Small on purpose; the operator confirms each spawn anyway.
-pub const EXTERNAL_SPAWN_MAX_PANES: u32 = 4;
+/// never enqueue a flood). Bounded on purpose; the operator confirms each spawn anyway.
+/// 8 fits a realistic mixed team (e.g. 2 builders + 2 reviewers + a coordinator + spares).
+pub const EXTERNAL_SPAWN_MAX_PANES: u32 = 8;
 
 /// MF-D ROUTING classifier (pure → unit-tested). `true` for the synthesis/orchestration
 /// ops (`Orchestrate`/`Broadcast`/`Handoff`/`Synthesize`/`Delegate`) that WRAP the in-app
