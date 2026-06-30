@@ -14,7 +14,7 @@ use agent_teams_core::{
     external_spawn_harness_allowed, external_spawn_role_allowed, op_external_orchestrator_allowed,
     op_external_spawn_allowed,
     op_requires_mutations, op_timeout, read_mcp_config, response_code, socket_path,
-    DispatchEntry, PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
+    DispatchEntry, PaneSpec, PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
     EXTERNAL_SPAWN_MAX_PANES,
 };
 // 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
@@ -5587,6 +5587,68 @@ fn caller_is_external_orchestrator(_peer_pid: u32, _configured: Option<&str>) ->
     false
 }
 
+/// One normalized pane group for an external `CreateWorkspace` (post-validation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalPaneGroup {
+    harness: String,
+    role: Option<String>,
+    model: Option<String>,
+    count: u32,
+}
+
+/// Pure WHAT-validation for an external `CreateWorkspace` (the security-critical core,
+/// extracted so it is unit-testable without an `AppHandle`): normalize the scalar fields
+/// or the explicit `panes` list into groups, validate EVERY group's harness + role
+/// (all-or-nothing), and enforce the SUMMED count cap with a SATURATING add (so a wrapping
+/// `u32` sum can never slip past the cap). Returns the groups + total, or `(code, detail)`
+/// to refuse. Trusted-repo is enforced separately (it needs `AppState`); this fn is
+/// dep-free so the gate's WHAT-logic is fully covered by tests.
+fn normalize_external_spawn(
+    panes: Vec<PaneSpec>,
+    harness: String,
+    count: u32,
+    role: Option<String>,
+    model: Option<String>,
+) -> Result<(Vec<ExternalPaneGroup>, u32), (&'static str, &'static str)> {
+    let groups: Vec<ExternalPaneGroup> = if !panes.is_empty() {
+        panes
+            .into_iter()
+            .map(|p| ExternalPaneGroup {
+                harness: p.harness,
+                role: p.role,
+                model: p.model,
+                count: p.count.max(1),
+            })
+            .collect()
+    } else {
+        vec![ExternalPaneGroup { harness, role, model, count: count.max(1) }]
+    };
+    for g in &groups {
+        if !external_spawn_harness_allowed(&g.harness) {
+            return Err((
+                response_code::BAD_REQUEST,
+                "external spawn: harness not allowed (agent harnesses only; no bash/shell)",
+            ));
+        }
+        if let Some(r) = g.role.as_deref() {
+            if !external_spawn_role_allowed(r) {
+                return Err((
+                    response_code::BAD_REQUEST,
+                    "external spawn: role not recognized (use a known agent role, or omit it)",
+                ));
+            }
+        }
+    }
+    let total: u32 = groups.iter().fold(0u32, |a, g| a.saturating_add(g.count));
+    if total == 0 || total > EXTERNAL_SPAWN_MAX_PANES {
+        return Err((
+            response_code::BAD_REQUEST,
+            "external spawn: total panes out of range (1..=8 across all specs)",
+        ));
+    }
+    Ok((groups, total))
+}
+
 /// Pure admit decision (unit-tested) for the external-orchestrator path: ALL three must
 /// hold — operator opted in, the op is in the visible-pane subset, AND the caller's pid
 /// ancestry resolved to the authorized external binary. Default-OFF: any false ⇒ refuse.
@@ -6199,43 +6261,14 @@ fn handle_socket_request(
         // pops a human confirm before spawning. Fire-and-ack: the wsId is minted async, so we
         // return SpawnRequested + the echoed tag; the brain re-lists to find its panes.
         SocketRequest::CreateWorkspace { repo, harness, count, role, model, panes, tag } => {
-            // Normalize: an explicit per-pane `panes` list OVERRIDES the scalar fields, so one
-            // op opens a mixed-harness/mixed-role team in ONE workspace. Empty panes → the
-            // legacy single homogeneous group (back-compat). Validate EVERY group before emit
-            // (all-or-nothing — never partial-spawn the valid prefix).
-            struct Group { harness: String, role: Option<String>, model: Option<String>, count: u32 }
-            let groups: Vec<Group> = if !panes.is_empty() {
-                panes
-                    .into_iter()
-                    .map(|p| Group { harness: p.harness, role: p.role, model: p.model, count: p.count.max(1) })
-                    .collect()
-            } else {
-                vec![Group { harness, role, model, count: count.max(1) }]
+            // WHAT-validation (harness + role allowlists, summed count cap) in a pure,
+            // unit-tested fn; an explicit `panes` list OVERRIDES the scalar fields so one op
+            // opens a mixed-harness/mixed-role team in ONE workspace (all-or-nothing — never
+            // partial-spawn). Trusted-repo is enforced below (it needs AppState).
+            let (groups, total) = match normalize_external_spawn(panes, harness, count, role, model) {
+                Ok(v) => v,
+                Err((code, detail)) => return SocketResponse::err(code, detail),
             };
-            for g in &groups {
-                if !external_spawn_harness_allowed(&g.harness) {
-                    return SocketResponse::err(
-                        response_code::BAD_REQUEST,
-                        "external spawn: harness not allowed (agent harnesses only; no bash/shell)",
-                    );
-                }
-                if let Some(r) = g.role.as_deref() {
-                    if !external_spawn_role_allowed(r) {
-                        return SocketResponse::err(
-                            response_code::BAD_REQUEST,
-                            "external spawn: role not recognized (use a known agent role, or omit it)",
-                        );
-                    }
-                }
-            }
-            // Cap on the SUM across all groups (never per-entry — N valid entries can't flood).
-            let total: u32 = groups.iter().fold(0u32, |a, g| a.saturating_add(g.count));
-            if total == 0 || total > EXTERNAL_SPAWN_MAX_PANES {
-                return SocketResponse::err(
-                    response_code::BAD_REQUEST,
-                    "external spawn: total panes out of range (1..=8 across all specs)",
-                );
-            }
             let st = app.state::<AppState>();
             if !is_trusted_repo(&trusted_repos_path(&st.state_root), std::path::Path::new(&repo)) {
                 return SocketResponse::err(
@@ -15945,6 +15978,52 @@ mod socket_seam_tests {
         assert!(!external_spawn_admit(false, true, true)); // allow_external_spawn off
         assert!(!external_spawn_admit(true, false, true)); // op not a spawn op
         assert!(!external_spawn_admit(true, true, false)); // not pid-pinned
+    }
+
+    fn pspec(harness: &str, role: Option<&str>, count: u32) -> PaneSpec {
+        PaneSpec { harness: harness.into(), role: role.map(String::from), model: None, count }
+    }
+
+    #[test]
+    fn normalize_external_spawn_scalar_fallback_and_mixed() {
+        // Empty panes → a single homogeneous group from the scalar fields.
+        let (g, total) = normalize_external_spawn(vec![], "claude".into(), 2, Some("builder".into()), None).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].harness, "claude");
+        assert_eq!(g[0].count, 2);
+        // Explicit panes OVERRIDE the scalar fields; per-spec count.max(1).
+        let (g, total) = normalize_external_spawn(
+            vec![pspec("claude", Some("builder"), 2), pspec("codex", Some("reviewer"), 1)],
+            "ignored".into(), 99, None, None,
+        ).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[1].role.as_deref(), Some("reviewer"));
+    }
+
+    #[test]
+    fn normalize_external_spawn_rejects_bad_harness_and_role() {
+        // bash/shell is refused (no partial spawn — the whole request errs).
+        let e = normalize_external_spawn(vec![pspec("claude", None, 1), pspec("bash", None, 1)], "".into(), 0, None, None);
+        assert!(matches!(e, Err((_, d)) if d.contains("harness not allowed")));
+        // An unknown/garbage role is rejected (fail-closed), even mixed with valid panes.
+        let e = normalize_external_spawn(vec![pspec("claude", Some("root"), 1)], "".into(), 0, None, None);
+        assert!(matches!(e, Err((_, d)) if d.contains("role not recognized")));
+        // coordinator IS permitted on this path (operator opt-in).
+        assert!(normalize_external_spawn(vec![pspec("cursor", Some("coordinator"), 1)], "".into(), 0, None, None).is_ok());
+    }
+
+    #[test]
+    fn normalize_external_spawn_caps_the_sum_and_resists_overflow() {
+        // Summed count over the cap is refused (never per-entry).
+        let e = normalize_external_spawn(vec![pspec("claude", None, 5), pspec("codex", None, 5)], "".into(), 0, None, None);
+        assert!(matches!(e, Err((_, d)) if d.contains("out of range")));
+        // A wrapping u32 sum must SATURATE past the cap, not wrap under it.
+        let e = normalize_external_spawn(vec![pspec("claude", None, u32::MAX), pspec("codex", None, 5)], "".into(), 0, None, None);
+        assert!(matches!(e, Err((_, d)) if d.contains("out of range")));
+        // Exactly the cap (8) is allowed.
+        assert!(normalize_external_spawn(vec![pspec("claude", None, 8)], "".into(), 0, None, None).is_ok());
     }
 
     #[test]
