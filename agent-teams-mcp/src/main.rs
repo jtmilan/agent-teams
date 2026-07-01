@@ -7,9 +7,11 @@
 //! queue, the workspace list, and a single workspace's state.
 //!
 //! **Liveness (Phase A→B seam).** The queue tools/resources filter by the live
-//! set when the app is running: [`resolve_live`] reads the sibling live registry
-//! (`agent_teams_core::registry_path`) and passes `Some(&live)` to
-//! [`compute_queue`]. Registry absent ⇒ `None` ⇒ the app-down superset (FR-7).
+//! set when the app is running: [`identified_queue`] reads the sibling live registry
+//! (`agent_teams_core::registry_path`) and passes it to
+//! [`compute_queue_identified`] — which both filters to the live set AND joins each
+//! row's spawn identity (`role`/`tag`) from the registry (gap #4). Registry absent ⇒
+//! the app-down superset (FR-7), rows carrying only the id-derived `workspace`.
 //! `list_workspaces` stays pure discovery (everything on disk), so it can disagree
 //! with the live queue by design — it is the app-down introspection tool.
 //!
@@ -22,7 +24,6 @@
 //! State dir resolution mirrors the `adapter` binary: `$AGENT_TEAMS_STATE_DIR`,
 //! else `~/Library/Application Support/agent-teams`.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rmcp::handler::server::router::prompt::PromptRouter;
@@ -41,7 +42,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
-use agent_teams_core::{compute_queue, list_workspaces, read_registry, QueueRow};
+use agent_teams_core::{compute_queue_identified, list_workspaces, read_registry, QueueRow};
 
 /// PHASE B — INCOMPLETE scaffold (mutation tool surface + loopback-socket/auth
 /// skeleton). Compiled only under `--features phase-b-mutations`, and even then
@@ -199,13 +200,18 @@ impl TeamServer {
         description = "The ranked 'who needs me' queue across all workspaces: \
             agents needing a human (approval/question) first, then turn_end > \
             rate_limit, tie-broken by longest wait. Each row: \
-            {id, harness, state, reason, needs_human, since}. Read-only; reflects \
-            on-disk events and works whether or not the app is running."
+            {id, harness, state, reason, needs_human, since} plus OPTIONAL identity \
+            fields (omitted when unknown): 'role' (the persona assigned at spawn — \
+            e.g. \"coordinator\"/\"builder\"/\"scout\", so you can resolve WHICH pane \
+            is the coordinator), 'tag' (the create-time tag from create_workspace, so \
+            you can find the panes YOU spawned), and 'workspace' (the wsNNNNNxK prefix \
+            of the id — no need to re-derive it). Read-only; reflects on-disk events \
+            and works whether or not the app is running (role/tag come from the app's \
+            live registry, so they are present only while the app records it)."
     )]
     async fn team_get_queue(&self) -> Result<Json<QueueResult>, ErrorData> {
-        let live = resolve_live(&self.state_dir);
         Ok(Json(QueueResult {
-            queue: compute_queue(&self.state_dir, live.as_ref()),
+            queue: identified_queue(&self.state_dir),
         }))
     }
 
@@ -223,14 +229,16 @@ impl TeamServer {
     #[tool(
         name = "get_workspace",
         description = "Current ranked-queue row for a single workspace id, or null \
-            if it has no current state / is unknown. Read-only."
+            if it has no current state / is unknown. Same row shape as \
+            team_get_queue, including the OPTIONAL identity fields 'role' (spawn \
+            persona, e.g. \"coordinator\"), 'tag' (create-time tag), and 'workspace' \
+            (the wsNNNNNxK prefix of the id) — omitted when unknown. Read-only."
     )]
     async fn get_workspace(
         &self,
         Parameters(GetWorkspaceArgs { id }): Parameters<GetWorkspaceArgs>,
     ) -> Result<Json<WorkspaceResult>, ErrorData> {
-        let live = resolve_live(&self.state_dir);
-        let workspace = compute_queue(&self.state_dir, live.as_ref())
+        let workspace = identified_queue(&self.state_dir)
             .into_iter()
             .find(|row| row.id == id);
         Ok(Json(WorkspaceResult { workspace }))
@@ -313,12 +321,16 @@ THE WEDGE: one ranked 'who needs me' queue across your Claude + Cursor agent pan
 order the app's global hotkey (Cmd+Shift+J) jumps to. Terminals cannot model agent state; this \
 surface exposes it.\n\n\
 READ TOOLS (all read-only; work whether or not the app is running):\n\
-- team_get_queue -> the ranked queue. Rows: {id, harness, state, reason, needs_human, since}. \
+- team_get_queue -> the ranked queue. Rows: {id, harness, state, reason, needs_human, since} \
+plus OPTIONAL identity fields (omitted when unknown): role (spawn persona, e.g. 'coordinator' — \
+how you resolve which pane is the coordinator), tag (the create-time tag you passed to \
+create_workspace — how you find YOUR panes), workspace (the wsNNNNNxK prefix of the id). \
 Order: needs_human (approval/question) first, then turn_end > rate_limit, tie-broken by longest \
 wait (smallest 'since').\n\
 - list_workspaces -> all discovered workspace ids (any dir with an events.jsonl), sorted. Pure \
 on-disk discovery; it can disagree with the live queue by design (the app-down introspection tool).\n\
-- get_workspace {id} -> that workspace's current queue row, or null.\n\
+- get_workspace {id} -> that workspace's current queue row (same shape, incl. role/tag/workspace), \
+or null.\n\
 - team_read_output {id, max_bytes?} -> the OUTPUT a pane produced (its report/transcript), \
 NOT just status. Pass the FULL pane id; the server resolves the source (orchestrate <id>.md \
 report first, then a claude pane's transcript) and reads only AT-controlled artifacts — you \
@@ -854,13 +866,11 @@ impl ServerHandler for TeamServer {
     ) -> Result<ReadResourceResult, ErrorData> {
         let uri = request.uri.as_str();
         let json = if uri == QUEUE_URI {
-            let live = resolve_live(&self.state_dir);
-            serde_json::to_string_pretty(&compute_queue(&self.state_dir, live.as_ref()))
+            serde_json::to_string_pretty(&identified_queue(&self.state_dir))
         } else if uri == WORKSPACES_URI {
             serde_json::to_string_pretty(&list_workspaces(&self.state_dir))
         } else if let Some(id) = uri.strip_prefix("team://workspace/") {
-            let live = resolve_live(&self.state_dir);
-            let row = compute_queue(&self.state_dir, live.as_ref())
+            let row = identified_queue(&self.state_dir)
                 .into_iter()
                 .find(|r| r.id == id);
             serde_json::to_string_pretty(&row)
@@ -885,24 +895,32 @@ impl ServerHandler for TeamServer {
     }
 }
 
-/// Resolve the live workspace-id filter from the sibling live registry that the
-/// app maintains (`agent_teams_core::registry_path` — the single source of truth
-/// for that path; the future app writer imports the same fn).
+/// THE queue-row read path: the ranked queue with liveness filtering AND spawn
+/// identity (`role`/`tag`/`workspace`) joined on — served by `team_get_queue`,
+/// `get_workspace`, and the queue/workspace resources.
 ///
-/// - **Registry present & parses** → `Some(set)`: the app is running and this is
-///   its live set. An empty set ⇒ "app up, nothing live" ⇒ empty queue. The
-///   registry's `app_pid` is carried for a future process-liveness check but is
-///   **not** verified in Phase A.
-/// - **Registry absent/invalid** → `None`: app-down ⇒ the read path falls back to
-///   the discovered superset (`compute_queue(.., None)`, FR-7), which may include
-///   stale workspaces.
+/// Reads the sibling live registry that the app maintains
+/// (`agent_teams_core::registry_path` — the single source of truth for that path;
+/// the app writer imports the same fn) and hands it to
+/// [`compute_queue_identified`]:
+///
+/// - **Registry present & parses** → the app is running: rows are filtered to its
+///   live set (an empty set ⇒ "app up, nothing live" ⇒ empty queue) and each row
+///   gains the `role` + `tag` the app recorded at spawn (gap #4 — an external
+///   orchestrator can resolve WHICH pane is the coordinator / find its tagged
+///   panes without guessing). The registry's `app_pid` is carried for a future
+///   process-liveness check but is **not** verified in Phase A.
+/// - **Registry absent/invalid** → app-down ⇒ the discovered superset (FR-7),
+///   which may include stale workspaces; rows carry only the id-derived
+///   `workspace` (role/tag omitted — the serde-additive contract).
 ///
 /// Known Phase-A approximation: a *crashed* app leaves a stale registry, so this
 /// can momentarily trust a dead set; event-gating means only ids that still have
 /// `events.jsonl` rows ever surface. Precise app-liveness lands in Phase B (over
 /// the socket). **Sidecar-side only** — the app writes the registry; we read it.
-fn resolve_live(state_dir: &Path) -> Option<HashSet<String>> {
-    read_registry(state_dir).map(|reg| reg.live_ids())
+fn identified_queue(state_dir: &Path) -> Vec<QueueRow> {
+    let registry = read_registry(state_dir);
+    compute_queue_identified(state_dir, registry.as_ref())
 }
 
 /// `$AGENT_TEAMS_STATE_DIR`, else `~/Library/Application Support/agent-teams`

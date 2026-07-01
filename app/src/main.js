@@ -3115,6 +3115,10 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
     // keeps all existing call sites byte-identical: Tauri treats a missing optional as
     // its default, which is `None` → `false` in the backend).
     const spawnArgs = { id, harness, repo: ws.repo, sessionId, resume, role, model };
+    // Gap #4 (identity-on-rows): stamp the workspace's create-time tag on every pane
+    // spawn (reopens included — ws.tag persists in localStorage) so the backend records
+    // it into the live registry and queue rows carry it. Omitted when untagged.
+    if (ws.tag) spawnArgs.tag = String(ws.tag);
     if (freshFromMain) spawnArgs.freshFromMain = true;
     try { res = await invoke("spawn_workspace", spawnArgs); }
     catch (e) {

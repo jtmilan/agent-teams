@@ -186,6 +186,8 @@ fn ac3_live_registry_format_roundtrip() {
             pid: Some(5001),
             harness: Some("claude".into()),
             repo: Some("/tmp/agent-teams/repo".into()),
+            role: None,
+            tag: None,
             session_id: None,
             spawned_at: Some(1735689600456),
         }],

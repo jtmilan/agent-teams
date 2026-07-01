@@ -42,6 +42,13 @@ use std::path::{Path, PathBuf};
 /// one of `approval` / `question` / `turn_end` / `rate_limit` (the corrected,
 /// underscore wire form). `since` is unix-millis when the state began and drives
 /// the wait-time tie-break.
+///
+/// Identity fields (gap #4 — "which pane is the coordinator?"): `role`, `tag`,
+/// and `workspace` are OPTIONAL + serde-additive so rows for panes spawned
+/// before they existed still parse/serialize (absent ⇒ omitted from the wire).
+/// `workspace` is derivable from `id` (the `wsNNNNNxK` prefix) but is emitted
+/// explicitly so no client has to re-derive it; `role`/`tag` are joined from the
+/// live registry ([`enrich_queue`]) — the app records them at spawn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct QueueRow {
@@ -51,6 +58,31 @@ pub struct QueueRow {
     pub reason: Option<String>,
     pub needs_human: bool,
     pub since: u64,
+    /// The typed persona assigned at spawn (wire form: "coordinator"/"builder"/
+    /// "scout"/…), from the live registry. `None` = homogeneous pane / registry
+    /// absent / spawned before roles were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The create-time tag (external `create_workspace {tag}` → stamped on every
+    /// pane of that workspace), from the live registry. `None` = untagged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// The workspace prefix of `id` (`wsNNNNNxK` from `wsNNNNNxK-pN`). Derivable,
+    /// but included so an external orchestrator never re-derives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// The workspace id embedded in a pane id: `${wsId}-p${idx}` → `${wsId}` (a wsId
+/// like `ws76101x0` carries no interior `-p`, so a right-split on `-p` is
+/// unambiguous). When the id has no `-p<idx>` tail (an unexpected shape) the
+/// WHOLE id is returned so it still groups as its own distinct workspace —
+/// never silently merged. Mirrors the app's `ws_prefix_of` (`app/src-tauri`).
+pub fn ws_prefix(id: &str) -> &str {
+    match id.rsplit_once("-p") {
+        Some((ws, _)) => ws,
+        None => id,
+    }
 }
 
 /// `Harness` → wire string (`adapter.rs:134-139`).
@@ -89,7 +121,11 @@ fn reason_str(r: Option<WaitingReason>) -> Option<&'static str> {
 }
 
 /// Project one normalized `(id, harness, AgentState)` triple into a [`QueueRow`].
+/// `workspace` is stamped here (pure id derivation — every row carries it, even
+/// for panes spawned before the identity fields existed); `role`/`tag` start
+/// `None` and are joined from the live registry by [`enrich_queue`].
 fn project(id: String, harness: Harness, st: AgentState) -> QueueRow {
+    let workspace = Some(ws_prefix(&id).to_string());
     QueueRow {
         id,
         harness: harness_str(harness).to_string(),
@@ -97,6 +133,9 @@ fn project(id: String, harness: Harness, st: AgentState) -> QueueRow {
         reason: reason_str(st.waiting_reason).map(str::to_string),
         needs_human: st.needs_human,
         since: st.since,
+        role: None,
+        tag: None,
+        workspace,
     }
 }
 
@@ -129,6 +168,36 @@ pub fn get_workspace(state_dir: &Path, id: &str) -> Option<QueueRow> {
     compute_queue(state_dir, None)
         .into_iter()
         .find(|row| row.id == id)
+}
+
+/// Join spawn-time identity onto queue rows from the live registry: for every row
+/// whose id has a registry entry, copy that entry's `role` + `tag` (recorded by the
+/// app's `do_spawn`). Rows with no entry (app-down superset / panes spawned before
+/// role/tag were recorded) keep `None` — the serde-additive contract. `workspace`
+/// is untouched here (already stamped by `project` from the id itself).
+pub fn enrich_queue(rows: &mut [QueueRow], registry: &LiveRegistry) {
+    for row in rows.iter_mut() {
+        if let Some(w) = registry.workspaces.iter().find(|w| w.id == row.id) {
+            row.role = w.role.clone();
+            row.tag = w.tag.clone();
+        }
+    }
+}
+
+/// [`compute_queue`] + identity, in one call — THE row source for the MCP sidecar
+/// (gap #4). `registry` present ⇒ app-up: filter to its live set AND join each
+/// row's `role`/`tag` from it. `registry` absent ⇒ app-down: the discovered
+/// superset (FR-7), rows carrying only the id-derived `workspace`.
+pub fn compute_queue_identified(
+    state_dir: &Path,
+    registry: Option<&LiveRegistry>,
+) -> Vec<QueueRow> {
+    let live = registry.map(LiveRegistry::live_ids);
+    let mut rows = compute_queue(state_dir, live.as_ref());
+    if let Some(reg) = registry {
+        enrich_queue(&mut rows, reg);
+    }
+    rows
 }
 
 // ───────────────────────────── live registry (Phase A→B seam) ──────────────────
@@ -172,6 +241,18 @@ pub struct LiveWorkspace {
     /// Absolute repo/worktree path backing this workspace, if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// The typed persona assigned at spawn, wire form ("coordinator"/"builder"/…),
+    /// if the writer records it. This is what lets an external orchestrator answer
+    /// "which pane is the coordinator" from the queue rows (gap #4 — joined onto
+    /// [`QueueRow::role`] by [`enrich_queue`]). `None` for homogeneous panes /
+    /// older writers. Additive (serde-lenient), same pattern as `session_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The create-time tag (external `create_workspace {tag}`), stamped on every
+    /// pane of that workspace so an external brain can find "its" panes without
+    /// guessing ids. `None` for untagged / older writers. Additive (serde-lenient).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
     /// The stable claude conversation/session id passed at spawn (`--session-id`/`--resume`),
     /// if recorded. This is the transcript FILENAME (`~/.claude/projects/*/<session_id>.jsonl`),
     /// so a reader can locate the transcript by session id regardless of the launch-cwd encoding
@@ -1732,6 +1813,119 @@ mod tests {
         assert_eq!(rows[0].id, "alive");
     }
 
+    // ───────────── identity-on-rows (gap #4): role / tag / workspace ─────────────
+
+    #[test]
+    fn ws_prefix_extracts_workspace_id_and_passes_through_odd_shapes() {
+        assert_eq!(ws_prefix("ws76101x0-p0"), "ws76101x0");
+        assert_eq!(ws_prefix("ws76101x0-p12"), "ws76101x0");
+        assert_eq!(ws_prefix("noPtail"), "noPtail");
+    }
+
+    #[test]
+    fn rows_carry_workspace_prefix_and_omit_unset_role_tag_on_the_wire() {
+        // AC (serde-additive): a pane spawned BEFORE role/tag existed produces a row
+        // whose JSON has `workspace` (derived from the id) but NO `role`/`tag` keys.
+        let s = Scratch::new("identity-derive");
+        s.workspace(
+            "ws50144x0-p4",
+            r#"{"harness":"claude","event":"SessionStart","ts":1}"#,
+        );
+        let rows = compute_queue(s.path(), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].workspace.as_deref(), Some("ws50144x0"));
+        assert!(rows[0].role.is_none());
+        assert!(rows[0].tag.is_none());
+        let json = serde_json::to_string(&rows[0]).unwrap();
+        assert!(json.contains(r#""workspace":"ws50144x0""#));
+        assert!(!json.contains(r#""role""#), "unset role must be OMITTED, not null");
+        assert!(!json.contains(r#""tag""#), "unset tag must be OMITTED, not null");
+    }
+
+    #[test]
+    fn row_serializes_role_tag_workspace_when_set() {
+        let row = QueueRow {
+            id: "ws1x0-p0".into(),
+            harness: "claude".into(),
+            state: "working".into(),
+            reason: None,
+            needs_human: false,
+            since: 7,
+            role: Some("coordinator".into()),
+            tag: Some("team-a".into()),
+            workspace: Some("ws1x0".into()),
+        };
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(json.contains(r#""role":"coordinator""#));
+        assert!(json.contains(r#""tag":"team-a""#));
+        assert!(json.contains(r#""workspace":"ws1x0""#));
+    }
+
+    #[test]
+    fn compute_queue_identified_joins_role_tag_from_registry() {
+        // p0 has role+tag in the registry (recorded at spawn); p1 is a LEGACY entry
+        // (id only — the pre-identity writer shape) → its row keeps None/None. Both
+        // rows still carry the id-derived `workspace`.
+        let s = Scratch::new("identity-join");
+        s.workspace("ws1x0-p0", r#"{"harness":"claude","event":"SessionStart","ts":1}"#);
+        s.workspace("ws1x0-p1", r#"{"harness":"claude","event":"SessionStart","ts":2}"#);
+        s.workspace("ws9x9-p0", r#"{"harness":"claude","event":"SessionStart","ts":3}"#);
+        s.write_registry(
+            r#"{"schema":1,"workspaces":[
+                {"id":"ws1x0-p0","role":"coordinator","tag":"team-a"},
+                {"id":"ws1x0-p1"}
+            ]}"#,
+        );
+        let reg = read_registry(s.path()).expect("registry parses");
+        let rows = compute_queue_identified(s.path(), Some(&reg));
+        // registry present ⇒ live filter: the un-registered ws9x9-p0 is dropped.
+        assert_eq!(rows.len(), 2);
+        let p0 = rows.iter().find(|r| r.id == "ws1x0-p0").expect("p0 row");
+        assert_eq!(p0.role.as_deref(), Some("coordinator"));
+        assert_eq!(p0.tag.as_deref(), Some("team-a"));
+        assert_eq!(p0.workspace.as_deref(), Some("ws1x0"));
+        let p1 = rows.iter().find(|r| r.id == "ws1x0-p1").expect("p1 row");
+        assert!(p1.role.is_none(), "legacy registry entry → role stays None");
+        assert!(p1.tag.is_none(), "legacy registry entry → tag stays None");
+        assert_eq!(p1.workspace.as_deref(), Some("ws1x0"));
+        // registry absent (app-down) ⇒ superset, identity limited to `workspace`.
+        let all = compute_queue_identified(s.path(), None);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|r| r.role.is_none() && r.tag.is_none()));
+    }
+
+    #[test]
+    fn live_workspace_role_tag_roundtrip_and_legacy_registry_still_parses() {
+        // Roundtrip WITH the new fields.
+        let w = LiveWorkspace {
+            id: "ws1x0-p0".into(),
+            pid: None,
+            harness: Some("claude".into()),
+            repo: None,
+            role: Some("scout".into()),
+            tag: Some("audit-run".into()),
+            session_id: None,
+            spawned_at: None,
+        };
+        let json = serde_json::to_string(&w).unwrap();
+        assert!(json.contains(r#""role":"scout""#));
+        assert!(json.contains(r#""tag":"audit-run""#));
+        let back: LiveWorkspace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, w);
+        // A PRE-identity registry line (no role/tag keys) parses with None defaults —
+        // the serde-additive requirement for panes spawned before this change.
+        let legacy: LiveWorkspace =
+            serde_json::from_str(r#"{"id":"old-pane","pid":7,"harness":"cursor"}"#).unwrap();
+        assert_eq!(legacy.id, "old-pane");
+        assert!(legacy.role.is_none());
+        assert!(legacy.tag.is_none());
+        // ...and a None role/tag entry serializes WITHOUT the keys (wire unchanged
+        // for older panes).
+        let none_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!none_json.contains(r#""role""#));
+        assert!(!none_json.contains(r#""tag""#));
+    }
+
     #[test]
     fn list_workspaces_is_sorted_and_get_unknown_is_none() {
         let s = Scratch::new("list");
@@ -1952,6 +2146,8 @@ mod tests {
                 pid: Some(42),
                 harness: Some("claude".into()),
                 repo: None,
+                role: None,
+                tag: None,
                 session_id: None,
                 spawned_at: None,
             }]),
