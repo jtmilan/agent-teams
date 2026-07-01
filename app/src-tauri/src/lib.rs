@@ -13,7 +13,8 @@ use agent_teams_core::{
 use agent_teams_core::{
     external_spawn_harness_allowed, external_spawn_role_allowed, op_external_orchestrator_allowed,
     op_external_spawn_allowed,
-    op_requires_mutations, op_timeout, read_mcp_config, response_code, socket_path,
+    op_requires_mutations, op_timeout, read_mcp_config, read_output_cap, response_code,
+    socket_path, validate_spawn_id,
     DispatchEntry, PaneSpec, PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
     EXTERNAL_SPAWN_MAX_PANES,
 };
@@ -6177,6 +6178,112 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
     })
 }
 
+// ─────────────── gap-7: live-scrollback read (socket ReadOutput) ────────────────
+//
+// The read primitive for STATE-BLIND harnesses (commandcode/codex/opencode/cline):
+// they persist no on-disk transcript, so the sidecar's `team_read_output` disk
+// locators all miss and it could only answer an honest `source:"none"`. This serves
+// the pane's LIVE in-memory output tail instead — the same retained bytes the GUI
+// terminal repaints from. READ-ONLY: both buffer seams are only ever LOCKED + COPIED
+// (`PaneBuffer::delta(0)` / `StreamBuf::delta(0)` — the whole retained window);
+// nothing about the pane mutates.
+
+/// Pure tail extraction over a pane's retained output window (unit-tested): keep at
+/// most `cap` bytes from the END (the newest output). The cut is advanced FORWARD to
+/// the next UTF-8 char boundary (≤3 continuation bytes — the exact `PaneBuffer::push`
+/// compaction policy) so the tail never starts mid-codepoint; the bytes are then
+/// lossy-decoded (raw PTY output can carry ANSI escapes / binary garbage). Returns
+/// `(content, truncated)`.
+fn scrollback_tail(window: &[u8], cap: usize) -> (String, bool) {
+    if window.len() <= cap {
+        return (String::from_utf8_lossy(window).into_owned(), false);
+    }
+    let mut cut = window.len() - cap;
+    // A UTF-8 continuation byte is 0b10xxxxxx; a valid stream has ≤3 in a row, so
+    // advance ≤3 (binary garbage: stop after 3, the lossy decode handles it).
+    let mut steps = 0;
+    while steps < 3 && cut < window.len() && window[cut] & 0xC0 == 0x80 {
+        cut += 1;
+        steps += 1;
+    }
+    (String::from_utf8_lossy(&window[cut..]).into_owned(), true)
+}
+
+/// Append-only audit of every live-scrollback read served over the socket — the
+/// forensic trail for the gap-7 read surface. SIBLING of the state root and the SAME
+/// file + line shape the sidecar's disk reads append to
+/// (`agent-teams-external-reads.jsonl`: `{ts,op,id,source,bytes}`), so one file tells
+/// the whole read story. id + byte count + ts ONLY — NEVER the content. Best-effort:
+/// a failed write never blocks the read.
+fn audit_external_read(app: &tauri::AppHandle, id: &str, bytes: usize) {
+    let st = app.state::<AppState>();
+    let Some(parent) = st.state_root.parent() else { return };
+    let path = parent.join("agent-teams-external-reads.jsonl");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0) as u64;
+    let rec = serde_json::json!({
+        "ts": ts,
+        "op": "read_output",
+        "id": id,
+        "source": "live_scrollback",
+        "bytes": bytes,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{rec}");
+    }
+}
+
+/// `ReadOutput` handler (gap-7). Admission (coordinator OR pid-pinned external
+/// orchestrator) has ALREADY passed in `handle_socket_request`; this owns the
+/// WHAT: (1) `validate_spawn_id` — the caller sends an id, NEVER a path (traversal
+/// structurally impossible); (2) resolve the pane's LIVE buffer through the SAME two
+/// seams `read_output_delta` serves the GUI from — a daemon-owned pane's attach-stream
+/// buffer (`daemon_stream_handle`), else the in-process supervisor registry's
+/// `output_handle()` (handle cloned UNDER the registry lock, read OFF it — the A2
+/// lock-shedding rule); (3) tail-cap via the shared `read_output_cap` (default 64 KiB,
+/// hard 256 KiB); (4) audit id + byte count (never content).
+fn socket_read_output(app: &tauri::AppHandle, id: &str, max_bytes: Option<u64>) -> SocketResponse {
+    if !validate_spawn_id(id) {
+        return SocketResponse::err(
+            response_code::BAD_REQUEST,
+            "read_output: invalid pane id (only [A-Za-z0-9_-]; an id, never a filesystem path)",
+        );
+    }
+    let cap = read_output_cap(max_bytes);
+    let st = app.state::<AppState>();
+    // Resolve the live in-memory window: daemon-owned panes read from the per-id
+    // Attach-stream buffer (INERT on a default build — daemon_panes is empty), everything
+    // else from the supervisor registry. `delta(0)` = "everything retained" on both
+    // buffer types (since < base ⇒ the whole window), so this shares the exact clamped
+    // read path the GUI cursor protocol trusts. Copy is made under the BUFFER lock only.
+    let window: Option<Vec<u8>> = if pane_owner_is_daemon(&st, id) {
+        daemon_stream_handle(&st, id).map(|h| {
+            let (_start, bytes) = h.lock().unwrap().delta(0);
+            bytes
+        })
+    } else {
+        st.sups.with_snapshot(id, |s| s.output_handle()).map(|h| {
+            let (_start, bytes) = h.lock().unwrap().delta(0);
+            bytes
+        })
+    };
+    let Some(window) = window else {
+        return SocketResponse::err(
+            response_code::UNKNOWN_WORKSPACE,
+            "read_output: no such live pane (list live panes with team_get_queue)",
+        );
+    };
+    let (content, truncated) = scrollback_tail(&window, cap);
+    audit_external_read(app, id, content.len());
+    SocketResponse::ok(
+        "live scrollback tail — unverified, may be mid-stream (not a persisted report)",
+    )
+    .with_data(SocketData::Output { content, truncated })
+}
+
 /// Handle ONE already-authorized (peer euid checked) [`SocketRequest`] → a
 /// [`SocketResponse`]. Re-checks the capability gate (the app is authoritative).
 /// Routes `SendInput` through the EXISTING gated [`write_to_pane`] (inherits the D30
@@ -6207,6 +6314,11 @@ fn handle_socket_request(
                 "send_input_enabled is false in mcp-config.json (arm it in Settings → agent→agent send-input)",
             );
         }
+    } else if matches!(req, SocketRequest::ReadOutput { .. }) {
+        // gap-7: the live-scrollback read is a READ op (op_requires_mutations=false) —
+        // it must work with allow_mutations OFF (the honest-none fix is useless if the
+        // read needs the whole mutation surface armed). Its OWN admission (coordinator
+        // pane OR the pid-pinned external-orchestrator gate) is enforced just below.
     } else if mutation_gate(cfg.allow_mutations).is_err() {
         return SocketResponse::err(
             response_code::MUTATIONS_DISABLED,
@@ -6255,6 +6367,33 @@ fn handle_socket_request(
             return SocketResponse::err(
                 response_code::FORBIDDEN,
                 "coordinator-only: the calling pane is not an AgentRole::Coordinator",
+            );
+        }
+    }
+    // gap-7 admission for the live-scrollback READ op. `op_requires_mutations` is false
+    // for ReadOutput (it mutates nothing), so the block above never sees it — but pane
+    // CONTENT crossing the socket must NOT be euid-only (that would hand every same-user
+    // process a scrollback exfil primitive). MIRROR the external-orchestrator gate
+    // exactly: admit a Coordinator pane (role from kernel peer-pid, never a wire field)
+    // OR the pid-pinned external orchestrator (`allow_external_orchestrator` +
+    // `external_orchestrator_path` ancestry match + the op allowlisted in
+    // `op_external_orchestrator_allowed`). Fail closed; the read itself is audited (id +
+    // byte count, NEVER content) in `socket_read_output`.
+    if matches!(req, SocketRequest::ReadOutput { .. }) && coordinator_gate(caller_role).is_err() {
+        let ancestry_match = peer_pid
+            .map(|p| caller_is_external_orchestrator(p, cfg.external_orchestrator_path.as_deref()))
+            .unwrap_or(false);
+        let admitted = external_orchestrator_admit(
+            cfg.allow_external_orchestrator,
+            op_external_orchestrator_allowed(&req),
+            ancestry_match,
+        );
+        if !admitted {
+            return SocketResponse::err(
+                response_code::FORBIDDEN,
+                "read_output: caller is neither a Coordinator pane nor the pid-pinned \
+                 external orchestrator (arm allow_external_orchestrator + \
+                 external_orchestrator_path in mcp-config.json)",
             );
         }
     }
@@ -6396,6 +6535,12 @@ fn handle_socket_request(
             SocketResponse::ok("pane spawn requested — confirm in Agent Teams, then re-list workspaces to see it")
                 .with_data(SocketData::SpawnRequested { op: "add_pane".into(), tag: None })
         }
+
+        // gap-7: live-scrollback read. Admission already enforced above (coordinator
+        // pane OR the pid-pinned external orchestrator); the handler validates the id
+        // (validate_spawn_id — an id, never a caller path), resolves the pane's LIVE
+        // in-memory output buffer read-only, tail-caps it, and audits (id + byte count).
+        SocketRequest::ReadOutput { id, max_bytes } => socket_read_output(app, &id, max_bytes),
     }
 }
 
@@ -16058,6 +16203,63 @@ mod socket_seam_tests {
         assert!(!external_spawn_admit(false, true, true)); // allow_external_spawn off
         assert!(!external_spawn_admit(true, false, true)); // op not a spawn op
         assert!(!external_spawn_admit(true, true, false)); // not pid-pinned
+    }
+
+    // ─────────── gap-7: live-scrollback read — pure tail extraction + gating ───────────
+
+    #[test]
+    fn scrollback_tail_caps_at_boundary_and_snaps_utf8() {
+        // Under the cap → whole window, not truncated.
+        let (s, t) = scrollback_tail(b"hello", 10);
+        assert_eq!(s, "hello");
+        assert!(!t);
+        // EXACTLY at the cap → whole window, not truncated (the boundary case).
+        let (s, t) = scrollback_tail(b"hello", 5);
+        assert_eq!(s, "hello");
+        assert!(!t);
+        // One past the cap → newest tail only, truncated.
+        let (s, t) = scrollback_tail(b"abcdefghij", 4);
+        assert_eq!(s, "ghij");
+        assert!(t);
+        // cap 0 → empty tail, truncated (an explicit liveness probe).
+        let (s, t) = scrollback_tail(b"abc", 0);
+        assert_eq!(s, "");
+        assert!(t);
+        // Empty window → empty, never truncated, never panics.
+        let (s, t) = scrollback_tail(b"", 4);
+        assert_eq!(s, "");
+        assert!(!t);
+        // Multibyte: a cut landing mid-codepoint advances FORWARD to the next char
+        // boundary (≤3 continuation bytes) so the tail starts on a whole glyph.
+        let src = "aé€b"; // bytes: a(1) é(2) €(3) b(1) = 7
+        let (s, t) = scrollback_tail(src.as_bytes(), 5); // cut lands inside 'é'
+        assert!(t);
+        assert!(src.ends_with(&s), "tail must be a valid suffix, got {s:?}");
+        assert!(!s.contains('\u{FFFD}'), "no replacement char on a valid stream: {s:?}");
+        // Binary garbage (lone continuation bytes) never panics; lossy decode covers it.
+        let (_s, t) = scrollback_tail(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80], 2);
+        assert!(t);
+    }
+
+    #[test]
+    fn read_output_is_a_read_op_in_the_external_subset_with_id_validation() {
+        let req = SocketRequest::ReadOutput { id: "ws9-p4".into(), max_bytes: None };
+        // A READ op: never behind allow_mutations…
+        assert!(!op_requires_mutations(&req));
+        // …but IN the external-orchestrator subset (the admission it shares with
+        // SendInput/Orchestrate — allow_external_orchestrator + pid-pin), and NOT a
+        // spawn op (the axes stay disjoint).
+        assert!(op_external_orchestrator_allowed(&req));
+        assert!(!op_external_spawn_allowed(&req));
+        // The same pure admit decision gates it: all three or nothing.
+        assert!(external_orchestrator_admit(true, op_external_orchestrator_allowed(&req), true));
+        assert!(!external_orchestrator_admit(false, op_external_orchestrator_allowed(&req), true));
+        assert!(!external_orchestrator_admit(true, op_external_orchestrator_allowed(&req), false));
+        // The id contract is validate_spawn_id — an id, NEVER a caller path.
+        assert!(validate_spawn_id("ws9-p4"));
+        for bad in ["../escape", "/etc/passwd", "ws..-p0", "a b", ""] {
+            assert!(!validate_spawn_id(bad), "{bad:?} must be rejected");
+        }
     }
 
     fn pspec(harness: &str, role: Option<&str>, count: u32) -> PaneSpec {

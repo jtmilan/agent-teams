@@ -436,6 +436,30 @@ pub enum SocketRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_workspace: Option<String>,
     },
+
+    // ───────────── #21 gap-7: live-scrollback read (app-served READ op) ─────────────
+    /// Read a LIVE tail of pane `id`'s in-memory PTY scrollback from the RUNNING app —
+    /// the read primitive for STATE-BLIND harnesses (commandcode/codex/opencode/cline)
+    /// that persist no on-disk transcript, so every sidecar disk locator misses and
+    /// `team_read_output` could only answer an honest `source:"none"`. READ-ONLY: the
+    /// app copies the pane's retained output buffer (`PaneBuffer` / the daemon
+    /// attach-stream buffer) and NEVER mutates pane state.
+    ///
+    /// `max_bytes` is clamped server-side ([`read_output_cap`]: absent ⇒
+    /// [`READ_OUTPUT_DEFAULT_MAX_BYTES`], hard cap [`READ_OUTPUT_HARD_MAX_BYTES`] —
+    /// mirroring the sidecar's `read_output.rs` tail contract); the NEWEST tail comes
+    /// back in [`SocketData::Output`]. Admission mirrors the external-orchestrator gate
+    /// (a Coordinator pane OR `allow_external_orchestrator` + kernel-pid-pin — the op is
+    /// in [`op_external_orchestrator_allowed`] as its one READ member); the id is
+    /// validated app-side with [`validate_spawn_id`] (an id, NEVER a caller path).
+    /// Serde-additive/backward-compatible: an OLD app deserializes this unknown `op` as
+    /// a malformed request (structured `BAD_REQUEST`, never a panic), and an omitted
+    /// `max_bytes` deserializes to `None` and is not re-serialized.
+    ReadOutput {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
 }
 
 /// One pane group in an atomic multi-pane [`SocketRequest::CreateWorkspace`] (#262 ext).
@@ -682,7 +706,12 @@ pub fn op_requires_mutations(req: &SocketRequest) -> bool {
     match req {
         SocketRequest::ListLive
         | SocketRequest::Attach { .. }
-        | SocketRequest::Detach { .. } => false,
+        | SocketRequest::Detach { .. }
+        // gap-7: live-scrollback read — a READ op (the app only copies the pane's
+        // retained output buffer; no pane state mutates). NOT euid-only like ListLive
+        // though: because it exfiltrates pane CONTENT, the app layers the coordinator/
+        // external-orchestrator admission on it in `handle_socket_request`.
+        | SocketRequest::ReadOutput { .. } => false,
         SocketRequest::SendInput { .. }
         | SocketRequest::Focus { .. }
         | SocketRequest::Orchestrate { .. }
@@ -701,12 +730,15 @@ pub fn op_requires_mutations(req: &SocketRequest) -> bool {
     }
 }
 
-/// External-orchestrator op allowlist (pure → unit-tested). The NARROW subset of mutating
-/// ops a trusted EXTERNAL caller (e.g. GlikaAgents, opt-in + pid-pinned) may drive against
+/// External-orchestrator op allowlist (pure → unit-tested). The NARROW subset of ops a
+/// trusted EXTERNAL caller (e.g. GlikaAgents, opt-in + pid-pinned) may drive against
 /// the VISIBLE pane grid: prompt one pane, broadcast to all, orchestrate a goal (preview
-/// or dispatch), focus a pane. DELIBERATELY EXCLUDES `Handoff` / `Synthesize` / `Delegate`
-/// / `Spawn` / `Close` — those keep requiring a real Coordinator pane (Delegate also stays
-/// behind autonomy_ceiling + the delegate-live build). Scoping by OP, never by granting the
+/// or dispatch), focus a pane, and (gap-7) READ a pane's live scrollback tail
+/// (`ReadOutput` — the one non-mutating member: the external brain must be able to read
+/// what a state-blind pane produced, and the read is gated exactly like the control ops).
+/// DELIBERATELY EXCLUDES `Handoff` / `Synthesize` / `Delegate` / `Spawn` / `Close` —
+/// those keep requiring a real Coordinator pane (Delegate also stays behind
+/// autonomy_ceiling + the delegate-live build). Scoping by OP, never by granting the
 /// Coordinator role, is what keeps the autonomous/lifecycle surface closed to externals.
 pub fn op_external_orchestrator_allowed(req: &SocketRequest) -> bool {
     matches!(
@@ -715,6 +747,7 @@ pub fn op_external_orchestrator_allowed(req: &SocketRequest) -> bool {
             | SocketRequest::Broadcast { .. }
             | SocketRequest::Orchestrate { .. }
             | SocketRequest::Focus { .. }
+            | SocketRequest::ReadOutput { .. }
     )
 }
 
@@ -771,6 +804,27 @@ pub fn external_spawn_role_allowed(role: &str) -> bool {
 /// 8 fits a realistic mixed team (e.g. 2 builders + 2 reviewers + a coordinator + spares).
 pub const EXTERNAL_SPAWN_MAX_PANES: u32 = 8;
 
+/// Default returned-bytes cap for a [`SocketRequest::ReadOutput`] live-scrollback tail.
+/// MIRRORS the sidecar's `agent-teams-mcp/src/read_output.rs` disk-read default so the
+/// two read surfaces (disk artifact vs live buffer) obey ONE tail contract.
+pub const READ_OUTPUT_DEFAULT_MAX_BYTES: usize = 65_536;
+
+/// Hard server-side cap for [`SocketRequest::ReadOutput`] (mirrors `read_output.rs`).
+/// A caller asking for more gets exactly this much of the newest tail.
+pub const READ_OUTPUT_HARD_MAX_BYTES: usize = 262_144;
+
+/// Clamp a caller-supplied `max_bytes` to the sanctioned tail window (pure →
+/// unit-tested): absent ⇒ [`READ_OUTPUT_DEFAULT_MAX_BYTES`]; anything above
+/// [`READ_OUTPUT_HARD_MAX_BYTES`] (including a u64 that overflows usize) ⇒ the hard
+/// cap. An explicit `0` is honored (a liveness probe that returns an empty tail) —
+/// the same arithmetic the sidecar's disk reader applies.
+pub fn read_output_cap(max_bytes: Option<u64>) -> usize {
+    max_bytes
+        .map(|m| usize::try_from(m).unwrap_or(READ_OUTPUT_HARD_MAX_BYTES))
+        .unwrap_or(READ_OUTPUT_DEFAULT_MAX_BYTES)
+        .min(READ_OUTPUT_HARD_MAX_BYTES)
+}
+
 /// MF-D ROUTING classifier (pure → unit-tested). `true` for the synthesis/orchestration
 /// ops (`Orchestrate`/`Broadcast`/`Handoff`/`Synthesize`/`Delegate`) that WRAP the in-app
 /// synthesizer (design §7) and are therefore NEVER served by the daemon — its accept loop
@@ -794,7 +848,11 @@ pub fn op_served_by_app(req: &SocketRequest) -> bool {
         // #262 ext: external spawn is APP-served — only the app's webview owns the grid +
         // `createWorkspace`. The daemon answers SERVED_BY_APP so the GUI reroutes to the app.
         | SocketRequest::CreateWorkspace { .. }
-        | SocketRequest::AddPane { .. } => true,
+        | SocketRequest::AddPane { .. }
+        // gap-7: the live-scrollback read is APP-served — the app owns BOTH live buffer
+        // seams (the in-process `PaneBuffer` registry AND the attach-stream buffers it
+        // keeps for daemon-owned panes), so the daemon reroutes rather than half-serving.
+        | SocketRequest::ReadOutput { .. } => true,
         SocketRequest::ListLive
         | SocketRequest::SendInput { .. }
         | SocketRequest::Focus { .. }
@@ -965,6 +1023,12 @@ pub enum SocketData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspaces: Option<Vec<LiveWorkspace>>,
     },
+    /// [`SocketRequest::ReadOutput`] reply (gap-7): a LIVE tail of the pane's in-memory
+    /// PTY scrollback. `content` is lossy-UTF-8 (raw PTY bytes carry ANSI escapes and
+    /// may split codepoints) and at most the clamped `max_bytes`; `truncated` is true
+    /// when older retained scrollback was cut to fit the cap. UNVERIFIED live data —
+    /// the pane may be mid-stream; there is no report contract on this channel.
+    Output { content: String, truncated: bool },
 }
 
 /// The app's structured reply to a [`SocketRequest`] (one line of JSON). NEVER
@@ -1980,6 +2044,9 @@ mod tests {
         assert!(!op_requires_mutations(&SocketRequest::ListLive));
         assert!(!op_requires_mutations(&SocketRequest::Attach { id: "w".into() }));
         assert!(!op_requires_mutations(&SocketRequest::Detach { id: "w".into() }));
+        // gap-7: the live-scrollback read is a READ op (never behind allow_mutations);
+        // its content-exfil admission is layered app-side (coordinator OR external gate).
+        assert!(!op_requires_mutations(&SocketRequest::ReadOutput { id: "w".into(), max_bytes: None }));
         // Mutating ops: behind allow_mutations.
         assert!(op_requires_mutations(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
         assert!(op_requires_mutations(&SocketRequest::Focus { id: "w".into() }));
@@ -2002,11 +2069,65 @@ mod tests {
         assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
         assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true, target_workspace: None }));
         assert!(op_external_orchestrator_allowed(&SocketRequest::Focus { id: "w".into() }));
+        // gap-7: the live-scrollback READ is in the subset — the external brain must be
+        // able to read what a state-blind pane produced, gated exactly like the control ops.
+        assert!(op_external_orchestrator_allowed(&SocketRequest::ReadOutput { id: "w".into(), max_bytes: None }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::ReadOutput { id: "w".into(), max_bytes: Some(1024) }));
         // Autonomous / multi-hop / lifecycle are EXCLUDED — they stay coordinator-only.
         assert!(!op_external_orchestrator_allowed(&SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "i".into() }));
         assert!(!op_external_orchestrator_allowed(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
         assert!(!op_external_orchestrator_allowed(&SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 }));
         assert!(!op_external_orchestrator_allowed(&SocketRequest::ListLive));
+    }
+
+    #[test]
+    fn read_output_wire_shape_is_additive_and_backward_compatible() {
+        // Omitted max_bytes ⇒ None and NOT re-serialized (the serde-additive contract
+        // every optional field in this enum follows).
+        let req: SocketRequest = serde_json::from_str(r#"{"op":"read_output","id":"ws9-p4"}"#).unwrap();
+        assert_eq!(req, SocketRequest::ReadOutput { id: "ws9-p4".into(), max_bytes: None });
+        assert_eq!(serde_json::to_string(&req).unwrap(), r#"{"op":"read_output","id":"ws9-p4"}"#);
+        // Present max_bytes round-trips.
+        let req = SocketRequest::ReadOutput { id: "ws9-p4".into(), max_bytes: Some(4096) };
+        let s = serde_json::to_string(&req).unwrap();
+        assert_eq!(s, r#"{"op":"read_output","id":"ws9-p4","max_bytes":4096}"#);
+        assert_eq!(serde_json::from_str::<SocketRequest>(&s).unwrap(), req);
+        // The new app still parses every OLD request (spot-check the 06-02 shapes)…
+        assert!(serde_json::from_str::<SocketRequest>(r#"{"op":"focus","id":"w"}"#).is_ok());
+        assert!(serde_json::from_str::<SocketRequest>(
+            r#"{"op":"send_input","id":"w","text":"y"}"#
+        )
+        .is_ok());
+        // …and an UNKNOWN op (what an old app sees from a newer peer) is a clean serde
+        // Err — the server maps it to a structured BAD_REQUEST, never a panic.
+        assert!(serde_json::from_str::<SocketRequest>(r#"{"op":"read_output_v2","id":"w"}"#).is_err());
+        // The Output payload round-trips through SocketResponse.data.
+        let resp = SocketResponse::ok("live tail")
+            .with_data(SocketData::Output { content: "hello".into(), truncated: true });
+        let s = serde_json::to_string(&resp).unwrap();
+        let back: SocketResponse = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, resp);
+    }
+
+    #[test]
+    fn read_output_cap_defaults_and_hard_caps() {
+        // Absent ⇒ default 64 KiB.
+        assert_eq!(read_output_cap(None), READ_OUTPUT_DEFAULT_MAX_BYTES);
+        // In-range values pass through (including the exact boundaries).
+        assert_eq!(read_output_cap(Some(1)), 1);
+        assert_eq!(read_output_cap(Some(0)), 0); // explicit 0 honored (liveness probe)
+        assert_eq!(
+            read_output_cap(Some(READ_OUTPUT_HARD_MAX_BYTES as u64)),
+            READ_OUTPUT_HARD_MAX_BYTES
+        );
+        // One past the hard cap clamps; so does a u64::MAX ask.
+        assert_eq!(
+            read_output_cap(Some(READ_OUTPUT_HARD_MAX_BYTES as u64 + 1)),
+            READ_OUTPUT_HARD_MAX_BYTES
+        );
+        assert_eq!(read_output_cap(Some(u64::MAX)), READ_OUTPUT_HARD_MAX_BYTES);
+        // The default is itself within the hard cap (the constants can't drift inverted).
+        assert!(READ_OUTPUT_DEFAULT_MAX_BYTES <= READ_OUTPUT_HARD_MAX_BYTES);
     }
 
     #[test]

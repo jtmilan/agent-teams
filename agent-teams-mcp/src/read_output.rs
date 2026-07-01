@@ -30,8 +30,15 @@
 //!    transcript filename — cwd/encoding-independent, so a pane launched at cwd `/`
 //!    whose project dir slugs to a bare `-` is still found; C1), then falling back to
 //!    the encoded-worktree-dir suffix match when no session id was recorded.
-//! 3. **honest "none"** — interactive cursor/codex/commandcode/opencode/cline panes do
-//!    NOT persist a readable transcript on disk; say so rather than fabricate.
+//! 3. **live scrollback** (gap-7, `phase-b-mutations` builds only) — when every disk
+//!    source misses but the live registry says the pane EXISTS, dial the running app's
+//!    socket (`SocketRequest::ReadOutput`) for a tail of the pane's IN-MEMORY PTY
+//!    scrollback. This is what makes state-blind harnesses (commandcode/codex/opencode/
+//!    cline — no on-disk transcript at all) readable. UNVERIFIED live data (may be
+//!    mid-stream); app-down / gate-off / any error falls through honestly. Base
+//!    (read-only) builds compile the disk-only behavior — no socket dial exists.
+//! 4. **honest "none"** — nothing on disk AND no live read possible; say so rather
+//!    than fabricate (noting when a live read was attempted).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,9 +48,11 @@ use serde::{Deserialize, Serialize};
 
 use agent_teams_core::{read_registry, validate_session_id, validate_spawn_id};
 
-/// Default + hard cap on returned content bytes (the newest tail is kept).
-const DEFAULT_MAX_BYTES: usize = 65_536;
-const HARD_MAX_BYTES: usize = 262_144;
+/// Default + hard cap on returned content bytes (the newest tail is kept). SSOT in
+/// `agent_teams_core` (shared with the app-side `ReadOutput` handler so the disk and
+/// live-scrollback tails obey ONE contract).
+const DEFAULT_MAX_BYTES: usize = agent_teams_core::READ_OUTPUT_DEFAULT_MAX_BYTES;
+const HARD_MAX_BYTES: usize = agent_teams_core::READ_OUTPUT_HARD_MAX_BYTES;
 
 /// Arguments for `team_read_output`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -65,7 +74,9 @@ pub struct PaneOutputResult {
     pub id: String,
     /// The pane's harness from the live registry (`claude`/`cursor`/…), if known.
     pub harness: Option<String>,
-    /// Where the content came from: `orchestrate_report` | `claude_transcript` | `none`.
+    /// Where the content came from: `orchestrate_report` | `claude_transcript` |
+    /// `cursor_transcript` | `live_scrollback` (a live in-memory tail from the running
+    /// app — unverified, may be mid-stream) | `none`.
     pub source: String,
     /// Absolute path of the artifact read, if any.
     pub path: Option<String>,
@@ -100,7 +111,12 @@ pub fn resolve(state_dir: &Path, id: &str, max_bytes: Option<u32>) -> PaneOutput
         };
     }
 
-    let (harness, repo, session_id) = registry_lookup(state_dir, id);
+    let reg_row = registry_lookup(state_dir, id);
+    // Liveness drives the gap-7 live-scrollback attempt below; only consumed on
+    // phase-b builds (the base build compiles disk-only behavior).
+    #[allow(unused_variables)]
+    let pane_is_live = reg_row.is_some();
+    let (harness, repo, session_id) = reg_row.unwrap_or((None, None, None));
 
     // 1) orchestrate/bridge report — harness-agnostic, the primary "what p4 produced".
     if let Some((path, body)) = newest_report_md(state_dir, repo.as_deref(), id) {
@@ -152,16 +168,57 @@ pub fn resolve(state_dir: &Path, id: &str, max_bytes: Option<u32>) -> PaneOutput
         };
     }
 
-    // 3) honest "none" — nothing on disk for this pane (NOT a permission/gate issue).
+    // 3) LIVE SCROLLBACK (gap-7, phase-b builds only): every disk source missed, but the
+    //    live registry says the pane EXISTS — ask the RUNNING app for a tail of the
+    //    pane's IN-MEMORY PTY scrollback over the socket (`SocketRequest::ReadOutput`,
+    //    admitted app-side by the coordinator/external-orchestrator gate). This is what
+    //    makes state-blind harnesses (commandcode/codex/opencode/cline) readable at all.
+    //    Any failure (app down / gate off / no buffer) falls through to the honest
+    //    "none" with a note that the live read was attempted. The base (read-only)
+    //    build compiles NONE of this — disk-only behavior, byte-for-byte.
+    #[allow(unused_mut)]
+    let mut live_note = "";
+    #[cfg(feature = "phase-b-mutations")]
+    if pane_is_live {
+        match live_scrollback_via_socket(state_dir, id, cap) {
+            Some((content, truncated)) => {
+                audit_read(state_dir, id, content.len(), "live_scrollback");
+                return PaneOutputResult {
+                    id: id.to_string(),
+                    harness,
+                    source: "live_scrollback".into(),
+                    path: None,
+                    content: Some(content),
+                    truncated,
+                    note: Some(
+                        "LIVE tail of the pane's in-memory scrollback, read from the \
+                         running app — UNVERIFIED and possibly mid-stream (not a \
+                         persisted report). For a durable artifact, ask the pane to \
+                         write a report via team_orchestrate."
+                            .into(),
+                    ),
+                };
+            }
+            None => {
+                live_note = " A live scrollback read over the app socket was ALSO \
+                             attempted and did not succeed (app not running, the \
+                             external-read gate is off, or the pane buffer was \
+                             unavailable).";
+            }
+        }
+    }
+
+    // 4) honest "none" — nothing on disk for this pane (NOT a permission/gate issue).
     let note = match harness.as_deref() {
         Some(h) => format!(
             "No report or transcript found on disk for {id} (harness={h}) — it may not have \
              produced output yet, or this harness keeps no on-disk transcript. Read it live in \
-             the Agent Teams app, or ask the pane to write a report via team_orchestrate."
+             the Agent Teams app, or ask the pane to write a report via team_orchestrate.\
+             {live_note}"
         ),
         None => format!(
             "Pane {id} is not in the live registry and has no report/transcript on disk — \
-             check the id (list panes with team_get_queue)."
+             check the id (list panes with team_get_queue).{live_note}"
         ),
     };
     audit_read(state_dir, id, 0, "none");
@@ -176,22 +233,44 @@ pub fn resolve(state_dir: &Path, id: &str, max_bytes: Option<u32>) -> PaneOutput
     }
 }
 
+/// gap-7 (phase-b builds only): dial the running app for a LIVE tail of pane `id`'s
+/// in-memory scrollback. Reuses the SAME sidecar→app transport `team_orchestrate`
+/// rides (`phase_b::dial_selected`: UDS preferred, per-op timeout — `ReadOutput` is a
+/// fast op; the verify-before-send HTTP fallback stays gated inside). `None` on ANY
+/// failure — app down, gate refused (the app enforces the coordinator/external-
+/// orchestrator admission), malformed reply — so the caller falls through to the
+/// honest `source:"none"`. The pane id was already `validate_spawn_id`-checked by
+/// [`resolve`]; `cap` was already clamped, and the app RE-clamps server-side.
+#[cfg(feature = "phase-b-mutations")]
+fn live_scrollback_via_socket(state_dir: &Path, id: &str, cap: usize) -> Option<(String, bool)> {
+    use agent_teams_core::{socket_path, SocketData, SocketRequest};
+    let sock = socket_path(state_dir)?;
+    let req = SocketRequest::ReadOutput { id: id.to_string(), max_bytes: Some(cap as u64) };
+    let resp = crate::phase_b::dial_selected(&sock, state_dir, &req, true).ok()?;
+    if !resp.ok {
+        return None;
+    }
+    match resp.data {
+        Some(SocketData::Output { content, truncated }) => Some((content, truncated)),
+        _ => None,
+    }
+}
+
 /// Look up `(harness, repo, session_id)` for a pane id from the live registry.
-/// `(None, None, None)` when the registry is absent/malformed or the id isn't live.
+/// `None` when the registry is absent/malformed or the id isn't live — the OUTER
+/// Option IS the pane-liveness signal the gap-7 live-scrollback attempt keys on.
 /// `session_id` is the pane's stable claude conversation id the app recorded at spawn
 /// (C1) — it is the transcript FILENAME, so [`resolve`] can locate the transcript by
 /// session id regardless of the launch-cwd encoding of the project dir. It is
 /// REGISTRY-SOURCED (never caller-supplied), preserving the traversal-proof contract.
+#[allow(clippy::type_complexity)]
 fn registry_lookup(
     state_dir: &Path,
     id: &str,
-) -> (Option<String>, Option<String>, Option<String>) {
-    if let Some(reg) = read_registry(state_dir) {
-        if let Some(ws) = reg.workspaces.iter().find(|w| w.id == id) {
-            return (ws.harness.clone(), ws.repo.clone(), ws.session_id.clone());
-        }
-    }
-    (None, None, None)
+) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let reg = read_registry(state_dir)?;
+    let ws = reg.workspaces.iter().find(|w| w.id == id)?;
+    Some((ws.harness.clone(), ws.repo.clone(), ws.session_id.clone()))
 }
 
 /// Find the newest `<id>.md` report across the orchestrate/bridge run dirs. The
@@ -575,6 +654,124 @@ mod tests {
 
         // An unknown session id (no such file) → None, never a panic.
         assert!(newest_claude_transcript_by_session_in(&projects, "no-such-session").is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// gap-7: every disk source misses but the pane is LIVE in the registry → resolve()
+    /// dials the app socket (the SAME transport team_orchestrate rides) and serves the
+    /// app's in-memory tail as `source:"live_scrollback"`. Mirrors the live-listener
+    /// pattern of `socket.rs::dial_round_trips_live_replies_and_classifies_transport_errors`.
+    #[cfg(feature = "phase-b-mutations")]
+    #[test]
+    fn resolve_serves_live_scrollback_when_disk_misses_and_app_answers() {
+        use agent_teams_core::{SocketData, SocketRequest, SocketResponse};
+        use std::io::{BufRead, Write};
+
+        // A SHORT root ("/tmp", not env::temp_dir()'s long /var/folders/… path): the
+        // socket path must fit macOS's 104-byte sockaddr_un SUN_LEN limit.
+        let root = PathBuf::from("/tmp").join(format!(
+            "at-ro-live-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let id = "ws9-p3";
+
+        // Live registry: a commandcode pane (state-blind — never writes a disk transcript).
+        let reg = serde_json::json!({
+            "schema": 1,
+            "workspaces": [ { "id": id, "harness": "commandcode", "repo": "/tmp/none" } ]
+        });
+        fs::write(root.join("agent-teams-live.json"), reg.to_string()).unwrap();
+
+        // A mini "app" on the REAL socket path. `dial_selected` PROBES with a bare
+        // connect first (transport selector), so loop: a connection with no request
+        // line (EOF) is the probe; the one carrying a line gets the reply.
+        let sock = agent_teams_core::socket_path(&state).unwrap();
+        let _ = fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut stream) = conn else { break };
+                let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue; // the transport-selector probe: connect-and-close
+                }
+                let req: SocketRequest = serde_json::from_str(line.trim_end()).unwrap();
+                assert!(
+                    matches!(&req, SocketRequest::ReadOutput { id: rid, max_bytes: Some(_) } if rid == "ws9-p3"),
+                    "app must receive ReadOutput for the pane: {req:?}"
+                );
+                let mut out = serde_json::to_string(
+                    &SocketResponse::ok("live scrollback tail").with_data(SocketData::Output {
+                        content: "LIVE TAIL $ build ok".into(),
+                        truncated: true,
+                    }),
+                )
+                .unwrap();
+                out.push('\n');
+                let _ = stream.write_all(out.as_bytes());
+                let _ = stream.flush();
+                break;
+            }
+        });
+
+        let r = resolve(&state, id, None);
+        assert_eq!(r.source, "live_scrollback");
+        assert_eq!(r.harness.as_deref(), Some("commandcode"));
+        assert_eq!(r.content.as_deref(), Some("LIVE TAIL $ build ok"));
+        assert!(r.truncated, "the app's truncated flag passes through");
+        assert!(r.path.is_none(), "a live tail has no artifact path");
+        let note = r.note.as_deref().unwrap_or("");
+        assert!(note.contains("UNVERIFIED"), "note flags the live tail: {note}");
+        assert!(note.contains("mid-stream"), "note warns it may be mid-stream: {note}");
+
+        // The read was audited (id + source, NEVER content).
+        let audit = fs::read_to_string(root.join("agent-teams-external-reads.jsonl")).unwrap();
+        assert!(audit.contains("\"source\":\"live_scrollback\""));
+        assert!(audit.contains(id));
+        assert!(!audit.contains("LIVE TAIL"), "audit must NOT carry content");
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// gap-7: a LIVE pane with the app DOWN falls through to the honest `none`, noting
+    /// the attempted live read; a NON-live pane must NOT claim an attempt was made.
+    #[cfg(feature = "phase-b-mutations")]
+    #[test]
+    fn resolve_notes_attempted_live_read_when_app_down() {
+        let root = unique_root("livedown");
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let id = "ws9-p7";
+        let reg = serde_json::json!({
+            "schema": 1,
+            "workspaces": [ { "id": id, "harness": "opencode", "repo": "/tmp/none" } ]
+        });
+        fs::write(root.join("agent-teams-live.json"), reg.to_string()).unwrap();
+
+        // No socket bound → the dial fails fast → honest none + the attempted-read note.
+        let r = resolve(&state, id, None);
+        assert_eq!(r.source, "none");
+        assert!(r.content.is_none());
+        let note = r.note.as_deref().unwrap_or("");
+        assert!(note.contains("live scrollback read"), "notes the attempt: {note}");
+
+        // A pane NOT in the live registry: no live read is attempted (or claimed).
+        let r2 = resolve(&state, "ws9-p8", None);
+        assert_eq!(r2.source, "none");
+        let note2 = r2.note.as_deref().unwrap_or("");
+        assert!(
+            !note2.contains("live scrollback read"),
+            "must not claim an attempt for a non-live pane: {note2}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

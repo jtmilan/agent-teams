@@ -778,7 +778,12 @@ fn route_request<V: PaneWrite>(sups: &DaemonSups<V>, req: SocketRequest) -> Sock
         // #262 ext: external visible-grid spawn is APP-served (only the app's webview owns
         // the grid + createWorkspace) — same SERVED_BY_APP reroute as the synthesis ops.
         | SocketRequest::CreateWorkspace { .. }
-        | SocketRequest::AddPane { .. } => SocketResponse::err(
+        | SocketRequest::AddPane { .. }
+        // gap-7: the live-scrollback read is APP-served (the app owns both live buffer
+        // seams — its PaneBuffer registry AND the attach-stream buffers for daemon panes).
+        // `op_served_by_app` already intercepts this in handle_request_line; this arm is
+        // the same defensive fallback the other app-served ops keep.
+        | SocketRequest::ReadOutput { .. } => SocketResponse::err(
             response_code::SERVED_BY_APP,
             "synthesis/orchestration ops are served by the app, not the daemon",
         ),
