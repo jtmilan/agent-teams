@@ -5,8 +5,8 @@
 //! "who needs you" queue (from the Phase-01 state adapter).
 
 use agent_teams_core::{
-    compute_queue, read_registry, registry_path, LiveRegistry, LiveWorkspace, QueueRow,
-    LIVE_REGISTRY_SCHEMA,
+    compute_queue, enrich_queue, read_registry, registry_path, LiveRegistry, LiveWorkspace,
+    QueueRow, LIVE_REGISTRY_SCHEMA,
 };
 // 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
 // 06-03 Context Router: the structured payload + per-op timeout SSOT.
@@ -631,6 +631,12 @@ struct PendingSpawn {
     /// 17-01: typed agent role in WIRE form ("coordinator"/"builder"/"scout"/
     /// "reviewer"). `None`/unknown → a homogeneous pane (do_spawn parses fail-soft).
     role: Option<String>,
+    /// Gap #4 (identity-on-rows): the workspace's CREATE-TIME tag (external
+    /// `create_workspace {tag}` → the frontend stamps it on every pane of that
+    /// workspace, reopens included). Recorded into the live registry at spawn so
+    /// queue rows carry it and an external brain can find its panes. `None` =
+    /// untagged (every pre-tag call site).
+    tag: Option<String>,
     enqueued_at: u64,
     /// 07-03 / L4b (D41): opt-in — freshen a REUSED worktree back to `main` at spawn (RC-2).
     /// Default false: the normal reopen keeps uncommitted files (D19). The Bridge auto-spawn
@@ -1311,6 +1317,13 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
             pid: None,
             harness: Some(ps.harness.clone()),
             repo: Some(ps.repo.clone()),
+            // Gap #4 (identity-on-rows): record the pane's spawn identity so queue rows
+            // (core `enrich_queue`) can answer "which pane is the coordinator" / "which
+            // panes are mine". `role` is the PARSED persona's canonical wire form (an
+            // unknown wire string was fail-softed to None above — no persona was actually
+            // injected, so none is claimed); `tag` is the workspace's create-time tag.
+            role: spec.role.map(|r| r.as_str().to_string()),
+            tag: ps.tag.clone(),
             // C1: persist the pane's stable claude session id so team_read_output can locate
             // the transcript by filename (~/.claude/projects/*/<session_id>.jsonl) regardless of
             // the launch-cwd encoding of the project dir. None for cursor / no-session spawns.
@@ -1341,6 +1354,10 @@ fn spawn_workspace(
     // 17-01: typed agent role in wire form. Optional/additive — Tauri ignores a
     // missing arg, so older call sites (and reopen) spawn a homogeneous pane.
     role: Option<String>,
+    // Gap #4: the workspace's create-time tag (external create_workspace {tag}).
+    // Optional/additive like role — older call sites spawn untagged. Recorded into
+    // the live registry so queue rows carry identity.
+    tag: Option<String>,
     // model-at-spawn: optional per-pane model override (verbatim CLI model flag).
     // Optional/additive like role — older call sites spawn on the account default.
     model: Option<String>,
@@ -1396,6 +1413,7 @@ fn spawn_workspace(
                     session_id,
                     resume: false,
                     role,
+                    tag,
                     enqueued_at: now_millis(),
                     fresh_from_main: fresh_from_main.unwrap_or(false),
                     force_fresh: force_fresh.unwrap_or(false),
@@ -1424,6 +1442,7 @@ fn spawn_workspace(
             session_id,
             resume: is_reopen,
             role,
+            tag,
             enqueued_at: now_millis(),
             fresh_from_main: fresh_from_main.unwrap_or(false),
             force_fresh: force_fresh.unwrap_or(false),
@@ -2062,7 +2081,16 @@ fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
 fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
     let live: std::collections::HashSet<String> =
         state.sups.live_ids().into_iter().collect();
-    compute_queue(&state.state_root, Some(&live))
+    let mut rows = compute_queue(&state.state_root, Some(&live));
+    // Gap #4 (identity-on-rows): join each row's spawn identity (role/tag) from the
+    // live registry this app writes at do_spawn — the same enrichment the MCP sidecar
+    // serves, so in-app and external consumers see identical rows. Best-effort: a
+    // missing/unreadable registry just leaves role/tag None (workspace is id-derived
+    // in core's projection and always present).
+    if let Some(reg) = read_registry(&state.state_root) {
+        enrich_queue(&mut rows, &reg);
+    }
+    rows
 }
 
 /// Per-tick liveness sweep (D30 deterministic death): the ids whose PTY child has
@@ -7525,6 +7553,7 @@ fn ensure_loop_parent_pane(app: &tauri::AppHandle, cfg: &LoopConfig) -> Result<S
         session_id: None,
         resume: false,
         role: None,
+        tag: None,
         enqueued_at: now_millis(),
         fresh_from_main: false,
         force_fresh: false,
@@ -15083,6 +15112,8 @@ mod scheduler_tests {
                 pid: None,
                 harness: None,
                 repo: None,
+                role: None,
+                tag: None,
                 session_id: None,
                 spawned_at: None,
             }],
@@ -16301,6 +16332,9 @@ mod socket_seam_tests {
             reason: None,
             needs_human: false,
             since: 0,
+            role: None,
+            tag: None,
+            workspace: None,
         };
         // a=idle(free) b=done(free) c=working(occupied) d=absent/state-blind(occupied) → 2 occupied
         let q = vec![row("a", "idle"), row("b", "done"), row("c", "working")];
@@ -16940,6 +16974,9 @@ mod notification_tests {
             reason: Some("approval".into()),
             needs_human: true,
             since: 0,
+            role: None,
+            tag: None,
+            workspace: None,
         }
     }
 
@@ -17869,6 +17906,7 @@ mod daemon_spawn_routing_tests {
             session_id: Some("sess-1".to_string()),
             resume: false,
             role: Some("builder".to_string()),
+            tag: None,
             enqueued_at: 0,
             fresh_from_main: false,
             force_fresh: false,
