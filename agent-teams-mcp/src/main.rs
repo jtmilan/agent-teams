@@ -359,9 +359,16 @@ RESOURCES (mirror the tools): team://queue, team://workspaces, team://workspace/
 APP-UP vs APP-DOWN: when the Agent Teams app is running, team_get_queue / get_workspace reflect the \
 LIVE set; when it is down they fall back to the discovered on-disk superset (which may include stale \
 workspaces). list_workspaces is ALWAYS pure discovery.\n\n\
+FAN-IN: team_synthesize consolidates many panes' outputs into ONE markdown doc. Two modes — \
+{dir}: an orchestrate run dir's <id>.md reports -> final.md + per-pane verdicts \
+(ok/empty/incomplete/missing; LLM pass, requires app running + allow_mutations); \
+{pane_ids:[...]}: verbatim merge (no LLM) of ANY <=16 panes' outputs resolved exactly like \
+team_read_output (app-closed works, disk-only then; no allow_mutations needed). Either way the \
+result is CLAIMED (assembled from pane reports), not verified — relay it as such.\n\n\
 MUTATIONS ARE GATED + MODEL A: the mutating / Context-Router tools (team_send_input, \
-team_focus_workspace, team_orchestrate, team_broadcast, team_handoff) require BOTH the app running \
-AND allow_mutations=true in mcp-config.json (a sibling of the state dir); they are absent by default. \
+team_focus_workspace, team_orchestrate, team_broadcast, team_handoff, team_synthesize{dir}) require \
+BOTH the app running AND allow_mutations=true in mcp-config.json (a sibling of the state dir); they \
+are absent by default. team_synthesize{pane_ids} is the one read-shaped exception (see FAN-IN). \
 Model A: this server NEVER auto-approves an agent's pending prompt — it only delivers the operator's \
 text, verbatim, one line.\n\n\
 NAMING: native names only. There are NO BridgeMCP-style compat aliases (e.g. no list_agents) — a \
@@ -508,16 +515,19 @@ impl TeamServer {
             its path + per-pane verdicts (ok/empty/incomplete/missing). Requires the app \
             running AND allow_mutations=true; BAD_REQUEST if the dir has no manifest or \
             no reports yet, APP_NOT_RUNNING if the app is down. \
-            PANE_IDS MODE (sidecar-local): `pane_ids` = FULL pane ids (e.g. \
+            PANE_IDS MODE (sidecar-driven): `pane_ids` = FULL pane ids (e.g. \
             \"ws50144x0-p4\", max 16) from ANY team — hand-spawned included, no \
-            orchestrate dance. Each pane's output is resolved from disk exactly like \
-            team_read_output (report -> transcript -> honest source:\"none\", never \
-            silently dropped) and MERGED VERBATIM (no LLM pass) into one markdown doc \
-            (summary table + per-pane sections), returned in the result (data.content) \
-            AND written to a server-chosen synth dir beside the orchestrate run dirs — \
-            never a caller-supplied path. ASYMMETRY: this mode never dials the app — it \
-            works with the app closed and needs no allow_mutations (same ungated read \
-            surface as team_read_output). `goal` is optional framing for both modes."
+            orchestrate dance. Each pane's output is resolved exactly like \
+            team_read_output (report -> transcript -> live scrollback tail from the \
+            running app for a live pane with nothing on disk -> honest source:\"none\", \
+            never silently dropped) and MERGED VERBATIM (no LLM pass) into one markdown \
+            doc (summary table + per-pane sections), returned in the result \
+            (data.content) AND written to a server-chosen synth dir beside the \
+            orchestrate run dirs — never a caller-supplied path. ASYMMETRY: this mode \
+            needs no allow_mutations and still works with the app closed (disk sources \
+            only then; the live-scrollback step simply reports none) — same read \
+            surface as team_read_output, including its per-pane read audit. `goal` is \
+            optional framing for both modes."
     )]
     async fn team_synthesize(
         &self,
@@ -857,9 +867,9 @@ impl ServerHandler for TeamServer {
              live pane → {sent,skipped}), team_handoff (relay one line from→to, one \
              hop), team_synthesize (fan-in, two modes — dir: consolidate an orchestrate \
              run dir's pane reports into final.md + per-pane verdicts \
-             ok/empty/incomplete/missing; pane_ids: sidecar-local verbatim merge of ANY \
-             panes' on-disk outputs (max 16, works app-closed, ungated) — both CLAIMED, \
-             not verified).",
+             ok/empty/incomplete/missing; pane_ids: sidecar-driven verbatim merge of ANY \
+             panes' outputs resolved like team_read_output (max 16, works app-closed, \
+             ungated) — both CLAIMED, not verified).",
         );
         #[cfg(not(feature = "phase-b-mutations"))]
         instructions.push_str(" Phase A: no mutations.");
