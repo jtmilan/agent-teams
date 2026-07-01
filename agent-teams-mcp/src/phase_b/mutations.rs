@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use super::socket::{self, response_code, SocketRequest};
 use super::PhaseBError;
-use agent_teams_core::SocketData;
+use crate::read_output::PaneOutputResult;
+use agent_teams_core::{validate_spawn_id, PaneSourceWire, SocketData};
 
 /// Args for the future `team_send_input` tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -278,18 +279,96 @@ pub struct DelegateArgs {
     pub depth: Option<u32>,
 }
 
-/// Args for `team_synthesize` (06-05 fan-in). The run dir is REQUIRED (the sidecar has
-/// no notion of "the current run"); `goal` is optional context for the consolidation.
+/// Args for `team_synthesize` — TWO modes (06-05 dir fan-in + Phase 21 pane_ids).
+/// Exactly ONE of `dir` / `pane_ids` must be given; both or neither is a clear
+/// `BAD_REQUEST` at the args boundary ([`synthesize_mode`]). SERDE-ADDITIVE: the old
+/// wire form `{dir,goal?}` still deserializes unchanged (`dir` merely became
+/// `Option`, and an absent `pane_ids` defaults to `None`).
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SynthesizeArgs {
-    /// Absolute path to the Bridge run directory — the folder holding `manifest.json`
-    /// (the authoritative dispatched-id set) and each dispatched pane's `<id>.md` report.
-    /// Fan-in reads EXACTLY the manifest's ids; `final.md` is written into this dir.
-    pub dir: String,
+    /// DIR MODE (app-side): absolute path to the Bridge run directory — the folder
+    /// holding `manifest.json` (the authoritative dispatched-id set) and each
+    /// dispatched pane's `<id>.md` report. Fan-in reads EXACTLY the manifest's ids;
+    /// `final.md` is written into this dir. Requires the app running.
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// PANE_IDS MODE (Phase 21, sidecar-local): FULL pane ids (e.g. "ws50144x0-p4",
+    /// max [`SYNTH_PANE_IDS_CAP`]) to consolidate WITHOUT an orchestrate-minted run
+    /// dir — each pane's produced output is resolved from disk exactly like
+    /// `team_read_output` (report → transcript → honest `source:"none"`) and merged
+    /// into ONE markdown document. Never dials the app; works with the app closed.
+    #[serde(default)]
+    pub pane_ids: Option<Vec<String>>,
     /// The shared goal the panes worked toward (frames the consolidation, anti-injection
     /// guarded app-side). Optional — a neutral default is used when omitted/empty.
     #[serde(default)]
     pub goal: Option<String>,
+}
+
+/// Hard cap on `pane_ids` per `team_synthesize` call (Phase 21) — bounds the disk
+/// reads and the reply size (each pane's content is itself tail-capped by the
+/// `team_read_output` resolver's default).
+pub const SYNTH_PANE_IDS_CAP: usize = 16;
+
+/// Which mode a `team_synthesize` call selected — exactly ONE of `dir` / `pane_ids`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SynthesizeMode {
+    /// App-side fan-in over an orchestrate-minted run dir (06-05, dials the socket).
+    Dir(String),
+    /// Sidecar-local consolidation of the named panes' on-disk outputs (Phase 21).
+    Panes(Vec<String>),
+}
+
+/// Validate the `team_synthesize` mode selection at the args boundary. Pure →
+/// unit-testable without I/O. Every rejection is a clear `BAD_REQUEST: …` string
+/// (the tool layer surfaces it verbatim — never a silent default):
+/// - BOTH or NEITHER of `dir` / `pane_ids` ⇒ Err naming exactly what to pass;
+/// - `pane_ids`: empty ⇒ Err; more than [`SYNTH_PANE_IDS_CAP`] ⇒ Err; every id must
+///   pass [`validate_spawn_id`] (rejects `..` / `/` / `\` / whitespace; len-capped) —
+///   traversal is structurally impossible before any path is built.
+pub fn synthesize_mode(args: &SynthesizeArgs) -> Result<SynthesizeMode, String> {
+    match (&args.dir, &args.pane_ids) {
+        (Some(_), Some(_)) => Err(
+            "BAD_REQUEST: pass exactly ONE of `dir` (app-side fan-in over an orchestrate \
+             run dir) or `pane_ids` (sidecar-local consolidation of those panes' outputs) \
+             — not both"
+                .into(),
+        ),
+        (None, None) => Err(
+            "BAD_REQUEST: pass exactly ONE of `dir` (app-side fan-in over an orchestrate \
+             run dir) or `pane_ids` (sidecar-local consolidation of those panes' outputs) \
+             — got neither"
+                .into(),
+        ),
+        (Some(d), None) => {
+            if d.trim().is_empty() {
+                return Err(
+                    "BAD_REQUEST: `dir` is empty — pass the absolute run directory".into()
+                );
+            }
+            Ok(SynthesizeMode::Dir(d.clone()))
+        }
+        (None, Some(ids)) => {
+            if ids.is_empty() {
+                return Err(
+                    "BAD_REQUEST: `pane_ids` is empty — name at least one pane id".into()
+                );
+            }
+            if ids.len() > SYNTH_PANE_IDS_CAP {
+                return Err(format!(
+                    "BAD_REQUEST: {} pane_ids exceeds the cap of {SYNTH_PANE_IDS_CAP} per call",
+                    ids.len()
+                ));
+            }
+            if let Some(bad) = ids.iter().find(|id| !validate_spawn_id(id)) {
+                return Err(format!(
+                    "BAD_REQUEST: invalid pane id {bad:?} — pass FULL ids like \
+                     \"ws50144x0-p4\" (only [A-Za-z0-9_-]; never a filesystem path)"
+                ));
+            }
+            Ok(SynthesizeMode::Panes(ids.clone()))
+        }
+    }
 }
 
 /// Acknowledgement a Context Router tool returns. Object-rooted (MCP `outputSchema`
@@ -354,15 +433,165 @@ pub fn team_handoff(socket_path: &Path, args: HandoffArgs) -> Result<RouterAck, 
     map_router_reply(socket::dial_op(socket_path, &req))
 }
 
-/// `team_synthesize` (06-05 fan-in). Dials [`SocketRequest::Synthesize`]`{dir,goal}`; the
-/// app reads the run dir's manifest + per-pane reports, runs the EXISTING in-app
+/// `team_synthesize` DIR MODE (06-05 fan-in). Dials [`SocketRequest::Synthesize`]`{dir,goal}`;
+/// the app reads the run dir's manifest + per-pane reports, runs the EXISTING in-app
 /// synthesizer (no second copy) into `final.md`, and returns the path + the per-pane
 /// `verify_dispatched` verdicts in [`SocketData::Synthesis`]. WRAPS headless claude → the
 /// LONG read window (`dial_op` resolves it via the per-op SSOT timeout). `goal` defaults
-/// to empty (the app substitutes a neutral consolidation objective).
-pub fn team_synthesize(socket_path: &Path, args: SynthesizeArgs) -> Result<RouterAck, MutationError> {
-    let req = SocketRequest::Synthesize { dir: args.dir, goal: args.goal.unwrap_or_default() };
+/// to empty (the app substitutes a neutral consolidation objective). Takes the RESOLVED
+/// dir (post-[`synthesize_mode`]); the Phase 21 `pane_ids` mode never dials — see
+/// [`synthesize_panes_local`].
+pub fn team_synthesize(
+    socket_path: &Path,
+    dir: String,
+    goal: Option<String>,
+) -> Result<RouterAck, MutationError> {
+    let req = SocketRequest::Synthesize { dir, goal: goal.unwrap_or_default() };
     map_router_reply(socket::dial_op(socket_path, &req))
+}
+
+// ──────────────── Phase 21: team_synthesize pane_ids mode (sidecar-local) ────────────
+//
+// Fan-in for a HAND-SPAWNED team: no orchestrate-minted run dir (no manifest.json, no
+// per-pane <id>.md contract), so the app-side 06-05 path is a guaranteed BAD_REQUEST.
+// This mode consolidates ANY set of panes by resolving each pane's produced output off
+// disk via the EXISTING `team_read_output` resolver (`crate::read_output::resolve` —
+// one locator, never a second copy) and merging the results into one markdown document.
+// DELIBERATELY SIDECAR-LOCAL (asymmetric with dir mode, which dials the app and runs
+// an LLM pass): pure assembly needs only disk reads, so it works with the app closed
+// and adds no LLM cost. The output is CLAIMED — assembled from pane outputs, never
+// verified.
+
+/// Merge resolved pane outputs into ONE consolidated markdown document. Pure —
+/// unit-testable without disk. Returns `(document, per-pane wire rows)`.
+///
+/// HONEST BY CONSTRUCTION: every requested pane appears BOTH in the summary table and
+/// as its own section; a `source:"none"` pane shows its resolver note instead of
+/// content — never silently dropped. Each found pane's section header carries the id,
+/// the resolved source, and whether the content is a truncated tail.
+pub fn merge_pane_outputs(
+    goal: &str,
+    results: &[PaneOutputResult],
+) -> (String, Vec<PaneSourceWire>) {
+    let panes: Vec<PaneSourceWire> = results
+        .iter()
+        .map(|r| PaneSourceWire {
+            id: r.id.clone(),
+            source: r.source.clone(),
+            bytes: r.content.as_ref().map(|c| c.len() as u64).unwrap_or(0),
+            truncated: r.truncated,
+        })
+        .collect();
+
+    let found = panes.iter().filter(|p| p.source != "none").count();
+    let goal_line = if goal.trim().is_empty() { "(none supplied)" } else { goal };
+
+    let mut doc = String::new();
+    doc.push_str("# Consolidated pane outputs (CLAIMED)\n\n");
+    doc.push_str(&format!("Goal: {goal_line}\n\n"));
+    doc.push_str(
+        "Assembled sidecar-locally by `team_synthesize{pane_ids}` from each pane's \
+         on-disk report/transcript (the `team_read_output` resolution). NO verification \
+         was run — treat every claim below as [CLAIMED].\n\n",
+    );
+
+    // Summary table: which panes yielded output vs source:"none".
+    doc.push_str("## Summary\n\n");
+    doc.push_str(&format!(
+        "{found} of {} pane(s) yielded output; {} with `source:\"none\"`.\n\n",
+        panes.len(),
+        panes.len() - found
+    ));
+    doc.push_str("| pane | source | bytes | truncated |\n|---|---|---|---|\n");
+    for p in &panes {
+        doc.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            p.id,
+            p.source,
+            p.bytes,
+            if p.truncated { "yes" } else { "no" }
+        ));
+    }
+    doc.push('\n');
+
+    // One section per pane: header (id + source + truncated) then the content verbatim,
+    // or the honest no-output note.
+    for r in results {
+        if r.source == "none" {
+            doc.push_str(&format!("## {} — source: none\n\n", r.id));
+            doc.push_str("_No output on disk for this pane._");
+            if let Some(note) = r.note.as_deref().filter(|n| !n.trim().is_empty()) {
+                doc.push_str(&format!(" {note}"));
+            }
+            doc.push_str("\n\n");
+        } else {
+            doc.push_str(&format!(
+                "## {} — source: {}{}\n\n",
+                r.id,
+                r.source,
+                if r.truncated { " (TRUNCATED: newest tail only)" } else { "" }
+            ));
+            doc.push_str(r.content.as_deref().unwrap_or(""));
+            if !doc.ends_with('\n') {
+                doc.push('\n');
+            }
+            doc.push('\n');
+        }
+    }
+    (doc, panes)
+}
+
+/// `team_synthesize{pane_ids}` (Phase 21) — SIDECAR-LOCAL fan-in. Resolves each pane's
+/// produced output from disk via the EXISTING `team_read_output` resolver (ids MUST be
+/// pre-validated via [`synthesize_mode`]; `resolve` re-validates each defensively),
+/// merges them with [`merge_pane_outputs`], writes the document to a SERVER-CHOSEN
+/// synth dir beside the orchestrate run dirs
+/// (`<state_root_parent>/agent-teams-synth/<run_id>/final.md` — never a caller-supplied
+/// path, mirroring dir mode's final.md write), and returns a [`RouterAck`] carrying
+/// [`SocketData::PaneSynthesis`] `{report_path, run_id, content, panes}` — the document
+/// ITSELF rides the reply (unlike dir mode's path-only [`SocketData::Synthesis`])
+/// because this mode must work with the app closed. Err(String) is a message the tool
+/// layer surfaces verbatim (e.g. a failed write) — never a partial silent success.
+pub fn synthesize_panes_local(
+    state_dir: &Path,
+    ids: &[String],
+    goal: &str,
+) -> Result<RouterAck, String> {
+    let results: Vec<PaneOutputResult> =
+        ids.iter().map(|id| crate::read_output::resolve(state_dir, id, None)).collect();
+    let (doc, panes) = merge_pane_outputs(goal, &results);
+
+    // Server-chosen synth dir, a sibling of the `agent-teams-orchestrate` run-dir root
+    // (both live beside the wiped state root). Nanos + pid keep concurrent calls apart.
+    let parent = state_dir
+        .parent()
+        .ok_or_else(|| "no parent for state dir — cannot mint the synth dir".to_string())?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let run_id = format!("synth-{nanos}-{}", std::process::id());
+    let synth_dir = parent.join("agent-teams-synth").join(&run_id);
+    std::fs::create_dir_all(&synth_dir).map_err(|e| format!("create synth dir: {e}"))?;
+    let write_path = synth_dir.join("final.md");
+    std::fs::write(&write_path, &doc).map_err(|e| format!("write final.md: {e}"))?;
+
+    let found = panes.iter().filter(|p| p.source != "none").count();
+    Ok(RouterAck {
+        ok: true,
+        detail: format!(
+            "consolidated {found}/{} pane output(s) → {} (sidecar-local, CLAIMED — \
+             assembled from on-disk reports/transcripts, not verified)",
+            panes.len(),
+            write_path.to_string_lossy(),
+        ),
+        data: Some(SocketData::PaneSynthesis {
+            report_path: write_path.to_string_lossy().into_owned(),
+            run_id,
+            content: doc,
+            panes,
+        }),
+    })
 }
 
 /// `team_delegate` (autonomous workers MVP). Dials [`SocketRequest::Delegate`]
@@ -540,6 +769,196 @@ mod tests {
             ),
             Err(MutationError::AppNotRunning)
         );
+    }
+
+    // ───────────────── Phase 21: team_synthesize pane_ids mode ──────────────────
+
+    fn unique_root(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "at-mcp-synthpanes-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn synthesize_mode_requires_exactly_one_of_dir_and_pane_ids() {
+        // BOTH ⇒ a clear BAD_REQUEST naming the choice.
+        let both = SynthesizeArgs {
+            dir: Some("/tmp/run".into()),
+            pane_ids: Some(vec!["ws9-p0".into()]),
+            goal: None,
+        };
+        let e = synthesize_mode(&both).unwrap_err();
+        assert!(e.starts_with("BAD_REQUEST"), "{e}");
+        assert!(e.contains("not both"), "{e}");
+
+        // NEITHER ⇒ same clarity.
+        let neither = SynthesizeArgs { dir: None, pane_ids: None, goal: None };
+        let e = synthesize_mode(&neither).unwrap_err();
+        assert!(e.starts_with("BAD_REQUEST"), "{e}");
+        assert!(e.contains("got neither"), "{e}");
+
+        // Exactly one ⇒ the matching mode.
+        let dir = SynthesizeArgs { dir: Some("/tmp/run".into()), pane_ids: None, goal: None };
+        assert_eq!(synthesize_mode(&dir).unwrap(), SynthesizeMode::Dir("/tmp/run".into()));
+        let panes = SynthesizeArgs {
+            dir: None,
+            pane_ids: Some(vec!["ws9-p0".into(), "ws9-p1".into()]),
+            goal: None,
+        };
+        assert_eq!(
+            synthesize_mode(&panes).unwrap(),
+            SynthesizeMode::Panes(vec!["ws9-p0".into(), "ws9-p1".into()])
+        );
+
+        // Empty selections are rejected, not silently treated as "the other mode".
+        let empty_dir = SynthesizeArgs { dir: Some("  ".into()), pane_ids: None, goal: None };
+        assert!(synthesize_mode(&empty_dir).unwrap_err().contains("`dir` is empty"));
+        let empty_ids = SynthesizeArgs { dir: None, pane_ids: Some(vec![]), goal: None };
+        assert!(synthesize_mode(&empty_ids).unwrap_err().contains("`pane_ids` is empty"));
+    }
+
+    #[test]
+    fn synthesize_mode_validates_ids_and_caps_the_list() {
+        // A traversal-shaped id is refused at the boundary (validate_spawn_id).
+        for bad in ["../escape", "/etc/passwd", "ws..-p0", "a b"] {
+            let args = SynthesizeArgs {
+                dir: None,
+                pane_ids: Some(vec!["ws9-p0".into(), bad.into()]),
+                goal: None,
+            };
+            let e = synthesize_mode(&args).unwrap_err();
+            assert!(e.contains("invalid pane id"), "{bad:?} → {e}");
+            assert!(e.contains(bad), "the offending id is named: {e}");
+        }
+        // 17 ids ⇒ over the cap of 16; exactly 16 is allowed.
+        let ids17: Vec<String> = (0..17).map(|i| format!("ws9-p{i}")).collect();
+        let args = SynthesizeArgs { dir: None, pane_ids: Some(ids17), goal: None };
+        let e = synthesize_mode(&args).unwrap_err();
+        assert!(e.contains("cap of 16"), "{e}");
+        let ids16: Vec<String> = (0..16).map(|i| format!("ws9-p{i}")).collect();
+        let args = SynthesizeArgs { dir: None, pane_ids: Some(ids16.clone()), goal: None };
+        assert_eq!(synthesize_mode(&args).unwrap(), SynthesizeMode::Panes(ids16));
+    }
+
+    #[test]
+    fn synthesize_args_are_serde_additive() {
+        // The OLD wire form {dir[,goal]} still deserializes unchanged (dir mode).
+        let old: SynthesizeArgs = serde_json::from_str(r#"{"dir":"/tmp/run-1"}"#).unwrap();
+        assert_eq!(old.dir.as_deref(), Some("/tmp/run-1"));
+        assert!(old.pane_ids.is_none());
+        assert_eq!(synthesize_mode(&old).unwrap(), SynthesizeMode::Dir("/tmp/run-1".into()));
+        // The NEW form {pane_ids[,goal]} deserializes into panes mode.
+        let new: SynthesizeArgs =
+            serde_json::from_str(r#"{"pane_ids":["ws9-p0"],"goal":"ship"}"#).unwrap();
+        assert!(new.dir.is_none());
+        assert_eq!(synthesize_mode(&new).unwrap(), SynthesizeMode::Panes(vec!["ws9-p0".into()]));
+    }
+
+    #[test]
+    fn merge_pane_outputs_keeps_every_pane_visible_including_none() {
+        let results = vec![
+            PaneOutputResult {
+                id: "ws9-p0".into(),
+                harness: Some("claude".into()),
+                source: "orchestrate_report".into(),
+                path: Some("/x/run-1/ws9-p0.md".into()),
+                content: Some("p0 did the thing".into()),
+                truncated: false,
+                note: None,
+            },
+            PaneOutputResult {
+                id: "ws9-p1".into(),
+                harness: Some("codex".into()),
+                source: "none".into(),
+                path: None,
+                content: None,
+                truncated: false,
+                note: Some("no on-disk transcript for this harness".into()),
+            },
+            PaneOutputResult {
+                id: "ws9-p2".into(),
+                harness: Some("claude".into()),
+                source: "claude_transcript".into(),
+                path: Some("/x/t.jsonl".into()),
+                content: Some("tail of p2".into()),
+                truncated: true,
+                note: None,
+            },
+        ];
+        let (doc, panes) = merge_pane_outputs("ship the feature", &results);
+
+        // Honesty banner + goal framing.
+        assert!(doc.contains("CLAIMED"), "the doc is marked CLAIMED:\n{doc}");
+        assert!(doc.contains("Goal: ship the feature"));
+        // Summary table: one row per pane, none-pane included, counts honest.
+        assert!(doc.contains("2 of 3 pane(s) yielded output; 1 with `source:\"none\"`"));
+        assert!(doc.contains("| ws9-p0 | orchestrate_report |"));
+        assert!(doc.contains("| ws9-p1 | none | 0 | no |"));
+        assert!(doc.contains("| ws9-p2 | claude_transcript |"));
+        // Per-pane sections: header carries id + source + truncated flag; content verbatim;
+        // the none-pane appears WITH its note — never dropped.
+        assert!(doc.contains("## ws9-p0 — source: orchestrate_report\n"));
+        assert!(doc.contains("p0 did the thing"));
+        assert!(doc.contains("## ws9-p1 — source: none"));
+        assert!(doc.contains("No output on disk for this pane"));
+        assert!(doc.contains("no on-disk transcript for this harness"));
+        assert!(doc.contains("## ws9-p2 — source: claude_transcript (TRUNCATED: newest tail only)"));
+        // Wire rows mirror the table.
+        assert_eq!(panes.len(), 3);
+        assert_eq!(panes[0].bytes, "p0 did the thing".len() as u64);
+        assert_eq!(panes[1].source, "none");
+        assert_eq!(panes[1].bytes, 0);
+        assert!(panes[2].truncated);
+    }
+
+    #[test]
+    fn synthesize_panes_local_consolidates_found_and_none_from_disk() {
+        // End-to-end over temp dirs: one pane HAS an orchestrate report on disk, the
+        // other has nothing — the merge carries the found content AND the honest none.
+        let root = unique_root("e2e");
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let hit = "wsSYNTHT21x0-p0";
+        let miss = "wsSYNTHT21x0-p1";
+        let run = root.join("agent-teams-orchestrate").join("run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join(format!("{hit}.md")), "# Report\np0 shipped the fix").unwrap();
+
+        let ack = synthesize_panes_local(&state, &[hit.into(), miss.into()], "fix the bug")
+            .expect("local synthesis succeeds");
+        assert!(ack.ok);
+        assert!(ack.detail.contains("1/2"), "detail counts found panes: {}", ack.detail);
+        assert!(ack.detail.contains("CLAIMED"));
+
+        let Some(SocketData::PaneSynthesis { report_path, run_id, content, panes }) = ack.data
+        else {
+            panic!("expected PaneSynthesis data");
+        };
+        // The doc rides the reply AND is written under the server-chosen synth dir
+        // (sibling of the orchestrate run-dir root, run id server-minted).
+        assert!(content.contains("p0 shipped the fix"));
+        assert!(content.contains(&format!("## {miss} — source: none")));
+        assert!(run_id.starts_with("synth-"));
+        let on_disk = std::fs::read_to_string(&report_path).expect("final.md written");
+        assert_eq!(on_disk, content);
+        assert!(
+            report_path.contains("agent-teams-synth"),
+            "server-chosen synth dir, never caller-supplied: {report_path}"
+        );
+        assert!(report_path.starts_with(&*root.to_string_lossy()));
+        // Per-pane wire rows: found + none, both present.
+        assert_eq!(panes.len(), 2);
+        assert_eq!(panes[0].id, hit);
+        assert_eq!(panes[0].source, "orchestrate_report");
+        assert_eq!(panes[1].id, miss);
+        assert_eq!(panes[1].source, "none");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

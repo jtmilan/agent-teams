@@ -996,6 +996,27 @@ pub struct PaneVerdictWire {
     pub dead: bool,
 }
 
+/// One pane's contribution to a `team_synthesize{pane_ids}` consolidation (Phase 21) —
+/// the wire form of the sidecar's `team_read_output` resolution for that pane. Sibling
+/// of [`PaneVerdictWire`] (which reconciles a MANIFEST-dispatched run); a `pane_ids`
+/// consolidation has no manifest, so each row reports the resolved on-disk SOURCE
+/// instead of a dispatch verdict. A pane with nothing on disk appears as
+/// `source:"none"` — reported, never silently dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PaneSourceWire {
+    /// Pane id as requested (matches `QueueRow.id` / the live registry).
+    pub id: String,
+    /// Where the content came from: `orchestrate_report` | `claude_transcript` |
+    /// `cursor_transcript` | `none` (nothing on disk for this pane).
+    pub source: String,
+    /// Bytes of content folded into the consolidated document (0 when `source:"none"`).
+    pub bytes: u64,
+    /// True when the pane's artifact exceeded the per-pane cap and only its newest
+    /// tail was folded in.
+    pub truncated: bool,
+}
+
 /// Structured payload a [`SocketResponse`] may carry (06-03). The 06-02 responses
 /// are flat `{ok,code,detail}` and carry NO `data`; this is the typed channel for
 /// the Context Router ops that must return DATA (a preview mapping, a broadcast
@@ -1037,6 +1058,23 @@ pub enum SocketData {
     /// `verdicts` is the `verify_dispatched` engine's answer to "did every dispatched
     /// harness produce a usable report" (so the host sees what was/wasn't consolidated).
     Synthesis { report_path: String, run_id: String, verdicts: Vec<PaneVerdictWire> },
+    /// `team_synthesize{pane_ids}` SIDECAR-LOCAL fan-in result (Phase 21): the
+    /// consolidated markdown assembled from each requested pane's on-disk output (the
+    /// same report/transcript resolution as `team_read_output` — no orchestrate run
+    /// dir needed). Unlike [`Self::Synthesis`] (app-side, path-only), `content`
+    /// carries the document ITSELF: this mode works with the app closed, so the host
+    /// must not need a second read to get the result. `report_path` is where the
+    /// sidecar ALSO wrote it (a server-chosen synth dir, never a caller path);
+    /// `panes` lists every requested pane's resolved source — `source:"none"` panes
+    /// are reported, never dropped. Everything is CLAIMED (assembled from pane
+    /// outputs, not verified). ADDITIVE: the app never emits this variant; only the
+    /// sidecar constructs it locally.
+    PaneSynthesis {
+        report_path: String,
+        run_id: String,
+        content: String,
+        panes: Vec<PaneSourceWire>,
+    },
     /// `ListLive` reply (08 Sub-build 3, §3.2): the live workspace ids + optional
     /// metadata. Mirrors `LiveRegistry.workspaces`. `workspaces` may be omitted (serde
     /// default) for a minimal reply — when present it carries the per-id [`LiveWorkspace`]
@@ -2609,6 +2647,39 @@ mod tests {
         assert!(s.contains(r#""kind":"broadcast""#));
         let back: SocketResponse = serde_json::from_str(&s).unwrap();
         assert_eq!(back, bc);
+    }
+
+    #[test]
+    fn pane_synthesis_socket_data_round_trips_with_kind_tag() {
+        // Phase 21: the sidecar-local pane_ids fan-in payload — content-carrying
+        // (unlike Synthesis, which is path-only) + per-pane resolved sources.
+        let resp = SocketResponse::ok("consolidated").with_data(SocketData::PaneSynthesis {
+            report_path: "/tmp/agent-teams-synth/synth-1/final.md".into(),
+            run_id: "synth-1".into(),
+            content: "# Consolidated pane outputs (CLAIMED)\n…".into(),
+            panes: vec![
+                PaneSourceWire {
+                    id: "ws9-p0".into(),
+                    source: "orchestrate_report".into(),
+                    bytes: 42,
+                    truncated: false,
+                },
+                PaneSourceWire { id: "ws9-p1".into(), source: "none".into(), bytes: 0, truncated: false },
+            ],
+        });
+        let s = serde_json::to_string(&resp).unwrap();
+        // `kind`-tagged enum is unambiguous on the wire.
+        assert!(s.contains(r#""kind":"pane_synthesis""#));
+        let back: SocketResponse = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, resp);
+        match back.data.unwrap() {
+            SocketData::PaneSynthesis { content, panes, .. } => {
+                assert!(content.contains("CLAIMED"));
+                assert_eq!(panes.len(), 2);
+                assert_eq!(panes[1].source, "none", "a no-output pane stays visible");
+            }
+            other => panic!("expected PaneSynthesis, got {other:?}"),
+        }
     }
 
     #[test]
