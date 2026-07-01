@@ -221,6 +221,97 @@ fn pty_io_roundtrip_and_lifecycle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Gap #6 e2e (accidental-`/` cwd): a spec whose worktree is the filesystem ROOT — the
+// cwd a GUI app inherits from `open`/launchd, which an unresolved repo path can pass
+// straight through — must NOT start the child at `/`. The deliberate resolver
+// (`resolve_spawn_cwd`) degrades it to HOME. A child at `/` slugs its claude
+// transcript dir to a bare `-`, colliding across unrelated panes.
+#[test]
+fn spawn_never_runs_child_at_filesystem_root() {
+    let spec = WorkspaceSpec {
+        id: "wscwdroot".into(),
+        harness: Harness::Bash,
+        worktree: PathBuf::from("/"),
+        session_id: None,
+        resume: false,
+        role: None,
+        is_worker: false,
+        extra_dirs: vec![],
+        model: None,
+    };
+    let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
+    let state = std::env::temp_dir().join("at-sup-state");
+    let sidecar = PathBuf::from("/unused/agent-teams-mcp");
+
+    let mut sup = Supervisor::spawn(&spec, &hooks, &state, &sidecar).unwrap();
+    // `CWD%sIS` in the typed line keeps the ECHOED input from matching the marker —
+    // only the printf OUTPUT contains `CWDIS:`.
+    sup.write(b"printf 'CWD%sIS:%s\\n' '' \"$PWD\"\n").unwrap();
+
+    let start = Instant::now();
+    let mut seen = false;
+    while start.elapsed() < Duration::from_secs(5) {
+        if sup.snapshot().contains("CWDIS:") {
+            seen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let snap = sup.snapshot();
+    assert!(seen, "child must report its cwd; got: {snap:?}");
+    // The PTY renders printf's \n as \r\n, so a root cwd is exactly `CWDIS:/\r` —
+    // any real fallback (`CWDIS:/Users/...`) does not match this.
+    assert!(
+        !snap.contains("CWDIS:/\r") && !snap.trim_end().ends_with("CWDIS:/"),
+        "child must NEVER run at filesystem root; got: {snap:?}"
+    );
+
+    sup.kill();
+}
+
+// Gap #6 e2e (fast path unchanged): an EXISTING worktree dir IS the child's cwd.
+#[test]
+fn spawn_runs_child_in_the_given_worktree_dir() {
+    let dir = std::env::temp_dir().join(format!("at-sup-cwdok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = WorkspaceSpec {
+        id: "wscwdok".into(),
+        harness: Harness::Bash,
+        worktree: dir.clone(),
+        session_id: None,
+        resume: false,
+        role: None,
+        is_worker: false,
+        extra_dirs: vec![],
+        model: None,
+    };
+    let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
+    let state = std::env::temp_dir().join("at-sup-state");
+    let sidecar = PathBuf::from("/unused/agent-teams-mcp");
+
+    let mut sup = Supervisor::spawn(&spec, &hooks, &state, &sidecar).unwrap();
+    sup.write(b"printf 'CWD%sIS:%s\\n' '' \"$PWD\"\n").unwrap();
+
+    // match on the unique BASENAME (macOS tempdirs canonicalize /var → /private/var,
+    // so a full-path compare would be flaky; the nonce'd basename is unambiguous).
+    let base = dir.file_name().unwrap().to_string_lossy().to_string();
+    let start = Instant::now();
+    let mut ok = false;
+    while start.elapsed() < Duration::from_secs(5) {
+        let snap = sup.snapshot();
+        if snap.contains("CWDIS:") {
+            ok = snap.contains(&base);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(ok, "child cwd must be the worktree dir ({base}); got: {:?}", sup.snapshot());
+
+    sup.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Sound-guard regression: a PLAIN (non-worktree) dir squatting the worktree path
 // must NOT be "reused". The old guard (root.exists() && is-inside-work-tree, which is
 // true for ANY dir under the main checkout) returned a Worktree rooted at the MAIN
