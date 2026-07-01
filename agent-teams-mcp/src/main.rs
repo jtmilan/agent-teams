@@ -252,17 +252,29 @@ impl TeamServer {
             NOT a filesystem path; the server resolves the source from the id and reads \
             only Agent-Teams-controlled artifacts. Source precedence: (1) the \
             orchestrate/bridge <id>.md report (harness-agnostic — what a dispatched pane \
-            wrote); (2) for claude panes, the pane's own transcript; (3) otherwise a \
-            'none' result with a note (interactive cursor/codex/etc. panes don't persist \
-            a readable transcript on disk). Returns {id, harness, source, path, content, \
-            truncated, note}; content is the newest tail capped at max_bytes (default \
-            65536). Read-only, ungated; every read is audited (id+size, not content)."
+            wrote); (2) for claude panes, the pane's own transcript; (3) for a LIVE pane \
+            with nothing on disk (commandcode/codex/opencode/cline keep no transcript), \
+            a live tail of its in-memory scrollback read from the running app \
+            (source='live_scrollback' — UNVERIFIED, may be mid-stream; needs the app \
+            running and the external-read gate armed); (4) otherwise an honest 'none' \
+            with a note. Returns {id, harness, source, path, content, truncated, note}; \
+            content is the newest tail capped at max_bytes (default 65536). Read-only \
+            (never mutates a pane); every read is audited (id+size, not content)."
     )]
     async fn team_read_output(
         &self,
         Parameters(args): Parameters<read_output::ReadOutputArgs>,
     ) -> Result<Json<read_output::PaneOutputResult>, ErrorData> {
-        Ok(Json(read_output::resolve(&self.state_dir, &args.id, args.max_bytes)))
+        // spawn_blocking: resolve() is sync file I/O, and on phase-b builds its gap-7
+        // live-scrollback fallback DIALS the app socket (blocking std I/O, up to the
+        // fast-op window) — never stall the async runtime on it.
+        let state_dir = self.state_dir.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            read_output::resolve(&state_dir, &args.id, args.max_bytes)
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("read task join: {e}"), None))?;
+        Ok(Json(out))
     }
 
     #[tool(
@@ -333,9 +345,10 @@ on-disk discovery; it can disagree with the live queue by design (the app-down i
 or null.\n\
 - team_read_output {id, max_bytes?} -> the OUTPUT a pane produced (its report/transcript), \
 NOT just status. Pass the FULL pane id; the server resolves the source (orchestrate <id>.md \
-report first, then a claude pane's transcript) and reads only AT-controlled artifacts — you \
-NEVER pass a path. {source, path, content, truncated, note}; source='none' (with a note) when \
-the harness keeps no on-disk transcript.\n\
+report first, then a claude pane's transcript, then — for a LIVE pane with nothing on disk — \
+a live in-memory scrollback tail from the running app, source='live_scrollback', unverified/\
+may be mid-stream) and reads only AT-controlled artifacts — you NEVER pass a path. {source, \
+path, content, truncated, note}; source='none' (with a note) when nothing is readable.\n\
 - team_audit_log {limit?, kind?} -> the audit trail of EXTERNAL orchestrator actions, NEWEST \
 first — what was ACTUALLY dispatched (app-side mutation ledger: send/broadcast/orchestrate/\
 focus/spawn) and read (sidecar read_output ledger), merged from the on-disk ledgers. Each \
