@@ -55,6 +55,13 @@ mod phase_b;
 /// honest "none"). See the module header for the safe-read contract.
 mod read_output;
 
+/// `team_audit_log` — read back the external-mutation + external-read audit ledgers
+/// (siblings of the state root), newest first. ALWAYS-ON (base read router), ungated
+/// read-only local file I/O — the same trust class as `team_read_output`. Closes the
+/// "brain narrates its own dispatches from memory" gap (#9): the on-disk ledgers are
+/// the ground truth of what was actually dispatched/read.
+mod audit_log;
+
 /// PHASE 10 — Mem-1 BridgeMemory note tools (ungated, inert-first). Compiled only
 /// under `--features memory-notes`; a separate `memory_tool_router` merged in `new()`.
 #[cfg(feature = "memory-notes")]
@@ -249,6 +256,28 @@ impl TeamServer {
     ) -> Result<Json<read_output::PaneOutputResult>, ErrorData> {
         Ok(Json(read_output::resolve(&self.state_dir, &args.id, args.max_bytes)))
     }
+
+    #[tool(
+        name = "team_audit_log",
+        description = "The audit trail of EXTERNAL orchestrator actions — the honest \
+            way to answer 'what did I actually dispatch?'. Merges the two append-only \
+            ledgers this system already writes on disk: the app-side external-mutation \
+            log (send_input / broadcast / orchestrate preview+dispatch / focus / \
+            create_workspace / add_pane — rows {ts, source, peer_pid, op, target, text, \
+            details}, where text is a <=200-char snippet) and the sidecar's \
+            team_read_output log (rows {ts, op, id, source, bytes} — sizes only, never \
+            content). Returns {entries, skipped, note} with entries NEWEST first, each \
+            tagged with its ledger; limit defaults to 20 (hard cap 200); kind narrows \
+            to 'mutations' or 'reads' (omit for both). Read-only, ungated; malformed \
+            lines are skipped and counted, a missing ledger is a note — never an error. \
+            Prefer this over recalling your own actions from conversation memory."
+    )]
+    async fn team_audit_log(
+        &self,
+        Parameters(args): Parameters<audit_log::AuditLogArgs>,
+    ) -> Result<Json<audit_log::AuditLogResult>, ErrorData> {
+        Ok(Json(audit_log::resolve(&self.state_dir, args.limit, args.kind.as_deref())))
+    }
 }
 
 // ───────────── Developer-guide prompt (Phase 13 / D52) ──────────────────────────
@@ -294,7 +323,13 @@ on-disk discovery; it can disagree with the live queue by design (the app-down i
 NOT just status. Pass the FULL pane id; the server resolves the source (orchestrate <id>.md \
 report first, then a claude pane's transcript) and reads only AT-controlled artifacts — you \
 NEVER pass a path. {source, path, content, truncated, note}; source='none' (with a note) when \
-the harness keeps no on-disk transcript.\n\n\
+the harness keeps no on-disk transcript.\n\
+- team_audit_log {limit?, kind?} -> the audit trail of EXTERNAL orchestrator actions, NEWEST \
+first — what was ACTUALLY dispatched (app-side mutation ledger: send/broadcast/orchestrate/\
+focus/spawn) and read (sidecar read_output ledger), merged from the on-disk ledgers. Each \
+entry is tagged with its ledger ('mutations'|'reads'); kind narrows to one; limit defaults \
+20, caps at 200. Rows are audit metadata (ts/op/target/bytes; mutation text is a <=200-char \
+snippet), never full content. USE THIS instead of recalling your own dispatches from memory.\n\n\
 RESOURCES (mirror the tools): team://queue, team://workspaces, team://workspace/{id}.\n\n\
 APP-UP vs APP-DOWN: when the Agent Teams app is running, team_get_queue / get_workspace reflect the \
 LIVE set; when it is down they fall back to the discovered on-disk superset (which may include stale \
