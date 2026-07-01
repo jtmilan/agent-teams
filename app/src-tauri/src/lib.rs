@@ -1311,6 +1311,10 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
             pid: None,
             harness: Some(ps.harness.clone()),
             repo: Some(ps.repo.clone()),
+            // C1: persist the pane's stable claude session id so team_read_output can locate
+            // the transcript by filename (~/.claude/projects/*/<session_id>.jsonl) regardless of
+            // the launch-cwd encoding of the project dir. None for cursor / no-session spawns.
+            session_id: ps.session_id.clone(),
             spawned_at: Some(now),
         });
     });
@@ -5676,9 +5680,10 @@ fn audit_external_mutation(app: &tauri::AppHandle, req: &SocketRequest, peer_pid
     let (op, target, text, details): (&str, Option<String>, Option<String>, serde_json::Value) = match req {
         SocketRequest::SendInput { id, text } => ("send_input", Some(id.clone()), Some(text.clone()), serde_json::Value::Null),
         SocketRequest::Broadcast { text } => ("broadcast", None, Some(text.clone()), serde_json::Value::Null),
-        SocketRequest::Orchestrate { goal, dispatch } => (
+        SocketRequest::Orchestrate { goal, dispatch, target_workspace } => (
             if *dispatch { "orchestrate_dispatch" } else { "orchestrate_preview" },
-            None,
+            // B4: record the workspace the fan-out was scoped to (None = the single live one).
+            target_workspace.clone(),
             Some(goal.clone()),
             serde_json::Value::Null,
         ),
@@ -5866,12 +5871,81 @@ fn orchestrate_run_dir(state_root: &Path) -> PathBuf {
         .join(format!("run-{}", now_millis()))
 }
 
-fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> SocketResponse {
+/// The workspace id embedded in a pane id: `${wsId}-p${idx}` → `${wsId}` (a wsId like
+/// `ws76101x0` carries no interior `-p`, so a right-split on `-p` is unambiguous). When
+/// the id has no `-p<idx>` tail (an unexpected shape) the WHOLE id is returned so it is
+/// still counted as its own distinct workspace group (never silently merged).
+fn ws_prefix_of(id: &str) -> &str {
+    match id.rsplit_once("-p") {
+        Some((ws, _)) => ws,
+        None => id,
+    }
+}
+
+/// B4: scope a live pane set to ONE workspace. Pure → unit-tested without an `AppHandle`.
+/// Pane ids embed the workspace (`${wsId}-p${idx}`), so a workspace's panes all share the
+/// `${ws}-p` prefix.
+///   - `target = Some(ws)` ⇒ keep only `${ws}-p…` panes; an EMPTY result is a structured
+///     `UNKNOWN_WORKSPACE` (the named workspace has no live panes) — never a silent no-op.
+///   - `target = None` + exactly ONE distinct workspace live ⇒ keep all (unambiguous).
+///   - `target = None` + MORE THAN ONE distinct workspace live ⇒ refuse with `BAD_REQUEST`
+///     (the caller must name the target — we never blast every workspace).
+fn scope_panes_to_workspace(
+    panes: Vec<PaneCtx>,
+    target: Option<&str>,
+) -> Result<Vec<PaneCtx>, (&'static str, String)> {
+    match target {
+        Some(ws) => {
+            let prefix = format!("{ws}-p");
+            let kept: Vec<PaneCtx> =
+                panes.into_iter().filter(|p| p.id.starts_with(&prefix)).collect();
+            if kept.is_empty() {
+                return Err((
+                    response_code::UNKNOWN_WORKSPACE,
+                    format!(
+                        "no live panes in workspace {ws} (name a workspace id like ws76101x0; \
+                         list them with team_get_queue)"
+                    ),
+                ));
+            }
+            Ok(kept)
+        }
+        None => {
+            let distinct: std::collections::BTreeSet<&str> =
+                panes.iter().map(|p| ws_prefix_of(&p.id)).collect();
+            if distinct.len() > 1 {
+                return Err((
+                    response_code::BAD_REQUEST,
+                    "team_orchestrate needs target_workspace when multiple workspaces are live \
+                     (pass a workspace id like ws76101x0 to scope the fan-out to its panes)"
+                        .to_string(),
+                ));
+            }
+            Ok(panes)
+        }
+    }
+}
+
+fn socket_orchestrate(
+    app: &tauri::AppHandle,
+    goal: &str,
+    dispatch: bool,
+    target_workspace: Option<&str>,
+) -> SocketResponse {
     let st = app.state::<AppState>();
-    let panes = live_pane_ctxs(&st);
-    if panes.is_empty() {
+    let all_panes = live_pane_ctxs(&st);
+    if all_panes.is_empty() {
         return SocketResponse::err(response_code::UNKNOWN_WORKSPACE, "no live panes to orchestrate");
     }
+    // B4: SCOPE the fan-out to ONE workspace so a goal never blasts across every live
+    // workspace. Pane ids embed the workspace (`${wsId}-p${idx}`), so scoping is a prefix
+    // filter; when the target is omitted AND >1 workspace is live we REFUSE rather than
+    // blast (the pure decision lives in `scope_panes_to_workspace`, unit-tested). Delegate
+    // workers are already excluded upstream by `live_pane_ctxs`.
+    let panes = match scope_panes_to_workspace(all_panes, target_workspace) {
+        Ok(p) => p,
+        Err((code, msg)) => return SocketResponse::err(code, msg),
+    };
     // The ONE synthesizer (D22/D43). Runs headless claude up to 120s — this is the
     // op the per-op `op_timeout` gives the long socket window so it isn't cut short.
     // 17-01: the MCP socket path has no single workspace repo in hand (panes can span
@@ -6211,7 +6285,9 @@ fn handle_socket_request(
         },
         // 06-03 Context Router. All three inherit the capability gate checked above
         // and route through the EXISTING gated paths (no second synthesizer/write).
-        SocketRequest::Orchestrate { goal, dispatch } => socket_orchestrate(app, &goal, dispatch),
+        SocketRequest::Orchestrate { goal, dispatch, target_workspace } => {
+            socket_orchestrate(app, &goal, dispatch, target_workspace.as_deref())
+        }
         SocketRequest::Broadcast { text } => socket_broadcast(app, &text),
         SocketRequest::Handoff { from, to, instruction } => {
             socket_handoff(app, &from, &to, &instruction)
@@ -15007,6 +15083,7 @@ mod scheduler_tests {
                 pid: None,
                 harness: None,
                 repo: None,
+                session_id: None,
                 spawned_at: None,
             }],
         );
@@ -16035,7 +16112,7 @@ mod socket_seam_tests {
         // visible-pane control IS allowed
         assert!(ext_ok(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
         assert!(ext_ok(&SocketRequest::Broadcast { text: "y".into() }));
-        assert!(ext_ok(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
+        assert!(ext_ok(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
         assert!(ext_ok(&SocketRequest::Focus { id: "w".into() }));
         // autonomous / lifecycle / multi-hop stay coordinator-only (NOT external)
         assert!(!ext_ok(&SocketRequest::Delegate {
@@ -16344,7 +16421,7 @@ mod socket_seam_tests {
         // it sets the read/write timeout to op_timeout(&req). Only Orchestrate (the
         // synthesis op) gets the >120s window; the fast ops stay bounded so a wedged
         // peer on a fast op is never unbounded.
-        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false });
+        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None });
         assert!(long.as_secs() > 120);
         // 06-18 #1: Synthesize gets the WIDER 3-pass window (synthesis → independent adversary
         // → decide), so a conflict-bearing fan-in is never aborted by the socket read-wait.
@@ -16387,11 +16464,57 @@ mod socket_seam_tests {
         );
         // The ops the gate guards (documented so the reviewer sees the gated surface).
         let _gated = [
-            SocketRequest::Orchestrate { goal: "g".into(), dispatch: false },
+            SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None },
             SocketRequest::Broadcast { text: "x".into() },
             SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "go".into() },
         ];
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scope_panes_to_workspace_filters_by_ws_prefix_and_refuses_ambiguous_fanout() {
+        // B4: the pure pane-scoping decision behind socket_orchestrate.
+        fn pane(id: &str) -> PaneCtx {
+            PaneCtx { id: id.into(), harness: "claude".into(), focus: None, role: None }
+        }
+        let ids = |v: &[PaneCtx]| v.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+
+        // ws_prefix_of extracts the wsId from `${wsId}-p${idx}` (and `-p12`, not just `-p1`).
+        assert_eq!(ws_prefix_of("ws76101x0-p0"), "ws76101x0");
+        assert_eq!(ws_prefix_of("ws76101x0-p12"), "ws76101x0");
+        assert_eq!(ws_prefix_of("noPtail"), "noPtail");
+
+        // Two live workspaces: ws A (p0,p1) + ws B (p0).
+        let two = vec![
+            pane("ws76101x0-p0"),
+            pane("ws76101x0-p1"),
+            pane("ws88888x0-p0"),
+        ];
+
+        // target=Some(A) keeps ONLY A's panes (B's `-p0` is not `wsA-p…`).
+        let kept = scope_panes_to_workspace(two.clone(), Some("ws76101x0")).expect("A has panes");
+        assert_eq!(ids(&kept), vec!["ws76101x0-p0", "ws76101x0-p1"]);
+
+        // A prefix collision is impossible: "ws8" must not match "ws88888x0-p0" (needs `-p`).
+        let miss = scope_panes_to_workspace(two.clone(), Some("ws8"));
+        assert!(matches!(miss, Err((code, _)) if code == response_code::UNKNOWN_WORKSPACE));
+
+        // target=None with >1 distinct workspace ⇒ REFUSE (never blast every workspace).
+        let refused = scope_panes_to_workspace(two.clone(), None);
+        assert!(
+            matches!(&refused, Err((code, msg))
+                if *code == response_code::BAD_REQUEST && msg.contains("target_workspace")),
+            "ambiguous fan-out must refuse with BAD_REQUEST, got {refused:?}"
+        );
+
+        // target=None with EXACTLY one live workspace ⇒ proceed on all of it (unambiguous).
+        let one = vec![pane("ws76101x0-p0"), pane("ws76101x0-p1")];
+        let all = scope_panes_to_workspace(one.clone(), None).expect("single ws is unambiguous");
+        assert_eq!(ids(&all), vec!["ws76101x0-p0", "ws76101x0-p1"]);
+
+        // Naming an absent workspace ⇒ UNKNOWN_WORKSPACE (structured, not a silent empty run).
+        let absent = scope_panes_to_workspace(one, Some("ws00000x0"));
+        assert!(matches!(absent, Err((code, _)) if code == response_code::UNKNOWN_WORKSPACE));
     }
 
     #[test]

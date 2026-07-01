@@ -38,6 +38,7 @@ pub fn build_registry(daemon_pid: u32, workspace_pids: &HashMap<String, u32>) ->
             pid: Some(*child_pid),
             harness: None,
             repo: None,
+            session_id: None,
             spawned_at: None,
         })
         .collect();

@@ -370,16 +370,21 @@ impl TeamServer {
     #[tool(
         name = "team_orchestrate",
         description = "Context Router: synthesize the goal into one task per LIVE pane \
-            via the in-app orchestrator, then PREVIEW or DISPATCH. dispatch=false \
-            (DEFAULT) returns the {id,task} mapping and dispatches NOTHING (inspect \
-            first); dispatch=true sends each task to its pane AND stamps a fan-in run \
-            dir — it writes a manifest and appends a report-path instruction to each \
-            task (each pane writes <run_dir>/<id>.md ending '## BOUNDARIES'), returning \
-            {run_dir, sent, skipped}. Pass that run_dir to team_synthesize to fan the \
-            reports into one final.md — the full orchestrate->synthesize loop, no GUI. \
-            Requires the app running AND allow_mutations=true. Uses the same single \
-            in-app synthesizer as the Bridge (no second copy); a synthesis failure \
-            dispatches nothing. NEVER auto-approves a pane's pending prompt."
+            IN ONE WORKSPACE via the in-app orchestrator, then PREVIEW or DISPATCH. \
+            target_workspace SCOPES the fan-out to that workspace (a workspace id like \
+            'ws76101x0', or the create-time tag) — pass it whenever more than one \
+            workspace is live; OMITTING it while >1 workspace is live is refused with \
+            BAD_REQUEST (the tool will NOT blast every workspace), and with exactly one \
+            live workspace it may be omitted. dispatch=false (DEFAULT) returns the \
+            {id,task} mapping and dispatches NOTHING (inspect first); dispatch=true sends \
+            each task to its pane AND stamps a fan-in run dir — it writes a manifest and \
+            appends a report-path instruction to each task (each pane writes \
+            <run_dir>/<id>.md ending '## BOUNDARIES'), returning {run_dir, sent, skipped}. \
+            Pass that run_dir to team_synthesize to fan the reports into one final.md — \
+            the full orchestrate->synthesize loop, no GUI. Requires the app running AND \
+            allow_mutations=true. Uses the same single in-app synthesizer as the Bridge \
+            (no second copy); a synthesis failure dispatches nothing. NEVER auto-approves \
+            a pane's pending prompt."
     )]
     async fn team_orchestrate(
         &self,
@@ -388,6 +393,7 @@ impl TeamServer {
         self.run_router_op(phase_b::socket::SocketRequest::Orchestrate {
             goal: args.goal,
             dispatch: args.dispatch,
+            target_workspace: args.target_workspace,
         })
         .await
     }

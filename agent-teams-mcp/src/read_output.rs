@@ -25,9 +25,11 @@
 //! ## Source precedence (per the harness-output investigation, 2026-06-30)
 //! 1. **orchestrate/bridge report** `<run_dir>/<id>.md` — harness-agnostic, the
 //!    cleanest "what this pane produced"; the primary answer to "give me p4's report".
-//! 2. **claude transcript** `~/.claude/projects/*<id>/<session>.jsonl` — for claude
-//!    panes when no report exists (the pane id is embedded verbatim in the encoded
-//!    worktree dir name, so it is locatable without a session id).
+//! 2. **claude transcript** `~/.claude/projects/*/<session>.jsonl` — for claude panes
+//!    when no report exists. Located FIRST by the registry-recorded `session_id` (the
+//!    transcript filename — cwd/encoding-independent, so a pane launched at cwd `/`
+//!    whose project dir slugs to a bare `-` is still found; C1), then falling back to
+//!    the encoded-worktree-dir suffix match when no session id was recorded.
 //! 3. **honest "none"** — interactive cursor/codex/commandcode/opencode/cline panes do
 //!    NOT persist a readable transcript on disk; say so rather than fabricate.
 
@@ -37,7 +39,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use agent_teams_core::{read_registry, validate_spawn_id};
+use agent_teams_core::{read_registry, validate_session_id, validate_spawn_id};
 
 /// Default + hard cap on returned content bytes (the newest tail is kept).
 const DEFAULT_MAX_BYTES: usize = 65_536;
@@ -98,7 +100,7 @@ pub fn resolve(state_dir: &Path, id: &str, max_bytes: Option<u32>) -> PaneOutput
         };
     }
 
-    let (harness, repo) = registry_lookup(state_dir, id);
+    let (harness, repo, session_id) = registry_lookup(state_dir, id);
 
     // 1) orchestrate/bridge report — harness-agnostic, the primary "what p4 produced".
     if let Some((path, body)) = newest_report_md(state_dir, repo.as_deref(), id) {
@@ -115,13 +117,25 @@ pub fn resolve(state_dir: &Path, id: &str, max_bytes: Option<u32>) -> PaneOutput
         };
     }
 
-    // 2) harness transcript — the pane's own conversation. The pane id is embedded
-    //    VERBATIM in the encoded project dir for BOTH claude (~/.claude/projects/*<id>)
-    //    and cursor (~/.cursor/projects/*<id>/agent-transcripts). Try both locators
-    //    regardless of the registry's harness label (robust to a missing/mislabeled
-    //    harness); each returns None when absent.
-    let transcript = newest_claude_transcript(id)
+    // 2) harness transcript — the pane's own conversation. Precedence:
+    //    2a) SESSION-ID locator (C1): when the registry recorded a claude session id for
+    //        this pane, glob ALL `~/.claude/projects/*/<session_id>.jsonl` — cwd/encoding-
+    //        independent. This is the STABLE locator: a pane launched with cwd `/` slugs its
+    //        project dir to a bare `-`, which the id-suffix match below MISSES, wrongly
+    //        returning source:"none" for a transcript that exists. Traversal-proof: the
+    //        session id is REGISTRY-SOURCED (never caller-supplied) and re-validated via
+    //        `validate_session_id` before it becomes a filename component.
+    //    2b) fall back to the id-suffix locators — the pane id is embedded VERBATIM in the
+    //        encoded project dir for BOTH claude (~/.claude/projects/*<id>) and cursor
+    //        (~/.cursor/projects/*<id>/agent-transcripts). Tried regardless of the registry's
+    //        harness label (robust to a missing/mislabeled harness); each returns None when
+    //        absent (so this degrades gracefully when no session id was recorded).
+    let transcript = session_id
+        .as_deref()
+        .filter(|s| validate_session_id(s))
+        .and_then(newest_claude_transcript_by_session)
         .map(|t| ("claude_transcript", t))
+        .or_else(|| newest_claude_transcript(id).map(|t| ("claude_transcript", t)))
         .or_else(|| newest_cursor_transcript(id).map(|t| ("cursor_transcript", t)));
     if let Some((source, (path, body))) = transcript {
         let text = extract_transcript_text(&body);
@@ -162,15 +176,22 @@ pub fn resolve(state_dir: &Path, id: &str, max_bytes: Option<u32>) -> PaneOutput
     }
 }
 
-/// Look up `(harness, repo)` for a pane id from the live registry. `(None, None)` when
-/// the registry is absent/malformed or the id isn't live.
-fn registry_lookup(state_dir: &Path, id: &str) -> (Option<String>, Option<String>) {
+/// Look up `(harness, repo, session_id)` for a pane id from the live registry.
+/// `(None, None, None)` when the registry is absent/malformed or the id isn't live.
+/// `session_id` is the pane's stable claude conversation id the app recorded at spawn
+/// (C1) — it is the transcript FILENAME, so [`resolve`] can locate the transcript by
+/// session id regardless of the launch-cwd encoding of the project dir. It is
+/// REGISTRY-SOURCED (never caller-supplied), preserving the traversal-proof contract.
+fn registry_lookup(
+    state_dir: &Path,
+    id: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
     if let Some(reg) = read_registry(state_dir) {
         if let Some(ws) = reg.workspaces.iter().find(|w| w.id == id) {
-            return (ws.harness.clone(), ws.repo.clone());
+            return (ws.harness.clone(), ws.repo.clone(), ws.session_id.clone());
         }
     }
-    (None, None)
+    (None, None, None)
 }
 
 /// Find the newest `<id>.md` report across the orchestrate/bridge run dirs. The
@@ -240,6 +261,50 @@ fn newest_claude_transcript(id: &str) -> Option<(String, String)> {
                 let mt = md.modified().unwrap_or(UNIX_EPOCH);
                 if best.as_ref().map_or(true, |(_, bt)| mt > *bt) {
                     best = Some((fp, mt));
+                }
+            }
+        }
+    }
+
+    let (path, _) = best?;
+    let body = fs::read_to_string(&path).ok()?;
+    Some((path.to_string_lossy().into_owned(), body))
+}
+
+/// Locate the newest Claude transcript for a KNOWN session id by globbing ALL project
+/// dirs under `~/.claude/projects/` for `<session_id>.jsonl` — cwd/encoding-independent
+/// (mirrors the app-side `claude_session_exists_in` precedent). The project dir NAME
+/// depends on the launch cwd (the CLI slugs it), so a pane launched at cwd `/` lands its
+/// transcript under a bare `-` dir that the id-suffix match can never find; the session
+/// FILENAME is stable, so this finds it. Returns the newest match by mtime with its body.
+///
+/// SAFETY: `session_id` MUST be pre-validated (it is registry-sourced, never caller-
+/// supplied, and [`resolve`] gates it through `validate_session_id` before calling this),
+/// because it is used VERBATIM as a filename component.
+fn newest_claude_transcript_by_session(session_id: &str) -> Option<(String, String)> {
+    let home = std::env::var_os("HOME")?;
+    let projects = Path::new(&home).join(".claude").join("projects");
+    newest_claude_transcript_by_session_in(&projects, session_id)
+}
+
+/// Testable core of [`newest_claude_transcript_by_session`]: glob `<projects>/*/<session_id>.jsonl`
+/// (encoding-independent) and return the newest by mtime with its body. Split from the
+/// `HOME`-reading wrapper so a temp `projects` root can be exercised without touching env.
+fn newest_claude_transcript_by_session_in(
+    projects: &Path,
+    session_id: &str,
+) -> Option<(String, String)> {
+    let file = format!("{session_id}.jsonl");
+    let entries = fs::read_dir(projects).ok()?;
+
+    let mut best: Option<(PathBuf, SystemTime)> = None;
+    for proj in entries.flatten() {
+        let candidate = proj.path().join(&file);
+        if let Ok(md) = fs::metadata(&candidate) {
+            if md.is_file() && md.len() > 0 {
+                let mt = md.modified().unwrap_or(UNIX_EPOCH);
+                if best.as_ref().map_or(true, |(_, bt)| mt > *bt) {
+                    best = Some((candidate, mt));
                 }
             }
         }
@@ -469,6 +534,47 @@ mod tests {
         assert!(audit.contains("\"op\":\"read_output\""));
         assert!(audit.contains(id));
         assert!(!audit.contains("NEW report body"), "audit must NOT carry content");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_id_locator_finds_transcript_when_dir_does_not_end_with_pane_id() {
+        // C1 regression: a pane launched with cwd `/` makes claude slug its project dir to a
+        // bare `-`, so `"-".ends_with("ws76101x0-p0")` is FALSE — the id-suffix match misses a
+        // transcript that DOES exist and returns a false source:"none". The session-id locator
+        // globs ALL project dirs by the stable session FILENAME, so it finds it regardless of
+        // the dir name.
+        let root = unique_root("sess");
+        let projects = root.join("projects");
+        // The cwd=`/` case: the encoded project dir is a bare "-", NOT ending with the pane id.
+        let dash_dir = projects.join("-");
+        fs::create_dir_all(&dash_dir).unwrap();
+        let session = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+        let pane_id = "ws76101x0-p0";
+        fs::write(
+            dash_dir.join(format!("{session}.jsonl")),
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"from cwd=/ pane"}]}}"#,
+        )
+        .unwrap();
+
+        // Premise: the id-suffix locator's match (dir must END WITH the pane id) misses "-".
+        assert!(!"-".ends_with(pane_id), "bare dash dir never ends with the pane id");
+        // And a validated uuid is the precondition resolve() gates on before calling this.
+        assert!(validate_session_id(session));
+
+        // The session-id locator finds it by filename, encoding-independent.
+        let found = newest_claude_transcript_by_session_in(&projects, session)
+            .expect("session-id locator finds the transcript under a bare `-` project dir");
+        assert!(
+            found.0.ends_with(&format!("{session}.jsonl")),
+            "returns the transcript path: {}",
+            found.0
+        );
+        assert!(found.1.contains("from cwd=/ pane"), "returns the transcript body");
+
+        // An unknown session id (no such file) → None, never a panic.
+        assert!(newest_claude_transcript_by_session_in(&projects, "no-such-session").is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

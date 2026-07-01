@@ -164,6 +164,13 @@ pub struct OrchestrateArgs {
     /// `true` ⇒ DISPATCH: send each task to its pane through the gate. Preview-first.
     #[serde(default)]
     pub dispatch: bool,
+    /// The workspace to fan out to — a workspace id like `ws76101x0` (or the create-time
+    /// tag). SCOPES the fan-out to THAT workspace's panes only (pane ids embed the
+    /// workspace as `${wsId}-p${idx}`). REQUIRED when more than one workspace is live —
+    /// omitting it then is a `BAD_REQUEST` (the app refuses to blast every workspace);
+    /// when exactly one workspace is live it may be omitted (unambiguous).
+    #[serde(default)]
+    pub target_workspace: Option<String>,
 }
 
 /// One pane group in an atomic `team_create_workspace` (#262 ext). `count` replicates this
@@ -316,13 +323,18 @@ pub fn map_router_reply(
     }
 }
 
-/// `team_orchestrate` (06-03). Dials [`SocketRequest::Orchestrate`]`{goal,dispatch}`
-/// — the app runs the EXISTING synthesizer; `dispatch:false` returns the mapping
-/// (preview, D23), `dispatch:true` fans it out. The sidecar adds NO synthesis. This
-/// op needs the LONG read window (the app runs headless claude up to 120s), so it
-/// dials via [`socket::dial_with_timeout`] using the per-op SSOT timeout.
+/// `team_orchestrate` (06-03). Dials [`SocketRequest::Orchestrate`]`{goal,dispatch,
+/// target_workspace}` — the app runs the EXISTING synthesizer; `dispatch:false` returns
+/// the mapping (preview, D23), `dispatch:true` fans it out. `target_workspace` (B4) scopes
+/// the fan-out to one workspace's panes; the app refuses (`BAD_REQUEST`) when it is omitted
+/// AND >1 workspace is live. The sidecar adds NO synthesis. This op needs the LONG read
+/// window (the app runs headless claude up to 120s), so it dials via the per-op SSOT timeout.
 pub fn team_orchestrate(socket_path: &Path, args: OrchestrateArgs) -> Result<RouterAck, MutationError> {
-    let req = SocketRequest::Orchestrate { goal: args.goal, dispatch: args.dispatch };
+    let req = SocketRequest::Orchestrate {
+        goal: args.goal,
+        dispatch: args.dispatch,
+        target_workspace: args.target_workspace,
+    };
     map_router_reply(socket::dial_op(socket_path, &req))
 }
 
@@ -511,7 +523,10 @@ mod tests {
         let nope = std::env::temp_dir().join("agent-teams-router-DEFINITELY-ABSENT.sock");
         let _ = std::fs::remove_file(&nope);
         assert_eq!(
-            team_orchestrate(&nope, OrchestrateArgs { goal: "g".into(), dispatch: false }),
+            team_orchestrate(
+                &nope,
+                OrchestrateArgs { goal: "g".into(), dispatch: false, target_workspace: None }
+            ),
             Err(MutationError::AppNotRunning)
         );
         assert_eq!(
@@ -533,8 +548,13 @@ mod tests {
         // `dispatch` must get the SAFE preview (false), never a blind fan-out.
         let args: OrchestrateArgs = serde_json::from_str(r#"{"goal":"ship it"}"#).unwrap();
         assert!(!args.dispatch, "dispatch must default to false (preview-first)");
+        assert!(args.target_workspace.is_none(), "target_workspace defaults to None (unscoped)");
         let args: OrchestrateArgs =
             serde_json::from_str(r#"{"goal":"ship it","dispatch":true}"#).unwrap();
         assert!(args.dispatch);
+        // B4: target_workspace round-trips when supplied (scopes the fan-out).
+        let args: OrchestrateArgs =
+            serde_json::from_str(r#"{"goal":"ship it","target_workspace":"ws76101x0"}"#).unwrap();
+        assert_eq!(args.target_workspace.as_deref(), Some("ws76101x0"));
     }
 }

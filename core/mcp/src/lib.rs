@@ -172,6 +172,13 @@ pub struct LiveWorkspace {
     /// Absolute repo/worktree path backing this workspace, if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// The stable claude conversation/session id passed at spawn (`--session-id`/`--resume`),
+    /// if recorded. This is the transcript FILENAME (`~/.claude/projects/*/<session_id>.jsonl`),
+    /// so a reader can locate the transcript by session id regardless of the launch-cwd encoding
+    /// of the project dir (a pane launched at cwd `/` slugs its dir to a bare `-`, which the
+    /// dir-suffix match misses). `None` for cursor / older writers. Additive (serde-lenient).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Spawn time (unix millis), if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_at: Option<u64>,
@@ -314,7 +321,18 @@ pub enum SocketRequest {
     /// [`SocketData::Mapping`] WITHOUT writing to any pane (D23). `dispatch:true`
     /// loops the mapping through the gated `write_to_pane` (each one line + trailing
     /// `\n`, dead panes skipped). A `parse_dispatch` Err ⇒ dispatch NOTHING.
-    Orchestrate { goal: String, dispatch: bool },
+    ///
+    /// `target_workspace` (B4) SCOPES the fan-out to ONE workspace. Pane ids embed the
+    /// workspace (`${wsId}-p${idx}`), so the app keeps only `${target}-p…` panes. When
+    /// ABSENT the app proceeds only if EXACTLY ONE workspace is live; with >1 live it
+    /// REFUSES (`BAD_REQUEST`) rather than blasting every workspace. Additive/serde-
+    /// lenient: an omitted field deserializes to `None` and is not re-serialized.
+    Orchestrate {
+        goal: String,
+        dispatch: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_workspace: Option<String>,
+    },
     /// Context Router (06-03): send `text` to EVERY live pane through the same gate
     /// as `SendInput` (is_alive/D30, one line + `\n`, Model-A — never auto-answers
     /// an approval). Returns [`SocketData::Broadcast`] `{sent, skipped}`.
@@ -1859,12 +1877,18 @@ mod tests {
         let o = serde_json::to_string(&SocketRequest::Orchestrate {
             goal: "ship the login page".into(),
             dispatch: false,
+            target_workspace: None,
         })
         .unwrap();
+        // target_workspace: None is skip_serializing_if → the wire stays byte-identical.
         assert_eq!(o, r#"{"op":"orchestrate","goal":"ship the login page","dispatch":false}"#);
         assert_eq!(
             serde_json::from_str::<SocketRequest>(&o).unwrap(),
-            SocketRequest::Orchestrate { goal: "ship the login page".into(), dispatch: false }
+            SocketRequest::Orchestrate {
+                goal: "ship the login page".into(),
+                dispatch: false,
+                target_workspace: None,
+            }
         );
         // broadcast → {"op":"broadcast","text":..}
         let b = serde_json::to_string(&SocketRequest::Broadcast { text: "status?".into() }).unwrap();
@@ -1928,6 +1952,7 @@ mod tests {
                 pid: Some(42),
                 harness: Some("claude".into()),
                 repo: None,
+                session_id: None,
                 spawned_at: None,
             }]),
         });
@@ -1958,7 +1983,7 @@ mod tests {
         // Mutating ops: behind allow_mutations.
         assert!(op_requires_mutations(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
         assert!(op_requires_mutations(&SocketRequest::Focus { id: "w".into() }));
-        assert!(op_requires_mutations(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
+        assert!(op_requires_mutations(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
         assert!(op_requires_mutations(&SocketRequest::Broadcast { text: "t".into() }));
         assert!(op_requires_mutations(&SocketRequest::Handoff {
             from: "a".into(), to: "b".into(), instruction: "i".into()
@@ -1974,8 +1999,8 @@ mod tests {
         // The trusted-external subset: prompt one pane / broadcast / orchestrate / focus.
         assert!(op_external_orchestrator_allowed(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
         assert!(op_external_orchestrator_allowed(&SocketRequest::Broadcast { text: "t".into() }));
-        assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
-        assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true, target_workspace: None }));
         assert!(op_external_orchestrator_allowed(&SocketRequest::Focus { id: "w".into() }));
         // Autonomous / multi-hop / lifecycle are EXCLUDED — they stay coordinator-only.
         assert!(!op_external_orchestrator_allowed(&SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "i".into() }));
@@ -1991,7 +2016,7 @@ mod tests {
         assert!(op_external_spawn_allowed(&SocketRequest::AddPane { harness: None, role: None, model: None, target_workspace: None }));
         // Control ops are NOT spawn ops (disjoint axes), and lifecycle/autonomous stay out.
         assert!(!op_external_spawn_allowed(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
-        assert!(!op_external_spawn_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
+        assert!(!op_external_spawn_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
         assert!(!op_external_spawn_allowed(&SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 }));
         // ...and the spawn ops are NOT in the control subset.
         assert!(!op_external_orchestrator_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, panes: vec![], tag: None }));
@@ -2069,7 +2094,7 @@ mod tests {
     fn op_served_by_app_true_only_for_synthesis_ops() {
         // MF-D routing: the synthesis/orchestration ops are SERVED_BY_APP regardless of
         // the mutation gate (a routing fact, not a capability grant).
-        assert!(op_served_by_app(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
+        assert!(op_served_by_app(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
         assert!(op_served_by_app(&SocketRequest::Broadcast { text: "t".into() }));
         assert!(op_served_by_app(&SocketRequest::Handoff {
             from: "a".into(), to: "b".into(), instruction: "i".into()
@@ -2409,7 +2434,7 @@ mod tests {
     fn op_timeout_is_long_only_for_orchestrate_fast_for_everything_else() {
         // GAP 2: only the synthesis-wrapping ops get the >120s window; the rest stay
         // bounded so a wedged peer on a fast op can't tie up the listener unbounded.
-        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true });
+        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true, target_workspace: None });
         assert_eq!(long, ORCHESTRATE_TIMEOUT);
         assert!(long.as_secs() > 120, "orchestrate must outlast the 180s kill-timeout");
         // 06-05 / 06-18 #1: Synthesize wraps headless claude AND can chain up to three serial

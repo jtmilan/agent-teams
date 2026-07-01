@@ -1256,6 +1256,7 @@ mod tests {
         send_request(&mut client, &SocketRequest::Orchestrate {
             goal: "ship it".into(),
             dispatch: false,
+            target_workspace: None,
         });
         let resp = read_response(&client);
         assert!(!resp.ok);
@@ -1277,6 +1278,7 @@ mod tests {
         send_request(&mut client, &SocketRequest::Orchestrate {
             goal: "preview only".into(),
             dispatch: false,
+            target_workspace: None,
         });
         let resp = read_response(&client);
         assert!(!resp.ok);

@@ -180,11 +180,13 @@ fn ac3_live_registry_format_roundtrip() {
         schema: 1,
         app_pid: Some(424242),
         updated_at: Some(1735689600123),
+        active: None,
         workspaces: vec![LiveWorkspace {
             id: "ws-alpha".into(),
             pid: Some(5001),
             harness: Some("claude".into()),
             repo: Some("/tmp/agent-teams/repo".into()),
+            session_id: None,
             spawned_at: Some(1735689600456),
         }],
     };
