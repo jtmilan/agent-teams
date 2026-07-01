@@ -437,27 +437,57 @@ impl TeamServer {
 
     #[tool(
         name = "team_synthesize",
-        description = "Context Router fan-in: consolidate the dispatched panes' reports \
-            in a Bridge run dir into ONE final.md, and return its path + the per-pane \
-            verdicts (the machine answer to 'did every dispatched harness produce a \
-            usable report': ok/empty/incomplete/missing). Pass `dir` = the absolute run \
-            directory holding manifest.json + each <id>.md report (the dir bridge_write_manifest \
-            wrote); `goal` is optional framing. Uses the SAME in-app synthesizer as the \
-            Bridge (no second copy). ADVISORY: no git ground-truth / authoritative test \
-            is run over the socket, so every claim is marked [CLAIMED] — read final.md as \
-            a consolidation, not a verified result. Requires the app running AND \
-            allow_mutations=true. Errors BAD_REQUEST if the dir has no manifest or no \
-            reports written yet, APP_NOT_RUNNING if the app is down."
+        description = "Context Router fan-in — TWO MODES; pass exactly ONE of `dir` / \
+            `pane_ids` (both or neither is BAD_REQUEST). Either way the output is \
+            CLAIMED: assembled from pane reports/transcripts, not verified — no git \
+            ground-truth or authoritative test is run. \
+            DIR MODE (app-side): `dir` = the absolute Bridge run directory holding \
+            manifest.json + each dispatched pane's <id>.md report (the dir a dispatched \
+            team_orchestrate returned). The SAME in-app synthesizer as the Bridge (no \
+            second copy, an LLM pass) consolidates them into <dir>/final.md and returns \
+            its path + per-pane verdicts (ok/empty/incomplete/missing). Requires the app \
+            running AND allow_mutations=true; BAD_REQUEST if the dir has no manifest or \
+            no reports yet, APP_NOT_RUNNING if the app is down. \
+            PANE_IDS MODE (sidecar-local): `pane_ids` = FULL pane ids (e.g. \
+            \"ws50144x0-p4\", max 16) from ANY team — hand-spawned included, no \
+            orchestrate dance. Each pane's output is resolved from disk exactly like \
+            team_read_output (report -> transcript -> honest source:\"none\", never \
+            silently dropped) and MERGED VERBATIM (no LLM pass) into one markdown doc \
+            (summary table + per-pane sections), returned in the result (data.content) \
+            AND written to a server-chosen synth dir beside the orchestrate run dirs — \
+            never a caller-supplied path. ASYMMETRY: this mode never dials the app — it \
+            works with the app closed and needs no allow_mutations (same ungated read \
+            surface as team_read_output). `goal` is optional framing for both modes."
     )]
     async fn team_synthesize(
         &self,
         Parameters(args): Parameters<phase_b::mutations::SynthesizeArgs>,
     ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
-        self.run_router_op(phase_b::socket::SocketRequest::Synthesize {
-            dir: args.dir,
-            goal: args.goal.unwrap_or_default(),
-        })
-        .await
+        use phase_b::mutations::{synthesize_mode, SynthesizeMode};
+        // Exactly-one-of `dir`/`pane_ids` + pane-id validation + cap, at the boundary.
+        let mode = synthesize_mode(&args).map_err(|m| ErrorData::invalid_params(m, None))?;
+        let goal = args.goal.unwrap_or_default();
+        match mode {
+            // DIR MODE — the unchanged 06-05 app-side path (gate → dial → map).
+            SynthesizeMode::Dir(dir) => {
+                self.run_router_op(phase_b::socket::SocketRequest::Synthesize { dir, goal })
+                    .await
+            }
+            // PANE_IDS MODE (Phase 21) — sidecar-local assembly via the team_read_output
+            // resolver: no socket, no allow_mutations gate (the same data is already
+            // readable ungated via team_read_output; the only write lands in the
+            // server-chosen synth dir). Off-thread: up to 16 artifact reads + one write.
+            SynthesizeMode::Panes(ids) => {
+                let state_dir = self.state_dir.clone();
+                let ack = tokio::task::spawn_blocking(move || {
+                    phase_b::mutations::synthesize_panes_local(&state_dir, &ids, &goal)
+                })
+                .await
+                .map_err(|e| ErrorData::internal_error(format!("synth task join: {e}"), None))?
+                .map_err(|m| ErrorData::invalid_request(m, None))?;
+                Ok(Json(ack))
+            }
+        }
     }
 
     // ──────────── Autonomous workers (MVP, depth-1, gated) ──────────────────────
@@ -765,8 +795,11 @@ impl ServerHandler for TeamServer {
              (synthesize the goal into per-pane tasks; dispatch=false PREVIEWS the \
              mapping, dispatch=true fans it out), team_broadcast (one line to every \
              live pane → {sent,skipped}), team_handoff (relay one line from→to, one \
-             hop), team_synthesize (fan-in: consolidate a run dir's pane reports into \
-             final.md + return per-pane verdicts ok/empty/incomplete/missing).",
+             hop), team_synthesize (fan-in, two modes — dir: consolidate an orchestrate \
+             run dir's pane reports into final.md + per-pane verdicts \
+             ok/empty/incomplete/missing; pane_ids: sidecar-local verbatim merge of ANY \
+             panes' on-disk outputs (max 16, works app-closed, ungated) — both CLAIMED, \
+             not verified).",
         );
         #[cfg(not(feature = "phase-b-mutations"))]
         instructions.push_str(" Phase A: no mutations.");
