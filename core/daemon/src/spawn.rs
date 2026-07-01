@@ -724,7 +724,14 @@ impl SpawnExec for RealSpawnExec {
         let ws = supervisor::WorkspaceSpec {
             id: spec.id.clone(),
             harness,
-            worktree: wt.cwd.clone(),
+            // Gap #6: deliberate cwd — the prepared worktree when it exists (it was
+            // just minted, but a racing reap could have removed it), else the wire
+            // repo, else HOME. Never an inherited `/` (the daemon is launchd-spawned
+            // with cwd `/`, and a `/` cwd slugs the claude transcript dir to bare `-`).
+            worktree: supervisor::resolve_spawn_cwd(
+                Some(&wt.cwd),
+                Some(Path::new(&spec.repo)),
+            ),
             session_id: spec.session_id.clone(),
             resume: spec.resume,
             role,

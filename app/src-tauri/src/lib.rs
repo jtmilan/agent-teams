@@ -512,6 +512,10 @@ fn run_model_list(program: &str, args: &[&str], parse: fn(&str) -> Vec<String>) 
     std::thread::spawn(move || {
         let out = std::process::Command::new(&prog)
             .args(&argv)
+            // Gap #6: a deliberate cwd (HOME) — never the app's inherited `/`. cursor-agent
+            // keys chats by cwd and every harness CLI may read/write cwd-relative state, so
+            // even a model-list probe must not run at filesystem root.
+            .current_dir(supervisor::resolve_spawn_cwd(None, None))
             .env("PATH", supervisor::harness_path()) // trusted harness PATH, like flywheel_push_and_pr
             .output();
         let _ = tx.send(out);
@@ -1194,10 +1198,20 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
                 .map_err(|e| format!("freshen worktree to main failed: {e}"))?;
         }
     }
-    let cwd = wt
-        .as_ref()
-        .map(|w| w.cwd.clone())
-        .unwrap_or_else(|| repo_path.clone());
+    // Gap #6: resolve the pane cwd DELIBERATELY — the per-pane worktree when it
+    // exists, else the selected repo/folder (preserving the intentional bare-folder
+    // fallback for a non-git dir, ruling D), else HOME. Never an accidental
+    // inherited `/`: the GUI app is launched via `open`/launchd with cwd `/`, and a
+    // claude pane that starts there slugs its `~/.claude/projects/<encoded-cwd>` dir
+    // to a bare `-` — colliding transcripts across unrelated panes (the Phase-19
+    // session-id locator compensates on the read side; this fixes the cause). Also
+    // keeps `cursor_chat_exists(&cwd)` below consistent with where the pane REALLY
+    // runs (previously a missing dir silently ran the pane in HOME via portable-pty
+    // while the resume check probed the bogus path).
+    let cwd = supervisor::resolve_spawn_cwd(
+        wt.as_ref().map(|w| w.cwd.as_path()),
+        Some(&repo_path),
+    );
 
     // Plan 04-05 safety net: on a reopen, only resume if a session actually
     // exists on disk; otherwise start FRESH so a missing session never errors
@@ -3423,9 +3437,10 @@ fn run_capture_cmd(
 /// Pure → unit-tested (you cannot read `Command::current_dir` back in std, so this
 /// helper is what AC4 asserts).
 fn resolve_synth_cwd(repo: Option<&Path>) -> PathBuf {
-    repo.filter(|p| p.is_dir())
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".to_string())))
+    // Gap #6: same repo→HOME preference as before, via the deliberate-cwd SSOT —
+    // which additionally refuses the filesystem root (a `/` repo, or HOME unset,
+    // can no longer land the synthesizer at `/`; it degrades to HOME/temp instead).
+    supervisor::resolve_spawn_cwd(None, repo)
 }
 
 /// Map an Anthropic-1P model ALIAS (`claude-haiku-4-5`, `claude-opus-4-8`, `claude-sonnet-4-6`) to
@@ -3530,6 +3545,9 @@ fn claude_supports_effort() -> bool {
     *SUPPORTS.get_or_init(|| {
         std::process::Command::new("claude")
             .arg("--help")
+            // Gap #6: a deliberate cwd (HOME) — the GUI app inherits cwd `/` from
+            // `open`/launchd, and NO harness spawn may inherit it, even a --help probe.
+            .current_dir(supervisor::resolve_spawn_cwd(None, None))
             .env("PATH", supervisor::harness_path())
             .output()
             .ok()
