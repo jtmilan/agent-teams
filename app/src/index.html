@@ -15,7 +15,7 @@
     <script>
       (function () {
         try {
-          var allow = ["aurora", "atelier", "phosphor", "precision"];
+          var allow = ["aurora", "atelier", "phosphor", "precision", "liquid-glass"];
           var q = new URLSearchParams(location.search).get("skin");
           var s = q || localStorage.getItem("at_skin") || "";
           if (allow.indexOf(s) !== -1) document.documentElement.dataset.skin = s;
@@ -116,7 +116,7 @@
           <span class="ws-head-actions">
             <button id="ws-quick-btn" title="Quick create — repeat last workspace (folder/harness/count)" aria-label="Quick create workspace"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg></button>
             <button id="ws-new-btn" title="New workspace (⌘N)">+ New</button>
-            <button id="ws-collapse" title="Collapse">▾</button>
+            <button id="ws-collapse" title="Collapse" aria-label="Collapse workspaces">▾</button>
           </span>
         </div>
         <ul id="workspaces"></ul>
@@ -198,7 +198,7 @@
       <aside id="bridge-dock" class="hidden">
         <div id="bc-head">
           <span class="bc-title"><span class="bc-dot"></span> Orchestrate</span>
-          <button id="bc-close" class="ph-btn" title="Hide dock (the run keeps going)">✕</button>
+          <button id="bc-close" class="ph-btn" title="Hide dock (the run keeps going)" aria-label="Hide Orchestrate dock">✕</button>
         </div>
         <div id="bc-thread"></div>
         <div id="bc-composer">
@@ -233,7 +233,7 @@
       </aside>
     </div>
 
-    <div id="modal" class="hidden">
+    <div id="modal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal-card">
         <h2 id="modal-title">Set up your workspace</h2>
         <p class="modal-sub" id="modal-sub">Name it, pick a folder, and how many agents to spawn.</p>
@@ -291,13 +291,13 @@
           <button id="f-cancel">Cancel</button>
           <button id="f-create" class="primary">Create</button>
         </div>
-        <p id="f-error"></p>
+        <p id="f-error" role="alert"></p>
       </div>
     </div>
 
-    <div id="bridge" class="hidden">
+    <div id="bridge" class="hidden" role="dialog" aria-modal="true" aria-labelledby="bridge-title">
       <div class="modal-card">
-        <h2>⌖ Orchestrate the team</h2>
+        <h2 id="bridge-title">⌖ Orchestrate the team</h2>
         <p class="modal-sub">One goal → a tailored task per open pane. Broadcast sends the same keystrokes; Orchestrate splits the work.</p>
         <label>Goal<textarea id="br-goal" rows="3" placeholder="e.g. add a /health endpoint returning {status:ok}, wire it up, and test it"></textarea></label>
         <div class="br-section-label">Runner</div>
@@ -378,20 +378,13 @@
               <option value="parallel">Parallel</option>
             </select>
           </label>
-          <label>Schedule
-            <select id="br-loop-schedule" class="topbar-sel">
-              <option value="manual" selected>Manual — fire on demand (this phase)</option>
-              <option value="interval" disabled>Interval (P4)</option>
-              <option value="cron" disabled>Cron (P4)</option>
-            </select>
-          </label>
         </div>
         <div id="br-hl-gate" class="dl-gate hidden"></div>
         <div class="modal-actions">
           <button id="br-cancel">Cancel</button>
           <button id="br-primary" class="primary">Plan tasks →</button>
         </div>
-        <p id="br-error"></p>
+        <p id="br-error" role="alert"></p>
       </div>
     </div>
 
@@ -416,7 +409,7 @@
           <button id="dl-cancel">Cancel</button>
           <button id="dl-fire" class="primary">Delegate →</button>
         </div>
-        <p id="dl-error"></p>
+        <p id="dl-error" role="alert"></p>
       </div>
     </div>
 
@@ -497,13 +490,13 @@
           <button id="fw-cancel">Cancel</button>
           <button id="fw-fire" class="primary">Start cycle →</button>
         </div>
-        <p id="fw-error"></p>
+        <p id="fw-error" role="alert"></p>
       </div>
     </div>
 
-    <div id="speak" class="hidden">
+    <div id="speak" class="hidden" role="dialog" aria-modal="true" aria-labelledby="speak-title">
       <div class="modal-card">
-        <h2><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg> Speak &amp; Send</h2>
+        <h2 id="speak-title"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg> Speak &amp; Send</h2>
         <p class="modal-sub">Reply to the agent at the top of “who needs you”. You author and send every reply — nothing is auto-generated or auto-sent.</p>
         <div class="sp-target">
           <span class="sp-target-label">Replying to</span>
@@ -522,7 +515,7 @@
           <button id="sp-cancel">Cancel</button>
           <button id="sp-send" class="primary"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg> Speak &amp; Send</button>
         </div>
-        <p id="sp-error"></p>
+        <p id="sp-error" role="alert"></p>
       </div>
     </div>
 
