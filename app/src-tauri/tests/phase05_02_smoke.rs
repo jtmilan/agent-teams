@@ -34,16 +34,24 @@ fn ac1_dispatch_mints_a_run_directory_before_fanout() {
 fn ac2_dispatched_run_survives_bridge_modal_close() {
     let js = app_source("../src/main.js");
 
+    // The run-metadata localStorage key is routed through the LS_KEYS map
+    // (LS_KEYS.bridgeRun === "at_bridge_run"); assert the indirected form + the
+    // key binding rather than an inline literal.
     assert!(
-        js.contains(r#"localStorage.setItem("at_bridge_run""#),
+        js.contains(r#"bridgeRun: "at_bridge_run""#),
+        "LS_KEYS.bridgeRun must map to the at_bridge_run storage key"
+    );
+    assert!(
+        js.contains("localStorage.setItem(LS_KEYS.bridgeRun"),
         "fan-in run metadata must be persisted while agents are working"
     );
     assert!(
-        js.contains("function restoreBridgeRun()") && js.contains(r#"localStorage.getItem("at_bridge_run")"#),
+        js.contains("function restoreBridgeRun()")
+            && js.contains("localStorage.getItem(LS_KEYS.bridgeRun)"),
         "Bridge reopen must restore an in-flight run"
     );
     assert!(
-        js.contains(r#"localStorage.removeItem("at_bridge_run")"#),
+        js.contains("localStorage.removeItem(LS_KEYS.bridgeRun)"),
         "completed synthesis must clear stale run metadata"
     );
 }
