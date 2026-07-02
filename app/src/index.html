@@ -484,7 +484,7 @@
         <input id="fw-model-text" type="text" class="fw-model-text" list="fw-model-list" placeholder="model id (blank = the harness's account default)" autocomplete="off" autocapitalize="off" spellcheck="false" />
         <datalist id="fw-model-list"></datalist>
         <p class="modal-sub dl-trust">⚠ Workers run your repo's build/tests in throwaway worktrees, swept when done. Not a sandbox — only run in a repo you trust.</p>
-        <p class="modal-sub fw-phase">Phase 0: this build runs the audit → synthesize → verdict cycle. Autonomous code-fix + auto-PR are gated (behind the arm + a security review) — for now, open the PR yourself from the result card. See <code>.paul/analysis/flywheel/PLAN.md</code>.</p>
+        <p id="fw-phase" class="modal-sub fw-phase"></p>
         <div id="fw-gate" class="dl-gate"></div>
         <div class="modal-actions">
           <button id="fw-cancel">Cancel</button>
