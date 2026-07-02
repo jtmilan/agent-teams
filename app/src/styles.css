@@ -4642,3 +4642,24 @@ label.modal-sub input[type="checkbox"]:focus-visible {
   src: url(/vendor/fonts/vt323-400-latin.woff2) format('woff2');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
+
+/* ===================== LIQUID GLASS — active-state contrast fix =====================
+   The global "inverted display-white active" retheme rules (styles.css ~2461-2475 +
+   #bridge-btn.active ~2715) paint a --display fill with --on-brand text. That works on
+   skins where --on-brand contrasts --display, but Liquid Glass sets BOTH to #ffffff, so
+   the active view toggle (Queue), the Focus/Orchestrate active buttons, and the dock
+   "you" bubble render white text on a white pill — the label vanishes. Force dark ink
+   (--bg #080a12) on the white active fill for this skin only; higher specificity than the
+   bare global rules, so no other skin is affected. */
+html[data-skin="liquid-glass"] .view-seg.active,
+html[data-skin="liquid-glass"] #grid-btn.active,
+html[data-skin="liquid-glass"] #grid-btn.active:hover,
+html[data-skin="liquid-glass"] #bridge-btn.active,
+html[data-skin="liquid-glass"] .bc-turn.you {
+  color: var(--bg);
+}
+html[data-skin="liquid-glass"] #grid-btn.active .icon,
+html[data-skin="liquid-glass"] #bridge-btn.active .icon,
+html[data-skin="liquid-glass"] .view-seg.active .icon {
+  color: var(--bg);
+}
