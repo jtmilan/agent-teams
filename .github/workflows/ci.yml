@@ -92,6 +92,15 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
       - run: npm ci
+      # ADVISORY: first JS lint in the repo (eslint flat config). no-undef is a hard error
+      # in the config (already clean), but ~236 pre-existing no-unused-vars/no-empty warnings
+      # remain in main.js — so the step is advisory for now. `npm run lint` currently exits 0
+      # (warnings don't fail), and continue-on-error keeps a future promote-to-error from
+      # blocking the frontend job unexpectedly. FLIP to a hard gate (drop continue-on-error)
+      # once the warning count reaches zero — see app/eslint.config.js.
+      - name: eslint (advisory)
+        continue-on-error: true
+        run: npm run lint
       # HARD GATE: pure-logic + happy-dom DOM unit tests.
       - name: vitest
         run: npm test

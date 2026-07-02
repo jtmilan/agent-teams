@@ -21,6 +21,8 @@ import { diffLineClass, renderUnifiedDiff } from "./diff-view-core.js";
 import { mcpEffectiveCol, displayColToWire, buildCreatePayload, buildUpdatePayload } from "./kanban-core.js";
 import { BOARD_COLS, columnFor, boardRows, bucketByColumn, applyOrder, boardReorder } from "./board-core.js";
 import { SKIN_KEY, isValidSkin, normalizeSkin, resolveBootSkin, skinAttrFor, skinStorageOp } from "./skin-core.js";
+import { flywheelPhaseCopy, fwGateChips } from "./flywheel-gate-core.js";
+import { trustedAddDecision, renderTrustedReposList } from "./settings-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -5225,14 +5227,7 @@ async function submitFlywheel() {
 // These fields are OPTIONAL in delegate_gate_status — an older backend omits them entirely.
 // Presence-gated rendering: undefined → render nothing (backward-compat), boolean → chip/line.
 let lastDelegateGate = null; // last delegate_gate_status payload, for the ship-checkbox warning
-function fwGateChips(g) {
-  if (!g) return "";
-  const ok = (b) => (b ? "✓" : "✗");
-  const parts = [];
-  if (g.flywheel_apply !== undefined) parts.push(`apply ${ok(!!g.flywheel_apply)}`);
-  if (g.flywheel_ship !== undefined) parts.push(`ship ${ok(!!g.flywheel_ship)}`);
-  return parts.length ? "   ·   " + parts.join(" · ") : "";
-}
+// fwGateChips + flywheelPhaseCopy now live in ./flywheel-gate-core.js (pure, unit-tested).
 // Inline warning next to the Ship checkbox (#br-unify): checked + either flywheel flag
 // EXPLICITLY false → the run silently degrades to report-only; say so where the user armed it.
 // Fields absent (older backend) → no warning (we can't know), element stays hidden.
@@ -5262,6 +5257,7 @@ async function refreshFlywheelGate() {
   catch (_) { return; } // older backend → leave UI as-is
   lastDelegateGate = g;
   paintShipGateWarning();
+  const ph = document.getElementById("fw-phase"); if (ph) ph.textContent = flywheelPhaseCopy(g);
   const mut = !!(g && g.allow_mutations);
   const live = !!(g && g.delegate_live);
   const armed = !!(g && Number(g.autonomy_ceiling) >= 1);
@@ -7422,37 +7418,7 @@ async function refreshTrustedRepos() {
   let repos = [];
   try { repos = await invoke("list_trusted_repos"); } catch (_) { repos = []; }
   if (!Array.isArray(repos)) repos = []; // older backend without the command → null
-  list.replaceChildren();
-  if (!repos.length) {
-    const empty = document.createElement("p");
-    empty.className = "modal-sub";
-    empty.style.cssText = "margin:0;opacity:0.75;";
-    empty.textContent = "No trusted repositories yet.";
-    list.appendChild(empty);
-    return;
-  }
-  for (const path of repos) {
-    const row = document.createElement("div");
-    row.style.cssText =
-      "display:flex;align-items:center;gap:var(--s-2);padding:var(--s-1) var(--s-2);" +
-      "border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg);";
-    const p = document.createElement("span");
-    p.textContent = path;
-    p.title = path;
-    p.style.cssText =
-      "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" +
-      "direction:rtl;text-align:left;font-family:var(--font-mono);font-size:12px;color:var(--fg);";
-    const rm = document.createElement("button");
-    rm.type = "button";
-    rm.textContent = "Remove";
-    rm.setAttribute("aria-label", "Remove trusted repository " + path);
-    rm.style.cssText =
-      "padding:2px var(--s-2);border-radius:var(--r-1);border:1px solid var(--line-strong);" +
-      "background:transparent;color:var(--fg-secondary);cursor:pointer;font-size:11px;white-space:nowrap;";
-    rm.addEventListener("click", () => removeTrustedRepo(path));
-    row.append(p, rm);
-    list.appendChild(row);
-  }
+  renderTrustedReposList(list, repos, removeTrustedRepo); // DOM builder lives in ./settings-core.js
 }
 
 // Add is privilege-escalating (workers run the repo's code) → two-click confirm, mirroring the
@@ -7466,8 +7432,10 @@ async function addTrustedRepoFromSettings() {
   if (!path) { if (err) { err.style.color = "var(--danger)"; err.textContent = "Enter a repository path."; } return; }
 
   const now = Date.now();
-  if (trustedAddPending === path && now - trustedAddPendingAt < 6000) {
-    trustedAddPending = null;
+  const dec = trustedAddDecision(trustedAddPending, trustedAddPendingAt, now, path); // pure; ./settings-core.js
+  trustedAddPending = dec.pending;
+  trustedAddPendingAt = dec.pendingAt;
+  if (dec.action === "confirm") {
     try {
       const armed = await invoke("trust_repo_cmd", { path });
       input.value = "";
@@ -7479,8 +7447,6 @@ async function addTrustedRepoFromSettings() {
     }
     return;
   }
-  trustedAddPending = path;
-  trustedAddPendingAt = now;
   if (err) {
     err.style.color = "var(--warning)";
     err.textContent = "⚠ Arming lets workers run this repo's build/tests. Click Add again within 6s to confirm.";
