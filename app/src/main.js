@@ -27,6 +27,16 @@ function invoke(cmd, args) {
   return f ? f(cmd, args) : Promise.reject(new Error("Tauri API unavailable"));
 }
 
+// Record the active workspace into the live registry so external tooling (GlikaAgents)
+// can name "the workspace we're on". Best-effort, fire-and-forget; debounced by identity.
+let _lastPersistedActiveWs;
+function persistActiveWs() {
+  if (typeof activeWs === "undefined") return;
+  if (activeWs === _lastPersistedActiveWs) return;
+  _lastPersistedActiveWs = activeWs;
+  try { invoke("set_active_workspace", { id: activeWs || null }).catch(() => {}); } catch (_) {}
+}
+
 // Build an inline Lucide icon (<svg class="icon"><use href="#id"/></svg>) via DOM —
 // SVG needs its namespace + xlink for <use>, and this keeps icon markup off innerHTML.
 function svgIcon(symbolId) {
@@ -418,6 +428,7 @@ const HARNESS_NEWLINE = {
   cursor: "\n",         // Ctrl+J
   gemini: "\n",         // Ctrl+J
   commandcode: "\n",    // Ctrl+J (assumed — adjust if it differs)
+  cline: "\n",          // default TUI newline (UNVERIFIED — Ink-based; splits like the other non-bash TUIs, settle=200ms)
   bash: "\\\r", sh: "\\\r", zsh: "\\\r", // shell line continuation (Ctrl+J would submit)
 };
 const DEFAULT_NEWLINE = "\n"; // Ctrl+J — the most common TUI newline
@@ -799,6 +810,7 @@ function setActive(id) {
   }
   resetQueueSig();  // belt+braces: active row highlight repaints next tick even if a path forgot
   pollRevealNow();  // the focused pane may have been in the hidden poll lane — catch it up instantly
+  persistActiveWs();
 }
 
 // Lay out the terminal host for the ACTIVE workspace only: grid (its panes
@@ -3103,6 +3115,10 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
     // keeps all existing call sites byte-identical: Tauri treats a missing optional as
     // its default, which is `None` → `false` in the backend).
     const spawnArgs = { id, harness, repo: ws.repo, sessionId, resume, role, model };
+    // Gap #4 (identity-on-rows): stamp the workspace's create-time tag on every pane
+    // spawn (reopens included — ws.tag persists in localStorage) so the backend records
+    // it into the live registry and queue rows carry it. Omitted when untagged.
+    if (ws.tag) spawnArgs.tag = String(ws.tag);
     if (freshFromMain) spawnArgs.freshFromMain = true;
     try { res = await invoke("spawn_workspace", spawnArgs); }
     catch (e) {
@@ -3165,7 +3181,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
 // L4b: freshFromMain is an optional opt-in (default undefined = omit). Only the Bridge
 // auto-spawn path passes it (when the "Fresh from main" toggle is on); all other create
 // paths are unaffected (the arg is absent → spawnPane omits it → backend gets default false).
-async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models, freshFromMain }) {
+async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models, freshFromMain, tag }) {
   const perPane = (Array.isArray(harnesses) && harnesses.length === count) ? harnesses : Array(count).fill(harness);
   // 17-01: per-pane roles (wizard) take precedence; map "none"/"" → undefined
   // (homogeneous). Fall back to the single `role` (add-agent) for every pane.
@@ -3178,7 +3194,7 @@ async function createWorkspace({ name, color, repo, harness, count, prompt, role
     ? models.map((m) => m || undefined)
     : Array(count).fill(undefined);
   const wsId = newWsId();
-  workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], models: [], counter: 0, count, dormant: false };
+  workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, tag: tag || undefined, paneIds: [], sessionIds: [], harnesses: [], roles: [], models: [], counter: 0, count, dormant: false };
   // Per-pane harness (wizard presets) + per-pane role compose: harness from perPane[i],
   // role from perRole[i]. spawnPane persists each into ws.harnesses[]/ws.roles[].
   // L4b: freshFromMain is threaded per-pane — each Bridge worker gets the reset flag.
@@ -3260,6 +3276,7 @@ function setActiveWs(wsId) {
   }
   resetQueueSig();  // workspace switch: force the next queue tick to repaint
   pollRevealNow();  // its panes were in the hidden ~750ms lane — read them NOW so reveal is instant
+  persistActiveWs();
 }
 
 // ---- Workspace DISPLAY-name rename (2026-06-18) — mutates ws.name (a display field, NEVER
@@ -5091,8 +5108,8 @@ let fwWorkers = 3;
 // CLAUDE is live-verifiable AND keeps the token/cost meter (it emits parseable usage) + a tight
 // allowlist (commit ✓ / push ✗). The others run on YOUR subscription (the meter goes blind →
 // "subscription" label) via a coarser autonomous-commit mode, and are UNVERIFIED → experimental.
-const FW_HARNESSES = ["claude", "codex", "cursor", "commandcode", "opencode"];
-const FW_HARNESS_LABEL = { claude: "Claude", codex: "Codex", cursor: "Cursor", commandcode: "CommandCode", opencode: "OpenCode" };
+const FW_HARNESSES = ["claude", "codex", "cursor", "commandcode", "opencode", "cline"];
+const FW_HARNESS_LABEL = { claude: "Claude", codex: "Codex", cursor: "Cursor", commandcode: "CommandCode", opencode: "OpenCode", cline: "Cline" };
 // Curated quick-pick models per harness. NOT exhaustive + ACCOUNT-SCOPED (ids rot + depend on your
 // auth/providers) — the text field is the SOURCE OF TRUTH and accepts anything; "" (the "default"
 // chip) = the harness account default (no --model), the SAFEST pick (a stale/unauthed id 400s).
@@ -5104,6 +5121,7 @@ const FW_MODELS = {
   cursor: ["composer-2.5-fast", "composer-2.5", "gpt-5.5-high", "auto"],
   commandcode: ["claude-sonnet-4-6", "claude-opus-4-8", "gpt-5.5"],
   opencode: ["github-copilot/claude-haiku-4.5", "github-copilot/claude-sonnet-4.5", "github-copilot/gpt-5.4"],
+  cline: ["anthropic/claude-sonnet-4", "anthropic/claude-opus-4", "openai/gpt-5"],
 };
 let fwHarness = "claude";
 function fwModelTextEl() { return document.getElementById("fw-model-text"); }
@@ -5663,6 +5681,15 @@ async function refreshDelegateGate() {
   const armToggle = document.getElementById("dl-arm-toggle");
   if (armToggle) armToggle.checked = armed;
 
+  // agent→agent send-input arm (narrow axis, independent of the autonomy/mutations gates above).
+  const si = !!(g && g.send_input_enabled);
+  const siToggle = document.getElementById("si-arm-toggle");
+  if (siToggle) siToggle.checked = si;
+  const siStat = document.getElementById("si-gate-status");
+  if (siStat) siStat.textContent =
+    `agent→agent send-input ${si ? "ARMED" : "off"}` +
+    "   ·   coordinator-only · single-line · live-target";
+
   const strip = document.getElementById("dl-gate");
   if (strip) {
     // Plain status — say what's READY or what's blocking, not "gates — mutations ✓ · …" jargon.
@@ -5775,6 +5802,23 @@ async function armSetAutonomy(arm) {
   try {
     await invoke("delegate_set_autonomy", { ceiling: arm ? 1 : 0 });
     showToast(arm ? "Autonomous delegation armed (autonomy_ceiling = 1)." : "Autonomous delegation disarmed.");
+  } catch (e) { showToast(String(e)); }
+  await refreshDelegateGate(); // re-paint from backend truth (reverts the toggle if the write failed)
+}
+
+// agent→agent send-input arm (narrow axis). Mirrors the autonomy arm: turning ON reveals a
+// confirm step; turning OFF disarms immediately (safe direction).
+function siHideConfirm() { document.getElementById("si-arm-confirm")?.classList.add("hidden"); }
+function onSendInputToggle(checked) {
+  if (checked) document.getElementById("si-arm-confirm")?.classList.remove("hidden");
+  else { siHideConfirm(); setSendInputEnabled(false); }
+}
+async function setSendInputEnabled(enabled) {
+  siHideConfirm();
+  if (!hasTauri()) { showToast("Tauri API unavailable"); await refreshDelegateGate(); return; }
+  try {
+    await invoke("set_send_input_enabled", { enabled });
+    showToast(enabled ? "Agent→agent send-input ARMED (coordinator-only)." : "Agent→agent send-input disarmed.");
   } catch (e) { showToast(String(e)); }
   await refreshDelegateGate(); // re-paint from backend truth (reverts the toggle if the write failed)
 }
@@ -7165,6 +7209,63 @@ function buildSettings() {
   armConfirmBtn.addEventListener("click", () => armSetAutonomy(true));
   armCancelBtn.addEventListener("click", () => { armToggle.checked = false; hideArmConfirm(); });
 
+  // --- agent→agent send-input arm (narrow, confirm-gated; NARROWER than allow_mutations) ---
+  const siStatus = document.createElement("p");
+  siStatus.id = "si-gate-status";
+  siStatus.className = "modal-sub";
+  siStatus.style.cssText =
+    "background:var(--surface-2);border-radius:var(--r-2);padding:var(--s-2) var(--s-3);" +
+    "margin:var(--s-3) 0 var(--s-2);font-family:var(--font-mono);";
+  siStatus.textContent = "Loading…";
+  card.appendChild(siStatus);
+
+  const siRow = document.createElement("label");
+  siRow.style.cssText = "display:flex;align-items:center;gap:var(--s-2);";
+  const siToggle = document.createElement("input");
+  siToggle.type = "checkbox";
+  siToggle.id = "si-arm-toggle";
+  siToggle.style.cssText = "width:auto;margin:0;";
+  const siText = document.createElement("span");
+  siText.textContent = "Enable agent→agent send-input (a Coordinator pane prompts another pane)";
+  siText.style.cssText = "color:var(--fg);font-size:13px;";
+  siRow.append(siToggle, siText);
+  card.appendChild(siRow);
+
+  const siConfirm = document.createElement("div");
+  siConfirm.id = "si-arm-confirm";
+  siConfirm.className = "hidden";
+  siConfirm.style.cssText = "display:flex;align-items:center;gap:var(--s-2);margin:var(--s-2) 0;";
+  const siConfirmBtn = document.createElement("button");
+  siConfirmBtn.id = "si-arm-confirm-btn";
+  siConfirmBtn.type = "button";
+  siConfirmBtn.textContent = "Confirm — arm send-input";
+  siConfirmBtn.style.cssText =
+    "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--danger);" +
+    "background:var(--danger);color:var(--on-accent);cursor:pointer;font-size:12px;font-weight:var(--fw-medium);";
+  const siCancelBtn = document.createElement("button");
+  siCancelBtn.id = "si-arm-cancel-btn";
+  siCancelBtn.type = "button";
+  siCancelBtn.textContent = "Cancel";
+  siCancelBtn.style.cssText =
+    "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--line);" +
+    "background:var(--bg);color:var(--fg);cursor:pointer;font-size:12px;";
+  siConfirm.append(siConfirmBtn, siCancelBtn);
+  card.appendChild(siConfirm);
+
+  const siTrust = document.createElement("p");
+  siTrust.className = "modal-sub";
+  siTrust.style.cssText = "color:var(--warning);margin:var(--s-1) 0 var(--s-3);";
+  siTrust.textContent =
+    "Lets a Coordinator-role pane write one line into ANOTHER live pane's input (cross-agent prompting). " +
+    "Still gated: only a Coordinator can send, the line is single-line/no-control-bytes, the target must be " +
+    "alive. Narrower than allow_mutations (does NOT enable orchestrate/broadcast/delegate). Takes effect on " +
+    "the next call — no respawn. A Coordinator pane needs the coordinator build to actually have the tool.";
+  card.appendChild(siTrust);
+
+  siToggle.addEventListener("change", () => onSendInputToggle(siToggle.checked));
+  siConfirmBtn.addEventListener("click", () => setSendInputEnabled(true));
+  siCancelBtn.addEventListener("click", () => { siToggle.checked = false; siHideConfirm(); });
+
   // --- error + close ---
   const errP = document.createElement("p");
   errP.id = "mcp-http-error";
@@ -7461,6 +7562,134 @@ if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("focus-workspace", (e) => {
     const id = e && e.payload;
     if (id) setActive(id);
+  });
+}
+
+// #262 ext: EXTERNAL visible-grid spawn. The socket handler already gated WHO (pid-pin to
+// the authorized GlikaAgents binary) + WHAT (trusted-repo allowlist, harness allowlist [no
+// bash], count cap). This listener adds the load-bearing HUMAN CONFIRM the pid-pin cannot
+// provide (a prompt-injected brain IS the binary), then runs the SAME createWorkspace /
+// addAgentsToWorkspace the in-app launcher uses — so panes render in the grid.
+// Plain-DOM confirm overlay (window.confirm is a no-op in wry/WKWebView — see the
+// other call sites that avoid it). Returns a Promise<bool>. Allow defaults to focus.
+function externalSpawnConfirm(title, lines) {
+  return new Promise((resolve) => {
+    const ov = document.createElement("div");
+    ov.style.cssText = "position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.55);";
+    const card = document.createElement("div");
+    card.style.cssText = "max-width:440px;width:90%;background:var(--bg,#1c1c1c);color:var(--fg,#eaeaea);border:1px solid var(--line,#444);border-radius:10px;padding:18px 20px;font:13px/1.5 ui-monospace,monospace;box-shadow:0 8px 40px rgba(0,0,0,.5);";
+    const h = document.createElement("div");
+    h.textContent = title;
+    h.style.cssText = "font-weight:600;margin-bottom:10px;";
+    const body = document.createElement("div");
+    body.textContent = lines;
+    body.style.cssText = "white-space:pre-wrap;opacity:.9;margin-bottom:16px;";
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:10px;justify-content:flex-end;";
+    const cancel = document.createElement("button");
+    cancel.textContent = "Cancel";
+    cancel.style.cssText = "padding:7px 14px;border-radius:7px;border:1px solid var(--line,#555);background:transparent;color:inherit;cursor:pointer;";
+    const allow = document.createElement("button");
+    allow.textContent = "Allow";
+    allow.style.cssText = "padding:7px 14px;border-radius:7px;border:1px solid #c33;background:#a22;color:#fff;cursor:pointer;font-weight:600;";
+    const done = (v) => { try { document.body.removeChild(ov); } catch (_) {} resolve(v); };
+    cancel.onclick = () => done(false);
+    allow.onclick = () => done(true);
+    row.appendChild(cancel); row.appendChild(allow);
+    card.appendChild(h); card.appendChild(body); card.appendChild(row);
+    ov.appendChild(card); document.body.appendChild(ov);
+    setTimeout(() => allow.focus(), 0);
+  });
+}
+
+// Resolve an external add_pane target: match a live workspace by id (key) OR by the
+// `tag` stamped at create time. Returns the wsId or null (caller declines on null when a
+// target was explicitly named — never silently lands on the wrong/active workspace).
+function resolveExternalTarget(target) {
+  if (!target) return null;
+  const t = String(target).trim();
+  // Exact wsId match wins (ids are unique).
+  if (workspaces[t] && !workspaces[t].dormant) return t;
+  // Else match by tag — but DECLINE if the tag is ambiguous (≥2 live workspaces share
+  // it), rather than silently picking the first enumerated one.
+  const byTag = Object.keys(workspaces).filter((wsId) => {
+    const ws = workspaces[wsId];
+    return ws && !ws.dormant && ws.tag && String(ws.tag) === t;
+  });
+  return byTag.length === 1 ? byTag[0] : null;
+}
+
+// Max panes an EXTERNAL caller may grow a single workspace to (via add_pane) + the
+// per-create clamp. The brain is the binary (prompt-injection class); cap unbounded growth
+// that the in-app human path doesn't need to fear. Keep in sync with core EXTERNAL_SPAWN_MAX_PANES.
+const EXTERNAL_SPAWN_MAX_PANES_FE = 8;
+const EXTERNAL_WS_PANE_CEILING = 8;
+
+if (tauriEvent && tauriEvent.listen) {
+  tauriEvent.listen("external-spawn", async (e) => {
+    const p = (e && e.payload) || {};
+    try {
+      if (p.op === "create_workspace") {
+        const repo = String(p.repo || "").trim();
+        if (!repo) return;
+        // Expand the per-pane spec list → flat parallel arrays createWorkspace consumes.
+        // Back-compat: a scalar payload (no `panes`) becomes a single homogeneous group.
+        const groups = (Array.isArray(p.panes) && p.panes.length)
+          ? p.panes
+          : [{ harness: p.harness || "claude", role: p.role, model: p.model, count: p.count || 1 }];
+        const harnesses = [], roles = [], models = [];
+        for (const g of groups) {
+          const n = Math.max(1, Number(g.count) || 1);
+          for (let i = 0; i < n && harnesses.length < EXTERNAL_SPAWN_MAX_PANES_FE; i++) {
+            harnesses.push(g.harness || "claude");
+            roles.push(g.role || "none");
+            models.push(g.model || undefined);
+          }
+        }
+        const count = harnesses.length;
+        if (count === 0) return;
+        const planLines = groups.map((g) => {
+          const n = Math.max(1, Number(g.count) || 1);
+          return "   – " + n + "× " + (g.harness || "claude") + (g.role ? " (" + g.role + ")" : "");
+        }).join("\n");
+        const ok = p.no_confirm ? true : await externalSpawnConfirm(
+          "GlikaAgents wants to OPEN a new workspace",
+          "• repo: " + repo + "\n• panes:\n" + planLines +
+          "\n\nThis spawns " + count + " live agent session(s)."
+        );
+        if (!ok) { try { showToast("External spawn declined"); } catch (_) {} return; }
+        const name = (p.tag ? p.tag + " · " : "") + (repo.split("/").filter(Boolean).pop() || "workspace");
+        const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+        await createWorkspace({ name, color, repo, count, harnesses, roles, models, tag: p.tag || undefined });
+        try { showToast("Spawned " + count + " pane(s) on " + name); } catch (_) {}
+      } else if (p.op === "add_pane") {
+        // Target by id/tag when named; fall back to active only if nothing was named.
+        let wsId;
+        if (p.target_workspace) {
+          wsId = resolveExternalTarget(p.target_workspace);
+          if (!wsId) { try { showToast("External add-pane: workspace '" + p.target_workspace + "' not found"); } catch (_) {} return; }
+        } else {
+          wsId = activeWs;
+          if (!wsId) { try { showToast("External add-pane: no active workspace (name a target)"); } catch (_) {} return; }
+        }
+        const ws = workspaces[wsId];
+        if (ws && Array.isArray(ws.paneIds) && ws.paneIds.length >= EXTERNAL_WS_PANE_CEILING) {
+          try { showToast("External add-pane: workspace already at pane ceiling (" + EXTERNAL_WS_PANE_CEILING + ")"); } catch (_) {} return;
+        }
+        const harness = p.harness || (ws && ws.harness) || "claude";
+        const wsName = (ws && ws.name) || wsId;
+        const ok = p.no_confirm ? true : await externalSpawnConfirm(
+          "GlikaAgents wants to ADD a pane",
+          "• workspace: " + wsName + " (" + wsId + ")\n• harness: " + harness +
+          (p.role ? "\n• role: " + p.role : "")
+        );
+        if (!ok) { try { showToast("External add-pane declined"); } catch (_) {} return; }
+        await addAgentsToWorkspace(wsId, { harness, count: 1, role: p.role || undefined });
+        try { showToast("Added a pane to " + wsName); } catch (_) {}
+      }
+    } catch (err) {
+      try { showToast("External spawn failed: " + err); } catch (_) {}
+    }
   });
 }
 

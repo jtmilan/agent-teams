@@ -57,3 +57,11 @@ pub mod registry_writer;
 pub mod runstate;
 pub mod server;
 pub mod sups;
+
+// Q4 daemon-spawns-on-behalf (approach B). Compiled out of the DEFAULT build (byte-inert)
+// — present only under the `daemon-spawn` feature (live production wiring) or `cfg(test)`
+// (so `cargo test` exercises the gated handler/lifecycle logic without the feature flag).
+#[cfg(any(test, feature = "daemon-spawn"))]
+pub mod audit;
+#[cfg(any(test, feature = "daemon-spawn"))]
+pub mod spawn;

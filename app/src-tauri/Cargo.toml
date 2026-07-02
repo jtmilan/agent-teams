@@ -37,6 +37,9 @@ delegate-live = []
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# Crash/error monitoring (GUI app only). DSN is baked at BUILD time via
+# option_env!("AGENT_TEAMS_SENTRY_DSN") — never committed; inert (no init) when unset.
+sentry = "0.48"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-global-shortcut = "2"

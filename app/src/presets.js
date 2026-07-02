@@ -28,7 +28,7 @@ export const ENVELOPE_VERSION = 1;
 // catalog (a harness_catalog() Tauri command). Until then, keep in sync with
 // parse_harness() (app/src-tauri/src/lib.rs:235) and the #f-harness <select>
 // (app/src/index.html:108-112).
-export const KNOWN_HARNESSES = ["claude", "codex", "commandcode", "cursor", "opencode", "bash"];
+export const KNOWN_HARNESSES = ["claude", "codex", "commandcode", "cursor", "opencode", "cline", "bash"];
 export function isKnownHarness(id) { return KNOWN_HARNESSES.includes(id); }
 
 // Round-robin an ORDERED, multi-selected harness set across `count` panes: pane i takes
@@ -44,11 +44,11 @@ export function expandHarnesses(selected, count) {
 }
 
 // Role ids the wizard can assign per pane (17-01). "none" = homogeneous (no role,
-// today's default). The other four map 1:1 to core/roles `AgentRole`
-// (coordinator/builder/scout/reviewer) — keep in sync with that enum + the app's
-// `parse::<AgentRole>` (app/src-tauri). Bash panes ignore roles. The wizard stores
-// "none" for the no-role slot; createWorkspace maps "none" → undefined at spawn.
-export const KNOWN_ROLES = ["none", "coordinator", "builder", "scout", "reviewer", "tester"];
+// today's default). The rest map 1:1 to core/roles `AgentRole` — keep in sync with
+// that enum + the app's `parse::<AgentRole>` (app/src-tauri) AND the external-spawn
+// `external_spawn_role_allowed` (core/mcp). Bash panes ignore roles. The wizard
+// stores "none" for the no-role slot; createWorkspace maps "none" → undefined at spawn.
+export const KNOWN_ROLES = ["none", "coordinator", "builder", "scout", "reviewer", "tester", "performance", "security", "db-migration"];
 export function isKnownRole(id) { return KNOWN_ROLES.includes(id); }
 
 // Shipped presets. builtin:true => read-only (duplicate to edit), never persisted to
@@ -62,6 +62,7 @@ export const BUILTIN_PRESETS = [
   { id: "builtin-claude-codex-cursor", name: "Claude + Codex + Cursor", harnesses: ["claude", "codex", "cursor"], builtin: true },
   { id: "builtin-4-commandcode", name: "4 × CommandCode", harnesses: ["commandcode", "commandcode", "commandcode", "commandcode"], builtin: true },
   { id: "builtin-claude-commandcode-cursor", name: "Claude + CommandCode + Cursor", harnesses: ["claude", "commandcode", "cursor"], builtin: true },
+  { id: "builtin-4-cline", name: "4 × Cline", harnesses: ["cline", "cline", "cline", "cline"], builtin: true },
 ];
 
 // ---- internals -------------------------------------------------------------

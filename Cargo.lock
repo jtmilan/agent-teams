@@ -29,6 +29,7 @@ version = "0.1.0"
 dependencies = [
  "agent-teams-core",
  "libc",
+ "roles",
  "serde",
  "serde_json",
  "supervisor",
@@ -162,6 +163,15 @@ dependencies = [
  "num-traits",
  "serde",
  "windows-link",
+]
+
+[[package]]
+name = "collision-radar"
+version = "0.1.0"
+dependencies = [
+ "agent-teams-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

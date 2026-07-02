@@ -10,8 +10,8 @@
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use state_adapter::inject::{
-    inject, inject_commandcode_mcp, inject_cursor_role, inject_mcp_config, InjectConfig,
-    InjectHarness,
+    inject, inject_cline_mcp, inject_commandcode_mcp, inject_cursor_role, inject_mcp_config,
+    InjectConfig, InjectHarness,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -70,7 +70,10 @@ pub fn harness_path() -> &'static str {
 pub struct WorkspaceSpec {
     pub id: String,
     pub harness: Harness,
-    /// directory to run in (a git worktree, created via [`add_worktree`])
+    /// directory to run in (a git worktree, created via [`add_worktree`]; or the
+    /// caller's deliberate repo-dir fallback for a non-git folder). At spawn this is
+    /// re-resolved through [`resolve_spawn_cwd`] — a missing dir degrades to HOME,
+    /// and the filesystem root is never accepted (gap #6: no accidental `/` cwd).
     pub worktree: PathBuf,
     /// stable conversation id for the harness (claude `--session-id` on create,
     /// `--resume <id>` on reopen). `None` → let the harness pick (cursor has no
@@ -127,7 +130,7 @@ fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec
         // codex + commandcode: no settable session id + no resume flag wired → fresh
         // spawn each time (like bash). Conversation-level resume is a deferred follow-up.
         // (commandcode HAS -r/-c, but wiring it needs an on-disk safety net like cursor's.)
-        Harness::Cursor | Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode => {
+        Harness::Cursor | Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => {
             vec![]
         }
     }
@@ -168,7 +171,7 @@ fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
         Harness::Cursor => vec!["--approve-mcps".into()],
         // codex + commandcode + opencode: no read-only sidecar wired today (each consumes MCP
         // via its own config / `mcp` subcommand, not a CLI flag) → none, like bash.
-        Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode => vec![],
+        Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => vec![],
     }
 }
 
@@ -187,8 +190,19 @@ fn model_args(harness: Harness, model: Option<&str>) -> Vec<String> {
     }
     match harness {
         Harness::Claude | Harness::Cursor => vec!["--model".into(), m.into()],
-        Harness::Codex | Harness::CommandCode | Harness::OpenCode => vec!["-m".into(), m.into()],
+        Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => vec!["-m".into(), m.into()],
         Harness::Bash => vec![],
+    }
+}
+
+/// cline ONLY: the `--config <root>` GLOBAL flag pointing cline at its per-pane config root (so it
+/// loads the injected `cline_mcp_settings.json`). Pure → unit-tested. `[]` when `cline_home` is None
+/// (every non-cline harness, or cline if inject failed → it falls back to ~/.cline, no agent-teams
+/// MCP). MUST be composed FIRST in the argv — `--config` is global and must precede `-i`/model flags.
+fn cline_config_args(cline_home: Option<&Path>) -> Vec<String> {
+    match cline_home {
+        Some(home) => vec!["--config".into(), home.to_string_lossy().into_owned()],
+        None => vec![],
     }
 }
 
@@ -435,6 +449,39 @@ pub fn remove_worktree(repo: &Path, id: &str, path: &Path) -> std::io::Result<()
     Ok(())
 }
 
+/// Resolve the DELIBERATE working directory for a harness spawn (gap #6 — the
+/// accidental-`/` cwd). Preference order:
+///   1. `worktree` — the pane's per-pane worktree dir (the intended run dir),
+///      when it EXISTS on disk;
+///   2. `repo` — the selected repo/folder, when IT exists (a worktree that
+///      vanished between mint and spawn degrades to the repo, never a random dir);
+///   3. `$HOME` (else the OS temp dir) — a neutral, REAL directory.
+///
+/// The filesystem ROOT is never accepted at any step: a GUI app launched via
+/// `open`/launchd inherits cwd `/`, and a harness process that starts there slugs
+/// its `~/.claude/projects/<encoded-cwd>` dir to a bare `-` — colliding transcripts
+/// across unrelated panes (the Phase-19 session-id locator compensates on the read
+/// side; this helper fixes the cause at spawn). Root is also never a legitimate
+/// pane dir, so rejecting it loses nothing. Deterministic given the dirs on disk
+/// → unit-tested (worktree-exists → worktree; missing → repo; both missing → HOME).
+pub fn resolve_spawn_cwd(worktree: Option<&Path>, repo: Option<&Path>) -> PathBuf {
+    // A usable deliberate cwd: an existing directory that is NOT the filesystem
+    // root (`/` is the only unix path with no parent).
+    fn usable(p: &Path) -> bool {
+        p.is_dir() && p.parent().is_some()
+    }
+    if let Some(w) = worktree.filter(|p| usable(p)) {
+        return w.to_path_buf();
+    }
+    if let Some(r) = repo.filter(|p| usable(p)) {
+        return r.to_path_buf();
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| usable(h))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 /// Derive the WORKSPACE key shared by a team's panes from a pane id (enablement
 /// slice — C7 / 4c). Pane ids are `<workspace>-p<N>` (e.g. `ws28901x0-p3`); the
 /// workspace key is the `<workspace>` prefix, SHARED by every pane of that team.
@@ -588,6 +635,20 @@ pub struct Supervisor {
 /// (`watch::parse_latest_line`) + `normalize` map it to `Working` — the same baseline
 /// claude/cursor get from their real `SessionStart`.
 ///
+/// A SIBLING of `state_root`, named `<state-name>-<suffix>` (mirrors the app's `state_sibling`),
+/// so it SURVIVES the startup state-dir wipe. The cline per-pane config root MUST live here, NOT
+/// inside `state_root` (which is wiped every launch) — else the seeded auth + MCP settings vanish.
+fn state_sibling(state_root: &Path, suffix: &str) -> PathBuf {
+    let name = state_root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agent-teams".to_string());
+    state_root
+        .parent()
+        .map(|p| p.join(format!("{name}-{suffix}")))
+        .unwrap_or_else(|| PathBuf::from(format!("agent-teams-{suffix}")))
+}
+
 /// Best-effort: a write failure must NEVER fail the spawn (parity with the inject
 /// blocks). `wire` is the harness's `descriptor().wire` string ("codex" etc.).
 fn write_spawn_ready_event(state_root: &Path, wsid: &str, wire: &str) -> std::io::Result<()> {
@@ -846,6 +907,11 @@ impl Supervisor {
         // Per-pane MCP config path for claude (set by the inject block below; None
         // for cursor/bash or if inject fails → mcp_args degrades to no flag, AC-6).
         let mut claude_mcp_cfg: Option<PathBuf> = None;
+
+        // Per-pane cline config ROOT (set by the inject_cline_mcp block below; None for
+        // every other harness or if inject fails). When Some, the spawn argv prepends
+        // `--config <root>` so cline reads the injected `cline_mcp_settings.json`.
+        let mut cline_home: Option<PathBuf> = None;
         if let Some(ih) = spec.harness.inject_harness() {
             let cfg = InjectConfig {
                 workspace_id: spec.id.clone(),
@@ -953,6 +1019,26 @@ impl Supervisor {
             }
         }
 
+        // cline MCP injection. Like commandcode, cline is state-blind but a first-class MCP CLIENT.
+        // UNLIKE commandcode it does NOT auto-discover a per-cwd `.mcp.json` (its only MCP file is
+        // `<config-root>/data/settings/cline_mcp_settings.json`), so we materialize a PER-PANE config
+        // root (a state SIBLING — survives the startup state_root wipe) and the argv block below
+        // prepends `cline --config <root>`. Auth (`providers.json`) is seeded from the user's
+        // ~/.cline by inject_cline_mcp. Gated `!is_worker` (cline workers are headless one-shots that
+        // don't need the coordination MCP). Best-effort — a failure never fails the spawn.
+        if !spec.is_worker && matches!(spec.harness, Harness::Cline) {
+            let home = state_sibling(state_root, "cline-homes").join(&spec.id);
+            let user_home = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cline");
+            match inject_cline_mcp(
+                &home, &user_home, hooks_dir, sidecar_bin, state_root, &spec.id, &ws_key,
+            ) {
+                Ok(_) => cline_home = Some(home),
+                Err(e) => eprintln!(
+                    "[agent-teams] inject_cline_mcp failed (cline pane will have no MCP): {e}"
+                ),
+            }
+        }
+
         // State-blind harnesses (codex/commandcode/opencode) have no native SessionStart
         // hook → they'd produce no events and be invisible to the ranked queue. Write a
         // synthetic ready event at spawn so the adapter sees them (as Working, like
@@ -1006,6 +1092,13 @@ impl Supervisor {
         } else {
             CommandBuilder::new(spec.harness.descriptor().command)
         };
+        // cline ONLY: point it at the per-pane config root so it loads the injected
+        // `cline_mcp_settings.json`. `--config` is a GLOBAL flag and MUST precede the rest of the
+        // argv (`-i`, model flags) — composed FIRST, before session_args. [] for every other
+        // harness / if inject failed (then cline runs against ~/.cline with no agent-teams MCP).
+        for arg in cline_config_args(cline_home.as_deref()) {
+            cmd.arg(arg);
+        }
         // create dictates a session id; reopen resumes it (Plan 04-02)
         for arg in session_args(spec.harness, spec.session_id.as_deref(), spec.resume) {
             cmd.arg(arg);
@@ -1053,7 +1146,17 @@ impl Supervisor {
         for arg in codex_notify_args(spec.harness, spec.is_worker, hooks_dir, &spec.id, state_root) {
             cmd.arg(arg);
         }
-        cmd.cwd(&spec.worktree);
+        // Gap #6 (accidental-`/` cwd): resolve the child's cwd DELIBERATELY — the
+        // intended worktree dir when it exists, else HOME — never an inherited `/`.
+        // Without this, a missing `spec.worktree` made portable-pty fall back to
+        // HOME *silently*, and a caller-supplied `/` (a GUI app launched via
+        // `open`/launchd starts at `/`, so an un-resolved repo path can BE `/`)
+        // passed the `is_dir` check and became the pane's real cwd — slugging the
+        // claude transcript dir to a bare `-` shared across unrelated panes. The
+        // worktree→repo fallback is applied by the callers that know the repo
+        // (app `do_spawn` / daemon `RealSpawnExec::spawn`); this is the final
+        // belt-and-suspenders for EVERY harness spawned through a PTY.
+        cmd.cwd(resolve_spawn_cwd(Some(&spec.worktree), None));
         cmd.env("AGENT_TEAMS_STATE_DIR", state_root);
         // Pane provenance (threat-model C2/C7): the sidecar's memory/task WRITE tools
         // stamp Actor::Pane from this — server-set here at spawn, NEVER an agent-supplied
@@ -1172,8 +1275,28 @@ impl Supervisor {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// OS pid of this pane's PTY child (the harness root). Used by the app's
+    /// coordinator-only socket gate to map a connecting socket peer's pid → owning
+    /// pane → role (the peer is a descendant of this harness). `None` if the pty
+    /// backend doesn't expose a pid.
+    pub fn process_id(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
+    }
+
+    /// The spawned child's OS pid (portable-pty `Child::process_id`). `None` once the
+    /// child has been reaped (`process_id` returns `None` after exit). Q4 / approach B
+    /// only: the daemon IS the child's parent, so this is a real owned pid the daemon's
+    /// registry writer captures AT SPAWN (NOT lazily — `is_alive`/the reaper `try_wait`,
+    /// which reaps, would otherwise null it out) to stamp the live registry's real child
+    /// pid. `is_alive`/`kill` keep using the owned `Child` handle (kernel-tied,
+    /// PID-reuse-safe) — `child_pid` is purely the registry/audit/operator-kill value,
+    /// never the liveness or kill mechanism. Additive + dead unless called.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.process_id()
     }
 }
 
@@ -1577,11 +1700,36 @@ mod tests {
         assert_eq!(model_args(Harness::Codex, Some("gpt-5.4-mini")), vec!["-m", "gpt-5.4-mini"]);
         assert_eq!(model_args(Harness::CommandCode, Some("k3.5")), vec!["-m", "k3.5"]);
         assert_eq!(model_args(Harness::OpenCode, Some("openai/gpt-5.4-mini")), vec!["-m", "openai/gpt-5.4-mini"]);
+        assert_eq!(model_args(Harness::Cline, Some("anthropic/claude-sonnet-4")), vec!["-m", "anthropic/claude-sonnet-4"]);
         assert_eq!(model_args(Harness::Bash, Some("anything")), Vec::<String>::new());
         for h in Harness::all() {
             assert_eq!(model_args(h, None), Vec::<String>::new(), "{h:?} None → []");
             assert_eq!(model_args(h, Some("")), Vec::<String>::new(), "{h:?} empty → []");
         }
+    }
+
+    #[test]
+    fn cline_config_args_emits_global_config_flag_only_when_home_set() {
+        // None (every non-cline harness, or cline if inject failed) → no flag, argv unchanged.
+        assert_eq!(cline_config_args(None), Vec::<String>::new());
+        // Some(home) → the global `--config <root>` pair (composed FIRST in the argv).
+        let home = std::path::Path::new("/state-sib/agent-teams-dev-cline-homes/ws-cl-p0");
+        assert_eq!(
+            cline_config_args(Some(home)),
+            vec!["--config".to_string(), "/state-sib/agent-teams-dev-cline-homes/ws-cl-p0".to_string()],
+        );
+    }
+
+    #[test]
+    fn state_sibling_is_a_surviving_sibling_of_state_root() {
+        // sibling of state_root named `<state-name>-<suffix>` (survives the startup wipe).
+        let sr = std::path::Path::new("/Users/x/Library/Application Support/agent-teams-dev");
+        assert_eq!(
+            state_sibling(sr, "cline-homes"),
+            std::path::PathBuf::from("/Users/x/Library/Application Support/agent-teams-dev-cline-homes"),
+        );
+        // it is NOT inside state_root (else it would be wiped each launch).
+        assert!(!state_sibling(sr, "cline-homes").starts_with(sr));
     }
 
     #[test]
@@ -1652,14 +1800,21 @@ mod tests {
     #[test]
     fn harness_catalog_includes_codex_and_is_internally_consistent() {
         let all = Harness::all();
-        assert_eq!(all.len(), 6, "Claude, Cursor, Bash, Codex, CommandCode, OpenCode");
+        assert_eq!(all.len(), 7, "Claude, Cursor, Bash, Codex, CommandCode, OpenCode, Cline");
         assert!(all.contains(&Harness::Codex));
         assert!(all.contains(&Harness::CommandCode));
         assert!(all.contains(&Harness::OpenCode));
+        assert!(all.contains(&Harness::Cline));
         let oc = Harness::OpenCode.descriptor();
         assert_eq!(oc.command, "opencode");
         assert_eq!(oc.wire, "opencode");
         assert!(oc.inject.is_none(), "opencode is state-blind today (no hook injection)");
+        let cl = Harness::Cline.descriptor();
+        assert_eq!(cl.command, "cline");
+        assert_eq!(cl.wire, "cline");
+        assert_eq!(cl.display, "Cline");
+        assert_eq!(cl.spawn_args, &["-i"]);
+        assert!(cl.inject.is_none(), "cline is state-blind (no hook injection)");
         // every descriptor is complete, wires are unique, and each round-trips through
         // the wire id (the table-driven parse_harness keys on exactly this).
         let mut wires: Vec<&str> = all.iter().map(|h| h.descriptor().wire).collect();
@@ -1796,6 +1951,59 @@ mod tests {
         // cursor/bash/codex/commandcode have no CLI system-prompt channel → no flag, no nudge.
         assert!(append_system_prompt_args(false, Some(roles::AgentRole::Scout), false).is_empty());
         assert!(append_system_prompt_args(false, None, false).is_empty());
+    }
+
+    // Gap #6 — resolve_spawn_cwd: the deliberate-cwd seam every harness spawn goes
+    // through. worktree-exists → worktree; missing → repo; both missing → HOME;
+    // the filesystem root is NEVER accepted (the accidental `open`/launchd cwd).
+    #[test]
+    fn resolve_spawn_cwd_prefers_existing_worktree() {
+        let wt = std::env::temp_dir().join(format!("at-cwd-wt-{}", test_nonce()));
+        let repo = std::env::temp_dir().join(format!("at-cwd-repo-{}", test_nonce()));
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert_eq!(resolve_spawn_cwd(Some(&wt), Some(&repo)), wt);
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn resolve_spawn_cwd_missing_worktree_falls_to_repo() {
+        let missing = std::env::temp_dir().join(format!("at-cwd-miss-{}", test_nonce()));
+        let repo = std::env::temp_dir().join(format!("at-cwd-repo2-{}", test_nonce()));
+        std::fs::create_dir_all(&repo).unwrap();
+        assert_eq!(resolve_spawn_cwd(Some(&missing), Some(&repo)), repo);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn resolve_spawn_cwd_both_missing_falls_to_home_never_root() {
+        let m1 = std::env::temp_dir().join(format!("at-cwd-m1-{}", test_nonce()));
+        let m2 = std::env::temp_dir().join(format!("at-cwd-m2-{}", test_nonce()));
+        let got = resolve_spawn_cwd(Some(&m1), Some(&m2));
+        assert!(got.is_dir(), "fallback must be a REAL dir: {}", got.display());
+        assert!(got.parent().is_some(), "fallback must never be `/`: {}", got.display());
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(h) = home.filter(|h| h.is_dir()) {
+            assert_eq!(got, h, "HOME wins when set + real");
+        }
+    }
+
+    #[test]
+    fn resolve_spawn_cwd_rejects_filesystem_root() {
+        // `/` EXISTS and is a dir — the exact trap (a GUI app inherits cwd `/` and an
+        // unresolved repo path can be `/`). It must be rejected at every step.
+        let root = Path::new("/");
+        let got = resolve_spawn_cwd(Some(root), Some(root));
+        assert_ne!(got, PathBuf::from("/"), "root is never a spawn cwd");
+        assert!(got.is_dir(), "still lands on a real dir: {}", got.display());
+    }
+
+    #[test]
+    fn resolve_spawn_cwd_no_candidates_is_home() {
+        let got = resolve_spawn_cwd(None, None);
+        assert!(got.is_dir());
+        assert!(got.parent().is_some(), "never `/`: {}", got.display());
     }
 
     fn git(dir: &Path, args: &[&str]) -> std::process::Output {

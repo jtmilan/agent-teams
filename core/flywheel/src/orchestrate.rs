@@ -159,6 +159,11 @@ fn harness_capability(harness: &str) -> Option<&'static str> {
              feature work where consistency with the surrounding code matters. Prefer \
              commandcode for \"build this the way the codebase already does it\" work.",
         ),
+        "cline" => Some(
+            "autonomous act-mode coding agent with built-in auto-approve; broad provider/model \
+             choice. Use cline for general implement/edit work where an always-on autonomous \
+             loop is wanted.",
+        ),
         _ => None,
     }
 }
@@ -355,11 +360,14 @@ const ORCH_ATTEMPTS: u32 = 2;
 use crate::gitutil::harness_path;
 
 /// Resolve the cwd for the headless synthesizer: a real, existing repo dir → run there (a Scout
-/// pass must READ the target repo); else `$HOME` (neutral fan-in cwd).
+/// pass must READ the target repo); else `$HOME` (neutral fan-in cwd); else the OS temp dir.
+/// Never `/` (gap #6): no harness may run at filesystem root — claude slugs a `/` cwd's
+/// transcript dir to a bare `-`, colliding with every other root-cwd session.
 fn resolve_synth_cwd(repo: Option<&Path>) -> PathBuf {
-    repo.filter(|p| p.is_dir())
+    repo.filter(|p| p.is_dir() && p.parent().is_some())
         .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".to_string())))
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_dir()))
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 /// Spawn a command, capture stdout, kill on deadline. stdin nulled; temp files for out/err.
@@ -439,6 +447,9 @@ fn claude_supports_effort() -> bool {
     *SUPPORTS.get_or_init(|| {
         std::process::Command::new("claude")
             .arg("--help")
+            // Gap #6: a deliberate cwd — the host app may have inherited cwd `/` from
+            // `open`/launchd, and no harness spawn may inherit it, even a --help probe.
+            .current_dir(resolve_synth_cwd(None))
             .env("PATH", harness_path())
             .output()
             .ok()

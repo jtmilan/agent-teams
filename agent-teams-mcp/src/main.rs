@@ -7,9 +7,11 @@
 //! queue, the workspace list, and a single workspace's state.
 //!
 //! **Liveness (Phase A→B seam).** The queue tools/resources filter by the live
-//! set when the app is running: [`resolve_live`] reads the sibling live registry
-//! (`agent_teams_core::registry_path`) and passes `Some(&live)` to
-//! [`compute_queue`]. Registry absent ⇒ `None` ⇒ the app-down superset (FR-7).
+//! set when the app is running: [`identified_queue`] reads the sibling live registry
+//! (`agent_teams_core::registry_path`) and passes it to
+//! [`compute_queue_identified`] — which both filters to the live set AND joins each
+//! row's spawn identity (`role`/`tag`) from the registry (gap #4). Registry absent ⇒
+//! the app-down superset (FR-7), rows carrying only the id-derived `workspace`.
 //! `list_workspaces` stays pure discovery (everything on disk), so it can disagree
 //! with the live queue by design — it is the app-down introspection tool.
 //!
@@ -22,7 +24,6 @@
 //! State dir resolution mirrors the `adapter` binary: `$AGENT_TEAMS_STATE_DIR`,
 //! else `~/Library/Application Support/agent-teams`.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rmcp::handler::server::router::prompt::PromptRouter;
@@ -41,13 +42,26 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
-use agent_teams_core::{compute_queue, list_workspaces, read_registry, QueueRow};
+use agent_teams_core::{compute_queue_identified, list_workspaces, read_registry, QueueRow};
 
 /// PHASE B — INCOMPLETE scaffold (mutation tool surface + loopback-socket/auth
 /// skeleton). Compiled only under `--features phase-b-mutations`, and even then
 /// **not wired** into the live tool router. See the module + p2.md.
 #[cfg(feature = "phase-b-mutations")]
 mod phase_b;
+
+/// `team_read_output` — read a pane's produced report/transcript off disk. ALWAYS-ON
+/// (registered in the base read router), ungated local file I/O. The caller passes a
+/// pane id; the server resolves the source (orchestrate `.md` → claude transcript →
+/// honest "none"). See the module header for the safe-read contract.
+mod read_output;
+
+/// `team_audit_log` — read back the external-mutation + external-read audit ledgers
+/// (siblings of the state root), newest first. ALWAYS-ON (base read router), ungated
+/// read-only local file I/O — the same trust class as `team_read_output`. Closes the
+/// "brain narrates its own dispatches from memory" gap (#9): the on-disk ledgers are
+/// the ground truth of what was actually dispatched/read.
+mod audit_log;
 
 /// PHASE 10 — Mem-1 BridgeMemory note tools (ungated, inert-first). Compiled only
 /// under `--features memory-notes`; a separate `memory_tool_router` merged in `new()`.
@@ -186,13 +200,18 @@ impl TeamServer {
         description = "The ranked 'who needs me' queue across all workspaces: \
             agents needing a human (approval/question) first, then turn_end > \
             rate_limit, tie-broken by longest wait. Each row: \
-            {id, harness, state, reason, needs_human, since}. Read-only; reflects \
-            on-disk events and works whether or not the app is running."
+            {id, harness, state, reason, needs_human, since} plus OPTIONAL identity \
+            fields (omitted when unknown): 'role' (the persona assigned at spawn — \
+            e.g. \"coordinator\"/\"builder\"/\"scout\", so you can resolve WHICH pane \
+            is the coordinator), 'tag' (the create-time tag from create_workspace, so \
+            you can find the panes YOU spawned), and 'workspace' (the wsNNNNNxK prefix \
+            of the id — no need to re-derive it). Read-only; reflects on-disk events \
+            and works whether or not the app is running (role/tag come from the app's \
+            live registry, so they are present only while the app records it)."
     )]
     async fn team_get_queue(&self) -> Result<Json<QueueResult>, ErrorData> {
-        let live = resolve_live(&self.state_dir);
         Ok(Json(QueueResult {
-            queue: compute_queue(&self.state_dir, live.as_ref()),
+            queue: identified_queue(&self.state_dir),
         }))
     }
 
@@ -210,17 +229,74 @@ impl TeamServer {
     #[tool(
         name = "get_workspace",
         description = "Current ranked-queue row for a single workspace id, or null \
-            if it has no current state / is unknown. Read-only."
+            if it has no current state / is unknown. Same row shape as \
+            team_get_queue, including the OPTIONAL identity fields 'role' (spawn \
+            persona, e.g. \"coordinator\"), 'tag' (create-time tag), and 'workspace' \
+            (the wsNNNNNxK prefix of the id) — omitted when unknown. Read-only."
     )]
     async fn get_workspace(
         &self,
         Parameters(GetWorkspaceArgs { id }): Parameters<GetWorkspaceArgs>,
     ) -> Result<Json<WorkspaceResult>, ErrorData> {
-        let live = resolve_live(&self.state_dir);
-        let workspace = compute_queue(&self.state_dir, live.as_ref())
+        let workspace = identified_queue(&self.state_dir)
             .into_iter()
             .find(|row| row.id == id);
         Ok(Json(WorkspaceResult { workspace }))
+    }
+
+    #[tool(
+        name = "team_read_output",
+        description = "Read the OUTPUT a pane produced — its report or transcript, the \
+            answer to 'go read what p4 wrote'. Pass the FULL pane id (e.g. \
+            \"ws50144x0-p4\" as it appears in team_get_queue) — NOT a short 'p4', and \
+            NOT a filesystem path; the server resolves the source from the id and reads \
+            only Agent-Teams-controlled artifacts. Source precedence: (1) the \
+            orchestrate/bridge <id>.md report (harness-agnostic — what a dispatched pane \
+            wrote); (2) for claude panes, the pane's own transcript; (3) for a LIVE pane \
+            with nothing on disk (commandcode/codex/opencode/cline keep no transcript), \
+            a live tail of its in-memory scrollback read from the running app \
+            (source='live_scrollback' — UNVERIFIED, may be mid-stream; needs the app \
+            running and the external-read gate armed); (4) otherwise an honest 'none' \
+            with a note. Returns {id, harness, source, path, content, truncated, note}; \
+            content is the newest tail capped at max_bytes (default 65536). Read-only \
+            (never mutates a pane); every read is audited (id+size, not content)."
+    )]
+    async fn team_read_output(
+        &self,
+        Parameters(args): Parameters<read_output::ReadOutputArgs>,
+    ) -> Result<Json<read_output::PaneOutputResult>, ErrorData> {
+        // spawn_blocking: resolve() is sync file I/O, and on phase-b builds its gap-7
+        // live-scrollback fallback DIALS the app socket (blocking std I/O, up to the
+        // fast-op window) — never stall the async runtime on it.
+        let state_dir = self.state_dir.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            read_output::resolve(&state_dir, &args.id, args.max_bytes)
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("read task join: {e}"), None))?;
+        Ok(Json(out))
+    }
+
+    #[tool(
+        name = "team_audit_log",
+        description = "The audit trail of EXTERNAL orchestrator actions — the honest \
+            way to answer 'what did I actually dispatch?'. Merges the two append-only \
+            ledgers this system already writes on disk: the app-side external-mutation \
+            log (send_input / broadcast / orchestrate preview+dispatch / focus / \
+            create_workspace / add_pane — rows {ts, source, peer_pid, op, target, text, \
+            details}, where text is a <=200-char snippet) and the sidecar's \
+            team_read_output log (rows {ts, op, id, source, bytes} — sizes only, never \
+            content). Returns {entries, skipped, note} with entries NEWEST first, each \
+            tagged with its ledger; limit defaults to 20 (hard cap 200); kind narrows \
+            to 'mutations' or 'reads' (omit for both). Read-only, ungated; malformed \
+            lines are skipped and counted, a missing ledger is a note — never an error. \
+            Prefer this over recalling your own actions from conversation memory."
+    )]
+    async fn team_audit_log(
+        &self,
+        Parameters(args): Parameters<audit_log::AuditLogArgs>,
+    ) -> Result<Json<audit_log::AuditLogResult>, ErrorData> {
+        Ok(Json(audit_log::resolve(&self.state_dir, args.limit, args.kind.as_deref())))
     }
 }
 
@@ -257,19 +333,42 @@ THE WEDGE: one ranked 'who needs me' queue across your Claude + Cursor agent pan
 order the app's global hotkey (Cmd+Shift+J) jumps to. Terminals cannot model agent state; this \
 surface exposes it.\n\n\
 READ TOOLS (all read-only; work whether or not the app is running):\n\
-- team_get_queue -> the ranked queue. Rows: {id, harness, state, reason, needs_human, since}. \
+- team_get_queue -> the ranked queue. Rows: {id, harness, state, reason, needs_human, since} \
+plus OPTIONAL identity fields (omitted when unknown): role (spawn persona, e.g. 'coordinator' — \
+how you resolve which pane is the coordinator), tag (the create-time tag you passed to \
+create_workspace — how you find YOUR panes), workspace (the wsNNNNNxK prefix of the id). \
 Order: needs_human (approval/question) first, then turn_end > rate_limit, tie-broken by longest \
 wait (smallest 'since').\n\
 - list_workspaces -> all discovered workspace ids (any dir with an events.jsonl), sorted. Pure \
 on-disk discovery; it can disagree with the live queue by design (the app-down introspection tool).\n\
-- get_workspace {id} -> that workspace's current queue row, or null.\n\n\
+- get_workspace {id} -> that workspace's current queue row (same shape, incl. role/tag/workspace), \
+or null.\n\
+- team_read_output {id, max_bytes?} -> the OUTPUT a pane produced (its report/transcript), \
+NOT just status. Pass the FULL pane id; the server resolves the source (orchestrate <id>.md \
+report first, then a claude pane's transcript, then — for a LIVE pane with nothing on disk — \
+a live in-memory scrollback tail from the running app, source='live_scrollback', unverified/\
+may be mid-stream) and reads only AT-controlled artifacts — you NEVER pass a path. {source, \
+path, content, truncated, note}; source='none' (with a note) when nothing is readable.\n\
+- team_audit_log {limit?, kind?} -> the audit trail of EXTERNAL orchestrator actions, NEWEST \
+first — what was ACTUALLY dispatched (app-side mutation ledger: send/broadcast/orchestrate/\
+focus/spawn) and read (sidecar read_output ledger), merged from the on-disk ledgers. Each \
+entry is tagged with its ledger ('mutations'|'reads'); kind narrows to one; limit defaults \
+20, caps at 200. Rows are audit metadata (ts/op/target/bytes; mutation text is a <=200-char \
+snippet), never full content. USE THIS instead of recalling your own dispatches from memory.\n\n\
 RESOURCES (mirror the tools): team://queue, team://workspaces, team://workspace/{id}.\n\n\
 APP-UP vs APP-DOWN: when the Agent Teams app is running, team_get_queue / get_workspace reflect the \
 LIVE set; when it is down they fall back to the discovered on-disk superset (which may include stale \
 workspaces). list_workspaces is ALWAYS pure discovery.\n\n\
+FAN-IN: team_synthesize consolidates many panes' outputs into ONE markdown doc. Two modes — \
+{dir}: an orchestrate run dir's <id>.md reports -> final.md + per-pane verdicts \
+(ok/empty/incomplete/missing; LLM pass, requires app running + allow_mutations); \
+{pane_ids:[...]}: verbatim merge (no LLM) of ANY <=16 panes' outputs resolved exactly like \
+team_read_output (app-closed works, disk-only then; no allow_mutations needed). Either way the \
+result is CLAIMED (assembled from pane reports), not verified — relay it as such.\n\n\
 MUTATIONS ARE GATED + MODEL A: the mutating / Context-Router tools (team_send_input, \
-team_focus_workspace, team_orchestrate, team_broadcast, team_handoff) require BOTH the app running \
-AND allow_mutations=true in mcp-config.json (a sibling of the state dir); they are absent by default. \
+team_focus_workspace, team_orchestrate, team_broadcast, team_handoff, team_synthesize{dir}) require \
+BOTH the app running AND allow_mutations=true in mcp-config.json (a sibling of the state dir); they \
+are absent by default. team_synthesize{pane_ids} is the one read-shaped exception (see FAN-IN). \
 Model A: this server NEVER auto-approves an agent's pending prompt — it only delivers the operator's \
 text, verbatim, one line.\n\n\
 NAMING: native names only. There are NO BridgeMCP-style compat aliases (e.g. no list_agents) — a \
@@ -338,16 +437,21 @@ impl TeamServer {
     #[tool(
         name = "team_orchestrate",
         description = "Context Router: synthesize the goal into one task per LIVE pane \
-            via the in-app orchestrator, then PREVIEW or DISPATCH. dispatch=false \
-            (DEFAULT) returns the {id,task} mapping and dispatches NOTHING (inspect \
-            first); dispatch=true sends each task to its pane AND stamps a fan-in run \
-            dir — it writes a manifest and appends a report-path instruction to each \
-            task (each pane writes <run_dir>/<id>.md ending '## BOUNDARIES'), returning \
-            {run_dir, sent, skipped}. Pass that run_dir to team_synthesize to fan the \
-            reports into one final.md — the full orchestrate->synthesize loop, no GUI. \
-            Requires the app running AND allow_mutations=true. Uses the same single \
-            in-app synthesizer as the Bridge (no second copy); a synthesis failure \
-            dispatches nothing. NEVER auto-approves a pane's pending prompt."
+            IN ONE WORKSPACE via the in-app orchestrator, then PREVIEW or DISPATCH. \
+            target_workspace SCOPES the fan-out to that workspace (a workspace id like \
+            'ws76101x0', or the create-time tag) — pass it whenever more than one \
+            workspace is live; OMITTING it while >1 workspace is live is refused with \
+            BAD_REQUEST (the tool will NOT blast every workspace), and with exactly one \
+            live workspace it may be omitted. dispatch=false (DEFAULT) returns the \
+            {id,task} mapping and dispatches NOTHING (inspect first); dispatch=true sends \
+            each task to its pane AND stamps a fan-in run dir — it writes a manifest and \
+            appends a report-path instruction to each task (each pane writes \
+            <run_dir>/<id>.md ending '## BOUNDARIES'), returning {run_dir, sent, skipped}. \
+            Pass that run_dir to team_synthesize to fan the reports into one final.md — \
+            the full orchestrate->synthesize loop, no GUI. Requires the app running AND \
+            allow_mutations=true. Uses the same single in-app synthesizer as the Bridge \
+            (no second copy); a synthesis failure dispatches nothing. NEVER auto-approves \
+            a pane's pending prompt."
     )]
     async fn team_orchestrate(
         &self,
@@ -356,6 +460,7 @@ impl TeamServer {
         self.run_router_op(phase_b::socket::SocketRequest::Orchestrate {
             goal: args.goal,
             dispatch: args.dispatch,
+            target_workspace: args.target_workspace,
         })
         .await
     }
@@ -399,27 +504,60 @@ impl TeamServer {
 
     #[tool(
         name = "team_synthesize",
-        description = "Context Router fan-in: consolidate the dispatched panes' reports \
-            in a Bridge run dir into ONE final.md, and return its path + the per-pane \
-            verdicts (the machine answer to 'did every dispatched harness produce a \
-            usable report': ok/empty/incomplete/missing). Pass `dir` = the absolute run \
-            directory holding manifest.json + each <id>.md report (the dir bridge_write_manifest \
-            wrote); `goal` is optional framing. Uses the SAME in-app synthesizer as the \
-            Bridge (no second copy). ADVISORY: no git ground-truth / authoritative test \
-            is run over the socket, so every claim is marked [CLAIMED] — read final.md as \
-            a consolidation, not a verified result. Requires the app running AND \
-            allow_mutations=true. Errors BAD_REQUEST if the dir has no manifest or no \
-            reports written yet, APP_NOT_RUNNING if the app is down."
+        description = "Context Router fan-in — TWO MODES; pass exactly ONE of `dir` / \
+            `pane_ids` (both or neither is BAD_REQUEST). Either way the output is \
+            CLAIMED: assembled from pane reports/transcripts, not verified — no git \
+            ground-truth or authoritative test is run. \
+            DIR MODE (app-side): `dir` = the absolute Bridge run directory holding \
+            manifest.json + each dispatched pane's <id>.md report (the dir a dispatched \
+            team_orchestrate returned). The SAME in-app synthesizer as the Bridge (no \
+            second copy, an LLM pass) consolidates them into <dir>/final.md and returns \
+            its path + per-pane verdicts (ok/empty/incomplete/missing). Requires the app \
+            running AND allow_mutations=true; BAD_REQUEST if the dir has no manifest or \
+            no reports yet, APP_NOT_RUNNING if the app is down. \
+            PANE_IDS MODE (sidecar-driven): `pane_ids` = FULL pane ids (e.g. \
+            \"ws50144x0-p4\", max 16) from ANY team — hand-spawned included, no \
+            orchestrate dance. Each pane's output is resolved exactly like \
+            team_read_output (report -> transcript -> live scrollback tail from the \
+            running app for a live pane with nothing on disk -> honest source:\"none\", \
+            never silently dropped) and MERGED VERBATIM (no LLM pass) into one markdown \
+            doc (summary table + per-pane sections), returned in the result \
+            (data.content) AND written to a server-chosen synth dir beside the \
+            orchestrate run dirs — never a caller-supplied path. ASYMMETRY: this mode \
+            needs no allow_mutations and still works with the app closed (disk sources \
+            only then; the live-scrollback step simply reports none) — same read \
+            surface as team_read_output, including its per-pane read audit. `goal` is \
+            optional framing for both modes."
     )]
     async fn team_synthesize(
         &self,
         Parameters(args): Parameters<phase_b::mutations::SynthesizeArgs>,
     ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
-        self.run_router_op(phase_b::socket::SocketRequest::Synthesize {
-            dir: args.dir,
-            goal: args.goal.unwrap_or_default(),
-        })
-        .await
+        use phase_b::mutations::{synthesize_mode, SynthesizeMode};
+        // Exactly-one-of `dir`/`pane_ids` + pane-id validation + cap, at the boundary.
+        let mode = synthesize_mode(&args).map_err(|m| ErrorData::invalid_params(m, None))?;
+        let goal = args.goal.unwrap_or_default();
+        match mode {
+            // DIR MODE — the unchanged 06-05 app-side path (gate → dial → map).
+            SynthesizeMode::Dir(dir) => {
+                self.run_router_op(phase_b::socket::SocketRequest::Synthesize { dir, goal })
+                    .await
+            }
+            // PANE_IDS MODE (Phase 21) — sidecar-local assembly via the team_read_output
+            // resolver: no socket, no allow_mutations gate (the same data is already
+            // readable ungated via team_read_output; the only write lands in the
+            // server-chosen synth dir). Off-thread: up to 16 artifact reads + one write.
+            SynthesizeMode::Panes(ids) => {
+                let state_dir = self.state_dir.clone();
+                let ack = tokio::task::spawn_blocking(move || {
+                    phase_b::mutations::synthesize_panes_local(&state_dir, &ids, &goal)
+                })
+                .await
+                .map_err(|e| ErrorData::internal_error(format!("synth task join: {e}"), None))?
+                .map_err(|m| ErrorData::invalid_request(m, None))?;
+                Ok(Json(ack))
+            }
+        }
     }
 
     // ──────────── Autonomous workers (MVP, depth-1, gated) ──────────────────────
@@ -471,6 +609,69 @@ impl TeamServer {
         })
         .await
     }
+
+    #[tool(
+        name = "team_create_workspace",
+        description = "Open ONE NEW VISIBLE workspace in the running Agent Teams grid and spawn its \
+            panes in a single call. For a MIXED team, pass `panes` — a per-pane spec list like \
+            [{\"harness\":\"claude\",\"role\":\"builder\",\"count\":2},{\"harness\":\"codex\",\"role\":\"reviewer\"}] \
+            — and ALL panes land in the SAME workspace. For a simple homogeneous team, omit `panes` and \
+            pass scalar `harness`/`count`/`role`. `role` is a persona (e.g. coordinator/reviewer/builder/ \
+            tester) stamped into the pane's prompt. This is CREATE, not control (see team_send_input), and \
+            NOT autonomous (that is team_delegate, which you never have). NEVER call this more than once for \
+            one logical team — each call opens a SEPARATE workspace. Requires the app running AND \
+            allow_external_spawn=true. The app ENFORCES: harness allowlist (agent harnesses only — NO \
+            bash/shell), each role must be a known agent role, repo in the trusted-repos allowlist, TOTAL \
+            panes 1..=8, and (unless opted out) a human confirm. ASYNC: returns SPAWN_REQUESTED; the new \
+            workspace id is minted by the UI and is NOT in this reply."
+    )]
+    async fn team_create_workspace(
+        &self,
+        Parameters(args): Parameters<phase_b::mutations::CreateWorkspaceArgs>,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        let panes = args
+            .panes
+            .into_iter()
+            .map(|p| phase_b::socket::PaneSpec {
+                harness: p.harness,
+                role: p.role,
+                model: p.model,
+                count: p.count.unwrap_or(1),
+            })
+            .collect();
+        self.run_spawn_op(phase_b::socket::SocketRequest::CreateWorkspace {
+            repo: args.repo,
+            harness: args.harness.unwrap_or_else(|| "claude".into()),
+            count: args.count.unwrap_or(1),
+            role: args.role,
+            model: args.model,
+            panes,
+            tag: args.tag,
+        })
+        .await
+    }
+
+    #[tool(
+        name = "team_add_pane",
+        description = "Add ONE pane to an EXISTING workspace in the running grid. Name the destination \
+            with `target_workspace` (a workspace id OR the `tag` you used when creating it); if omitted it \
+            adds to whatever workspace is currently ACTIVE (less reliable — prefer naming it). Use this to \
+            give a workspace panes with DIFFERENT roles after creating it. CREATE, not control; not \
+            autonomous. Requires the app running AND allow_external_spawn=true; the app enforces the harness \
+            + role allowlists (no bash/shell) and a human confirm. ASYNC: returns SPAWN_REQUESTED."
+    )]
+    async fn team_add_pane(
+        &self,
+        Parameters(args): Parameters<phase_b::mutations::AddPaneArgs>,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        self.run_spawn_op(phase_b::socket::SocketRequest::AddPane {
+            harness: args.harness,
+            role: args.role,
+            model: args.model,
+            target_workspace: args.target_workspace,
+        })
+        .await
+    }
 }
 
 /// Phase-B mutation plumbing on `TeamServer` (plain `impl`, no `#[tool]` methods).
@@ -485,8 +686,21 @@ impl TeamServer {
         use agent_teams_core::{read_mcp_config, socket_path};
         use phase_b::mutations::{map_reply, MutationError};
 
-        // (1) Capability gate. SAFE default: absent/malformed config ⇒ mutations off.
-        if !read_mcp_config(&self.state_dir).allow_mutations {
+        // (1) Capability gate (UX pre-check; the app re-enforces authoritatively). SAFE default:
+        //     absent/malformed config ⇒ off. `SendInput` (agent→agent prompting) uses its OWN narrow
+        //     axis `send_input_enabled`, DECOUPLED from the broad `allow_mutations` — kept in lock-step
+        //     with the app/daemon handlers so a sidecar pre-gate can't refuse an armed send-input.
+        let cfg = read_mcp_config(&self.state_dir);
+        let is_send_input = matches!(req, phase_b::socket::SocketRequest::SendInput { .. });
+        if is_send_input && !cfg.send_input_enabled {
+            return Err(ErrorData::invalid_request(
+                "SEND_INPUT_DISABLED: agent→agent send-input is off (arm it in Settings → \
+                 set send_input_enabled=true). The app also enforces this gate."
+                    .to_string(),
+                None,
+            ));
+        }
+        if !is_send_input && !cfg.allow_mutations {
             return Err(ErrorData::invalid_request(
                 "MUTATIONS_DISABLED: mutations are off (set allow_mutations=true in mcp-config.json, \
                  sibling of the state dir). The app also enforces this gate."
@@ -575,6 +789,49 @@ impl TeamServer {
             }
         }
     }
+
+    // #262 ext: external visible-grid SPAWN. Its own UX pre-gate axis (`allow_external_spawn`),
+    // distinct from `allow_mutations` — the app re-enforces authoritatively (pid-pin + harness/
+    // repo/count validation), so this pre-check only avoids dialing when the spawn axis is off.
+    async fn run_spawn_op(
+        &self,
+        req: phase_b::socket::SocketRequest,
+    ) -> Result<Json<phase_b::mutations::RouterAck>, ErrorData> {
+        use agent_teams_core::{read_mcp_config, socket_path};
+        use phase_b::mutations::{map_router_reply, MutationError};
+
+        if !read_mcp_config(&self.state_dir).allow_external_spawn {
+            return Err(ErrorData::invalid_request(
+                "EXTERNAL_SPAWN_DISABLED: external spawn is off (set allow_external_spawn=true in \
+                 mcp-config.json, sibling of the state dir). The app also enforces this gate."
+                    .to_string(),
+                None,
+            ));
+        }
+        let Some(sock) = socket_path(&self.state_dir) else {
+            return Err(ErrorData::internal_error(
+                "no parent for state dir — cannot resolve the mutation socket path".to_string(),
+                None,
+            ));
+        };
+        let state_dir = self.state_dir.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            phase_b::dial_selected(&sock, &state_dir, &req, true)
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("dial task join: {e}"), None))?;
+        match map_router_reply(reply) {
+            Ok(ack) => Ok(Json(ack)),
+            Err(e) => {
+                let msg = phase_b::mutations::mutation_error_message(&e);
+                match e {
+                    MutationError::AppNotRunning => Err(ErrorData::internal_error(msg, None)),
+                    _ => Err(ErrorData::invalid_request(msg, None)),
+                }
+            }
+        }
+    }
+
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -608,8 +865,11 @@ impl ServerHandler for TeamServer {
              (synthesize the goal into per-pane tasks; dispatch=false PREVIEWS the \
              mapping, dispatch=true fans it out), team_broadcast (one line to every \
              live pane → {sent,skipped}), team_handoff (relay one line from→to, one \
-             hop), team_synthesize (fan-in: consolidate a run dir's pane reports into \
-             final.md + return per-pane verdicts ok/empty/incomplete/missing).",
+             hop), team_synthesize (fan-in, two modes — dir: consolidate an orchestrate \
+             run dir's pane reports into final.md + per-pane verdicts \
+             ok/empty/incomplete/missing; pane_ids: sidecar-driven verbatim merge of ANY \
+             panes' outputs resolved like team_read_output (max 16, works app-closed, \
+             ungated) — both CLAIMED, not verified).",
         );
         #[cfg(not(feature = "phase-b-mutations"))]
         instructions.push_str(" Phase A: no mutations.");
@@ -662,13 +922,11 @@ impl ServerHandler for TeamServer {
     ) -> Result<ReadResourceResult, ErrorData> {
         let uri = request.uri.as_str();
         let json = if uri == QUEUE_URI {
-            let live = resolve_live(&self.state_dir);
-            serde_json::to_string_pretty(&compute_queue(&self.state_dir, live.as_ref()))
+            serde_json::to_string_pretty(&identified_queue(&self.state_dir))
         } else if uri == WORKSPACES_URI {
             serde_json::to_string_pretty(&list_workspaces(&self.state_dir))
         } else if let Some(id) = uri.strip_prefix("team://workspace/") {
-            let live = resolve_live(&self.state_dir);
-            let row = compute_queue(&self.state_dir, live.as_ref())
+            let row = identified_queue(&self.state_dir)
                 .into_iter()
                 .find(|r| r.id == id);
             serde_json::to_string_pretty(&row)
@@ -693,24 +951,32 @@ impl ServerHandler for TeamServer {
     }
 }
 
-/// Resolve the live workspace-id filter from the sibling live registry that the
-/// app maintains (`agent_teams_core::registry_path` — the single source of truth
-/// for that path; the future app writer imports the same fn).
+/// THE queue-row read path: the ranked queue with liveness filtering AND spawn
+/// identity (`role`/`tag`/`workspace`) joined on — served by `team_get_queue`,
+/// `get_workspace`, and the queue/workspace resources.
 ///
-/// - **Registry present & parses** → `Some(set)`: the app is running and this is
-///   its live set. An empty set ⇒ "app up, nothing live" ⇒ empty queue. The
-///   registry's `app_pid` is carried for a future process-liveness check but is
-///   **not** verified in Phase A.
-/// - **Registry absent/invalid** → `None`: app-down ⇒ the read path falls back to
-///   the discovered superset (`compute_queue(.., None)`, FR-7), which may include
-///   stale workspaces.
+/// Reads the sibling live registry that the app maintains
+/// (`agent_teams_core::registry_path` — the single source of truth for that path;
+/// the app writer imports the same fn) and hands it to
+/// [`compute_queue_identified`]:
+///
+/// - **Registry present & parses** → the app is running: rows are filtered to its
+///   live set (an empty set ⇒ "app up, nothing live" ⇒ empty queue) and each row
+///   gains the `role` + `tag` the app recorded at spawn (gap #4 — an external
+///   orchestrator can resolve WHICH pane is the coordinator / find its tagged
+///   panes without guessing). The registry's `app_pid` is carried for a future
+///   process-liveness check but is **not** verified in Phase A.
+/// - **Registry absent/invalid** → app-down ⇒ the discovered superset (FR-7),
+///   which may include stale workspaces; rows carry only the id-derived
+///   `workspace` (role/tag omitted — the serde-additive contract).
 ///
 /// Known Phase-A approximation: a *crashed* app leaves a stale registry, so this
 /// can momentarily trust a dead set; event-gating means only ids that still have
 /// `events.jsonl` rows ever surface. Precise app-liveness lands in Phase B (over
 /// the socket). **Sidecar-side only** — the app writes the registry; we read it.
-fn resolve_live(state_dir: &Path) -> Option<HashSet<String>> {
-    read_registry(state_dir).map(|reg| reg.live_ids())
+fn identified_queue(state_dir: &Path) -> Vec<QueueRow> {
+    let registry = read_registry(state_dir);
+    compute_queue_identified(state_dir, registry.as_ref())
 }
 
 /// `$AGENT_TEAMS_STATE_DIR`, else `~/Library/Application Support/agent-teams`

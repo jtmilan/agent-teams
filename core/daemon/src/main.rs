@@ -55,8 +55,15 @@ fn main() {
         }
     };
 
-    // Empty map for now: PTY-ownership transfer into the daemon is design Q4 (deferred).
-    // The production stored value is the real `Supervisor` (the PTY-owning pane).
+    // Q4 (feature `daemon-spawn` ONLY): the daemon OWNS the live registry once it is the
+    // PTY owner, so clear any stale `agent-teams-live.json` from a prior run on cold start
+    // (AC-4) before it begins spawning. No-op in the default build (the daemon owns no panes
+    // and the app still owns the registry).
+    #[cfg(feature = "daemon-spawn")]
+    agent_teams_daemon::registry_writer::clear_live_registry(&state_root);
+
+    // Empty map until a gated `Spawn` populates it (default build serves it empty exactly
+    // as before). The production stored value is the real `Supervisor` (the PTY-owning pane).
     let sups: Arc<DaemonSups<supervisor::Supervisor>> = Arc::new(DaemonSups::new());
     eprintln!(
         "agent-teams-daemon: listening via {mech}; state_root={}",

@@ -81,6 +81,14 @@ pub enum Harness {
     /// is `opencode run [message]` with `-m provider/model` + `--dangerously-skip-permissions`
     /// (see `worker_spawn`). Resume/MCP/role persona = deferred.
     OpenCode,
+    /// Cline CLI (`cline` binary — cline/cline, provider-agnostic). Spawnable interactive
+    /// TUI via `-i`; like codex/commandcode/opencode it has NO hook mechanism today →
+    /// `inject: None` → STATE-BLIND (no who-needs-you queue report). Headless worker mode is
+    /// `cline -c <cwd> [-m model] <positional-prompt>` (prompt is the trailing positional,
+    /// see `worker_spawn`); it runs in ACT mode with auto-approve=true BY DEFAULT (no flag) —
+    /// its built-in autonomous-commit posture. ALL headless cline behavior is UNVERIFIED.
+    /// Resume (`--id`)/MCP/role persona = deferred.
+    Cline,
 }
 
 /// The data-driven, per-variant facts about a harness (Phase 2 / preset-wizard
@@ -167,12 +175,23 @@ impl Harness {
                 display: "OpenCode",
                 spawn_args: &[],
             },
+            Harness::Cline => HarnessDescriptor {
+                command: "cline",
+                // State-blind like codex/opencode (no hooks). `-i`/--tui opens the interactive
+                // TUI for the human pane (bare `cline [prompt]` would headless-run instead); no
+                // startup-suppression flags are needed (the headless WORKER path uses
+                // `cline -c <cwd> …`, built in `worker_spawn`, not here).
+                inject: None,
+                wire: "cline",
+                display: "Cline",
+                spawn_args: &["-i"],
+            },
         }
     }
 
     /// All variants — for enumerating in the harness catalog / wizard UI and for a
     /// table-driven `parse_harness` (no per-variant arm to forget).
-    pub fn all() -> [Harness; 6] {
+    pub fn all() -> [Harness; 7] {
         [
             Harness::Claude,
             Harness::Cursor,
@@ -180,11 +199,22 @@ impl Harness {
             Harness::Codex,
             Harness::CommandCode,
             Harness::OpenCode,
+            Harness::Cline,
         ]
     }
 
     pub fn inject_harness(self) -> Option<InjectHarness> {
         self.descriptor().inject
+    }
+
+    /// Map a stable WIRE string back to its variant (the inverse of
+    /// `descriptor().wire`). Table-driven off [`Harness::all`], so a new harness is
+    /// parseable the moment it has a descriptor row — no per-variant arm to forget
+    /// (the same shape as the app's `parse_harness`). Lifted into this shared crate so
+    /// the Q4 daemon can validate a wire `SpawnSpec.harness` without reaching into the
+    /// app; the app's `parse_harness` is left untouched. `None` for an unknown wire.
+    pub fn from_wire(s: &str) -> Option<Harness> {
+        Harness::all().into_iter().find(|h| h.descriptor().wire == s)
     }
 }
 
@@ -450,6 +480,23 @@ pub fn worker_spawn(
             }
             WorkerSpawn { program: "opencode".into(), args, prompt_via_stdin: false }
         }
+        Harness::Cline => {
+            // `cline [prompt]` runs in ACT mode with auto-approve=true BY DEFAULT (no flag) — its
+            // built-in autonomous posture (like commandcode --yolo / opencode --dangerously-skip, but
+            // on by default). Prompt is the trailing POSITIONAL (prompt_via_stdin=false). `-m` sets the
+            // model. `-c <cwd>` pins the working dir to the worktree (defensive, mirrors opencode --dir;
+            // cline's cwd-resolution against a linked-worktree `.git` file is UNVERIFIED). cline has NO
+            // documented path sandbox / `--add-dir`, so extra_dirs (the fan-in report dir) needs no extra
+            // flag — auto-approve writes anywhere. ⚠️ SECURITY: auto-approve is COARSE (can `git push`);
+            // the §9.2 worker_git_deny_env is what actually denies push (same trust class as cursor/
+            // commandcode/opencode). State-blind (inject:None) → no who-needs-you report. UNVERIFIED headless.
+            let mut args: Vec<String> = vec!["-c".into(), cwd.to_string_lossy().into_owned()];
+            if let Some(m) = &m {
+                args.push("-m".into());
+                args.push(m.clone());
+            }
+            WorkerSpawn { program: "cline".into(), args, prompt_via_stdin: false }
+        }
         Harness::Bash => {
             // bash is NOT an agentic worker (no model, no edit loop). The flywheel UI must not
             // offer it; if one slips through, this no-op exits cleanly (the controller's
@@ -463,6 +510,22 @@ pub fn worker_spawn(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn from_wire_round_trips_every_variant_and_rejects_unknown() {
+        // Inverse of descriptor().wire for every variant — the Q4 daemon's harness
+        // validator. A new variant is covered automatically (driven off all()).
+        for h in Harness::all() {
+            assert_eq!(
+                Harness::from_wire(h.descriptor().wire),
+                Some(h),
+                "{h:?} must round-trip through its wire string"
+            );
+        }
+        assert_eq!(Harness::from_wire("nope"), None, "unknown wire → None");
+        assert_eq!(Harness::from_wire(""), None, "empty wire → None");
+        assert_eq!(Harness::from_wire("Claude"), None, "wire is case-sensitive (lowercase)");
+    }
 
     #[test]
     fn worker_args_only_for_claude_workers_and_carries_the_no_stall_contract() {
@@ -587,6 +650,7 @@ mod tests {
             (Harness::CommandCode, "commandcode", "gpt-5", &["--yolo", "--skip-onboarding"]),
             // opencode also carries --dir (it ignores cwd → escapes the worktree without it).
             (Harness::OpenCode, "opencode", "github-copilot/claude-haiku-4.5", &["run", "--dangerously-skip-permissions", "--dir"]),
+            (Harness::Cline, "cline", "anthropic/claude-sonnet-4", &["-c"]),
         ];
         for (h, prog, model, must_have) in cases {
             let s = worker_spawn(*h, Some(model), true, &[], std::path::Path::new("/wt"));
