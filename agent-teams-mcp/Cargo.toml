@@ -31,15 +31,22 @@ agent-teams-memory = { path = "../core/memory", features = ["schema"], optional 
 # schema feature — core/task carries no schemars dep; task.rs projects to local
 # JsonSchema view types.
 agent-teams-task = { path = "../core/task", optional = true }
+# task-tools only: flock(2) around task_transition's read-fold-validate-append so
+# two sidecar processes can't both validate against the same fold and double-append
+# (cross-process critical section; the append itself was already O_APPEND-atomic).
+libc = { version = "0.2", optional = true }
 
 [features]
-# PHASE B — INCOMPLETE. Compiles the skeleton module tree under `src/phase_b/`
-# (`socket` — Unix seam + wire protocol, `auth` — Keychain Bearer + Origin/Host,
-# `mutations` — team_send_input/team_focus_workspace) rooted at `src/phase_b.rs`.
-# NO live wiring (not registered in the tool router), NO real socket bind, NO
-# Keychain calls, NO HTTP. For type/skeleton review only — every behavioral entry
-# point returns `PhaseBError::Incomplete`. Default builds are read-only and do not
-# compile this module.
+# PHASE B — LIVE-WIRED, capability-by-role. Compiles `src/phase_b/` (`socket` —
+# Unix seam + wire protocol, `mutations` — team_send_input/team_focus_workspace +
+# the 06-03 Context Router tools) and MERGES the separate mutation_tool_router
+# into the main router in `TeamServer::new`, dialing the running app's Unix socket
+# for real. The DEFAULT `agent-teams-mcp` build keeps this feature OFF (read-only —
+# the sidecar every ordinary pane gets); the SHIPPED `agent-teams-mcp-coordinator`
+# binary is built WITH it and handed ONLY to Coordinator-role panes (app/daemon
+# select the sidecar by role), so mutation capability is scoped by ABSENCE. The app
+# boundary remains the load-bearing enforcement: allow_mutations (or
+# send_input_enabled for team_send_input) + the coordinator peer-pid gate.
 phase-b-mutations = ["dep:getrandom"]
 
 # PHASE 10 / Mem-1 — BridgeMemory note tools. Inert-first: pulls core/memory + a
@@ -51,4 +58,4 @@ memory-notes = ["dep:agent-teams-memory"]
 # SEPARATE task_tool_router merged in new() only under this feature. Ungated (pure
 # file I/O, no allow_mutations); creation is append-only (C4), writes carry
 # provenance (C2), advances are scope-gated (4c), and quotas are capped (C6).
-task-tools = ["dep:agent-teams-task"]
+task-tools = ["dep:agent-teams-task", "dep:libc"]

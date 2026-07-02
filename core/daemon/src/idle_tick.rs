@@ -111,7 +111,12 @@ impl IdleTicker {
     ///
     /// An [`IdleTickHandle`] whose `drop` (or explicit `stop`) signals the
     /// background thread to exit without firing `on_shutdown`.
-    pub fn spawn<C, G, S>(self, live_pane_count: C, gui_attached: G, on_shutdown: S) -> IdleTickHandle
+    pub fn spawn<C, G, S>(
+        self,
+        live_pane_count: C,
+        gui_attached: G,
+        on_shutdown: S,
+    ) -> IdleTickHandle
     where
         C: Fn() -> usize + Send + 'static,
         G: Fn() -> bool + Send + 'static,
@@ -148,9 +153,7 @@ impl IdleTicker {
                         idle_since = None;
                     }
 
-                    let elapsed_idle = idle_since
-                        .map(|t| t.elapsed())
-                        .unwrap_or(Duration::ZERO);
+                    let elapsed_idle = idle_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
 
                     let verdict = idle_shutdown_decision(live, elapsed_idle, grace, attached);
                     if verdict == ShutdownDecision::Shutdown {
@@ -167,7 +170,10 @@ impl IdleTicker {
             })
             .expect("failed to spawn daemon-idle-tick thread");
 
-        IdleTickHandle { stop, join: Some(join) }
+        IdleTickHandle {
+            stop,
+            join: Some(join),
+        }
     }
 }
 
@@ -190,9 +196,11 @@ mod tests {
     fn fires_shutdown_after_grace_with_zero_panes() {
         let (tx, rx) = mpsc::channel::<()>();
         let handle = test_ticker().spawn(
-            || 0,       // always zero live panes
-            || false,   // GUI not attached (irrelevant per AC-4)
-            move || { let _ = tx.send(()); },
+            || 0,     // always zero live panes
+            || false, // GUI not attached (irrelevant per AC-4)
+            move || {
+                let _ = tx.send(());
+            },
         );
         // Wait up to 2 s for the shutdown signal (tick=10ms + grace=50ms → fires ~60ms).
         rx.recv_timeout(Duration::from_secs(2))
@@ -207,9 +215,11 @@ mod tests {
         let count_clone = Arc::clone(&shutdown_count);
 
         let handle = test_ticker().spawn(
-            || 1,       // always one live pane → should never shut down
+            || 1, // always one live pane → should never shut down
             || false,
-            move || { count_clone.fetch_add(1, Ordering::SeqCst); },
+            move || {
+                count_clone.fetch_add(1, Ordering::SeqCst);
+            },
         );
 
         // Wait long enough that the driver would have fired if the logic were wrong
@@ -232,8 +242,10 @@ mod tests {
         // gui_attached = true — must still shut down at grace (zero panes).
         let handle = test_ticker().spawn(
             || 0,
-            || true,   // GUI is "attached" — must NOT prevent shutdown
-            move || { let _ = tx.send(()); },
+            || true, // GUI is "attached" — must NOT prevent shutdown
+            move || {
+                let _ = tx.send(());
+            },
         );
         rx.recv_timeout(Duration::from_secs(2))
             .expect("on_shutdown should fire even with GUI attached");
@@ -250,7 +262,9 @@ mod tests {
         let handle = test_ticker().spawn(
             || 0,
             || false,
-            move || { fired_clone.store(true, Ordering::SeqCst); },
+            move || {
+                fired_clone.store(true, Ordering::SeqCst);
+            },
         );
 
         // Stop immediately — before the grace could elapse.
@@ -274,7 +288,9 @@ mod tests {
         let handle = test_ticker().spawn(
             move || count_clone.load(Ordering::SeqCst),
             || false,
-            move || { let _ = tx.send(()); },
+            move || {
+                let _ = tx.send(());
+            },
         );
 
         // Let the driver tick a few times with a live pane (no shutdown).

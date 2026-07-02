@@ -65,11 +65,13 @@ fn main() {
     };
 
     // Q4 (feature `daemon-spawn` ONLY): the daemon OWNS the live registry once it is the
-    // PTY owner, so clear any stale `agent-teams-live.json` from a prior run on cold start
-    // (AC-4) before it begins spawning. No-op in the default build (the daemon owns no panes
-    // and the app still owns the registry).
+    // PTY owner. COLD-START ORPHAN SWEEP (AC-4 + crash recovery): kill any prior-run child
+    // that is still alive (per the prior live registry, only when its writer pid is dead),
+    // remove every worktree recorded in the durable `agent-teams-daemon-worktrees.json`
+    // trail, then clear BOTH files before the daemon begins spawning. No-op in the default
+    // build (the daemon owns no panes and the app still owns the registry).
     #[cfg(feature = "daemon-spawn")]
-    agent_teams_daemon::registry_writer::clear_live_registry(&state_root);
+    agent_teams_daemon::spawn::cold_start_sweep(&state_root);
 
     // Empty map until a gated `Spawn` populates it (default build serves it empty exactly
     // as before). The production stored value is the real `Supervisor` (the PTY-owning pane).

@@ -37,15 +37,22 @@ pub fn flywheel_push_and_pr(
         .output()
         .map_err(|e| format!("git push spawn failed: {e}"))?;
     if !push.status.success() {
-        return Err(format!("git push failed: {}", String::from_utf8_lossy(&push.stderr).trim()));
+        return Err(format!(
+            "git push failed: {}",
+            String::from_utf8_lossy(&push.stderr).trim()
+        ));
     }
     // Idempotency (within-run): an existing open PR for THIS branch → reuse it, never re-create.
     // `env_remove("GITHUB_TOKEN")`: a GH_TOKEN/GITHUB_TOKEN env var SHADOWS gh keyring scope and
     // breaks auto-PR — let `gh` use its keyring auth.
     if let Ok(list) = std::process::Command::new("gh")
-        .args(["pr", "list", "--head", branch, "--base", "main", "--state", "open", "--json", "url", "--jq", ".[0].url"])
+        .args([
+            "pr", "list", "--head", branch, "--base", "main", "--state", "open", "--json", "url",
+            "--jq", ".[0].url",
+        ])
         .current_dir(repo)
         .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN") // GH_TOKEN outranks GITHUB_TOKEN for gh — scrub both (mirror worker.rs)
         .env("PATH", harness_path())
         .output()
     {
@@ -58,15 +65,29 @@ pub fn flywheel_push_and_pr(
     }
     // Create the PR — base main, head the integration branch, body = the synthesized report.
     let create = std::process::Command::new("gh")
-        .args(["pr", "create", "--base", "main", "--head", branch, "--title", title, "--body-file"])
+        .args([
+            "pr",
+            "create",
+            "--base",
+            "main",
+            "--head",
+            branch,
+            "--title",
+            title,
+            "--body-file",
+        ])
         .arg(body_path)
         .current_dir(repo)
         .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN") // GH_TOKEN outranks GITHUB_TOKEN for gh — scrub both (mirror worker.rs)
         .env("PATH", harness_path())
         .output()
         .map_err(|e| format!("gh pr create spawn failed: {e}"))?;
     if !create.status.success() {
-        return Err(format!("gh pr create failed: {}", String::from_utf8_lossy(&create.stderr).trim()));
+        return Err(format!(
+            "gh pr create failed: {}",
+            String::from_utf8_lossy(&create.stderr).trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&create.stdout).trim().to_string())
 }
@@ -79,13 +100,17 @@ mod tests {
     // the call is refused with no push/PR attempted. Deterministic (no network, no gh).
     #[test]
     fn refuses_when_no_origin_remote() {
-        let root = std::env::temp_dir().join(format!("ade-flywheel-noorigin-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("ade-flywheel-noorigin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let body = root.join("body.md");
         std::fs::write(&body, "report").unwrap();
         let err = flywheel_push_and_pr(&root, &root, "feat/x", &body, "title").unwrap_err();
-        assert!(err.contains("no 'origin' remote"), "non-git dir → refused, got: {err}");
+        assert!(
+            err.contains("no 'origin' remote"),
+            "non-git dir → refused, got: {err}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

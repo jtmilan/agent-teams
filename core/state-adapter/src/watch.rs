@@ -117,7 +117,9 @@ fn num_field(line: &str, key: &str) -> Option<u64> {
     let pat = format!("\"{key}\":");
     let start = line.find(&pat)? + pat.len();
     let rest = &line[start..];
-    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
     rest[..end].parse().ok()
 }
 
@@ -315,7 +317,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let events = dir.join("events.jsonl");
         fs::write(&events, body).unwrap();
-        Workspace { id: tag.to_string(), events_path: events }
+        Workspace {
+            id: tag.to_string(),
+            events_path: events,
+        }
     }
 
     #[test]
@@ -342,7 +347,10 @@ mod tests {
     #[test]
     fn last_nonempty_line_returns_last_skipping_blanks() {
         let ws = ws_with("lastline", "first\n\nsecond\n\n  \n");
-        assert_eq!(last_nonempty_line(&ws.events_path), Some("second".to_string()));
+        assert_eq!(
+            last_nonempty_line(&ws.events_path),
+            Some("second".to_string())
+        );
         let empty = ws_with("emptyfile", "\n  \n\n");
         assert_eq!(last_nonempty_line(&empty.events_path), None);
     }
@@ -350,29 +358,48 @@ mod tests {
     #[test]
     fn latest_parses_valid_harness_and_drops_malformed() {
         assert!(matches!(
-            latest(&ws_with("c", r#"{"harness":"claude","event":"PermissionRequest","ts":1}"#)),
+            latest(&ws_with(
+                "c",
+                r#"{"harness":"claude","event":"PermissionRequest","ts":1}"#
+            )),
             Some((Harness::Claude, _))
         ));
         assert!(matches!(
-            latest(&ws_with("u", r#"{"harness":"cursor","event":"stop","ts":2}"#)),
+            latest(&ws_with(
+                "u",
+                r#"{"harness":"cursor","event":"stop","ts":2}"#
+            )),
             Some((Harness::Cursor, _))
         ));
         // state-blind harnesses now PARSE (the dogfood fix) — their synthetic SessionStart
         // is recognized instead of dropped as an unknown harness.
         assert!(matches!(
-            latest(&ws_with("cx", r#"{"harness":"codex","event":"SessionStart","ts":3}"#)),
+            latest(&ws_with(
+                "cx",
+                r#"{"harness":"codex","event":"SessionStart","ts":3}"#
+            )),
             Some((Harness::Codex, _))
         ));
         assert!(matches!(
-            latest(&ws_with("cc", r#"{"harness":"commandcode","event":"SessionStart","ts":3}"#)),
+            latest(&ws_with(
+                "cc",
+                r#"{"harness":"commandcode","event":"SessionStart","ts":3}"#
+            )),
             Some((Harness::CommandCode, _))
         ));
         assert!(matches!(
-            latest(&ws_with("oc", r#"{"harness":"opencode","event":"SessionStart","ts":3}"#)),
+            latest(&ws_with(
+                "oc",
+                r#"{"harness":"opencode","event":"SessionStart","ts":3}"#
+            )),
             Some((Harness::OpenCode, _))
         ));
         // genuinely-unknown harness, missing harness, missing event, torn line → all None.
-        assert!(latest(&ws_with("x", r#"{"harness":"gemini","event":"stop","ts":3}"#)).is_none());
+        assert!(latest(&ws_with(
+            "x",
+            r#"{"harness":"gemini","event":"stop","ts":3}"#
+        ))
+        .is_none());
         assert!(latest(&ws_with("nh", r#"{"event":"stop","ts":4}"#)).is_none());
         assert!(latest(&ws_with("ne", r#"{"harness":"claude","ts":5}"#)).is_none());
         assert!(latest(&ws_with("torn", r#"{"harness":"cla"#)).is_none());
@@ -393,7 +420,10 @@ mod tests {
     fn current_states_drops_workspace_with_malformed_latest() {
         // one valid, one whose newest line has no harness → silently dropped (the
         // documented divergence: discover lists it, current_states omits it).
-        let good = ws_with("good", r#"{"harness":"claude","event":"PermissionRequest","ts":1}"#);
+        let good = ws_with(
+            "good",
+            r#"{"harness":"claude","event":"PermissionRequest","ts":1}"#,
+        );
         let bad = ws_with("bad", r#"{ torn / no harness field"#);
         let rows = current_states(&[good, bad]);
         assert_eq!(rows.len(), 1, "malformed-latest workspace is dropped");
@@ -416,7 +446,10 @@ mod tests {
         let fixtures: &[(&str, &str)] = &[
             ("dempty", ""),
             ("dblanks", "\n  \n\n"),
-            ("doneline", "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":1}\n"),
+            (
+                "doneline",
+                "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":1}\n",
+            ),
             (
                 "dmulti",
                 "{\"harness\":\"cursor\",\"event\":\"stop\",\"ts\":1}\n\
@@ -424,7 +457,10 @@ mod tests {
             ),
             // torn last line (writer mid-append, no trailing newline): both
             // paths surface the partial line; parse_latest_line drops it later.
-            ("dtorn", "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":1}\n{\"harness\":\"cla"),
+            (
+                "dtorn",
+                "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":1}\n{\"harness\":\"cla",
+            ),
         ];
         for (tag, body) in fixtures {
             let ws = ws_with(tag, body);
@@ -442,7 +478,9 @@ mod tests {
     #[test]
     fn tail_read_skips_partial_fragment_when_seek_lands_mid_line() {
         let giant = "x".repeat(100 * 1024); // one 100 KB line, then a real event
-        let body = format!("{giant}\n{{\"harness\":\"claude\",\"event\":\"PermissionRequest\",\"ts\":9}}\n");
+        let body = format!(
+            "{giant}\n{{\"harness\":\"claude\",\"event\":\"PermissionRequest\",\"ts\":9}}\n"
+        );
         let ws = ws_with("bigmid", &body);
         assert!(fs::metadata(&ws.events_path).unwrap().len() > TAIL_BYTES);
         assert_eq!(
@@ -464,7 +502,10 @@ mod tests {
         assert_eq!(last_nonempty_line_tail(&ws.events_path), None);
         assert!(latest(&ws).is_none());
         // appending a normal event recovers it on the next call.
-        let mut f = fs::OpenOptions::new().append(true).open(&ws.events_path).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&ws.events_path)
+            .unwrap();
         std::io::Write::write_all(
             &mut f,
             b"{\"harness\":\"cursor\",\"event\":\"stop\",\"ts\":10}\n",
@@ -480,14 +521,24 @@ mod tests {
     #[test]
     fn cache_hit_on_unchanged_mtime_len_and_equality_gate_invalidation() {
         // "claude" / "cursor" are the same byte length → len is identical below.
-        let ws = ws_with("cachehit", "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":7}\n");
+        let ws = ws_with(
+            "cachehit",
+            "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":7}\n",
+        );
         assert!(matches!(latest(&ws), Some((Harness::Claude, _))));
         let mtime0 = fs::metadata(&ws.events_path).unwrap().modified().unwrap();
 
         // Swap content (same length), restore the original mtime: (mtime, len)
         // unchanged → MUST serve the cached claude parse, i.e. no re-read.
-        fs::write(&ws.events_path, "{\"harness\":\"cursor\",\"event\":\"stop\",\"ts\":7}\n").unwrap();
-        let f = fs::OpenOptions::new().write(true).open(&ws.events_path).unwrap();
+        fs::write(
+            &ws.events_path,
+            "{\"harness\":\"cursor\",\"event\":\"stop\",\"ts\":7}\n",
+        )
+        .unwrap();
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&ws.events_path)
+            .unwrap();
         f.set_modified(mtime0).unwrap();
         drop(f);
         assert!(
@@ -496,7 +547,10 @@ mod tests {
         );
 
         // mtime FORWARD, len equal → invalidate → re-read sees cursor.
-        let f = fs::OpenOptions::new().write(true).open(&ws.events_path).unwrap();
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&ws.events_path)
+            .unwrap();
         f.set_modified(mtime0 + Duration::from_secs(2)).unwrap();
         drop(f);
         assert!(
@@ -506,8 +560,15 @@ mod tests {
 
         // mtime BACKWARD (clock skew), len equal, content swapped back: an
         // ordering gate would wrongly serve the cached cursor; equality re-reads.
-        fs::write(&ws.events_path, "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":7}\n").unwrap();
-        let f = fs::OpenOptions::new().write(true).open(&ws.events_path).unwrap();
+        fs::write(
+            &ws.events_path,
+            "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":7}\n",
+        )
+        .unwrap();
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&ws.events_path)
+            .unwrap();
         f.set_modified(mtime0).unwrap();
         drop(f);
         assert!(
@@ -520,9 +581,15 @@ mod tests {
     /// seen by the very next call.
     #[test]
     fn second_call_after_append_returns_the_new_state() {
-        let ws = ws_with("appendinv", "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":1}\n");
+        let ws = ws_with(
+            "appendinv",
+            "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":1}\n",
+        );
         assert!(matches!(latest(&ws), Some((Harness::Claude, _))));
-        let mut f = fs::OpenOptions::new().append(true).open(&ws.events_path).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&ws.events_path)
+            .unwrap();
         std::io::Write::write_all(
             &mut f,
             b"{\"harness\":\"cursor\",\"event\":\"PermissionRequest\",\"ts\":2}\n",
@@ -546,7 +613,11 @@ mod tests {
         );
         assert!(matches!(latest(&ws), Some((Harness::Cursor, _))));
         // rotate: rewrite with a single (shorter) line.
-        fs::write(&ws.events_path, "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":3}\n").unwrap();
+        fs::write(
+            &ws.events_path,
+            "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":3}\n",
+        )
+        .unwrap();
         assert!(
             matches!(latest(&ws), Some((Harness::Claude, _))),
             "a shrunk file must be re-read"
@@ -557,11 +628,48 @@ mod tests {
     /// is re-parsed — pane close + reopen.
     #[test]
     fn missing_then_recreated_file_reparses() {
-        let ws = ws_with("recreate", "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":1}\n");
+        let ws = ws_with(
+            "recreate",
+            "{\"harness\":\"claude\",\"event\":\"stop\",\"ts\":1}\n",
+        );
         assert!(matches!(latest(&ws), Some((Harness::Claude, _))));
         fs::remove_file(&ws.events_path).unwrap();
-        assert!(latest(&ws).is_none(), "missing file is None, not a stale hit");
-        fs::write(&ws.events_path, "{\"harness\":\"cursor\",\"event\":\"stop\",\"ts\":2}\n").unwrap();
+        assert!(
+            latest(&ws).is_none(),
+            "missing file is None, not a stale hit"
+        );
+        fs::write(
+            &ws.events_path,
+            "{\"harness\":\"cursor\",\"event\":\"stop\",\"ts\":2}\n",
+        )
+        .unwrap();
         assert!(matches!(latest(&ws), Some((Harness::Cursor, _))));
+    }
+
+    // Cross-crate wire-parse EXHAUSTIVENESS: `parse_latest_line` must recognize the wire
+    // name of EVERY core/harness `Harness::all()` descriptor (bash excepted — the
+    // non-agent test shell deliberately never emits events). Without this, adding a new
+    // harness compiles everywhere but its panes are silently INVISIBLE to the ranked
+    // queue (the exact class of drift the two-enums lesson warned about).
+    #[test]
+    fn parse_latest_line_recognizes_every_core_harness_wire() {
+        for h in ::harness::Harness::all() {
+            let wire = h.descriptor().wire;
+            let line = format!(
+                "{{\"ts\":1,\"harness\":\"{wire}\",\"event\":\"SessionStart\",\"workspace_id\":\"ws\",\"decision\":\"na\",\"payload\":\"{{}}\"}}"
+            );
+            let parsed = parse_latest_line(&line);
+            if wire == "bash" {
+                assert!(
+                    parsed.is_none(),
+                    "bash is the deliberate non-agent exception"
+                );
+            } else {
+                assert!(
+                    parsed.is_some(),
+                    "parse_latest_line must recognize harness wire {wire:?} — add it to the match"
+                );
+            }
+        }
     }
 }

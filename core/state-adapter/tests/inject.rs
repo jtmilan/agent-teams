@@ -37,13 +37,13 @@ fn cursor_inject_writes_config_and_keeps_git_clean() {
     let rendered = std::fs::read_to_string(&out).unwrap();
     assert!(rendered.contains("ws-test"), "WSID rendered");
     assert!(rendered.contains("beforeShellExecution"), "events wired");
-    assert!(
-        rendered.contains("state-writer.sh"),
-        "writer path rendered"
-    );
+    assert!(rendered.contains("state-writer.sh"), "writer path rendered");
 
     let exclude = std::fs::read_to_string(tmp.join(".git/info/exclude")).unwrap();
-    assert!(exclude.contains(".cursor/hooks.json"), "config excluded from git");
+    assert!(
+        exclude.contains(".cursor/hooks.json"),
+        "config excluded from git"
+    );
 
     let status = Command::new("git")
         .args(["status", "--porcelain"])
@@ -92,16 +92,32 @@ fn claude_inject_writes_config_and_keeps_git_clean() {
     git_init(&tmp);
 
     let out = inject(&cfg_for(&tmp), InjectHarness::Claude, "").unwrap();
-    assert!(out.ends_with(".claude/settings.local.json"), "claude target path: {out:?}");
+    assert!(
+        out.ends_with(".claude/settings.local.json"),
+        "claude target path: {out:?}"
+    );
     let rendered = std::fs::read_to_string(&out).unwrap();
     assert!(rendered.contains("ws-test"), "WSID rendered");
-    assert!(rendered.contains("PermissionRequest"), "claude-specific event wired");
+    assert!(
+        rendered.contains("PermissionRequest"),
+        "claude-specific event wired"
+    );
     assert!(rendered.contains("state-writer.sh"), "writer path rendered");
 
     let exclude = std::fs::read_to_string(tmp.join(".git/info/exclude")).unwrap();
-    assert!(exclude.contains(".claude/settings.local.json"), "config excluded from git");
-    let status = Command::new("git").args(["status", "--porcelain"]).current_dir(&tmp).output().unwrap();
-    assert!(!String::from_utf8_lossy(&status.stdout).contains(".claude"), "config must NOT appear in git status");
+    assert!(
+        exclude.contains(".claude/settings.local.json"),
+        "config excluded from git"
+    );
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&status.stdout).contains(".claude"),
+        "config must NOT appear in git status"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -112,9 +128,16 @@ fn inject_into_non_git_dir_writes_config_and_is_ok() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     // no `git init` → the .git/info dir is absent
-    let out = inject(&cfg_for(&tmp), InjectHarness::Cursor, "").expect("inject Ok even without a git repo");
-    assert!(std::fs::read_to_string(&out).unwrap().contains("ws-test"), "config still written");
-    assert!(!tmp.join(".git/info/exclude").exists(), "exclude step skipped (no .git)");
+    let out = inject(&cfg_for(&tmp), InjectHarness::Cursor, "")
+        .expect("inject Ok even without a git repo");
+    assert!(
+        std::fs::read_to_string(&out).unwrap().contains("ws-test"),
+        "config still written"
+    );
+    assert!(
+        !tmp.join(".git/info/exclude").exists(),
+        "exclude step skipped (no .git)"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -129,7 +152,11 @@ fn repeat_inject_does_not_duplicate_exclude_entry() {
     inject(&cfg_for(&tmp), InjectHarness::Cursor, "").unwrap();
     inject(&cfg_for(&tmp), InjectHarness::Cursor, "").unwrap();
     let exclude = std::fs::read_to_string(tmp.join(".git/info/exclude")).unwrap();
-    assert_eq!(exclude.matches(".cursor/hooks.json").count(), 1, "exclude entry not duplicated on re-inject");
+    assert_eq!(
+        exclude.matches(".cursor/hooks.json").count(),
+        1,
+        "exclude entry not duplicated on re-inject"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -144,7 +171,10 @@ fn inject_separates_exclude_entry_when_prior_content_lacks_newline() {
     std::fs::write(tmp.join(".git/info/exclude"), "*.log").unwrap(); // NO trailing newline
     inject(&cfg_for(&tmp), InjectHarness::Cursor, "").unwrap();
     let exclude = std::fs::read_to_string(tmp.join(".git/info/exclude")).unwrap();
-    assert!(exclude.contains("*.log\n.cursor/hooks.json"), "rel must land on its own line, got: {exclude:?}");
+    assert!(
+        exclude.contains("*.log\n.cursor/hooks.json"),
+        "rel must land on its own line, got: {exclude:?}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -166,7 +196,10 @@ fn claude_inject_with_env_block_renders_valid_json_with_env() {
         serde_json::from_str(&rendered).expect("merged settings.local.json must be valid JSON");
     // hooks survive AND the env block merged in
     assert!(v.get("hooks").is_some(), "hooks preserved");
-    assert_eq!(v["env"]["CLAUDE_CODE_USE_BEDROCK"], "1", "bedrock switch merged");
+    assert_eq!(
+        v["env"]["CLAUDE_CODE_USE_BEDROCK"], "1",
+        "bedrock switch merged"
+    );
     assert_eq!(v["env"]["AWS_PROFILE"], "staging", "aws profile merged");
     let _ = std::fs::remove_dir_all(&tmp);
 }

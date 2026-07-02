@@ -353,7 +353,11 @@ mod tests {
         assert_eq!(default_limit(Some(0)), 0, "explicit 0 is honored");
         assert_eq!(default_limit(Some(50)), 50, "in-range passes through");
         assert_eq!(default_limit(Some(500)), 500, "exactly the cap passes");
-        assert_eq!(default_limit(Some(501)), 500, "just past the cap is clamped");
+        assert_eq!(
+            default_limit(Some(501)),
+            500,
+            "just past the cap is clamped"
+        );
         assert_eq!(
             default_limit(Some(u32::MAX)),
             500,
@@ -382,7 +386,14 @@ mod tests {
         // A minted-shape id passes; traversal / absolute / non-minted are rejected —
         // so the tool can never resolve a path core would reject.
         assert!(valid_note_id("mem_123"));
-        for bad in ["../sentinel", "/etc/passwd", "mem_../x", "mem_a", "", "mem_"] {
+        for bad in [
+            "../sentinel",
+            "/etc/passwd",
+            "mem_../x",
+            "mem_a",
+            "",
+            "mem_",
+        ] {
             assert!(!valid_note_id(bad), "tool guard must reject {bad:?}");
         }
     }
@@ -439,7 +450,10 @@ mod tests {
             .0
             .note
             .expect("a note is returned");
-        assert!(valid_note_id(&created.id), "server-minted id is allowlist-valid");
+        assert!(
+            valid_note_id(&created.id),
+            "server-minted id is allowlist-valid"
+        );
 
         // get_memory returns the same note via its (valid) id.
         let got = srv
@@ -461,7 +475,10 @@ mod tests {
             .expect("list_memories ok")
             .0
             .memories;
-        assert!(listed.iter().any(|n| n.id == created.id), "create is listed");
+        assert!(
+            listed.iter().any(|n| n.id == created.id),
+            "create is listed"
+        );
 
         // delete_memory removes it; a second delete reports {deleted:false}.
         let del = srv

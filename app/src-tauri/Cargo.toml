@@ -25,12 +25,16 @@ name = "app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-# Autonomous workers (MVP). OFF by default: the default build ships the GATED
-# `socket_delegate` handler + the fast-ack contract but NOT the live spawn body — a
-# delegation is refused with DELEGATE_UNAVAILABLE rather than spawning unreviewed
-# workers. Flip this ON only AFTER the P1 security review signs off the controller
-# (prototype/autonomous-workers/REVIEW-REQUEST.md). The current live body is an
-# untested, design-pending scaffold (delegate_controller_scaffold).
+# Autonomous workers. OFF by default: the default build ships the GATED
+# `socket_delegate` handler + the fast-ack contract but NOT the live controller body —
+# a delegation is refused with DELEGATE_UNAVAILABLE rather than spawning workers.
+# The controller HAS passed its P1 security review
+# (prototype/autonomous-workers/P1-SECURITY-REVIEW-VERDICT.md) and has been
+# live-verified across the 5 headless harness worker paths, but it stays compiled
+# OUT of default builds on purpose: enabling it is a deliberate build-time opt-in
+# (`install-app.sh -f delegate-live`), and at RUNTIME every delegation is still
+# triple-gated — allow_mutations + autonomy_ceiling>=1 + the per-run arm — so the
+# feature flag is the outermost layer, never the only one.
 delegate-live = []
 
 [build-dependencies]

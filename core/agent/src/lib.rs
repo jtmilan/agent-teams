@@ -226,15 +226,15 @@ fn write_agent_atomic(path: &Path, agent: &Agent) -> std::io::Result<()> {
 ///
 /// The write is a directory-create + atomic rename so it is consistent on APFS.
 pub fn create_agent(state_root: &Path, agent: &Agent) -> std::io::Result<()> {
-    validate_id(&agent.id)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    validate_id(&agent.id).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     validate_name(&agent.name)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     validate_persona_prompt(agent.persona_prompt.as_deref())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-    let dir = agents_dir(state_root)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "state_root has no parent"))?;
+    let dir = agents_dir(state_root).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "state_root has no parent")
+    })?;
     ensure_agents_dir(&dir)?;
 
     let path = dir.join(format!("{}.json", agent.id));
@@ -251,15 +251,15 @@ pub fn create_agent(state_root: &Path, agent: &Agent) -> std::io::Result<()> {
 /// `persona_prompt` before writing. Returns `Err(NotFound)` if the record does not
 /// exist — use [`create_agent`] for new records.
 pub fn update_agent(state_root: &Path, agent: &Agent) -> std::io::Result<()> {
-    validate_id(&agent.id)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    validate_id(&agent.id).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     validate_name(&agent.name)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     validate_persona_prompt(agent.persona_prompt.as_deref())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-    let dir = agents_dir(state_root)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "state_root has no parent"))?;
+    let dir = agents_dir(state_root).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "state_root has no parent")
+    })?;
     let path = dir.join(format!("{}.json", agent.id));
     if !path.exists() {
         return Err(std::io::Error::new(
@@ -309,10 +309,10 @@ pub fn list_agents(state_root: &Path) -> Vec<Agent> {
 /// Delete an agent record by id. Returns `Err(NotFound)` if absent.
 /// Does NOT cascade — a pane that referenced this `agent_id` continues running.
 pub fn delete_agent(state_root: &Path, id: &str) -> std::io::Result<()> {
-    validate_id(id)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let path = agent_path(state_root, id)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "state_root has no parent"))?;
+    validate_id(id).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let path = agent_path(state_root, id).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "state_root has no parent")
+    })?;
     if !path.exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -341,8 +341,8 @@ mod tests {
     }
     impl Scratch {
         fn new(tag: &str) -> Self {
-            let root = std::env::temp_dir()
-                .join(format!("at-agent-{}-{}", tag, std::process::id()));
+            let root =
+                std::env::temp_dir().join(format!("at-agent-{}-{}", tag, std::process::id()));
             let _ = fs::remove_dir_all(&root);
             let state = root.join("state");
             fs::create_dir_all(&state).unwrap();
@@ -417,9 +417,33 @@ mod tests {
     fn list_agents_returns_all_sorted_by_created_at() {
         let s = Scratch::new("list");
         // Write in reverse order of created_at so sorting is visibly needed.
-        create_agent(s.state_root(), &Agent { created_at: 300, updated_at: 300, ..sample("c") }).unwrap();
-        create_agent(s.state_root(), &Agent { created_at: 100, updated_at: 100, ..sample("a") }).unwrap();
-        create_agent(s.state_root(), &Agent { created_at: 200, updated_at: 200, ..sample("b") }).unwrap();
+        create_agent(
+            s.state_root(),
+            &Agent {
+                created_at: 300,
+                updated_at: 300,
+                ..sample("c")
+            },
+        )
+        .unwrap();
+        create_agent(
+            s.state_root(),
+            &Agent {
+                created_at: 100,
+                updated_at: 100,
+                ..sample("a")
+            },
+        )
+        .unwrap();
+        create_agent(
+            s.state_root(),
+            &Agent {
+                created_at: 200,
+                updated_at: 200,
+                ..sample("b")
+            },
+        )
+        .unwrap();
 
         let list = list_agents(s.state_root());
         assert_eq!(list.len(), 3);
@@ -451,7 +475,10 @@ mod tests {
         let state_root = s.state_root().to_path_buf();
 
         create_agent(&state_root, &sample("survivor")).unwrap();
-        assert!(read_agent(&state_root, "survivor").is_some(), "sanity: record must exist before wipe");
+        assert!(
+            read_agent(&state_root, "survivor").is_some(),
+            "sanity: record must exist before wipe"
+        );
 
         // Simulate the D7 startup wipe.
         fs::remove_dir_all(&state_root).unwrap();
@@ -482,7 +509,11 @@ mod tests {
         fs::write(&tmp, b"{}").unwrap();
 
         let list = list_agents(s.state_root());
-        assert_eq!(list.len(), 1, "only the fully-written record (extension=.json)");
+        assert_eq!(
+            list.len(),
+            1,
+            "only the fully-written record (extension=.json)"
+        );
         assert_eq!(list[0].id, "real");
     }
 
@@ -517,7 +548,11 @@ mod tests {
         assert_eq!(back.name, "Updated Name");
         assert_eq!(back.role.as_deref(), Some("reviewer"));
         assert_eq!(back.updated_at, 9_999);
-        assert_eq!(list_agents(s.state_root()).len(), 1, "update must not create a second record");
+        assert_eq!(
+            list_agents(s.state_root()).len(),
+            1,
+            "update must not create a second record"
+        );
     }
 
     /// 10. `update_agent` returns `NotFound` when the record does not exist.
@@ -536,16 +571,22 @@ mod tests {
         let s = Scratch::new("delete");
         create_agent(s.state_root(), &sample("del-me")).unwrap();
         delete_agent(s.state_root(), "del-me").unwrap();
-        assert!(read_agent(s.state_root(), "del-me").is_none(), "deleted record must not be readable");
-        assert!(list_agents(s.state_root()).is_empty(), "deleted record must not appear in list");
+        assert!(
+            read_agent(s.state_root(), "del-me").is_none(),
+            "deleted record must not be readable"
+        );
+        assert!(
+            list_agents(s.state_root()).is_empty(),
+            "deleted record must not appear in list"
+        );
     }
 
     /// 12. `delete_agent` returns `NotFound` when the record does not exist.
     #[test]
     fn delete_returns_not_found_for_absent_record() {
         let s = Scratch::new("delnotfound");
-        let err = delete_agent(s.state_root(), "ghost")
-            .expect_err("delete of absent record must fail");
+        let err =
+            delete_agent(s.state_root(), "ghost").expect_err("delete of absent record must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
@@ -590,9 +631,15 @@ mod tests {
     fn validate_name_rejects_empty_and_oversize() {
         assert!(validate_name("").is_err(), "empty name must be rejected");
         let ok = "x".repeat(MAX_AGENT_NAME_BYTES);
-        assert!(validate_name(&ok).is_ok(), "exactly MAX bytes must be accepted");
+        assert!(
+            validate_name(&ok).is_ok(),
+            "exactly MAX bytes must be accepted"
+        );
         let over = "x".repeat(MAX_AGENT_NAME_BYTES + 1);
-        assert!(validate_name(&over).is_err(), "MAX+1 bytes must be rejected");
+        assert!(
+            validate_name(&over).is_err(),
+            "MAX+1 bytes must be rejected"
+        );
     }
 
     /// 16. `validate_name` counts BYTES not chars (mirrors `core/task::validate_title`
@@ -643,9 +690,18 @@ mod tests {
         };
         let json = serde_json::to_string(&minimal).unwrap();
         // Optional fields skipped — no "persona_prompt", "role", or "tags" key.
-        assert!(!json.contains("persona_prompt"), "absent optional must not appear in JSON: {json}");
-        assert!(!json.contains("\"role\""), "absent optional must not appear in JSON: {json}");
-        assert!(!json.contains("tags"), "empty tags must not appear in JSON: {json}");
+        assert!(
+            !json.contains("persona_prompt"),
+            "absent optional must not appear in JSON: {json}"
+        );
+        assert!(
+            !json.contains("\"role\""),
+            "absent optional must not appear in JSON: {json}"
+        );
+        assert!(
+            !json.contains("tags"),
+            "empty tags must not appear in JSON: {json}"
+        );
 
         let back: Agent = serde_json::from_str(&json).unwrap();
         assert_eq!(back, minimal, "minimal record must round-trip");

@@ -117,8 +117,16 @@ pub fn b64_encode(input: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(B64[((n >> 18) & 0x3F) as usize] as char);
         out.push(B64[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 { B64[((n >> 6) & 0x3F) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { B64[(n & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            B64[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -184,7 +192,11 @@ mod tests {
             &[0u8, 255, 1, 254, 10, 13, 0],
         ] {
             let enc = b64_encode(case);
-            assert_eq!(b64_decode(&enc).as_deref(), Some(case), "round-trip {case:?} via {enc}");
+            assert_eq!(
+                b64_decode(&enc).as_deref(),
+                Some(case),
+                "round-trip {case:?} via {enc}"
+            );
             // a base64 string is itself newline-free → safe as a JSON line field.
             assert!(!enc.contains('\n'));
         }

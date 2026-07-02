@@ -72,7 +72,8 @@ mod tests {
 
     #[test]
     fn live_ids_reattach_with_the_owner_pid() {
-        let reg = registry(r#"{"schema":1,"app_pid":4242,"workspaces":[{"id":"ws-p0"},{"id":"ws-p1"}]}"#);
+        let reg =
+            registry(r#"{"schema":1,"app_pid":4242,"workspaces":[{"id":"ws-p0"},{"id":"ws-p1"}]}"#);
         let out = partition_reattach(&reg, &ids(&["ws-p0", "ws-p1"]));
         assert_eq!(out["ws-p0"], ReattachDecision::Reattach { owner_pid: 4242 });
         assert_eq!(out["ws-p1"], ReattachDecision::Reattach { owner_pid: 4242 });
@@ -83,7 +84,11 @@ mod tests {
         let reg = registry(r#"{"schema":1,"app_pid":7,"workspaces":[{"id":"ws-p0"}]}"#);
         let out = partition_reattach(&reg, &ids(&["ws-p0", "ws-ghost"]));
         assert_eq!(out["ws-p0"], ReattachDecision::Reattach { owner_pid: 7 });
-        assert_eq!(out["ws-ghost"], ReattachDecision::ColdResume, "stored but absent → cold");
+        assert_eq!(
+            out["ws-ghost"],
+            ReattachDecision::ColdResume,
+            "stored but absent → cold"
+        );
     }
 
     #[test]
@@ -100,7 +105,11 @@ mod tests {
         let reg = registry(r#"{"schema":1,"app_pid":1,"workspaces":[]}"#);
         assert!(partition_reattach(&reg, &[]).is_empty());
         let out = partition_reattach(&reg, &ids(&["x"]));
-        assert_eq!(out["x"], ReattachDecision::ColdResume, "owner present but no live panes → cold");
+        assert_eq!(
+            out["x"],
+            ReattachDecision::ColdResume,
+            "owner present but no live panes → cold"
+        );
     }
 
     #[test]

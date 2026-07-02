@@ -5,8 +5,10 @@ name: CI
 # macos-latest matches the dev platform — core crates use macOS-specific syscalls
 # (e.g. LOCAL_PEERPID / getpeereid), so a Linux runner would fail to compile.
 #
-# NOT gated here (documented, run locally): the Tauri APP crate (app/src-tauri) needs the
-# gitignored ~74 MB whisper model + a Tauri build — gate it with `bash scripts/test-app-crate.sh`.
+# The Tauri APP crate (app/src-tauri) is gated by the `app-crate` job via
+# `bash scripts/test-app-crate.sh` — the script fetches the gitignored ~74 MB whisper model
+# on absence (and SKIPs loudly, exit 0, if the fetch fails offline), so the job caches the
+# model dir to avoid re-downloading it every run.
 # Visual-regression runs but is advisory in CI (pixel baselines are machine-specific — AA/retina
 # differences across runners exceed the diff threshold); it is authoritative LOCALLY via
 # `cd app && npm run test:visual` before opening a PR.
@@ -32,6 +34,49 @@ jobs:
       # covers every model-free crate: daemon, harness, flywheel, agent-teams-mcp, supervisor,
       # state-adapter, mcp, memory, task, roles, agent, ringbuf, collision-radar.
       - run: cargo test --workspace --locked
+
+  app-crate:
+    name: Tauri app crate (whisper-model gated)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The app crate is its OWN cargo workspace (excluded from the repo root
+      # workspace), so point rust-cache at it explicitly.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      # scripts/test-app-crate.sh fetches the gitignored ~74 MB ggml-tiny.en.bin on
+      # absence (idempotent: skips when present and >1 MB). Cache it so CI does not
+      # re-download 74 MB every run — the upstream Hugging Face file is immutable,
+      # so a stable key is correct; bump the suffix if the model file ever changes.
+      - name: Cache whisper model
+        uses: actions/cache@v4
+        with:
+          path: app/src-tauri/models
+          key: whisper-ggml-tiny-en-v1
+      # Runs `cargo test` on app/src-tauri, then type-checks the compiled-out
+      # delegate-live controller spine (`cargo check --features delegate-live`).
+      # If the model fetch fails (offline runner) the script SKIPs loudly with
+      # exit 0 — a non-gate, never a false REJECT.
+      - name: App-crate tests + delegate-live type-check
+        run: bash scripts/test-app-crate.sh
+
+  lint:
+    name: Lint (fmt + clippy)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # HARD GATES: the tree was made fmt/clippy-clean on 2026-07-02
+      # (deep-review backend PR); these now block new drift.
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: cargo clippy -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   frontend:
     name: Frontend (vitest + DOM units, visual advisory)

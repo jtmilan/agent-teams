@@ -42,8 +42,14 @@ pub fn append_run(repo: &Path, rec: &RunRecord) -> std::io::Result<()> {
     // Build the FULL line (json + newline) and write it in ONE `write_all`: with O_APPEND a single
     // write is atomic, so concurrent `ade run`s can't interleave a record's json with another's
     // newline. (read_runs also skips any malformed line as a belt-and-braces fallback.)
-    let line = format!("{}\n", serde_json::to_string(rec).map_err(std::io::Error::other)?);
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    let line = format!(
+        "{}\n",
+        serde_json::to_string(rec).map_err(std::io::Error::other)?
+    );
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
     use std::io::Write;
     f.write_all(line.as_bytes())
 }
@@ -70,8 +76,18 @@ pub fn render_runs_table(rows: &[RunRecord]) -> String {
     if rows.is_empty() {
         return "ade runs: no runs yet (run `ade run --goal …` first)\n".to_string();
     }
-    let run_w = rows.iter().map(|r| r.run_id.len()).max().unwrap_or(6).max(6);
-    let ver_w = rows.iter().map(|r| r.verdict.len()).max().unwrap_or(7).max(7);
+    let run_w = rows
+        .iter()
+        .map(|r| r.run_id.len())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    let ver_w = rows
+        .iter()
+        .map(|r| r.verdict.len())
+        .max()
+        .unwrap_or(7)
+        .max(7);
     let har_w = rows
         .iter()
         .map(|r| r.harnesses.join(",").len())
@@ -83,11 +99,7 @@ pub fn render_runs_table(rows: &[RunRecord]) -> String {
         "run", "verdict", "exit", "harness", "cost", "pr / patch",
     );
     for r in rows {
-        let target = r
-            .pr_url
-            .as_deref()
-            .or(r.patch.as_deref())
-            .unwrap_or("—");
+        let target = r.pr_url.as_deref().or(r.patch.as_deref()).unwrap_or("—");
         s.push_str(&format!(
             "  {:<run_w$}  {:<ver_w$}  {:>4}  {:<har_w$}  {:>7}  {}\n",
             r.run_id,
@@ -155,10 +167,17 @@ mod tests {
         // corrupt tail line
         let path = runs_path(&repo);
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         writeln!(f, "{{ this is not valid json").unwrap();
         let rows = read_runs(&repo);
-        assert_eq!(rows.len(), 1, "malformed line skipped, good record survives");
+        assert_eq!(
+            rows.len(),
+            1,
+            "malformed line skipped, good record survives"
+        );
         assert_eq!(rows[0].run_id, "ade-good");
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -172,8 +191,14 @@ mod tests {
         let table = render_runs_table(&[b, a]);
         assert!(table.contains("verdict"), "has a header");
         assert!(table.contains("ade-1") && table.contains("ade-2"));
-        assert!(table.contains("https://github.com/o/r/pull/1"), "pr_url shown");
-        assert!(table.contains("/out/consolidated.patch"), "patch shown when no pr");
+        assert!(
+            table.contains("https://github.com/o/r/pull/1"),
+            "pr_url shown"
+        );
+        assert!(
+            table.contains("/out/consolidated.patch"),
+            "patch shown when no pr"
+        );
         assert!(table.contains("claude,cursor"), "harness list shown");
     }
 
