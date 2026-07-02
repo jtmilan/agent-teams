@@ -124,6 +124,13 @@ pub struct WorkerSpec {
     pub cmd: std::process::Command,
     /// claude=true (prompt fed on stdin); cursor/codex/opencode=false (prompt appended positional).
     pub prompt_via_stdin: bool,
+    /// TRUE only when the harness CLI is LIVE-VERIFIED to honor the POSIX `--` end-of-options
+    /// marker (`harness::supports_end_of_options`). When FALSE (the default for EVERY harness
+    /// today), `RunContext::spawn_worker` REJECTS a prompt that begins with `-`/`--` for a
+    /// positional-delivery harness (`!prompt_via_stdin`) rather than risk a silent flag mis-parse
+    /// that would drop the task. When TRUE it inserts `--` before the trailing positional prompt.
+    /// claude (`prompt_via_stdin`) is unaffected either way.
+    pub end_of_options_supported: bool,
 }
 
 /// Map a CLI harness string to the shared `harness::Harness`. `None` for claude/bash/unknown — those
@@ -162,6 +169,8 @@ pub fn worker_command(
         return WorkerSpec {
             cmd: claude_worker_command(repo, model, write_mode),
             prompt_via_stdin: true,
+            // claude delivers on stdin → `--` gating never applies; false is the honest default.
+            end_of_options_supported: harness::supports_end_of_options(harness::Harness::Claude),
         };
     };
     let spawn = harness::worker_spawn(h, model, write_mode, &[], worktree);
@@ -171,6 +180,8 @@ pub fn worker_command(
     WorkerSpec {
         cmd,
         prompt_via_stdin: spawn.prompt_via_stdin,
+        // SSOT: the shared harness crate owns whether `--` is safe for this harness (false today).
+        end_of_options_supported: harness::supports_end_of_options(h),
     }
 }
 

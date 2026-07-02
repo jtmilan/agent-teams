@@ -34,6 +34,14 @@ jobs:
       # covers every model-free crate: daemon, harness, flywheel, agent-teams-mcp, supervisor,
       # state-adapter, mcp, memory, task, roles, agent, ringbuf, collision-radar.
       - run: cargo test --workspace --locked
+      # Security-critical code that only compiles under a feature flag is otherwise NEVER
+      # type-checked in CI (a type error there ships undetected). Compile them explicitly:
+      #   daemon-spawn      = the daemon's PTY-ownership route/spawn/reaper + the coordinator gate
+      #   phase-b-mutations = the MCP mutation router (orchestrate/broadcast/handoff/send-input)
+      - name: Type-check feature-gated security code
+        run: |
+          cargo check -p agent-teams-daemon --features daemon-spawn --locked
+          cargo check -p agent-teams-mcp --features phase-b-mutations --locked
 
   app-crate:
     name: Tauri app crate (whisper-model gated)

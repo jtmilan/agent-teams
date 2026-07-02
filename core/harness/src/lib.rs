@@ -245,6 +245,29 @@ impl Harness {
     }
 }
 
+/// Whether this harness's CLI is VERIFIED to honor the POSIX `--` end-of-options
+/// marker — i.e. it treats everything AFTER `--` as positional, so a worker prompt
+/// that begins with `-`/`--` can be passed safely as a trailing positional instead
+/// of being mis-parsed as a flag.
+///
+/// CONSERVATIVELY `false` for EVERY harness today. No CLI (claude/cursor/codex/
+/// opencode/commandcode/cline/bash) has been live-verified to accept `--`, so the
+/// safe posture is to REJECT a `-`-leading prompt rather than risk a silent mis-parse
+/// that would drop the task. Flip a variant to `true` ONLY after live-verifying that
+/// its CLI honors `--` (a live-verify-owed follow-up). The match is CLOSED (no
+/// `_ =>`) so a new harness variant must take an explicit position here.
+pub fn supports_end_of_options(h: Harness) -> bool {
+    match h {
+        Harness::Claude
+        | Harness::Cursor
+        | Harness::Bash
+        | Harness::Codex
+        | Harness::CommandCode
+        | Harness::OpenCode
+        | Harness::Cline => false,
+    }
+}
+
 /// Build the per-worker PERMISSION CLI flags for an UNATTENDED delegate worker (Phase-16).
 /// Pure + total so it is unit-tested without spawning, exactly like [`session_args`]/[`mcp_args`].
 ///
@@ -644,6 +667,19 @@ mod tests {
                 d.state_blind, want,
                 "{h:?} state_blind must be {want} (wire {:?})",
                 d.wire
+            );
+        }
+    }
+
+    #[test]
+    fn end_of_options_unsupported_for_every_harness() {
+        // No CLI is live-verified to honor `--` yet → the conservative default is FALSE
+        // for every variant, so a `-`-leading worker prompt is REJECTED (never silently
+        // mis-parsed). Driven off all() so a new variant must take an explicit position.
+        for h in Harness::all() {
+            assert!(
+                !supports_end_of_options(h),
+                "{h:?} must default to NO `--` support (live-verify-owed)"
             );
         }
     }

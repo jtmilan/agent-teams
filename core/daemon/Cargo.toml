@@ -28,11 +28,12 @@ serde_json = "1"
 # FFI for launch_activate_socket (macOS launchd socket-activation, D45 / 08-T2).
 # Only used in `launch.rs` under `#[cfg(target_os = "macos")]`.
 libc = "0.2"
-# Q4 (feature `daemon-spawn` ONLY): the typed agent-role persona enum, used by
-# `RealSpawnExec` to map a wire `SpawnSpec.role` string into the supervisor `WorkspaceSpec`.
-# Optional so the DEFAULT + `cargo test` builds never link it (the role parse lives behind
-# the feature); pulled in by `daemon-spawn = ["dep:roles"]`.
-roles = { path = "../roles", optional = true }
+# The typed agent-role enum + the PURE coordinator-only socket gate (`coordinator_gate` +
+# `resolve_role_from_ancestry`). A HARD dep: the coordinator-parity gate runs in the BASE
+# build (SendInput/Focus are served WITHOUT the daemon-spawn feature), so the gate SSOT must
+# link unconditionally. `roles` is a tiny std-only leaf crate. Under `daemon-spawn` it is
+# ALSO used by `RealSpawnExec` to map a wire `SpawnSpec.role` into the supervisor spec.
+roles = { path = "../roles" }
 
 [features]
 # Q4 daemon-spawns-on-behalf (approach B). Compiled OUT by default (mirrors the app's
@@ -43,4 +44,4 @@ roles = { path = "../roles", optional = true }
 # `allow_mutations=true` AND `daemon_spawn_enabled=true` (both default OFF). Flip ON only
 # after the Q4 security review + AC-1 live-verify. The pure handler/validator logic +
 # its unit tests compile under `cfg(test)` so `cargo test` exercises them without this flag.
-daemon-spawn = ["dep:roles"]
+daemon-spawn = []
