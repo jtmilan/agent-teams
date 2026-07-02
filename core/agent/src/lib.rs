@@ -53,6 +53,12 @@
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Per-process monotonic counter making each atomic-write temp filename UNIQUE, so two
+/// writes to the SAME id (same pid, concurrent threads) never collide on one fixed
+/// `<id>.json.tmp` and tear each other's file. Mirrors `core/memory`'s `WRITE_NONCE`.
+static WRITE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// A persisted agent persona record.
 ///
@@ -201,14 +207,27 @@ fn ensure_agents_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Write one agent record to `path` with an **atomic rename**: serialize to JSON,
-/// write to `<path>.tmp`, then `fs::rename` to `<path>`. A crashed mid-write
-/// never leaves a partial file visible to concurrent readers.
+/// write to a UNIQUE temp in the same dir, then `fs::rename` to `<path>`. A crashed
+/// mid-write never leaves a partial file visible to concurrent readers.
+///
+/// The temp name is `.{id}.json.tmp.{pid}.{nonce}` (mirrors `core/memory`'s
+/// `write_note_atomic`): a fixed `<id>.json.tmp` would be TORN if two writers hit the
+/// SAME id concurrently (both open+truncate the one temp, interleave writes, then race
+/// to rename a corrupt file over the target). The per-write nonce makes each temp
+/// distinct, so writers never share a temp and each rename is atomic. The leading `.`
+/// + the non-`.json` extension keep it invisible to `list_agents`' `.json` filter.
 ///
 /// Does NOT validate `agent` fields — callers must call `validate_*` first.
 fn write_agent_atomic(path: &Path, agent: &Agent) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(agent)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
+    let nonce = WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{}.json.tmp.{}.{}",
+        agent.id,
+        std::process::id(),
+        nonce
+    ));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -217,7 +236,12 @@ fn write_agent_atomic(path: &Path, agent: &Agent) -> std::io::Result<()> {
     f.write_all(json.as_bytes())?;
     f.flush()?;
     drop(f); // ensure the file handle is closed before rename (Windows compat)
-    std::fs::rename(&tmp, path)
+             // Atomic same-filesystem replace. On error, clean up the unique temp we created.
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Create a new agent record. Validates `id`, `name`, and `persona_prompt` before
@@ -231,6 +255,17 @@ pub fn create_agent(state_root: &Path, agent: &Agent) -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     validate_persona_prompt(agent.persona_prompt.as_deref())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    // Enforce the documented cap (bounds inode growth from a create-loop; mirrors
+    // `core/task::MAX_TASKS`). `list_agents` tolerates a missing dir (returns empty), so
+    // this is a no-op on the first create. Checked BEFORE any directory/file write so a
+    // rejected create leaves the store untouched.
+    if list_agents(state_root).len() >= MAX_AGENTS {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("agent count cap reached (>= {MAX_AGENTS})"),
+        ));
+    }
 
     let dir = agents_dir(state_root).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "state_root has no parent")
@@ -750,5 +785,80 @@ mod tests {
                 .expect("surviving record must still be readable");
             assert_eq!(a.id, format!("agent-{i}"));
         }
+    }
+
+    // ─── Cap enforcement ──────────────────────────────────────────────────────
+
+    /// 21. `create_agent` enforces `MAX_AGENTS`: at the cap a further create fails
+    ///     with `InvalidInput` and writes NO new record (count stays at the cap).
+    #[test]
+    fn create_agent_enforces_max_agents_cap() {
+        let s = Scratch::new("cap");
+        for i in 0..MAX_AGENTS {
+            create_agent(
+                s.state_root(),
+                &Agent {
+                    created_at: i as u64,
+                    updated_at: i as u64,
+                    ..sample(&format!("agent-{i}"))
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(list_agents(s.state_root()).len(), MAX_AGENTS);
+
+        let err = create_agent(s.state_root(), &sample("one-too-many"))
+            .expect_err("create at the cap must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            list_agents(s.state_root()).len(),
+            MAX_AGENTS,
+            "a rejected create must not add a record"
+        );
+        assert!(
+            read_agent(s.state_root(), "one-too-many").is_none(),
+            "the rejected record must not be on disk"
+        );
+    }
+
+    // ─── Atomic unique-temp write ─────────────────────────────────────────────
+
+    /// 22. The atomic write uses a UNIQUE temp consumed by the rename: a create (and a
+    ///     subsequent same-id update) round-trips and leaves NO `.tmp` file behind.
+    #[test]
+    fn atomic_write_uses_unique_temp_and_leaves_none_behind() {
+        let s = Scratch::new("atomictmp");
+        create_agent(s.state_root(), &sample("atomic")).unwrap();
+        assert_eq!(
+            read_agent(s.state_root(), "atomic")
+                .expect("must read back")
+                .id,
+            "atomic"
+        );
+
+        // A second write to the SAME id (update) must also round-trip via a fresh temp.
+        update_agent(
+            s.state_root(),
+            &Agent {
+                updated_at: 2_000,
+                ..sample("atomic")
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_agent(s.state_root(), "atomic").unwrap().updated_at,
+            2_000
+        );
+
+        let dir = agents_dir(s.state_root()).unwrap();
+        let temps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(
+            temps.is_empty(),
+            "atomic rename must leave no temp file behind"
+        );
     }
 }

@@ -278,7 +278,7 @@ pub fn inject_cursor_role(
 /// Inject the agent-teams stdio MCP sidecar into a COMMANDCODE pane as a project-local
 /// `.mcp.json` at the worktree root — Command Code auto-discovers it (verified via
 /// `commandcode mcp list`). commandcode is STATE-BLIND (no hooks) but a first-class MCP
-/// CLIENT, so it reads the queue + the gated memory/task tools like cursor/codex
+/// CLIENT, so it reads the queue + the gated memory/task tools like cursor
 /// (D56/D60). Mirrors [`inject_mcp_config`]'s cursor branch — SAME schema, the
 /// `/bin/sh -c "exec '<path>'"` wrapper (commandcode, like cursor, would split a spaced
 /// bundle path), and the SAME provenance env block (STATE_DIR/PANE_ID/REPO_KEY/

@@ -1411,6 +1411,7 @@ diff --git a/k b/k
             crate::worker::WorkerSpec {
                 cmd: c,
                 prompt_via_stdin: true,
+                end_of_options_supported: false,
             }
         };
         let plan = || {
@@ -1642,6 +1643,7 @@ diff --git a/k b/k
             crate::worker::WorkerSpec {
                 cmd: c,
                 prompt_via_stdin: true,
+                end_of_options_supported: false,
             }
         };
         let plan = || {
@@ -1791,6 +1793,7 @@ diff --git a/k b/k
             crate::worker::WorkerSpec {
                 cmd: c,
                 prompt_via_stdin: true,
+                end_of_options_supported: false,
             }
         };
         let plan = || {
@@ -1872,6 +1875,7 @@ diff --git a/k b/k
             crate::worker::WorkerSpec {
                 cmd: c,
                 prompt_via_stdin: true,
+                end_of_options_supported: false,
             }
         };
         let plan = || {
@@ -1938,6 +1942,7 @@ diff --git a/k b/k
             crate::worker::WorkerSpec {
                 cmd: c,
                 prompt_via_stdin: false,
+                end_of_options_supported: false,
             }
         };
         let plan = || {
@@ -2014,6 +2019,7 @@ diff --git a/k b/k
             crate::worker::WorkerSpec {
                 cmd: c,
                 prompt_via_stdin: true,
+                end_of_options_supported: false,
             }
         };
         let plan = || {
@@ -2122,6 +2128,7 @@ diff --git a/k b/k
             crate::worker::WorkerSpec {
                 cmd: c,
                 prompt_via_stdin: true,
+                end_of_options_supported: false,
             }
         };
         let plan = || {

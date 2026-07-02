@@ -10,10 +10,14 @@
 //! is design Q4 — so this serves an EMPTY map today (every `ListLive` returns no ids
 //! until spawn-transfer lands).
 //!
-//! ⚠️ SECURITY (owed before flipping the opt-in): the app enforces a coordinator-only
-//! peer-pid gate on every mutating op; the daemon does NOT yet replicate it, so it must
-//! not face sidecars while `AGENT_TEAMS_DAEMON_LAUNCHAGENT` is enabled. See the
-//! codebase-review follow-up on daemon caller-role parity.
+//! ⚠️ SECURITY: the coordinator-only peer-pid gate parity LANDED in `server.rs`
+//! (`handle_request_line` runs `roles::coordinator_gate` on the socket-peer → owning-pane
+//! role for every mutating op — the same `op_requires_mutations` SSOT + FORBIDDEN
+//! message/code as the app's `gate_socket_request`, fail-closed). Still OWED before
+//! flipping the `AGENT_TEAMS_DAEMON_LAUNCHAGENT` opt-in: the LaunchAgent opt-in itself +
+//! the live PTY-ownership-transfer (Q4) security review. Note the gate resolves against the
+//! daemon's LIVE role-tagged pane map, which is EMPTY until PTY transfer lands — so today
+//! every mutating op fails closed (no coordinator pane to resolve to), which is correct.
 //!
 //! ## Launch posture (MF-F)
 //!

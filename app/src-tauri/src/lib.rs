@@ -463,8 +463,18 @@ fn is_trusted_repo(allowlist: &Path, repo: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Process-global lock serializing every trusted-repos.txt MUTATION (trust append vs untrust
+/// rewrite). Without it a `trust` append that lands after an `untrust` read is silently clobbered by
+/// untrust's rename, and two concurrent untrusts can leave a repo the user asked to remove still
+/// trusted (last-writer-wins). Tauri command handlers run on separate threads, so this is reachable.
+fn allowlist_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 /// Arm `repo` (idempotent — no-op if already trusted). Append-only, one canonical path per line.
 fn trust_repo(allowlist: &Path, repo: &Path) {
+    let _g = allowlist_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if is_trusted_repo(allowlist, repo) {
         return;
     }
@@ -494,16 +504,17 @@ fn read_trusted_repos(allowlist: &Path) -> Vec<String> {
 /// the file atomically-ish (temp + rename) so a concurrent reader never sees a torn allowlist. Only
 /// ever REDUCES trust, so it needs no confirm gate. Returns whether a line was actually removed.
 fn untrust_repo(allowlist: &Path, repo: &Path) -> std::io::Result<bool> {
+    let _g = allowlist_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let want = canon_repo(repo);
-    let kept: Vec<String> = read_trusted_repos(allowlist)
-        .into_iter()
-        .filter(|l| l != &want)
-        .collect();
+    let current = read_trusted_repos(allowlist);
+    let kept: Vec<String> = current.iter().filter(|l| *l != &want).cloned().collect();
     // Nothing there (or already absent) → don't touch the file.
-    if !allowlist.exists() || kept.len() == read_trusted_repos(allowlist).len() {
+    if !allowlist.exists() || kept.len() == current.len() {
         return Ok(false);
     }
-    let tmp = allowlist.with_extension("txt.tmp");
+    // pid-unique temp so two concurrent rewrites (if the lock is ever bypassed) can't collide.
+    let fname = allowlist.file_name().and_then(|s| s.to_str()).unwrap_or("trusted-repos.txt");
+    let tmp = allowlist.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
     let mut body = kept.join("\n");
     if !body.is_empty() {
         body.push('\n');
@@ -1202,6 +1213,23 @@ fn daemon_ahead_write(path: &std::path::Path, ids: &[String]) {
     }
 }
 
+/// Atomic whole-file write: temp sibling + `rename` over `path`, so a concurrent READER never sees
+/// a truncated/torn file. Used for the shared-read files a bare `std::fs::write` would leave in a
+/// half-written state during the truncate→write window — most importantly `mcp-config.json` (read
+/// fresh on every socket request; a torn parse → `unwrap_or_default()` → a spurious all-gates-OFF
+/// refusal) and `final.md` (now concurrently reachable via the threaded accept loop). The temp name
+/// carries the pid so a crashed prior process's temp can't collide with this rename.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmpfile");
+    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Add `id` to the write-ahead store (idempotent) under the RMW lock.
 fn daemon_ahead_add(state: &AppState, id: &str) {
     let _g = state.daemon_spawn_ahead_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1675,7 +1703,7 @@ fn mcp_http_set_enabled(state: tauri::State<AppState>, enabled: bool) -> Result<
     let path = mcp_config_path(&state.state_root)
         .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
     let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    write_atomic(&path, body.as_bytes()).map_err(|e| e.to_string())?;
     // On enable, make sure the at-rest secret exists (0600) so it's ready next launch.
     if enabled {
         ensure_http_token(&state.state_root).map_err(|e| e.to_string())?;
@@ -1697,7 +1725,7 @@ fn set_send_input_enabled(state: tauri::State<AppState>, enabled: bool) -> Resul
     let path = mcp_config_path(&state.state_root)
         .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
     let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    write_atomic(&path, body.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1829,15 +1857,21 @@ fn open_external(url: String) -> Result<(), String> {
 }
 
 /// Open a synthesized delegate result (`final.md` / `final.HELD.md`) in the user's default
-/// app — the "Open final" button on the Delegations completion card (P0.3). The path is
-/// BACKEND-supplied (the delegate run dir carried in the `delegate-run-result` event), never
-/// worker stdout, so a direct `open` spawn is safe. Always-compiled (no `delegate-live` gate):
-/// in a default build the event never fires, so nothing calls it.
-/// `.spawn()` (fire-and-forget), never `.status()` — don't block on `/usr/bin/open`.
+/// app — the "Open final" button on the Delegations card + the #274 "Reveal config file" buttons.
+/// Callers pass BACKEND-supplied paths (delegate run dir, `config_file_locations`), but this is a
+/// webview-invokable `open` sink, so it is VALIDATED like `open_external`: only an EXISTING non-flag
+/// file path (or http(s)://) — otherwise `open` can be steered (`-a <app>`, `x-man-page:`/`vnc:`
+/// scheme handlers). `.spawn()` (fire-and-forget), never `.status()`.
 #[tauri::command]
 fn reveal_path(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    let is_existing_file = !trimmed.starts_with('-') && std::path::Path::new(trimmed).exists();
+    if !(is_http || is_existing_file) {
+        return Err("reveal_path: only an existing file path (or http(s):// URL) is allowed".into());
+    }
     std::process::Command::new("open")
-        .arg(&path)
+        .arg(trimmed)
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -2404,7 +2438,9 @@ fn live_registry_write(
         workspaces,
     };
     if let Ok(json) = serde_json::to_string(&reg) {
-        let _ = std::fs::write(&path, json);
+        // Atomic: the sidecar/collision-radar read this file live; a torn read → the reader
+        // misses live panes. (#271 made the daemon writer atomic but left this app writer bare.)
+        let _ = write_atomic(&path, json.as_bytes());
     }
 }
 
@@ -5800,11 +5836,11 @@ fn our_euid() -> u32 {
 /// non-Coordinator role are refused. This is the hard half of "only the coordinator can
 /// broadcast/prompt": capability-by-role already withholds the team_broadcast TOOL from
 /// non-coordinator panes; this stops a worker that hand-rolls a raw socket client.
+// Thin wrapper over the shared pure gate in `core/roles` (single source of truth; the daemon uses
+// the same `roles::coordinator_gate` so the two can never drift). Behavior: Some(Coordinator)=>Ok,
+// everything else (incl. None) => Err — fail closed.
 fn coordinator_gate(caller_role: Option<roles::AgentRole>) -> Result<(), ()> {
-    match caller_role {
-        Some(roles::AgentRole::Coordinator) => Ok(()),
-        _ => Err(()),
-    }
+    roles::coordinator_gate(caller_role)
 }
 
 /// Read the connected peer's PID via `getsockopt(LOCAL_PEERPID)` (macOS). `None` on any
@@ -5871,28 +5907,15 @@ fn parent_pid(pid: u32) -> Option<u32> {
 /// shells `/bin/ps` per hop, and a cycling ancestry would otherwise re-shell it up to 32×.
 /// The `ps` MECHANISM itself is unchanged (a sysctl-based lookup is the deferred follow-up).
 #[cfg_attr(not(all(unix, target_os = "macos")), allow(dead_code))] // prod caller is macOS-only
+// Thin wrapper over the shared pure ancestry walk in `core/roles` (SSOT with the daemon). NOTE the
+// arg order differs: the shared fn is `(peer_pid, pid_roles, parent)`; this app-local order is kept
+// so existing call sites/tests are unchanged.
 fn resolve_caller_role_via_ancestry(
-    roles: &HashMap<u32, Option<roles::AgentRole>>,
+    pid_roles: &HashMap<u32, Option<roles::AgentRole>>,
     parent: impl Fn(u32) -> Option<u32>,
     peer_pid: u32,
 ) -> Option<roles::AgentRole> {
-    if roles.is_empty() {
-        return None;
-    }
-    let mut memo: HashMap<u32, Option<u32>> = HashMap::new();
-    let mut cur = peer_pid;
-    for _ in 0..32 {
-        if let Some(role) = roles.get(&cur) {
-            return *role;
-        }
-        let p = *memo.entry(cur).or_insert_with(|| parent(cur));
-        match p {
-            None => break,
-            Some(p) if p == cur || p == 0 => break, // defensive: no self/zero loop
-            Some(p) => cur = p,
-        }
-    }
-    None
+    roles::resolve_role_from_ancestry(peer_pid, pid_roles, parent)
 }
 
 /// Resolve the coordinator-only gate's CALLER role: snapshot {harness child pid → role} for
@@ -6259,7 +6282,9 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
     // Gather the dispatched per-pane prompts into the PRD (provenance, non-forgeable).
     let doc = with_planned_assignments(&dirp, doc);
     let write_path = dirp.join("final.md");
-    if let Err(e) = std::fs::write(&write_path, &doc) {
+    // Atomic: two Synthesize on the same run dir can now run concurrently (threaded accept loop,
+    // #271), so a bare write could interleave into a torn final.md.
+    if let Err(e) = write_atomic(&write_path, doc.as_bytes()) {
         return SocketResponse::err(response_code::BAD_REQUEST, format!("write final.md: {e}"));
     }
     let run_id = dirp
@@ -8373,7 +8398,7 @@ fn delegate_set_autonomy(state: tauri::State<AppState>, ceiling: u8) -> Result<(
     let path = mcp_config_path(&state.state_root)
         .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
     let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    write_atomic(&path, body.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -8417,17 +8442,25 @@ fn untrust_repo_cmd(state: tauri::State<AppState>, path: String) -> Result<bool,
 /// before calling this. Returns the canonical path that was armed.
 #[tauri::command]
 fn trust_repo_cmd(state: tauri::State<AppState>, path: String) -> Result<String, String> {
-    let raw = path.trim();
+    let canon = validate_trust_repo_path(&path)?;
+    trust_repo(&trusted_repos_path(&state.state_root), &canon);
+    Ok(canon.to_string_lossy().into_owned())
+}
+
+/// Validate a Settings "Add trusted repo" path: non-empty, canonicalizes to an existing directory
+/// that is (or is inside) a git work-tree. Canonicalize BEFORE the checks so a symlink can only arm
+/// its real git target, and the fully-resolved path is what gets stored (matching the controller's
+/// `git_root` check). Pure over the filesystem + git → unit-testable. Returns the canonical path.
+fn validate_trust_repo_path(raw: &str) -> Result<PathBuf, String> {
+    let raw = raw.trim();
     if raw.is_empty() {
         return Err("empty repo path".into());
     }
-    let p = Path::new(raw);
-    let canon = std::fs::canonicalize(p).map_err(|_| format!("path does not exist: {raw}"))?;
+    let canon =
+        std::fs::canonicalize(Path::new(raw)).map_err(|_| format!("path does not exist: {raw}"))?;
     if !canon.is_dir() {
         return Err(format!("not a directory: {raw}"));
     }
-    // Must resolve to a git work-tree (or be inside one) — matches the controller's own git_root
-    // requirement, so we never arm a path a worker could never actually run in.
     let inside_git = std::process::Command::new("git")
         .arg("-C")
         .arg(&canon)
@@ -8438,8 +8471,7 @@ fn trust_repo_cmd(state: tauri::State<AppState>, path: String) -> Result<String,
     if !inside_git {
         return Err(format!("not a git repository: {raw}"));
     }
-    trust_repo(&trusted_repos_path(&state.state_root), &canon);
-    Ok(canon.to_string_lossy().into_owned())
+    Ok(canon)
 }
 
 /// Absolute paths of the two config files the Settings UI can reveal/copy: the mcp-config.json gate
@@ -9754,12 +9786,11 @@ fn delegate_controller(
                 .arg(&pid_path_for_closure)
                 .arg(&spec.program);
             cmd.args(&spec.args);
-            if !spec.prompt_via_stdin {
-                // `--` ends option parsing BEFORE RunContext appends the trailing positional prompt (a
-                // task that begins with `-`/`--` would otherwise be misparsed as a flag by the
-                // commander.js/clap non-claude CLIs → no task). claude (prompt_via_stdin) is unaffected.
-                cmd.arg("--");
-            }
+            // NOTE: the `--`/leading-dash-prompt decision is now OWNED by RunContext::spawn_worker,
+            // gated on `end_of_options_supported` (below). We no longer blind-append `--` here — that
+            // over-emitted it to CLIs whose `--` support is unverified (commandcode ends in `-p`,
+            // cursor splits argv), which was itself a latent spawn-break. spawn_worker adds `--` only
+            // for a `-`-leading prompt on a harness that supports it, else rejects the prompt.
             // §9.2 structural push-denial — applied VERBATIM (ssh/askpass forced false + synthetic
             // identity + the GITHUB_TOKEN/GH_TOKEN/SSH_AUTH_SOCK scrub). PATH is owned by RunContext.
             let (git_sets, git_removes) = supervisor::worker_git_deny_env();
@@ -9769,7 +9800,11 @@ fn delegate_controller(
             for k in git_removes {
                 cmd.env_remove(k);
             }
-            flywheel::worker::WorkerSpec { cmd, prompt_via_stdin: spec.prompt_via_stdin }
+            flywheel::worker::WorkerSpec {
+                cmd,
+                prompt_via_stdin: spec.prompt_via_stdin,
+                end_of_options_supported: supervisor::supports_end_of_options(harness),
+            }
         };
         match ctx.spawn_worker(&d.id, build, Some(&wrapped), Some(log_path.clone())) {
             Ok(()) => {
@@ -12978,12 +13013,8 @@ struct CreateAgentPayload {
 /// failure or a duplicate id (`AlreadyExists`). NEVER spawns a Supervisor or
 /// PTY — this is a pure data write.
 ///
-/// # Registration note (steward)
-///
-/// This function body is complete but the command is NOT yet registered in
-/// `generate_handler![]` and the `agent-teams-agent` dep is NOT yet in
-/// `app/src-tauri/Cargo.toml` — both are returned in `steward_registrations`
-/// for the Wave-A fold.
+/// Registered in `generate_handler![]` (see `create_agent,` in the handler list) with the
+/// `agent-teams-agent` dep wired in `app/src-tauri/Cargo.toml` — the Wave-A steward fold landed.
 #[tauri::command]
 fn create_agent(
     state: tauri::State<AppState>,
@@ -14602,6 +14633,60 @@ mod integration_tests {
         assert!(is_trusted_repo(&allow, &b), "b still trusted");
 
         assert!(!untrust_repo(&allow, &a).unwrap(), "removing an absent repo is a no-op");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #274 Settings "Add trusted repo" validation: existing git work-tree accepted; a plain dir,
+    // a file, and a missing path all rejected (arming a non-repo grants nothing a worker can use).
+    #[test]
+    fn validate_trust_repo_path_requires_existing_git_worktree() {
+        let base = std::env::temp_dir().join(format!("at-vtrp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(validate_trust_repo_path("").is_err(), "empty rejected");
+        assert!(validate_trust_repo_path("   ").is_err(), "whitespace rejected");
+        let missing = base.join("nope");
+        assert!(validate_trust_repo_path(missing.to_str().unwrap()).is_err(), "missing path rejected");
+
+        let plain = base.join("plaindir");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(validate_trust_repo_path(plain.to_str().unwrap()).is_err(), "non-git dir rejected");
+
+        let file = base.join("f.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(validate_trust_repo_path(file.to_str().unwrap()).is_err(), "file rejected");
+
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ok = std::process::Command::new("git").arg("-C").arg(&repo).arg("init").arg("-q").status();
+        if ok.map(|s| s.success()).unwrap_or(false) {
+            let got = validate_trust_repo_path(repo.to_str().unwrap());
+            assert!(got.is_ok(), "git work-tree accepted, got {got:?}");
+            // canonical path returned (symlink/.. resolved)
+            assert_eq!(got.unwrap(), std::fs::canonicalize(&repo).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // write_atomic replaces the file via temp+rename, so a reader never sees a torn file.
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp() {
+        let base = std::env::temp_dir().join(format!("at-wa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("cfg.json");
+        write_atomic(&path, b"first").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        write_atomic(&path, b"second-longer-content").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second-longer-content");
+        // no stray temp sibling left behind
+        let strays: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "no .tmp left, found {strays:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -16941,6 +17026,26 @@ mod socket_seam_tests {
                 SocketRequest::Close { id: "w".into() },
             ]
         }
+        // Exhaustiveness guard: a NEW SocketRequest variant that isn't added to `every_op()` (and
+        // thus escapes this whole security-gate table) is a COMPILE error here — the match has no
+        // `_` arm. The count assert ties `every_op` to the variant total so the two can't drift.
+        fn _all_variants_covered(r: &SocketRequest) {
+            match r {
+                SocketRequest::SendInput { .. }
+                | SocketRequest::Focus { .. }
+                | SocketRequest::Orchestrate { .. }
+                | SocketRequest::Broadcast { .. }
+                | SocketRequest::Handoff { .. }
+                | SocketRequest::Synthesize { .. }
+                | SocketRequest::Delegate { .. }
+                | SocketRequest::ListLive
+                | SocketRequest::Attach { .. }
+                | SocketRequest::Detach { .. }
+                | SocketRequest::Spawn { .. }
+                | SocketRequest::Close { .. } => {}
+            }
+        }
+        assert_eq!(every_op().len(), 12, "every_op() must enumerate every SocketRequest variant");
         let roles_matrix: [Option<roles::AgentRole>; 3] = [
             None,                                 // unresolved caller (external client)
             Some(roles::AgentRole::Builder),      // a tracked but non-coordinator pane

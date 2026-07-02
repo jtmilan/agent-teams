@@ -182,10 +182,31 @@ impl RunContext {
         let crate::worker::WorkerSpec {
             mut cmd,
             prompt_via_stdin,
+            end_of_options_supported,
         } = build(&wt.cwd);
         if !prompt_via_stdin {
             if let Some(p) = prompt_stdin {
-                cmd.arg(p);
+                if p.starts_with('-') {
+                    // A prompt that begins with `-`/`--` would be mis-parsed as a flag by the
+                    // non-claude CLIs (commander.js/clap) → the task is silently dropped. Only pass
+                    // it positionally behind a `--` end-of-options marker when the harness is
+                    // live-verified to honor `--`; otherwise REJECT (no harness is verified today).
+                    if end_of_options_supported {
+                        cmd.arg("--");
+                        cmd.arg(p);
+                    } else {
+                        // Same cleanup as the spawn-fail path below: remove the worktree + branch and
+                        // unrecord the manifest so a rejected spawn leaves no orphan for the sweep.
+                        let _ = remove_worktree(&wt.git_root, wid, &wt.root);
+                        self.unrecord_manifest(&wt.root);
+                        return Err(format!(
+                            "prompt begins with '-' and harness has no verified end-of-options marker (would be mis-parsed as a flag): {:?}",
+                            p.chars().take(48).collect::<String>()
+                        ));
+                    }
+                } else {
+                    cmd.arg(p);
+                }
             }
         }
 
@@ -565,6 +586,7 @@ mod tests {
                 |_wt| crate::worker::WorkerSpec {
                     cmd,
                     prompt_via_stdin: true,
+                    end_of_options_supported: false,
                 },
                 None,
                 None,
@@ -630,6 +652,7 @@ mod tests {
                 |_wt| crate::worker::WorkerSpec {
                     cmd,
                     prompt_via_stdin: true,
+                    end_of_options_supported: false,
                 },
                 None,
                 None,
@@ -665,6 +688,7 @@ mod tests {
                 |_wt| crate::worker::WorkerSpec {
                     cmd,
                     prompt_via_stdin: true,
+                    end_of_options_supported: false,
                 },
                 None,
                 None,
@@ -709,6 +733,7 @@ mod tests {
                 |_wt| crate::worker::WorkerSpec {
                     cmd,
                     prompt_via_stdin: true,
+                    end_of_options_supported: false,
                 },
                 None,
                 None,
@@ -748,6 +773,7 @@ mod tests {
                 |_wt| crate::worker::WorkerSpec {
                     cmd,
                     prompt_via_stdin: true,
+                    end_of_options_supported: false,
                 },
                 None,
                 None,
@@ -775,6 +801,51 @@ mod tests {
             );
         }
         assert!(!wt_path.exists(), "Drop cleaned the worktree");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    // A positional-delivery worker (`prompt_via_stdin: false`) with a `-`-leading prompt and a
+    // harness that does NOT support `--` (end_of_options_supported: false — the default for every
+    // harness today) must be REJECTED, and the rejection must clean up like the spawn-fail path:
+    // no leftover worktree dir and no manifest entry for it.
+    #[test]
+    fn spawn_worker_rejects_dash_prompt_without_end_of_options_support() {
+        let repo = temp_git_repo();
+        let wid = "wdash";
+        let wt_path = repo.join(".agent-teams-worktrees").join(wid);
+        let manifest = repo.join(".agent-teams-worktrees").join("runDash.manifest");
+        {
+            let mut ctx = RunContext::new("runDash", &repo, Box::new(StderrEmitter));
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "true"]);
+            let res = ctx.spawn_worker(
+                wid,
+                |_wt| crate::worker::WorkerSpec {
+                    cmd,
+                    prompt_via_stdin: false, // positional delivery → the `-` prompt would be a flag
+                    end_of_options_supported: false, // no harness is verified for `--`
+                },
+                Some("--dangerously-do-a-thing"),
+                None,
+            );
+            assert!(
+                res.is_err(),
+                "a '-'-leading prompt must be rejected when `--` is unverified"
+            );
+            // Cleanup ran: the worktree dir was removed and the manifest carries no entry for it.
+            assert!(!wt_path.exists(), "rejection removed the worktree dir");
+            if let Ok(body) = std::fs::read_to_string(&manifest) {
+                assert!(
+                    !body.contains(wt_path.to_string_lossy().as_ref()),
+                    "rejection unrecorded the worktree from the manifest"
+                );
+            }
+            // No live worker was registered → nothing for Drop to reap.
+            assert!(
+                ctx.worktree_of(wid).is_none(),
+                "no worker registered after a rejected spawn"
+            );
+        }
         let _ = std::fs::remove_dir_all(&repo);
     }
 

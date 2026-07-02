@@ -23,8 +23,8 @@ use std::thread;
 // supervisor and the agent-teams-cli share ONE source). Re-export it so the supervisor's public
 // API is unchanged and every internal `Harness::…` / `worker_spawn(…)` reference still resolves.
 pub use harness::{
-    effective_write_mode, worker_args, worker_git_deny_env, worker_spawn, Harness,
-    HarnessDescriptor, WorkerSpawn,
+    effective_write_mode, supports_end_of_options, worker_args, worker_git_deny_env, worker_spawn,
+    Harness, HarnessDescriptor, WorkerSpawn,
 };
 
 // 08 Sub-build 3 / slice 3: the per-pane output subscriber registry — the
@@ -1063,8 +1063,9 @@ impl Supervisor {
         // commandcode is state-blind (no InjectHarness, so it skips the block above) but
         // a first-class MCP CLIENT: write its project-local `.mcp.json` at the pane cwd
         // (auto-discovered) so it reads the queue + the gated memory/task tools like
-        // cursor/codex (D56/D60). SEPARATE from hook injection (codex proved a state-blind
-        // harness still gets MCP). Best-effort — a write failure degrades to "no MCP in
+        // cursor (D56/D60). SEPARATE from hook injection: a state-blind harness can still be
+        // a first-class MCP client via a project-local `.mcp.json` — commandcode is the ONLY
+        // one wired today; codex/opencode get NO agent-teams MCP (deferred). Best-effort — a write failure degrades to "no MCP in
         // the pane", never a failed spawn (parity with the inject block above, AC-6).
         // Gated on `!is_worker` to mirror the inject_mcp_config gate above (PR #137 —
         // autonomous workers skip the sidecar); commandcode panes are never workers
