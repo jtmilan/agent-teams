@@ -512,6 +512,37 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn all_lists_each_variant_exactly_once() {
+        // `all()` is a hand-written array; `descriptor()`/`worker_spawn()` are exhaustive
+        // matches (a new variant is a compile error THERE), but nothing forces a new variant
+        // into `all()` — and the table-driven parse/catalog/round-trip tests iterate `all()`,
+        // so a forgotten entry silently under-tests it. The `tag` match below is exhaustive:
+        // a new variant is a compile error here, and the count assert proves `all()` carries
+        // each variant exactly once (nothing dropped or duplicated).
+        fn tag(h: Harness) -> usize {
+            match h {
+                Harness::Claude => 0,
+                Harness::Cursor => 1,
+                Harness::Bash => 2,
+                Harness::Codex => 3,
+                Harness::CommandCode => 4,
+                Harness::OpenCode => 5,
+                Harness::Cline => 6,
+            }
+        }
+        let all = Harness::all();
+        assert_eq!(all.len(), 7, "all() size must equal the Harness variant count");
+        let mut seen = [0u32; 7];
+        for h in all {
+            seen[tag(h)] += 1;
+        }
+        assert!(
+            seen.iter().all(|&c| c == 1),
+            "all() must contain each Harness variant exactly once: {seen:?}"
+        );
+    }
+
+    #[test]
     fn from_wire_round_trips_every_variant_and_rejects_unknown() {
         // Inverse of descriptor().wire for every variant — the Q4 daemon's harness
         // validator. A new variant is covered automatically (driven off all()).

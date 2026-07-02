@@ -1,10 +1,19 @@
 //! `agent-teams-daemon` binary — Phase 08 Sub-build 3 (slice 2).
 //!
-//! GATED OFF: this binary is built but NOT bundled or launched in production (it is
-//! not in `tauri.conf` `externalBin`). It exists so the daemon socket SERVER compiles
-//! + tests, and so the launch posture is real. PTY-ownership transfer (how live panes
-//! get INTO the daemon's [`DaemonSups`]) is design Q4, deferred — so this serves an
-//! EMPTY map today (every `ListLive` returns no ids until spawn-transfer lands).
+//! GATED OFF (bundled-but-inert): as of 08-T9 this binary IS bundled (it is in
+//! `tauri.conf` `externalBin`), but it is NEVER launched by a default install — its
+//! launchd LaunchAgent registration is gated behind an explicit opt-in
+//! (`AGENT_TEAMS_DAEMON_LAUNCHAGENT=1`, see `scripts/install-app.sh`); without it there
+//! is no plist, no bootstrap, no socket bind, so the app remains the sole socket owner.
+//! The binary exists so the daemon socket SERVER compiles + tests and the launch posture
+//! is real. PTY-ownership transfer (how live panes get INTO the daemon's [`DaemonSups`])
+//! is design Q4 — so this serves an EMPTY map today (every `ListLive` returns no ids
+//! until spawn-transfer lands).
+//!
+//! ⚠️ SECURITY (owed before flipping the opt-in): the app enforces a coordinator-only
+//! peer-pid gate on every mutating op; the daemon does NOT yet replicate it, so it must
+//! not face sidecars while `AGENT_TEAMS_DAEMON_LAUNCHAGENT` is enabled. See the
+//! codebase-review follow-up on daemon caller-role parity.
 //!
 //! ## Launch posture (MF-F)
 //!

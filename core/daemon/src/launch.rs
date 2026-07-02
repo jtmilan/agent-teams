@@ -64,10 +64,10 @@ pub trait LaunchMechanism {
     /// Short stable name for logs / diagnostics (`"launchd"` | `"double-fork"`).
     fn name(&self) -> &'static str;
 
-    /// Obtain the daemon's listening socket. GATED: the concrete bodies are
-    /// `todo!()` until the launch checkpoint is resolved (see the module doc). The
-    /// `state_root` is taken so the double-fork impl can derive
-    /// [`agent_teams_core::socket_path`] when it lands.
+    /// Obtain the daemon's listening socket. Both concrete bodies are implemented:
+    /// [`LaunchdSocketActivation`] adopts the socket-activation fd via
+    /// `launch_activate_socket(3)`, and [`DoubleFork`] self-binds at
+    /// [`agent_teams_core::socket_path`] derived from `state_root`.
     fn acquire_listener(&self, state_root: &Path) -> std::io::Result<UnixListener>;
 }
 

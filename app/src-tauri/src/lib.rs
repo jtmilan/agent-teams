@@ -719,13 +719,24 @@ fn read_runs(path: &std::path::Path) -> Vec<RunRecord> {
 /// array; callers choose how to treat None (bridge_ready → empty rows; bridge_synthesize
 /// → `*.md` glob fallback). Non-string `panes` entries are dropped. SSOT for the parse
 /// the two readers previously duplicated inline.
+///
+/// Every id is validated with [`agent_teams_core::validate_spawn_id`] (only `[A-Za-z0-9_-]`)
+/// and non-conforming ids are DROPPED. Over the socket the manifest is caller-supplied
+/// (`Synthesize{dir}`), and consumers `join("{id}.md")` — an absolute or `..`-bearing id
+/// would otherwise escape the run dir (arbitrary same-user `*.md` read → exfil). Legit
+/// dispatched pane ids already satisfy this contract (it's the same one `add_worktree`/the
+/// registry key on), so filtering here is a no-op for real runs and closes the traversal.
 fn read_manifest_panes(dir: &std::path::Path) -> Option<Vec<String>> {
     std::fs::read_to_string(dir.join("manifest.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| {
             v.get("panes").and_then(|p| p.as_array()).map(|a| {
-                a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| agent_teams_core::validate_spawn_id(s))
+                    .map(|s| s.to_string())
+                    .collect()
             })
         })
 }
@@ -1711,7 +1722,12 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
                 return Err("workspace is no longer alive".into());
             }
             match data.strip_suffix(b"\r") {
-                Some(body) if harness_needs_split_submit(sup.harness) => {
+                // Only split when there's an actual BODY to let the coalescer flush. A bare
+                // `\r` (interactive Enter, or a programmatic lone-`\r` submit) has nothing to
+                // coalesce, so it takes the fast `_` arm — a direct single write of the `\r`,
+                // no settle sleep. This is the common typing path; splitting it would sleep
+                // the (sync, main-thread) command 100-200ms per Enter for zero benefit.
+                Some(body) if !body.is_empty() && harness_needs_split_submit(sup.harness) => {
                     sup.write(body).map_err(|e| e.to_string())?;
                     Ok(Some((sup.harness, body.len())))
                 }
@@ -3074,6 +3090,40 @@ fn contain_in_bridge_readable(path: &std::path::Path) -> Result<PathBuf, String>
         }
     }
     Err("path not under an allowed bridge run directory".into())
+}
+
+/// Directory analogue of [`contain_in_bridge_readable`] for a Bridge *run dir* (`Synthesize`).
+/// The socket `Synthesize{dir}` is caller-supplied and the handler WRITES `final.md` into it
+/// (plus reads `<id>.md` under it), so an unconfined `dir` is an arbitrary-write / read-base
+/// primitive. Accepts only a canonicalized directory that is EITHER under the App-Support
+/// `agent-teams-bridge/` base OR a `<repo>/bridge/<run>` dir whose run segment is its own
+/// `sanitize_run_label` (same allow-set as the read path). Pure → unit-testable on a tempdir.
+fn contain_in_bridge_dir(dir: &std::path::Path) -> Result<PathBuf, String> {
+    let canon = dir
+        .canonicalize()
+        .map_err(|e| format!("run dir not accessible: {e}"))?;
+    if !canon.is_dir() {
+        return Err("run path is not a directory".into());
+    }
+    if let Some(base) = default_state_root()
+        .parent()
+        .map(|p| p.join("agent-teams-bridge"))
+    {
+        if let Ok(b) = base.canonicalize() {
+            if canon.starts_with(&b) {
+                return Ok(canon);
+            }
+        }
+    }
+    // `<repo>/bridge/<run>` shape: immediate parent named `bridge`, run seg == its sanitized form.
+    let parent = canon.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    let run = canon.file_name().and_then(|n| n.to_str());
+    if let (Some("bridge"), Some(run)) = (parent, run) {
+        if !run.is_empty() && run == sanitize_run_label(run) {
+            return Ok(canon);
+        }
+    }
+    Err("run dir not under an allowed bridge directory".into())
 }
 
 /// READ-ONLY: the changed-file list for a pane's worktree (`git status --porcelain`).
@@ -5782,7 +5832,13 @@ fn socket_handoff(app: &tauri::AppHandle, from: &str, to: &str, instruction: &st
 /// claude passes — the synthesis plus the independent two-pass conflict adversary when a run
 /// has cross-pane conflicts — so a conflict-bearing fan-in is never aborted by the read-wait.
 fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketResponse {
-    let dirp = PathBuf::from(dir);
+    // `dir` is caller-supplied over the socket and this handler WRITES `final.md` into it and
+    // reads `<id>.md` under it — confine it to an allowed Bridge run dir before any fs access so
+    // it can't become an arbitrary-write / read-base primitive (mirrors the read path's guard).
+    let dirp = match contain_in_bridge_dir(std::path::Path::new(dir)) {
+        Ok(p) => p,
+        Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, format!("{e}: {dir}")),
+    };
     // manifest is the authoritative dispatched-id set; absent ⇒ this isn't a run dir.
     let Some(ids) = read_manifest_panes(&dirp) else {
         return SocketResponse::err(
@@ -15067,6 +15123,42 @@ mod synth_timeout_tests {
             read_manifest_panes(&dir_with("mixed", Some(r#"{"panes":["a",2,"b"]}"#))),
             Some(vec!["a".to_string(), "b".to_string()])
         );
+        // SECURITY: ids failing validate_spawn_id (path separators / `..` / abs paths) are
+        // DROPPED so a consumer's `join("{id}.md")` can never escape the run dir. A legit pane
+        // id (`ws1x0-p0`) survives; the traversal ids do not.
+        assert_eq!(
+            read_manifest_panes(&dir_with(
+                "traversal",
+                Some(r#"{"panes":["ws1x0-p0","../../etc/passwd","/abs/secret",".hidden","a/b"]}"#)
+            )),
+            Some(vec!["ws1x0-p0".to_string()])
+        );
+    }
+
+    // SECURITY: the Synthesize run-dir confinement. Accepts a `<repo>/bridge/<run>` dir whose
+    // run seg is its own sanitize_run_label; rejects a dir outside any bridge base and a
+    // `..`-traversal that resolves outside. (The App-Support base is covered implicitly; here
+    // we assert the repo-shape allow + the reject paths that matter.)
+    #[test]
+    fn contain_in_bridge_dir_confines_synthesize_run_dir() {
+        let base = fresh_dir("cbd");
+        // Legit: <base>/bridge/<run>
+        let ok = base.join("bridge").join("2026-06-27-101010");
+        std::fs::create_dir_all(&ok).unwrap();
+        assert!(contain_in_bridge_dir(&ok).is_ok(), "legit <repo>/bridge/<run> must pass");
+        // Reject: a directory NOT under any bridge/ dir.
+        let outside = base.join("not-bridge").join("run");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(contain_in_bridge_dir(&outside).is_err(), "non-bridge dir must be refused");
+        // Reject: parent is `bridge` but a `..` escapes on canonicalize (resolves to base, whose
+        // parent is not `bridge`).
+        let escape = ok.join("..").join("..");
+        assert!(
+            contain_in_bridge_dir(&escape).is_err(),
+            "a `..` that climbs out of bridge/<run> must be refused"
+        );
+        // Reject: a non-existent dir (canonicalize fails → not accessible).
+        assert!(contain_in_bridge_dir(&base.join("bridge").join("nope")).is_err());
     }
 
 

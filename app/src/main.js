@@ -561,7 +561,10 @@ function ensureSession(id) {
     // pane: "[<35;28;24M…]11;rgb:0a0a/…"). Replies belong ONLY to the pane whose app
     // asked. Arrow/function keys (\x1b[A, \x1bOP, …) don't match and still fan out.
     if (broadcast && /^(?:\x1b\[<|\x1b\[[IO]$|\x1b\])/.test(d)) {
-      invoke("send_input", { id, data: d }); // reply traffic → the focused pane only
+      // reply traffic → the focused pane only. Catch a dead-pane reject so a keystroke to a
+      // just-died PTY marks it dead (D30) now instead of surfacing as an unhandled rejection
+      // and lagging until the next poll (mirrors the broadcast branch below).
+      invoke("send_input", { id, data: d }).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([id]); });
       return;
     }
     if (broadcast) {
@@ -571,7 +574,9 @@ function ensureSession(id) {
         invoke("send_input", { id: pid, data: d }).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([pid]); });
       }
     } else {
-      invoke("send_input", { id, data: d });
+      // Single-pane keystroke. Catch a dead-pane reject → mark dead (D30) immediately rather
+      // than lose the keystroke to an unhandled rejection and lag the red dot until the poll.
+      invoke("send_input", { id, data: d }).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([id]); });
     }
   });
   // consumed = absolute BYTE cursor for read_output_delta (CONTRACT seam 1) — seeded 0
@@ -1625,6 +1630,14 @@ function buildRailRow(r) {
   const qmeta = document.createElement("span"); qmeta.className = "qmeta";
   li.append(mark, qid, qmeta);
   li.onclick = () => setActive(r.id);
+  // Keyboard-operable: the "who needs you" rows carry onclick but were mouse-only. Make each an
+  // Enter/Space-activatable button so a keyboard user can select any queue entry (not just the
+  // top pick via Cmd+Shift+J).
+  li.tabIndex = 0;
+  li.setAttribute("role", "button");
+  li.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setActive(r.id); }
+  });
   updateRailRow(li, r);
   return li;
 }
@@ -3410,6 +3423,14 @@ function buildWsRow(wsId) {
   // per-tick rebuild made the closure fresh for free; reconcile must read at click time).
   li.onclick = () => { const w = workspaces[wsId]; if (w) (w.dormant ? reopenWorkspace(wsId) : setActiveWs(wsId)); };
   li.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openWorkspaceMenu(wsId, e.clientX, e.clientY); });
+  // Keyboard-operable: the row was mouse-only (onclick + dblclick-rename + right-click menu).
+  // Enter/Space activates it (open dormant / select); F2 renames (matches the title hint).
+  li.tabIndex = 0;
+  li.setAttribute("role", "button");
+  li.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); li.onclick(); }
+    else if (e.key === "F2") { e.preventDefault(); beginWorkspaceRename(wsId, name, li); }
+  });
   const rec = { li, dot, name, badge, close };
   wsNodes.set(wsId, rec);
   return rec;
@@ -3427,6 +3448,13 @@ function updateWsRow(rec, wsId, needIds, errIds) {
   rec.li.className = "wsrow" + (wsId === activeWs ? " active" : "") + (ws.dormant ? " dormant" : "");
   // dot precedence: dormant → muted, dead/errored → red, needs-you → amber, else identity color
   rec.dot.style.background = ws.dormant ? "var(--muted)" : dead ? "var(--danger)" : needs ? "var(--need)" : errored ? "var(--danger)" : ws.color;
+  // WCAG 1.4.1: the dot's meaning is otherwise color-only (dead/needs/error all differ by hue).
+  // Expose a redundant text cue (screen-reader announced + hover tooltip) so the state isn't
+  // conveyed by color alone. (A per-state glyph/shape is a follow-up CSS change.)
+  const dotState = ws.dormant ? "dormant" : dead ? "dead" : needs ? "needs you" : errored ? "error" : "active";
+  rec.dot.setAttribute("role", "img");
+  rec.dot.setAttribute("aria-label", `status: ${dotState}`);
+  rec.dot.title = dotState;
   if (rec.name.textContent !== ws.name) rec.name.textContent = ws.name;
   rec.name.title = (ws.dormant ? `${ws.name} — click to reopen (${ws.repo})` : ws.repo) + "  ·  right-click for actions · F2 to rename";
   const badgeText = String(ws.dormant ? ws.count : ws.paneIds.length);

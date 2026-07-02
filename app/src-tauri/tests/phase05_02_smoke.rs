@@ -98,18 +98,21 @@ fn ac3_fanin_reads_agent_markdown_and_writes_final_markdown() {
         rs.contains(r#"file_name().and_then(|x| x.to_str()) != Some("final.md")"#),
         "bridge_synthesize must not feed a previous final.md back into synthesis"
     );
-    // 07-06 / D57: the hardcoded `final.md` write was replaced by the verdict-gated
-    // `route_synthesis` (Pass → final.md; Hold/Reject → final.HELD.md). The synthesized
-    // doc is still written from bridge_synthesize — now via the routed (write_path, body).
+    // P1 consolidation (supersedes the old inline `route_synthesis`): the hardcoded `final.md`
+    // write was lifted into the ONE shared `synthesize_core` (core/flywheel), which owns the
+    // verdict-gated write (Pass → final.md; Hold/Reject → final.HELD.md). bridge_synthesize now
+    // routes through it rather than writing inline.
     assert!(
-        rs.contains("route_synthesis(verdict, &result, &held_reason, dirp)")
-            && rs.contains("std::fs::write(&write_path, &body)"),
-        "bridge_synthesize must write the synthesized doc via the verdict-routed route_synthesis"
+        rs.contains("synthesize_core(") && rs.contains(r#"BridgeVerdict::Pass => ("pass", "PASS")"#),
+        "fan-in must route through the shared synthesize_core with a Pass verdict projection"
     );
-    // route_synthesis still guarantees the Pass path lands at final.md.
+    // The Pass→final.md / Reject→final.HELD.md routing stays behaviorally covered (the write moved
+    // to synthesize_core, so this asserts the coverage still lives in the app crate rather than a
+    // now-deleted inline string).
     assert!(
-        rs.contains(r#"BridgeVerdict::Pass => (dir.join("final.md"), doc.to_string())"#),
-        "route_synthesis must write final.md on a Pass verdict"
+        rs.contains(r#"run.join("final.md"), "Pass routes to final.md""#)
+            && rs.contains(r#"run2.join("final.HELD.md"), "Reject routes to final.HELD.md""#),
+        "synthesize_core's verdict routing (Pass→final.md, Reject→final.HELD.md) must stay covered"
     );
 }
 

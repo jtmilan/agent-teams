@@ -163,12 +163,15 @@ pub(crate) fn handle_split_write<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, d
             return Err("workspace is no longer alive".to_string());
         }
         match data.strip_suffix(b"\r") {
-            // split-submit harness with a trailing \r → write the body now, defer the \r.
-            Some(body) if harness_needs_split_submit(sup.harness_wire()) => {
+            // split-submit harness with a trailing \r AND a non-empty body → write the body
+            // now, defer the \r. A bare `\r` (empty body) has nothing to coalesce, so it falls
+            // to the fast `_` arm: a single direct write, no settle sleep (mirrors the GUI
+            // `write_to_pane` fast path — avoids a pointless per-Enter stall).
+            Some(body) if !body.is_empty() && harness_needs_split_submit(sup.harness_wire()) => {
                 sup.write(body).map_err(|e| e.to_string())?;
                 Ok(Some((sup.harness_wire(), body.len())))
             }
-            // bash, or no trailing \r → single write, no defer.
+            // bash, no trailing \r, or a bare \r → single write, no defer.
             _ => {
                 sup.write(data).map_err(|e| e.to_string())?;
                 Ok(None)

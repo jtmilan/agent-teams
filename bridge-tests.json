@@ -1,5 +1,5 @@
 {
-  "_note": "Authoritative test gate for Bridge / Delegate / Flywheel fan-in (resolve_test_manifests reads only .manifests; this key is ignored). Scoped to MODEL-FREE core/* crates: a fresh integration `git worktree add` lacks the gitignored app/src-tauri/models/ggml-tiny.en.bin, so testing the app crate fails to BUILD -> false REJECT. core/daemon is excluded (acquire_listener is a stub todo!()).",
+  "_note": "Authoritative test gate for Bridge / Delegate / Flywheel fan-in (resolve_test_manifests reads only .manifests; this key is ignored). Scoped to MODEL-FREE crates: a fresh integration `git worktree add` lacks the gitignored app/src-tauri/models/ggml-tiny.en.bin, so testing the APP crate fails to BUILD -> false REJECT, and the app crate stays out of this gate. core/daemon, core/harness, core/flywheel, and agent-teams-mcp ARE model-free and DO build+test in a fresh worktree (daemon tests use DevBind doubles; the only todo!() is LaunchdSocketActivation::acquire_listener, a launchd-runtime path never hit by a test), so they are gated here — they carry the most dangerous behavior (Spawn/Close, worker_spawn argv, synthesize/apply) and a regression there must not ship green.",
   "manifests": [
     "core/ringbuf/Cargo.toml",
     "core/mcp/Cargo.toml",
@@ -7,6 +7,10 @@
     "core/memory/Cargo.toml",
     "core/roles/Cargo.toml",
     "core/state-adapter/Cargo.toml",
-    "core/supervisor/Cargo.toml"
+    "core/supervisor/Cargo.toml",
+    "core/daemon/Cargo.toml",
+    "core/harness/Cargo.toml",
+    "core/flywheel/Cargo.toml",
+    "agent-teams-mcp/Cargo.toml"
   ]
 }

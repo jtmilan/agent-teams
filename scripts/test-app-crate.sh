@@ -46,4 +46,13 @@ if ! model_present; then
 fi
 
 echo "==> gate: cargo test --manifest-path $MANIFEST"
-exec "$CARGO" test --manifest-path "$MANIFEST" "$@"
+"$CARGO" test --manifest-path "$MANIFEST" "$@"
+
+# The autonomous-controller spine (`loop_iteration`, the dispatch loop, the live
+# `socket_delegate` body — ~30 `#[cfg(feature = "delegate-live")]` sites) is COMPILED OUT of
+# the default build/test. Only `install-app.sh -f delegate-live` compiles it, and that is a
+# build with no tests — so a compile error or type mismatch in the live controller would ship
+# undetected by every automated gate. Type-check it here (fast; no model beyond the one already
+# gated above). This closes review finding "delegate-live never type-checked".
+echo "==> gate: cargo check --manifest-path $MANIFEST --features delegate-live (compiled-out controller spine)"
+exec "$CARGO" check --manifest-path "$MANIFEST" --features delegate-live
