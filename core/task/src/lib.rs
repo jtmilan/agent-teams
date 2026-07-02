@@ -133,7 +133,14 @@ pub fn write_tasks(path: &Path, tasks: &[Task]) -> std::io::Result<()> {
         body.push_str(&serde_json::to_string(t).unwrap_or_default());
         body.push('\n');
     }
-    std::fs::write(path, body)
+    // ATOMIC REPLACE (tmp + rename): a bare in-place `fs::write` truncates first, so a
+    // concurrent reader (another sidecar / the app's board poll) could observe an empty
+    // or half-written store. `rename(2)` is atomic on the same volume.
+    let mut tmp_os = path.as_os_str().to_owned();
+    tmp_os.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Insert-or-update one task: read the current set, replace the entry with the
@@ -468,8 +475,7 @@ pub fn create_task(
     by: Actor,
     at: u64,
 ) -> std::io::Result<()> {
-    validate_title(title)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    validate_title(title).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     append_transition(
         log_path,
         &Transition {
@@ -608,8 +614,16 @@ mod tests {
         upsert_task(&path, &sample("x", Column::Doing, 0)).unwrap();
 
         let back = read_tasks(&path);
-        assert_eq!(back.len(), 1, "upsert must rewrite, not append a duplicate id");
-        assert_eq!(back[0].column, Column::Doing, "column must reflect the mutation");
+        assert_eq!(
+            back.len(),
+            1,
+            "upsert must rewrite, not append a duplicate id"
+        );
+        assert_eq!(
+            back[0].column,
+            Column::Doing,
+            "column must reflect the mutation"
+        );
     }
 
     /// 4. The path is a sibling of `state_root`; no parent → `None`
@@ -668,10 +682,19 @@ mod tests {
             }
         }
         // Named PLAN cases (explicit, in case the table above is ever edited):
-        assert!(!valid_transition(Created, Done), "Created→Done must be illegal");
-        assert!(valid_transition(Doing, Review), "Doing→Review must be legal");
+        assert!(
+            !valid_transition(Created, Done),
+            "Created→Done must be illegal"
+        );
+        assert!(
+            valid_transition(Doing, Review),
+            "Doing→Review must be legal"
+        );
         for &to in &all {
-            assert!(!valid_transition(Done, to), "Done is terminal: Done→{to} illegal");
+            assert!(
+                !valid_transition(Done, to),
+                "Done is terminal: Done→{to} illegal"
+            );
         }
     }
 
@@ -719,10 +742,16 @@ mod tests {
         let s = Scratch::new("fold");
         let path = tasks_log_path(s.state_root()).unwrap();
         append_transition(&path, &trans("x", None, Lifecycle::Created, 1)).unwrap();
-        append_transition(&path, &trans("x", Some(Lifecycle::Created), Lifecycle::Assigned, 2))
-            .unwrap();
-        append_transition(&path, &trans("x", Some(Lifecycle::Assigned), Lifecycle::Doing, 3))
-            .unwrap();
+        append_transition(
+            &path,
+            &trans("x", Some(Lifecycle::Created), Lifecycle::Assigned, 2),
+        )
+        .unwrap();
+        append_transition(
+            &path,
+            &trans("x", Some(Lifecycle::Assigned), Lifecycle::Doing, 3),
+        )
+        .unwrap();
         // Interleave another task to prove per-task filtering.
         append_transition(&path, &trans("y", None, Lifecycle::Created, 4)).unwrap();
 
@@ -758,10 +787,20 @@ mod tests {
         assert_eq!(read_transitions(&path).len(), 1);
 
         // Created→Done — ILLEGAL; must append nothing.
-        let err = transition(&path, "x", Some(Lifecycle::Created), Lifecycle::Done, by(), 2)
-            .expect_err("Created→Done must be rejected");
+        let err = transition(
+            &path,
+            "x",
+            Some(Lifecycle::Created),
+            Lifecycle::Done,
+            by(),
+            2,
+        )
+        .expect_err("Created→Done must be rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("created→done"), "error names the edge: {err}");
+        assert!(
+            err.to_string().contains("created→done"),
+            "error names the edge: {err}"
+        );
         assert_eq!(
             read_transitions(&path).len(),
             1,
@@ -774,7 +813,15 @@ mod tests {
         assert_eq!(read_transitions(&path).len(), 1, "still nothing appended");
 
         // Legal edge appends exactly one line.
-        transition(&path, "x", Some(Lifecycle::Created), Lifecycle::Doing, by(), 4).unwrap();
+        transition(
+            &path,
+            "x",
+            Some(Lifecycle::Created),
+            Lifecycle::Doing,
+            by(),
+            4,
+        )
+        .unwrap();
         let log = read_transitions(&path);
         assert_eq!(log.len(), 2);
         assert_eq!(current_lifecycle(&log, "x"), Lifecycle::Doing);
@@ -845,8 +892,15 @@ mod tests {
         let want: BTreeSet<String> = (0..N)
             .flat_map(|thread_id| (0..K).map(move |k| format!("t{thread_id}-{k}")))
             .collect();
-        assert_eq!(got.len(), N * K, "every line is distinct + whole (no torn/dup)");
-        assert_eq!(got, want, "recovered task_id multiset must equal the expected set");
+        assert_eq!(
+            got.len(),
+            N * K,
+            "every line is distinct + whole (no torn/dup)"
+        );
+        assert_eq!(
+            got, want,
+            "recovered task_id multiset must equal the expected set"
+        );
     }
 
     /// 11. The CONTROL test (documents WHY the log exists): two concurrent
@@ -878,12 +932,19 @@ mod tests {
 
         let final_tasks = read_tasks(&path);
         let ids: Vec<&str> = final_tasks.iter().map(|t| t.id.as_str()).collect();
-        assert!(ids.contains(&"addedByB"), "the last writer's record survives");
+        assert!(
+            ids.contains(&"addedByB"),
+            "the last writer's record survives"
+        );
         assert!(
             !ids.contains(&"addedByA"),
             "the first writer's record was LOST — this is the multi-writer hazard the append log fixes"
         );
-        assert_eq!(final_tasks.len(), 2, "base + last writer only; one update lost");
+        assert_eq!(
+            final_tasks.len(),
+            2,
+            "base + last writer only; one update lost"
+        );
     }
 
     /// 12. `tasks_log_path` is a SIBLING of `state_root` and SURVIVES the D7
@@ -895,12 +956,22 @@ mod tests {
         let path = tasks_log_path(&state_root).unwrap();
 
         transition(&path, "x", None, Lifecycle::Created, Actor::Operator, 1).unwrap();
-        transition(&path, "x", Some(Lifecycle::Created), Lifecycle::Doing, Actor::Operator, 2)
-            .unwrap();
+        transition(
+            &path,
+            "x",
+            Some(Lifecycle::Created),
+            Lifecycle::Doing,
+            Actor::Operator,
+            2,
+        )
+        .unwrap();
 
         fs::remove_dir_all(&state_root).unwrap(); // the D7 startup wipe
         assert!(!state_root.exists(), "state_root wipe did not happen");
-        assert!(path.exists(), "transition log must survive the state_root wipe");
+        assert!(
+            path.exists(),
+            "transition log must survive the state_root wipe"
+        );
 
         let log = read_transitions(&path);
         assert_eq!(log.len(), 2, "full transition history must persist");
@@ -933,7 +1004,10 @@ mod tests {
         let op = Actor::Operator;
         for a in [pane, op] {
             let json = serde_json::to_string(&a).unwrap();
-            assert!(json.contains("\"kind\""), "actor is internally tagged: {json}");
+            assert!(
+                json.contains("\"kind\""),
+                "actor is internally tagged: {json}"
+            );
             let back: Actor = serde_json::from_str(&json).unwrap();
             assert_eq!(back, a);
         }
@@ -955,14 +1029,19 @@ mod tests {
             &log_path,
             "task_1",
             "wire the widget",
-            Actor::Pane { workspace_id: "ws1-p0".into() },
+            Actor::Pane {
+                workspace_id: "ws1-p0".into(),
+            },
             1_000,
         )
         .unwrap();
 
         let log = read_transitions(&log_path);
         assert_eq!(log.len(), 1, "exactly one genesis line appended");
-        assert_eq!(genesis_title(&log, "task_1").as_deref(), Some("wire the widget"));
+        assert_eq!(
+            genesis_title(&log, "task_1").as_deref(),
+            Some("wire the widget")
+        );
         assert_eq!(current_lifecycle(&log, "task_1"), Lifecycle::Created);
         // The mutable store was NEVER touched — C4: no full-file rewrite on create.
         assert!(
@@ -970,15 +1049,25 @@ mod tests {
             "create_task must NOT write the mutable tasks.jsonl store"
         );
         // A non-genesis transition carries no title.
-        transition(&log_path, "task_1", Some(Lifecycle::Created), Lifecycle::Doing, Actor::Operator, 2)
-            .unwrap();
+        transition(
+            &log_path,
+            "task_1",
+            Some(Lifecycle::Created),
+            Lifecycle::Doing,
+            Actor::Operator,
+            2,
+        )
+        .unwrap();
         let log = read_transitions(&log_path);
         assert_eq!(
             genesis_title(&log, "task_1").as_deref(),
             Some("wire the widget"),
             "title stays on the genesis line; later transitions don't carry it"
         );
-        assert!(log[1].title.is_none(), "non-genesis transition has title=None");
+        assert!(
+            log[1].title.is_none(),
+            "non-genesis transition has title=None"
+        );
     }
 
     /// 16. C6 — `create_task` REJECTS an oversize title and appends NOTHING.
@@ -1012,8 +1101,15 @@ mod tests {
         create_task(&log_path, "t_a", "a", Actor::Operator, 1).unwrap();
         create_task(&log_path, "t_b", "b", Actor::Operator, 2).unwrap();
         // A non-genesis transition for t_a must NOT add a duplicate id.
-        transition(&log_path, "t_a", Some(Lifecycle::Created), Lifecycle::Doing, Actor::Operator, 3)
-            .unwrap();
+        transition(
+            &log_path,
+            "t_a",
+            Some(Lifecycle::Created),
+            Lifecycle::Doing,
+            Actor::Operator,
+            3,
+        )
+        .unwrap();
         create_task(&log_path, "t_c", "c", Actor::Operator, 4).unwrap();
 
         let log = read_transitions(&log_path);
@@ -1029,10 +1125,14 @@ mod tests {
     ///     so the field add never breaks an existing on-disk log.
     #[test]
     fn old_format_genesis_line_deserializes_to_none_title() {
-        let old = r#"{"task_id":"t_old","from":null,"to":"created","by":{"kind":"operator"},"at":7}"#;
+        let old =
+            r#"{"task_id":"t_old","from":null,"to":"created","by":{"kind":"operator"},"at":7}"#;
         let t: Transition = serde_json::from_str(old).expect("old line must still parse");
         assert_eq!(t.task_id, "t_old");
-        assert!(t.title.is_none(), "a pre-enablement genesis line folds title→None");
+        assert!(
+            t.title.is_none(),
+            "a pre-enablement genesis line folds title→None"
+        );
         assert!(t.from.is_none());
         assert_eq!(t.to, Lifecycle::Created);
     }
@@ -1051,7 +1151,11 @@ mod tests {
     fn validate_title_counts_bytes_not_chars() {
         // '𝕏' (U+1D54F MATHEMATICAL DOUBLE-STRUCK CAPITAL X) is 4 UTF-8 bytes.
         let four_byte = '𝕏';
-        assert_eq!(four_byte.len_utf8(), 4, "corpus assumption: char is 4 bytes");
+        assert_eq!(
+            four_byte.len_utf8(),
+            4,
+            "corpus assumption: char is 4 bytes"
+        );
 
         // Few CHARS, but byte length = MAX+1 → REJECTED (a char-count cap would pass).
         let over_chars = (MAX_TASK_TITLE_BYTES / 4) + 1; // chars
@@ -1070,10 +1174,22 @@ mod tests {
         );
 
         // Exactly MAX bytes, built from 4-byte chars (char-count = MAX/4) → ACCEPTED.
-        assert_eq!(MAX_TASK_TITLE_BYTES % 4, 0, "corpus assumption: MAX divisible by 4");
-        let exactly_max: String = std::iter::repeat_n(four_byte, MAX_TASK_TITLE_BYTES / 4).collect();
-        assert_eq!(exactly_max.len(), MAX_TASK_TITLE_BYTES, "exactly the byte cap");
-        assert!(exactly_max.chars().count() < MAX_TASK_TITLE_BYTES, "but far fewer chars");
+        assert_eq!(
+            MAX_TASK_TITLE_BYTES % 4,
+            0,
+            "corpus assumption: MAX divisible by 4"
+        );
+        let exactly_max: String =
+            std::iter::repeat_n(four_byte, MAX_TASK_TITLE_BYTES / 4).collect();
+        assert_eq!(
+            exactly_max.len(),
+            MAX_TASK_TITLE_BYTES,
+            "exactly the byte cap"
+        );
+        assert!(
+            exactly_max.chars().count() < MAX_TASK_TITLE_BYTES,
+            "but far fewer chars"
+        );
         assert!(
             validate_title(&exactly_max).is_ok(),
             "exactly MAX bytes (multibyte) is the accepted boundary"
@@ -1085,7 +1201,11 @@ mod tests {
         let mut straddle = body;
         straddle.push('a'); // +1 = MAX-3 bytes
         straddle.push(four_byte); // +4 = MAX+1 bytes
-        assert_eq!(straddle.len(), MAX_TASK_TITLE_BYTES + 1, "one byte over the cap");
+        assert_eq!(
+            straddle.len(),
+            MAX_TASK_TITLE_BYTES + 1,
+            "one byte over the cap"
+        );
         assert!(
             validate_title(&straddle).is_err(),
             "MAX+1 bytes must be rejected even when the overflowing char is multibyte"
@@ -1156,13 +1276,22 @@ mod tests {
             let to = all[(rng.next_u64() as usize) % all.len()];
             let expected_legal = valid_transition(model, to);
 
-            let res = transition(&path, "f", Some(model), to, Actor::Operator, (round + 1) as u64);
+            let res = transition(
+                &path,
+                "f",
+                Some(model),
+                to,
+                Actor::Operator,
+                (round + 1) as u64,
+            );
             let lines_before_read = read_transitions(&path);
             let line_count = lines_before_read.len();
 
             if expected_legal {
                 legal_seen += 1;
-                res.unwrap_or_else(|e| panic!("round {round}: {model}→{to} legal but errored: {e}"));
+                res.unwrap_or_else(|e| {
+                    panic!("round {round}: {model}→{to} legal but errored: {e}")
+                });
                 accepted += 1;
                 model = to; // model advances only on an accepted edge
                 assert_eq!(
@@ -1190,8 +1319,14 @@ mod tests {
         }
 
         // The fuzz must have actually exercised BOTH branches (else it proves nothing).
-        assert!(legal_seen > 0, "fuzz never took a legal edge — corpus too narrow");
-        assert!(illegal_seen > 0, "fuzz never took an illegal edge — reject path untested");
+        assert!(
+            legal_seen > 0,
+            "fuzz never took a legal edge — corpus too narrow"
+        );
+        assert!(
+            illegal_seen > 0,
+            "fuzz never took an illegal edge — reject path untested"
+        );
 
         // Final ground truth from a cold re-read.
         let final_log = read_transitions(&path);

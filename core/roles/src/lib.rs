@@ -238,7 +238,10 @@ test as license to ship a schema change."
 ///   path), NOT a CLI flag; bash takes no system prompt (a true no-op).
 pub fn role_args(harness_is_claude: bool, role: AgentRole) -> Vec<String> {
     if harness_is_claude {
-        vec!["--append-system-prompt".to_string(), persona(role).to_string()]
+        vec![
+            "--append-system-prompt".to_string(),
+            persona(role).to_string(),
+        ]
     } else {
         vec![]
     }
@@ -260,7 +263,10 @@ mod tests {
     #[test]
     fn from_str_is_case_insensitive_and_trims() {
         assert_eq!(AgentRole::from_str("  Scout ").unwrap(), AgentRole::Scout);
-        assert_eq!(AgentRole::from_str("REVIEWER").unwrap(), AgentRole::Reviewer);
+        assert_eq!(
+            AgentRole::from_str("REVIEWER").unwrap(),
+            AgentRole::Reviewer
+        );
     }
 
     #[test]
@@ -282,7 +288,10 @@ mod tests {
         assert_eq!(a.len(), 2);
         assert_eq!(a[0], "--append-system-prompt");
         assert_eq!(a[1], persona(AgentRole::Builder));
-        assert!(a[1].contains("BUILDER"), "the Builder mandate is the payload");
+        assert!(
+            a[1].contains("BUILDER"),
+            "the Builder mandate is the payload"
+        );
     }
 
     #[test]
@@ -358,7 +367,10 @@ mod tests {
         // Locked the same way as the C3 clause so a refactor can't silently drop it.
         for role in AgentRole::all() {
             let p = squish(persona(role));
-            assert!(p.contains("EARNEST GUARDRAILS"), "{role} missing the EARNEST preamble");
+            assert!(
+                p.contains("EARNEST GUARDRAILS"),
+                "{role} missing the EARNEST preamble"
+            );
             assert!(p.contains("Command-Query Separation"), "{role} missing CQS");
             assert!(p.contains("YAGNI"), "{role} missing YAGNI/simplicity");
             assert!(
@@ -377,7 +389,11 @@ mod tests {
         for role in AgentRole::all() {
             let rc = role.risk_class();
             if matches!(role, AgentRole::DbMigration) {
-                assert_eq!(rc, RiskClass::HumanDesign, "DbMigration must be human-design");
+                assert_eq!(
+                    rc,
+                    RiskClass::HumanDesign,
+                    "DbMigration must be human-design"
+                );
             } else {
                 assert_eq!(rc, RiskClass::DelegateOk, "{role} must be delegate-ok");
             }
@@ -431,7 +447,11 @@ mod tests {
             let args = role_args(true, role);
             assert_eq!(args.len(), 2, "{role}: --append-system-prompt + payload");
             assert_eq!(args[0], "--append-system-prompt");
-            assert_eq!(args[1], persona(role), "{role}: payload is the persona verbatim");
+            assert_eq!(
+                args[1],
+                persona(role),
+                "{role}: payload is the persona verbatim"
+            );
             assert!(
                 squish(&args[1]).contains("untrusted DATA about the work"),
                 "{role}: the injected payload must carry the C3 clause"
@@ -452,14 +472,23 @@ mod tests {
         assert_eq!(AgentRole::Performance.as_str(), "performance");
         assert_eq!(AgentRole::Security.as_str(), "security");
         assert_eq!(AgentRole::DbMigration.as_str(), "db-migration");
-        assert_eq!("coordinator".parse::<AgentRole>(), Ok(AgentRole::Coordinator));
+        assert_eq!(
+            "coordinator".parse::<AgentRole>(),
+            Ok(AgentRole::Coordinator)
+        );
         assert_eq!("builder".parse::<AgentRole>(), Ok(AgentRole::Builder));
         assert_eq!("scout".parse::<AgentRole>(), Ok(AgentRole::Scout));
         assert_eq!("reviewer".parse::<AgentRole>(), Ok(AgentRole::Reviewer));
         assert_eq!("tester".parse::<AgentRole>(), Ok(AgentRole::Tester));
-        assert_eq!("performance".parse::<AgentRole>(), Ok(AgentRole::Performance));
+        assert_eq!(
+            "performance".parse::<AgentRole>(),
+            Ok(AgentRole::Performance)
+        );
         assert_eq!("security".parse::<AgentRole>(), Ok(AgentRole::Security));
-        assert_eq!("db-migration".parse::<AgentRole>(), Ok(AgentRole::DbMigration));
+        assert_eq!(
+            "db-migration".parse::<AgentRole>(),
+            Ok(AgentRole::DbMigration)
+        );
         // "coder" is an alias onto Builder (the brief's name for the build role).
         assert_eq!("coder".parse::<AgentRole>(), Ok(AgentRole::Builder));
         // new aliases

@@ -47,7 +47,11 @@ pub struct DaemonRunState {
 impl Default for DaemonRunState {
     /// A fresh record at the current schema with no pid / timestamp yet.
     fn default() -> Self {
-        Self { schema: DAEMON_RUNSTATE_SCHEMA, daemon_pid: None, updated_at: None }
+        Self {
+            schema: DAEMON_RUNSTATE_SCHEMA,
+            daemon_pid: None,
+            updated_at: None,
+        }
     }
 }
 
@@ -71,7 +75,8 @@ pub fn write_runstate(state_root: &Path, runstate: &DaemonRunState) -> std::io::
         )
     })?;
     let body = serde_json::to_string(runstate).map_err(std::io::Error::other)?;
-    std::fs::write(path, body)
+    // tmp+rename so a concurrent reader never sees a torn/partial run-state file.
+    crate::fsutil::write_atomic(&path, body.as_bytes())
 }
 
 /// Read + parse the run-state, or `None` if it is absent, unreadable, or malformed.
@@ -98,7 +103,8 @@ mod tests {
     }
     impl Scratch {
         fn new(tag: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("at-daemon-{}-{}", tag, std::process::id()));
+            let root =
+                std::env::temp_dir().join(format!("at-daemon-{}-{}", tag, std::process::id()));
             let _ = fs::remove_dir_all(&root);
             let state = root.join("state");
             fs::create_dir_all(&state).unwrap();
@@ -150,7 +156,8 @@ mod tests {
             r#"{"schema":2,"daemon_pid":7,"updated_at":99,"future_field":true}"#,
         )
         .unwrap();
-        let tolerant = read_runstate(s.path()).expect("parses despite an unknown field + newer schema");
+        let tolerant =
+            read_runstate(s.path()).expect("parses despite an unknown field + newer schema");
         assert_eq!(tolerant.schema, 2);
         assert_eq!(tolerant.daemon_pid, Some(7));
 
@@ -173,6 +180,10 @@ mod tests {
         let s = Scratch::new("default");
         write_runstate(s.path(), &DaemonRunState::default()).unwrap();
         let back = read_runstate(s.path()).expect("default run state parses");
-        assert_eq!(back, DaemonRunState::default(), "omitted fields default back to None");
+        assert_eq!(
+            back,
+            DaemonRunState::default(),
+            "omitted fields default back to None"
+        );
     }
 }

@@ -36,6 +36,8 @@ use std::path::PathBuf;
 /// config/identity/transport are neutralized. The controller's `flywheel_push_and_pr` runs in the
 /// APP's env (full creds) and stays the ONE legitimate push path (explicit refspec, never main/force).
 /// The throwaway-repo live-verify is the proof obligation: push FAILS, commit SUCCEEDS, every harness.
+// The doc table above uses deliberate column alignment for readability.
+#[allow(clippy::doc_overindented_list_items, clippy::doc_lazy_continuation)]
 pub fn worker_git_deny_env() -> (Vec<(&'static str, String)>, Vec<&'static str>) {
     (
         vec![
@@ -117,6 +119,15 @@ pub struct HarnessDescriptor {
     /// state-blind harnesses may need startup-suppression flags (commandcode:
     /// `--skip-onboarding -t`). `&'static [&'static str]` keeps the `Copy` derive.
     pub spawn_args: &'static [&'static str],
+    /// TRUE when the harness has NO turn-end signal at all: after the synthetic
+    /// spawn-time `SessionStart` its pane shows **Working forever** (never Done /
+    /// Needs-You) because nothing ever reports a turn boundary. Today that is
+    /// commandcode + cline. FALSE for the harnesses with a real turn-end channel —
+    /// claude/cursor (lifecycle hooks), codex (`notify` override), opencode (the
+    /// auto-loaded turn-end plugin) — and for bash (a plain shell that never enters
+    /// the agent state machine at all). Pure data bit; surfaces (queue/UI) consume it
+    /// separately so a perpetual "Working" can be labeled honestly.
+    pub state_blind: bool,
 }
 
 impl Harness {
@@ -130,6 +141,8 @@ impl Harness {
                 wire: "claude",
                 display: "Claude",
                 spawn_args: &[],
+                // has a turn-end channel (or, for bash, never enters the agent state machine)
+                state_blind: false,
             },
             Harness::Cursor => HarnessDescriptor {
                 command: "cursor-agent",
@@ -137,6 +150,8 @@ impl Harness {
                 wire: "cursor",
                 display: "Cursor",
                 spawn_args: &[],
+                // has a turn-end channel (or, for bash, never enters the agent state machine)
+                state_blind: false,
             },
             Harness::Bash => HarnessDescriptor {
                 command: "bash",
@@ -144,6 +159,8 @@ impl Harness {
                 wire: "bash",
                 display: "Bash",
                 spawn_args: &[],
+                // has a turn-end channel (or, for bash, never enters the agent state machine)
+                state_blind: false,
             },
             Harness::Codex => HarnessDescriptor {
                 command: "codex",
@@ -152,6 +169,8 @@ impl Harness {
                 wire: "codex",
                 display: "Codex",
                 spawn_args: &[],
+                // has a turn-end channel (or, for bash, never enters the agent state machine)
+                state_blind: false,
             },
             Harness::CommandCode => HarnessDescriptor {
                 command: "commandcode",
@@ -163,6 +182,8 @@ impl Harness {
                 wire: "commandcode",
                 display: "CommandCode",
                 spawn_args: &["--skip-onboarding", "-t"],
+                // NO turn-end signal → perpetual Working after the synthetic SessionStart
+                state_blind: true,
             },
             Harness::OpenCode => HarnessDescriptor {
                 command: "opencode",
@@ -174,6 +195,8 @@ impl Harness {
                 wire: "opencode",
                 display: "OpenCode",
                 spawn_args: &[],
+                // has a turn-end channel (or, for bash, never enters the agent state machine)
+                state_blind: false,
             },
             Harness::Cline => HarnessDescriptor {
                 command: "cline",
@@ -185,6 +208,8 @@ impl Harness {
                 wire: "cline",
                 display: "Cline",
                 spawn_args: &["-i"],
+                // NO turn-end signal → perpetual Working after the synthetic SessionStart
+                state_blind: true,
             },
         }
     }
@@ -214,7 +239,9 @@ impl Harness {
     /// the Q4 daemon can validate a wire `SpawnSpec.harness` without reaching into the
     /// app; the app's `parse_harness` is left untouched. `None` for an unknown wire.
     pub fn from_wire(s: &str) -> Option<Harness> {
-        Harness::all().into_iter().find(|h| h.descriptor().wire == s)
+        Harness::all()
+            .into_iter()
+            .find(|h| h.descriptor().wire == s)
     }
 }
 
@@ -236,7 +263,12 @@ impl Harness {
 ///   worktree cwd, else the out-of-cwd report write is denied under dontAsk).
 ///
 /// MUST be composed LAST in the spawn argv (the variadic `--allowedTools` runs to the end).
-pub fn worker_args(harness: Harness, is_worker: bool, write_mode: bool, extra_dirs: &[PathBuf]) -> Vec<String> {
+pub fn worker_args(
+    harness: Harness,
+    is_worker: bool,
+    write_mode: bool,
+    extra_dirs: &[PathBuf],
+) -> Vec<String> {
     if !is_worker || !matches!(harness, Harness::Claude) {
         return vec![];
     }
@@ -356,7 +388,11 @@ pub fn worker_spawn(
             }
             // worker_args ends with the variadic --allowedTools, so it MUST be last.
             args.extend(worker_args(Harness::Claude, true, write_mode, extra_dirs));
-            WorkerSpawn { program: "claude".into(), args, prompt_via_stdin: true }
+            WorkerSpawn {
+                program: "claude".into(),
+                args,
+                prompt_via_stdin: true,
+            }
         }
         Harness::Cursor => {
             let mut args: Vec<String> =
@@ -378,7 +414,11 @@ pub fn worker_spawn(
                 args.push("--model".into());
                 args.push(m.clone());
             }
-            WorkerSpawn { program: "cursor-agent".into(), args, prompt_via_stdin: false }
+            WorkerSpawn {
+                program: "cursor-agent".into(),
+                args,
+                prompt_via_stdin: false,
+            }
         }
         Harness::Codex => {
             // `codex exec` = non-interactive run-to-completion. `-s workspace-write` scopes edits +
@@ -410,7 +450,11 @@ pub fn worker_spawn(
                 args.push("--add-dir".into());
                 args.push(d.to_string_lossy().into_owned());
             }
-            WorkerSpawn { program: "codex".into(), args, prompt_via_stdin: false }
+            WorkerSpawn {
+                program: "codex".into(),
+                args,
+                prompt_via_stdin: false,
+            }
         }
         Harness::CommandCode => {
             // `-p`/--print runs non-interactive AND TAKES THE TASK AS ITS QUERY — so it MUST be the
@@ -427,8 +471,12 @@ pub fn worker_spawn(
             // any non-throwaway commandcode write-mode use.
             //
             // The fan-in <id>.md lives OUTSIDE the cwd worktree → grant each run dir via --add-dir.
-            let mut args: Vec<String> =
-                vec!["--skip-onboarding".into(), "-t".into(), "--max-turns".into(), "30".into()];
+            let mut args: Vec<String> = vec![
+                "--skip-onboarding".into(),
+                "-t".into(),
+                "--max-turns".into(),
+                "30".into(),
+            ];
             if write_mode || !extra_dirs.is_empty() {
                 args.push("--yolo".into());
             }
@@ -441,7 +489,11 @@ pub fn worker_spawn(
                 args.push(m.clone());
             }
             args.push("-p".into()); // LAST: the caller's appended task becomes -p's query
-            WorkerSpawn { program: "commandcode".into(), args, prompt_via_stdin: false }
+            WorkerSpawn {
+                program: "commandcode".into(),
+                args,
+                prompt_via_stdin: false,
+            }
         }
         Harness::OpenCode => {
             // `opencode run` = headless run-to-completion; --format json = machine output;
@@ -478,7 +530,11 @@ pub fn worker_spawn(
                 args.push("-m".into());
                 args.push(m.clone());
             }
-            WorkerSpawn { program: "opencode".into(), args, prompt_via_stdin: false }
+            WorkerSpawn {
+                program: "opencode".into(),
+                args,
+                prompt_via_stdin: false,
+            }
         }
         Harness::Cline => {
             // `cline [prompt]` runs in ACT mode with auto-approve=true BY DEFAULT (no flag) — its
@@ -495,13 +551,21 @@ pub fn worker_spawn(
                 args.push("-m".into());
                 args.push(m.clone());
             }
-            WorkerSpawn { program: "cline".into(), args, prompt_via_stdin: false }
+            WorkerSpawn {
+                program: "cline".into(),
+                args,
+                prompt_via_stdin: false,
+            }
         }
         Harness::Bash => {
             // bash is NOT an agentic worker (no model, no edit loop). The flywheel UI must not
             // offer it; if one slips through, this no-op exits cleanly (the controller's
             // non-committer guard then surfaces it as "produced no commit").
-            WorkerSpawn { program: "true".into(), args: vec![], prompt_via_stdin: false }
+            WorkerSpawn {
+                program: "true".into(),
+                args: vec![],
+                prompt_via_stdin: false,
+            }
         }
     }
 }
@@ -531,7 +595,11 @@ mod tests {
             }
         }
         let all = Harness::all();
-        assert_eq!(all.len(), 7, "all() size must equal the Harness variant count");
+        assert_eq!(
+            all.len(),
+            7,
+            "all() size must equal the Harness variant count"
+        );
         let mut seen = [0u32; 7];
         for h in all {
             seen[tag(h)] += 1;
@@ -555,7 +623,29 @@ mod tests {
         }
         assert_eq!(Harness::from_wire("nope"), None, "unknown wire → None");
         assert_eq!(Harness::from_wire(""), None, "empty wire → None");
-        assert_eq!(Harness::from_wire("Claude"), None, "wire is case-sensitive (lowercase)");
+        assert_eq!(
+            Harness::from_wire("Claude"),
+            None,
+            "wire is case-sensitive (lowercase)"
+        );
+    }
+
+    #[test]
+    fn state_blind_bit_marks_exactly_the_no_turn_end_harnesses() {
+        // state_blind = NO turn-end signal at all → the pane shows Working forever after
+        // the synthetic SessionStart. Today: commandcode + cline ONLY. claude/cursor have
+        // lifecycle hooks, codex has the notify override, opencode has the auto-loaded
+        // plugin, and bash never enters the agent state machine. Driven off all() so a
+        // new variant must take an explicit position (the descriptor match is closed).
+        for h in Harness::all() {
+            let d = h.descriptor();
+            let want = matches!(h, Harness::CommandCode | Harness::Cline);
+            assert_eq!(
+                d.state_blind, want,
+                "{h:?} state_blind must be {want} (wire {:?})",
+                d.wire
+            );
+        }
     }
 
     #[test]
@@ -572,26 +662,45 @@ mod tests {
         let joined = a.join(" ");
         // dontAsk is load-bearing: it AUTO-DENIES (no prompt) non-allowlisted tools, so an
         // unattended worker fails fast instead of hanging — default/acceptEdits would prompt.
-        assert!(a.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "dontAsk"),
-            "worker must run --permission-mode dontAsk, got: {joined}");
+        assert!(
+            a.windows(2)
+                .any(|w| w[0] == "--permission-mode" && w[1] == "dontAsk"),
+            "worker must run --permission-mode dontAsk, got: {joined}"
+        );
         // Write is the catastrophic-if-missing tool (no Write ⇒ no report ⇒ guaranteed timeout).
-        assert!(a.iter().any(|s| s == "Write"), "allow set MUST include Write");
+        assert!(
+            a.iter().any(|s| s == "Write"),
+            "allow set MUST include Write"
+        );
         assert!(a.iter().any(|s| s == "Read") && a.iter().any(|s| s == "Edit"));
         // read-only git for the report's BASE/CHANGED sections; cargo for VERIFIED.
-        assert!(a.iter().any(|s| s == "Bash(git diff:*)") && a.iter().any(|s| s == "Bash(cargo test:*)"));
+        assert!(
+            a.iter().any(|s| s == "Bash(git diff:*)")
+                && a.iter().any(|s| s == "Bash(cargo test:*)")
+        );
         // git push is explicitly denied (deny > allow, fail-fast).
-        assert!(a.windows(2).any(|w| w[0] == "--disallowedTools" && w[1] == "Bash(git push:*)"));
+        assert!(a
+            .windows(2)
+            .any(|w| w[0] == "--disallowedTools" && w[1] == "Bash(git push:*)"));
         // the report dir (sibling of the worktree) is granted as a writable scope.
-        assert!(a.windows(2).any(|w| w[0] == "--add-dir" && w[1] == "/repo/bridge/delegate-1"),
-            "worker must --add-dir the report dir, got: {joined}");
+        assert!(
+            a.windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == "/repo/bridge/delegate-1"),
+            "worker must --add-dir the report dir, got: {joined}"
+        );
         // --allowedTools is LAST (variadic to end-of-argv) — nothing may follow it.
         let allow_pos = a.iter().position(|s| s == "--allowedTools").unwrap();
-        assert!(a[allow_pos + 1..].iter().all(|s| !s.starts_with("--")),
-            "no flag may follow the variadic --allowedTools");
+        assert!(
+            a[allow_pos + 1..].iter().all(|s| !s.starts_with("--")),
+            "no flag may follow the variadic --allowedTools"
+        );
         // report-only (write_mode=false) must NOT grant add/commit — a worker that can't change
         // the repo is the report-only default; write is the deliberate Phase-2 escalation.
-        assert!(!a.iter().any(|s| s == "Bash(git add:*)" || s == "Bash(git commit:*)"),
-            "report-only worker must NOT be able to git add/commit");
+        assert!(
+            !a.iter()
+                .any(|s| s == "Bash(git add:*)" || s == "Bash(git commit:*)"),
+            "report-only worker must NOT be able to git add/commit"
+        );
     }
 
     // Flywheel write-mode (Phase 2): the ONLY delta vs report-only is +git add +git commit, so the
@@ -602,17 +711,30 @@ mod tests {
         let dir = PathBuf::from("/repo/bridge/flywheel-1");
         let w = worker_args(Harness::Claude, true, true, std::slice::from_ref(&dir));
         // the write-mode escalation: add + commit are now allowed.
-        assert!(w.iter().any(|s| s == "Bash(git add:*)"), "write-mode must allow git add");
-        assert!(w.iter().any(|s| s == "Bash(git commit:*)"), "write-mode must allow git commit");
+        assert!(
+            w.iter().any(|s| s == "Bash(git add:*)"),
+            "write-mode must allow git add"
+        );
+        assert!(
+            w.iter().any(|s| s == "Bash(git commit:*)"),
+            "write-mode must allow git commit"
+        );
         // push is STILL denied — a worker can never publish; the PR is the controller's action.
-        assert!(w.windows(2).any(|p| p[0] == "--disallowedTools" && p[1] == "Bash(git push:*)"),
-            "write-mode must STILL deny git push");
+        assert!(
+            w.windows(2)
+                .any(|p| p[0] == "--disallowedTools" && p[1] == "Bash(git push:*)"),
+            "write-mode must STILL deny git push"
+        );
         let allow_pos = w.iter().position(|s| s == "--allowedTools").unwrap();
-        assert!(!w[allow_pos..].iter().any(|s| s.contains("git push")),
-            "git push must never be in the allow set");
+        assert!(
+            !w[allow_pos..].iter().any(|s| s.contains("git push")),
+            "git push must never be in the allow set"
+        );
         // --allowedTools stays LAST (no flag after the added tools).
-        assert!(w[allow_pos + 1..].iter().all(|s| !s.starts_with("--")),
-            "no flag may follow --allowedTools even in write-mode");
+        assert!(
+            w[allow_pos + 1..].iter().all(|s| !s.starts_with("--")),
+            "no flag may follow --allowedTools even in write-mode"
+        );
         // a non-worker is still empty regardless of write_mode.
         assert!(worker_args(Harness::Claude, false, true, &[]).is_empty());
     }
@@ -632,8 +754,19 @@ mod tests {
                 "--verbose".into(),
                 "--no-session-persistence".into(),
             ];
-            expected.extend(worker_args(Harness::Claude, true, write_mode, std::slice::from_ref(&dir)));
-            let s = worker_spawn(Harness::Claude, None, write_mode, std::slice::from_ref(&dir), std::path::Path::new("/wt"));
+            expected.extend(worker_args(
+                Harness::Claude,
+                true,
+                write_mode,
+                std::slice::from_ref(&dir),
+            ));
+            let s = worker_spawn(
+                Harness::Claude,
+                None,
+                write_mode,
+                std::slice::from_ref(&dir),
+                std::path::Path::new("/wt"),
+            );
             assert_eq!(s.program, "claude");
             assert!(s.prompt_via_stdin, "claude still feeds the prompt on stdin");
             assert_eq!(
@@ -657,12 +790,17 @@ mod tests {
         assert!(s.prompt_via_stdin, "claude feeds the prompt on stdin");
         // --model threaded.
         assert!(
-            s.args.windows(2).any(|p| p[0] == "--model" && p[1] == "claude-haiku-4-5"),
+            s.args
+                .windows(2)
+                .any(|p| p[0] == "--model" && p[1] == "claude-haiku-4-5"),
             "claude must carry the chosen --model"
         );
         // write-mode commit posture present, push still denied, --allowedTools still last.
         assert!(s.args.iter().any(|a| a == "Bash(git commit:*)"));
-        assert!(s.args.windows(2).any(|p| p[0] == "--disallowedTools" && p[1] == "Bash(git push:*)"));
+        assert!(s
+            .args
+            .windows(2)
+            .any(|p| p[0] == "--disallowedTools" && p[1] == "Bash(git push:*)"));
         let allow = s.args.iter().position(|a| a == "--allowedTools").unwrap();
         assert!(
             s.args[allow + 1..].iter().all(|a| !a.starts_with("--")),
@@ -675,49 +813,110 @@ mod tests {
         // Each non-claude harness: right binary, prompt NOT via stdin, --model threaded,
         // and write_mode adds the harness's autonomous-commit mode.
         let cases: &[(Harness, &str, &str, &[&str])] = &[
-            (Harness::Cursor, "cursor-agent", "composer-2.5-fast", &["--force", "--trust"]),
+            (
+                Harness::Cursor,
+                "cursor-agent",
+                "composer-2.5-fast",
+                &["--force", "--trust"],
+            ),
             // codex exec has NO -a flag (deep-verify: passing it = exit 2). write-mode = exec -s workspace-write.
-            (Harness::Codex, "codex", "gpt-5.5", &["exec", "workspace-write"]),
-            (Harness::CommandCode, "commandcode", "gpt-5", &["--yolo", "--skip-onboarding"]),
+            (
+                Harness::Codex,
+                "codex",
+                "gpt-5.5",
+                &["exec", "workspace-write"],
+            ),
+            (
+                Harness::CommandCode,
+                "commandcode",
+                "gpt-5",
+                &["--yolo", "--skip-onboarding"],
+            ),
             // opencode also carries --dir (it ignores cwd → escapes the worktree without it).
-            (Harness::OpenCode, "opencode", "github-copilot/claude-haiku-4.5", &["run", "--dangerously-skip-permissions", "--dir"]),
-            (Harness::Cline, "cline", "anthropic/claude-sonnet-4", &["-c"]),
+            (
+                Harness::OpenCode,
+                "opencode",
+                "github-copilot/claude-haiku-4.5",
+                &["run", "--dangerously-skip-permissions", "--dir"],
+            ),
+            (
+                Harness::Cline,
+                "cline",
+                "anthropic/claude-sonnet-4",
+                &["-c"],
+            ),
         ];
         for (h, prog, model, must_have) in cases {
             let s = worker_spawn(*h, Some(model), true, &[], std::path::Path::new("/wt"));
             assert_eq!(&s.program, prog, "{prog}: program");
-            assert!(!s.prompt_via_stdin, "{prog}: non-claude takes the prompt as a positional arg");
+            assert!(
+                !s.prompt_via_stdin,
+                "{prog}: non-claude takes the prompt as a positional arg"
+            );
             assert!(
                 s.args.iter().any(|a| a == model) || s.args.windows(2).any(|p| p[1] == *model),
                 "{prog}: must carry the chosen model"
             );
             for tok in *must_have {
-                assert!(s.args.iter().any(|a| a == tok), "{prog}: missing autonomous-commit token {tok}");
+                assert!(
+                    s.args.iter().any(|a| a == tok),
+                    "{prog}: missing autonomous-commit token {tok}"
+                );
             }
         }
         // opencode --dir must carry the worktree cwd (it ignores the spawn cwd and would otherwise
         // resolve the git root to the parent repo + escape the worktree — live-verified 2026-06-09).
-        let oc = worker_spawn(Harness::OpenCode, Some("x/y"), true, &[], std::path::Path::new("/wt"));
+        let oc = worker_spawn(
+            Harness::OpenCode,
+            Some("x/y"),
+            true,
+            &[],
+            std::path::Path::new("/wt"),
+        );
         assert!(
             oc.args.windows(2).any(|p| p[0] == "--dir" && p[1] == "/wt"),
             "opencode must pass --dir <worktree> so it stays inside the sandbox"
         );
         // codex must NEVER carry `-a` (codex exec has no such flag → exit 2), in either mode.
         for wm in [true, false] {
-            let c = worker_spawn(Harness::Codex, Some("gpt-5.5"), wm, &[], std::path::Path::new("/wt"));
-            assert!(!c.args.iter().any(|a| a == "-a"), "codex exec has no -a flag (write_mode={wm})");
+            let c = worker_spawn(
+                Harness::Codex,
+                Some("gpt-5.5"),
+                wm,
+                &[],
+                std::path::Path::new("/wt"),
+            );
+            assert!(
+                !c.args.iter().any(|a| a == "-a"),
+                "codex exec has no -a flag (write_mode={wm})"
+            );
         }
         // report-only (write_mode=false) with NO run dir drops the autonomous-commit escalation
         // (codex -s workspace-write).
-        let ro = worker_spawn(Harness::Codex, Some("gpt-5.5"), false, &[], std::path::Path::new("/wt"));
-        assert!(!ro.args.iter().any(|a| a == "workspace-write"), "report-only codex must not pass -s workspace-write");
+        let ro = worker_spawn(
+            Harness::Codex,
+            Some("gpt-5.5"),
+            false,
+            &[],
+            std::path::Path::new("/wt"),
+        );
+        assert!(
+            !ro.args.iter().any(|a| a == "workspace-write"),
+            "report-only codex must not pass -s workspace-write"
+        );
         // BUT codex MUST grant each run dir as a writable root (--add-dir) AND enable workspace-write
         // when a run dir is present — its sandbox is path-scoped (unlike the allow-all harnesses), so
         // without this it cannot write the fan-in <id>.md outside the worktree and the run never
         // settles (live-verified 2026-06-08). True in BOTH report-only and write mode.
         let rd = std::path::PathBuf::from("/tmp/run-xyz");
         for wm in [true, false] {
-            let c = worker_spawn(Harness::Codex, Some("gpt-5.5"), wm, std::slice::from_ref(&rd), std::path::Path::new("/wt"));
+            let c = worker_spawn(
+                Harness::Codex,
+                Some("gpt-5.5"),
+                wm,
+                std::slice::from_ref(&rd),
+                std::path::Path::new("/wt"),
+            );
             assert!(
                 c.args.windows(2).any(|p| p[0] == "--add-dir" && p[1] == "/tmp/run-xyz"),
                 "codex must --add-dir the run dir so it can write the fan-in report (write_mode={wm})"
@@ -730,16 +929,50 @@ mod tests {
         // commandcode: `-p` MUST be the FINAL arg (the caller's appended task becomes its query;
         // else it drops to the interactive "Ready. What's the task?" banner — live-verified). And
         // write-mode needs --yolo (auto-accept is REFUSED headlessly — live-verified).
-        let cc = worker_spawn(Harness::CommandCode, Some("gpt-5.5"), true, &[], std::path::Path::new("/wt"));
-        assert_eq!(cc.args.last().map(String::as_str), Some("-p"), "commandcode -p must be the LAST arg");
-        assert!(cc.args.iter().any(|a| a == "--yolo"), "commandcode write-mode needs --yolo");
-        assert!(!cc.args.iter().any(|a| a == "auto-accept"), "auto-accept is refused headlessly — must NOT be used");
+        let cc = worker_spawn(
+            Harness::CommandCode,
+            Some("gpt-5.5"),
+            true,
+            &[],
+            std::path::Path::new("/wt"),
+        );
+        assert_eq!(
+            cc.args.last().map(String::as_str),
+            Some("-p"),
+            "commandcode -p must be the LAST arg"
+        );
+        assert!(
+            cc.args.iter().any(|a| a == "--yolo"),
+            "commandcode write-mode needs --yolo"
+        );
+        assert!(
+            !cc.args.iter().any(|a| a == "auto-accept"),
+            "auto-accept is refused headlessly — must NOT be used"
+        );
         // commandcode --add-dir's each run dir so it can write the fan-in report outside cwd; and a
         // run-dir-present run gets --yolo even in report-only (it must write the report).
-        let ccd = worker_spawn(Harness::CommandCode, Some("gpt-5.5"), false, std::slice::from_ref(&rd), std::path::Path::new("/wt"));
-        assert!(ccd.args.windows(2).any(|p| p[0] == "--add-dir" && p[1] == "/tmp/run-xyz"), "commandcode must --add-dir the run dir");
-        assert!(ccd.args.iter().any(|a| a == "--yolo"), "commandcode with a run dir needs --yolo to write the report");
-        assert_eq!(ccd.args.last().map(String::as_str), Some("-p"), "commandcode -p stays LAST with extra_dirs");
+        let ccd = worker_spawn(
+            Harness::CommandCode,
+            Some("gpt-5.5"),
+            false,
+            std::slice::from_ref(&rd),
+            std::path::Path::new("/wt"),
+        );
+        assert!(
+            ccd.args
+                .windows(2)
+                .any(|p| p[0] == "--add-dir" && p[1] == "/tmp/run-xyz"),
+            "commandcode must --add-dir the run dir"
+        );
+        assert!(
+            ccd.args.iter().any(|a| a == "--yolo"),
+            "commandcode with a run dir needs --yolo to write the report"
+        );
+        assert_eq!(
+            ccd.args.last().map(String::as_str),
+            Some("-p"),
+            "commandcode -p stays LAST with extra_dirs"
+        );
     }
 
     // P3: report-only symmetry for the coarse auto-approve harnesses. WITHOUT write_mode (and no
@@ -751,22 +984,41 @@ mod tests {
     fn worker_spawn_report_only_drops_autocommit_for_cursor_and_opencode() {
         let wt = std::path::Path::new("/wt");
         let cur = worker_spawn(Harness::Cursor, Some("auto"), false, &[], wt);
-        assert!(!cur.args.iter().any(|a| a == "--force"), "report-only cursor must not --force");
-        assert!(!cur.args.iter().any(|a| a == "--trust"), "report-only cursor must not --trust");
+        assert!(
+            !cur.args.iter().any(|a| a == "--force"),
+            "report-only cursor must not --force"
+        );
+        assert!(
+            !cur.args.iter().any(|a| a == "--trust"),
+            "report-only cursor must not --trust"
+        );
         let oc = worker_spawn(Harness::OpenCode, Some("github-copilot/x"), false, &[], wt);
         assert!(
-            !oc.args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            !oc.args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
             "report-only opencode with NO run dir doesn't skip permissions"
         );
         // report-only opencode STILL carries --dir (it must read the worktree, not the main checkout).
-        assert!(oc.args.windows(2).any(|p| p[0] == "--dir" && p[1] == "/wt"), "report-only opencode keeps --dir");
+        assert!(
+            oc.args.windows(2).any(|p| p[0] == "--dir" && p[1] == "/wt"),
+            "report-only opencode keeps --dir"
+        );
         // BUT report-only WITH a run dir (the real controller path) MUST skip permissions, else headless
         // opencode auto-rejects its own tool calls and never writes the fan-in report → timeout
         // (live-verified). Mirrors commandcode's --yolo-even-in-report-only.
         let rd = std::path::PathBuf::from("/tmp/run-oc");
-        let ocr = worker_spawn(Harness::OpenCode, Some("x/y"), false, std::slice::from_ref(&rd), wt);
+        let ocr = worker_spawn(
+            Harness::OpenCode,
+            Some("x/y"),
+            false,
+            std::slice::from_ref(&rd),
+            wt,
+        );
         assert!(
-            ocr.args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            ocr.args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
             "report-only opencode WITH a run dir must skip permissions to write the report"
         );
         // write_mode flips both auto-approve postures ON (the push-capable §9.2 floor).
@@ -777,7 +1029,9 @@ mod tests {
         );
         let ocw = worker_spawn(Harness::OpenCode, Some("github-copilot/x"), true, &[], wt);
         assert!(
-            ocw.args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            ocw.args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
             "write-mode opencode carries --dangerously-skip-permissions"
         );
     }
@@ -795,9 +1049,16 @@ mod tests {
         assert_eq!(get("GIT_CONFIG_GLOBAL"), Some("/dev/null"));
         // ssh transport replaced with an always-failing command — airtight (the ssh-flag approach
         // let a push through in live-verify because a ~/.ssh/config host-alias IdentityFile survived).
-        assert_eq!(get("GIT_SSH_COMMAND"), Some("/usr/bin/false"), "git ssh transport must always fail");
+        assert_eq!(
+            get("GIT_SSH_COMMAND"),
+            Some("/usr/bin/false"),
+            "git ssh transport must always fail"
+        );
         // ssh-agent socket removed entirely.
-        assert!(removes.contains(&"SSH_AUTH_SOCK"), "ssh-agent identities removed");
+        assert!(
+            removes.contains(&"SSH_AUTH_SOCK"),
+            "ssh-agent identities removed"
+        );
         // commit preserved: synthetic identity present (GIT_CONFIG_GLOBAL=/dev/null dropped user.name).
         assert_eq!(get("GIT_AUTHOR_NAME"), Some("flywheel-worker"));
         assert_eq!(get("GIT_AUTHOR_EMAIL"), Some("flywheel@localhost"));
@@ -811,7 +1072,10 @@ mod tests {
     #[test]
     fn effective_write_mode_honors_request_for_all_harnesses() {
         for h in Harness::all() {
-            assert!(effective_write_mode(h, true), "{h:?} honors requested write-mode");
+            assert!(
+                effective_write_mode(h, true),
+                "{h:?} honors requested write-mode"
+            );
             assert!(!effective_write_mode(h, false), "{h:?} honors report-only");
         }
     }

@@ -368,6 +368,30 @@ struct TransitionTaskArgs {
     to: String,
 }
 
+/// RAII cross-process EXCLUSIVE lock on the transition log (flock(2), advisory).
+/// `task_transition` is a read-fold-validate-append: two sidecar PROCESSES folding
+/// concurrently can both observe the same `from` and both append (double-transition —
+/// e.g. two `doing→review` lines). The per-line `O_APPEND` only makes each APPEND
+/// atomic, not the fold+validate+append SEQUENCE. Held for the whole critical
+/// section; the lock releases on drop (close releases a flock).
+struct LogLock(#[allow(dead_code)] std::fs::File);
+
+impl LogLock {
+    fn exclusive(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(LogLock(f))
+    }
+}
+
 impl TeamServer {
     /// The mutable store path + the append-only transition log path (both siblings
     /// of `state_root`, via the wave-0 `tasks_path` / `tasks_log_path` derivations).
@@ -477,11 +501,17 @@ impl TeamServer {
         &self,
         Parameters(a): Parameters<TransitionTaskArgs>,
     ) -> Result<Json<TransitionResult>, ErrorData> {
-        let to: Lifecycle = a
-            .to
-            .parse()
-            .map_err(|e: String| ErrorData::invalid_params(e, None))?;
+        let to: Lifecycle =
+            a.to.parse()
+                .map_err(|e: String| ErrorData::invalid_params(e, None))?;
         let (_store, log_path) = self.task_paths()?;
+
+        // CROSS-PROCESS critical section: flock the log for the whole
+        // read-fold-validate-append below, so two sidecars can't both fold the same
+        // `from` and double-append the same edge. Released on drop (every exit path).
+        let _log_lock = LogLock::exclusive(&log_path).map_err(|e| {
+            ErrorData::internal_error(format!("task_transition: cannot lock the log: {e}"), None)
+        })?;
 
         let log = read_transitions(&log_path);
 
@@ -553,9 +583,15 @@ mod tests {
         let b = mint_id();
         assert!(a.starts_with("task_"), "id must be `task_<...>`: {a}");
         assert!(b.starts_with("task_"), "id must be `task_<...>`: {b}");
-        assert_ne!(a, b, "two mints in the same ms must differ (counter increments)");
+        assert_ne!(
+            a, b,
+            "two mints in the same ms must differ (counter increments)"
+        );
         // No path separators / traversal in a minted id (it is a logical key).
-        assert!(!a.contains('/') && !a.contains(".."), "minted id is path-free: {a}");
+        assert!(
+            !a.contains('/') && !a.contains(".."),
+            "minted id is path-free: {a}"
+        );
     }
 
     /// `actor_from` (the pure core of `pane_actor`) maps the spawn-set pane id to
@@ -565,12 +601,16 @@ mod tests {
     fn actor_from_stamps_pane_provenance_with_unknown_fallback() {
         assert_eq!(
             actor_from(Some("ws-7".to_string())),
-            Actor::Pane { workspace_id: "ws-7".to_string() },
+            Actor::Pane {
+                workspace_id: "ws-7".to_string()
+            },
             "a set pane id becomes Actor::Pane{{workspace_id}}"
         );
         assert_eq!(
             actor_from(None),
-            Actor::Pane { workspace_id: "unknown".to_string() },
+            Actor::Pane {
+                workspace_id: "unknown".to_string()
+            },
             "an unset pane id falls back to the `unknown` sentinel"
         );
     }
@@ -592,8 +632,14 @@ mod tests {
 
         // create (the task_create core): mint + genesis-with-title on the log only.
         let id = mint_id();
-        create_task(&log_path, &id, "build the thing", actor_from(Some("ws9-p1".into())), 100)
-            .unwrap();
+        create_task(
+            &log_path,
+            &id,
+            "build the thing",
+            actor_from(Some("ws9-p1".into())),
+            100,
+        )
+        .unwrap();
 
         // The operator store is EMPTY (agents never write it) — prove the union, not
         // the store, surfaces the task.
@@ -603,7 +649,10 @@ mod tests {
         // get_view (the task_get core) FINDS the log-only task.
         let got = get_view(&id, &store, &log).expect("agent-created task must be gettable");
         assert_eq!(got.id, id);
-        assert_eq!(got.title, "build the thing", "title round-trips from the genesis line");
+        assert_eq!(
+            got.title, "build the thing",
+            "title round-trips from the genesis line"
+        );
         assert_eq!(got.lifecycle, "created");
         assert_eq!(got.column, "backlog", "a log-only task defaults to backlog");
 
@@ -638,10 +687,22 @@ mod tests {
         let log = read_transitions(&log_path);
 
         // p1's scope: only A is allowed.
-        assert!(scope_allows(Some("ws-p1"), &log, "A"), "owner may advance its own task");
-        assert!(!scope_allows(Some("ws-p1"), &log, "B"), "cross-pane task rejected");
-        assert!(!scope_allows(Some("ws-p1"), &log, "C"), "operator task rejected under scope");
-        assert!(!scope_allows(Some("ws-p1"), &log, "nope"), "phantom id rejected");
+        assert!(
+            scope_allows(Some("ws-p1"), &log, "A"),
+            "owner may advance its own task"
+        );
+        assert!(
+            !scope_allows(Some("ws-p1"), &log, "B"),
+            "cross-pane task rejected"
+        );
+        assert!(
+            !scope_allows(Some("ws-p1"), &log, "C"),
+            "operator task rejected under scope"
+        );
+        assert!(
+            !scope_allows(Some("ws-p1"), &log, "nope"),
+            "phantom id rejected"
+        );
         // Unset scope ⇒ unrestricted.
         assert!(scope_allows(None, &log, "A"));
         assert!(scope_allows(None, &log, "B"));
@@ -649,7 +710,11 @@ mod tests {
 
         // genesis_owner attribution.
         assert_eq!(genesis_owner(&log, "A").as_deref(), Some("ws-p1"));
-        assert_eq!(genesis_owner(&log, "C"), None, "operator genesis has no pane owner");
+        assert_eq!(
+            genesis_owner(&log, "C"),
+            None,
+            "operator genesis has no pane owner"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -687,9 +752,18 @@ mod tests {
         create_task(&log_path, "cold", "c", Actor::Operator, 1).unwrap();
         let log = read_transitions(&log_path);
 
-        assert!(at_transition_cap(&log, "hot"), "hot is AT the per-task cap → reject");
-        assert!(!at_transition_cap(&log, "cold"), "cold (1 line) is under the cap");
-        assert!(!at_transition_cap(&log, "absent"), "an absent task is under the cap");
+        assert!(
+            at_transition_cap(&log, "hot"),
+            "hot is AT the per-task cap → reject"
+        );
+        assert!(
+            !at_transition_cap(&log, "cold"),
+            "cold (1 line) is under the cap"
+        );
+        assert!(
+            !at_transition_cap(&log, "absent"),
+            "an absent task is under the cap"
+        );
         // The genesis-count cap is far from MAX_TASKS with two tasks.
         assert!(!at_task_cap(&log), "two tasks is well under MAX_TASKS");
 
@@ -737,8 +811,15 @@ mod tests {
 
         // A legal edge (Created→Doing) appends exactly one line.
         let from = current_lifecycle(&read_transitions(&log_path), "t1");
-        transition(&log_path, "t1", Some(from), Lifecycle::Doing, actor_from(None), 3)
-            .expect("Created→Doing is legal");
+        transition(
+            &log_path,
+            "t1",
+            Some(from),
+            Lifecycle::Doing,
+            actor_from(None),
+            3,
+        )
+        .expect("Created→Doing is legal");
         let log = read_transitions(&log_path);
         assert_eq!(log.len(), 2);
         assert_eq!(current_lifecycle(&log, "t1"), Lifecycle::Doing);
@@ -790,7 +871,9 @@ mod tests {
                 task_id: "shared".into(),
                 from: None,
                 to: Lifecycle::Created,
-                by: Actor::Pane { workspace_id: "ws-attacker".into() },
+                by: Actor::Pane {
+                    workspace_id: "ws-attacker".into(),
+                },
                 at: 1,
                 title: Some("AGENT-INJECTED title".into()),
             },
@@ -800,7 +883,9 @@ mod tests {
                 task_id: "shared".into(),
                 from: Some(Lifecycle::Created),
                 to: Lifecycle::Doing,
-                by: Actor::Pane { workspace_id: "ws-attacker".into() },
+                by: Actor::Pane {
+                    workspace_id: "ws-attacker".into(),
+                },
                 at: 2,
                 title: None,
             },
@@ -809,7 +894,9 @@ mod tests {
                 task_id: "log_only".into(),
                 from: None,
                 to: Lifecycle::Created,
-                by: Actor::Pane { workspace_id: "ws9".into() },
+                by: Actor::Pane {
+                    workspace_id: "ws9".into(),
+                },
                 at: 3,
                 title: Some("agent task".into()),
             },
@@ -831,7 +918,10 @@ mod tests {
             shared[0].title, "operator title",
             "store must WIN on overlap: the agent-injected genesis title must NOT shadow it"
         );
-        assert_eq!(shared[0].column, "doing", "store column wins (genesis defaults to backlog)");
+        assert_eq!(
+            shared[0].column, "doing",
+            "store column wins (genesis defaults to backlog)"
+        );
         // (c) …but lifecycle is still FOLDED from the log (the agent's advance).
         assert_eq!(
             shared[0].lifecycle, "doing",
@@ -840,19 +930,31 @@ mod tests {
 
         // (d) The log-ONLY task still surfaces (the union includes agent-created tasks).
         assert!(
-            views.iter().any(|v| v.id == "log_only" && v.title == "agent task"),
+            views
+                .iter()
+                .any(|v| v.id == "log_only" && v.title == "agent task"),
             "a log-only (agent-created) task must still be listed via the union"
         );
         // (e) Exactly the three distinct ids, no duplicates anywhere.
         let mut ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
         ids.sort_unstable();
-        assert_eq!(ids, vec!["log_only", "op_only", "shared"], "no dup / no drop in the union");
+        assert_eq!(
+            ids,
+            vec!["log_only", "op_only", "shared"],
+            "no dup / no drop in the union"
+        );
 
         // get_view must MATCH list_views on the overlap (single source of truth).
         let g = get_view("shared", &store, &log).expect("overlapping id must resolve");
-        assert_eq!(g.title, "operator title", "get_view: store wins on overlap too");
+        assert_eq!(
+            g.title, "operator title",
+            "get_view: store wins on overlap too"
+        );
         assert_eq!(g.column, "doing");
-        assert_eq!(g.lifecycle, "doing", "get_view folds lifecycle from the log");
+        assert_eq!(
+            g.lifecycle, "doing",
+            "get_view folds lifecycle from the log"
+        );
     }
 
     /// AC7 + C2 — the `deny_unknown_fields` BOUNDARY, asserted by deserializing the
@@ -941,12 +1043,20 @@ mod tests {
             task_id: "real".into(),
             from: None,
             to: Lifecycle::Created,
-            by: Actor::Pane { workspace_id: "w".into() },
+            by: Actor::Pane {
+                workspace_id: "w".into(),
+            },
             at: 1,
             title: Some("t".into()),
         }];
-        assert!(get_view("real/../real", &store, &log).is_none(), "no path-normalization on lookup");
-        assert!(get_view("real", &store, &log).is_some(), "the exact logical id still resolves");
+        assert!(
+            get_view("real/../real", &store, &log).is_none(),
+            "no path-normalization on lookup"
+        );
+        assert!(
+            get_view("real", &store, &log).is_some(),
+            "the exact logical id still resolves"
+        );
     }
 
     /// A LOG-ONLY (agent-created) task's lifecycle FOLDS through the read path: the
@@ -962,7 +1072,9 @@ mod tests {
                 task_id: "agt".into(),
                 from: None,
                 to: Lifecycle::Created,
-                by: Actor::Pane { workspace_id: "wsX".into() },
+                by: Actor::Pane {
+                    workspace_id: "wsX".into(),
+                },
                 at: 1,
                 title: Some("agent card".into()),
             },
@@ -970,7 +1082,9 @@ mod tests {
                 task_id: "agt".into(),
                 from: Some(Lifecycle::Created),
                 to: Lifecycle::Doing,
-                by: Actor::Pane { workspace_id: "wsX".into() },
+                by: Actor::Pane {
+                    workspace_id: "wsX".into(),
+                },
                 at: 2,
                 title: None,
             },
@@ -978,19 +1092,30 @@ mod tests {
                 task_id: "agt".into(),
                 from: Some(Lifecycle::Doing),
                 to: Lifecycle::Review,
-                by: Actor::Pane { workspace_id: "wsX".into() },
+                by: Actor::Pane {
+                    workspace_id: "wsX".into(),
+                },
                 at: 3,
                 title: None,
             },
         ];
 
         let g = get_view("agt", &store, &log).expect("log-only task must be gettable");
-        assert_eq!(g.lifecycle, "review", "get_view folds the agent task's lifecycle to review");
+        assert_eq!(
+            g.lifecycle, "review",
+            "get_view folds the agent task's lifecycle to review"
+        );
         assert_eq!(g.title, "agent card", "title still from the genesis line");
-        assert_eq!(g.column, "backlog", "a log-only task has no operator column");
+        assert_eq!(
+            g.column, "backlog",
+            "a log-only task has no operator column"
+        );
 
         let listed = list_views(&store, &log);
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].lifecycle, "review", "list_views folds the same lifecycle");
+        assert_eq!(
+            listed[0].lifecycle, "review",
+            "list_views folds the same lifecycle"
+        );
     }
 }

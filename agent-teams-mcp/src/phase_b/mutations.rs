@@ -87,11 +87,16 @@ pub const APP_NOT_RUNNING: &str = "APP_NOT_RUNNING";
 /// - reply `ok:false` (e.g. `DEAD_PANE` from the D30 gate, `UNKNOWN_WORKSPACE`,
 ///   `MUTATIONS_DISABLED`, `FORBIDDEN`, `BAD_REQUEST`) ⇒ [`MutationError::Rejected`] —
 ///   never a silent vanish (AC-2).
-pub fn map_reply(reply: Result<socket::SocketResponse, PhaseBError>) -> Result<MutationAck, MutationError> {
+pub fn map_reply(
+    reply: Result<socket::SocketResponse, PhaseBError>,
+) -> Result<MutationAck, MutationError> {
     match reply {
         // Any dial failure means we could not reach the live app.
         Err(_) => Err(MutationError::AppNotRunning),
-        Ok(resp) if resp.ok => Ok(MutationAck { ok: true, detail: resp.detail }),
+        Ok(resp) if resp.ok => Ok(MutationAck {
+            ok: true,
+            detail: resp.detail,
+        }),
         Ok(resp) => Err(MutationError::Rejected(resp.code)),
     }
 }
@@ -104,15 +109,24 @@ pub fn map_reply(reply: Result<socket::SocketResponse, PhaseBError>) -> Result<M
 /// (e.g. the `is_alive()` / D30 dead-pane gate, or the `allow_mutations` gate) ⇒
 /// [`MutationError::Rejected`] — never a silent vanish (AC-2). NEVER auto-approves
 /// (Model A): there is no queue read and no branch on the text content.
-pub fn team_send_input(socket_path: &Path, args: SendInputArgs) -> Result<MutationAck, MutationError> {
-    let req = SocketRequest::SendInput { id: args.id, text: args.text };
+pub fn team_send_input(
+    socket_path: &Path,
+    args: SendInputArgs,
+) -> Result<MutationAck, MutationError> {
+    let req = SocketRequest::SendInput {
+        id: args.id,
+        text: args.text,
+    };
     map_reply(socket::dial(socket_path, &req))
 }
 
 /// `team_focus_workspace` (Phase B). Dials [`SocketRequest::Focus`]`{id}`; socket
 /// absent ⇒ [`MutationError::AppNotRunning`]; an unknown id ⇒
 /// [`MutationError::Rejected`]`(UNKNOWN_WORKSPACE)`.
-pub fn team_focus_workspace(socket_path: &Path, args: FocusWorkspaceArgs) -> Result<MutationAck, MutationError> {
+pub fn team_focus_workspace(
+    socket_path: &Path,
+    args: FocusWorkspaceArgs,
+) -> Result<MutationAck, MutationError> {
     let req = SocketRequest::Focus { id: args.id };
     map_reply(socket::dial(socket_path, &req))
 }
@@ -245,7 +259,11 @@ pub fn map_router_reply(
 ) -> Result<RouterAck, MutationError> {
     match reply {
         Err(_) => Err(MutationError::AppNotRunning),
-        Ok(resp) if resp.ok => Ok(RouterAck { ok: true, detail: resp.detail, data: resp.data }),
+        Ok(resp) if resp.ok => Ok(RouterAck {
+            ok: true,
+            detail: resp.detail,
+            data: resp.data,
+        }),
         Ok(resp) => Err(MutationError::Rejected(resp.code)),
     }
 }
@@ -255,8 +273,14 @@ pub fn map_router_reply(
 /// (preview, D23), `dispatch:true` fans it out. The sidecar adds NO synthesis. This
 /// op needs the LONG read window (the app runs headless claude up to 120s), so it
 /// dials via [`socket::dial_with_timeout`] using the per-op SSOT timeout.
-pub fn team_orchestrate(socket_path: &Path, args: OrchestrateArgs) -> Result<RouterAck, MutationError> {
-    let req = SocketRequest::Orchestrate { goal: args.goal, dispatch: args.dispatch };
+pub fn team_orchestrate(
+    socket_path: &Path,
+    args: OrchestrateArgs,
+) -> Result<RouterAck, MutationError> {
+    let req = SocketRequest::Orchestrate {
+        goal: args.goal,
+        dispatch: args.dispatch,
+    };
     map_router_reply(socket::dial_op(socket_path, &req))
 }
 
@@ -272,7 +296,11 @@ pub fn team_broadcast(socket_path: &Path, args: BroadcastArgs) -> Result<RouterA
 /// the app composes ONE single-line message and relays it to `to` through the gate.
 /// ONE hop — no multi-turn loop.
 pub fn team_handoff(socket_path: &Path, args: HandoffArgs) -> Result<RouterAck, MutationError> {
-    let req = SocketRequest::Handoff { from: args.from, to: args.to, instruction: args.instruction };
+    let req = SocketRequest::Handoff {
+        from: args.from,
+        to: args.to,
+        instruction: args.instruction,
+    };
     map_router_reply(socket::dial_op(socket_path, &req))
 }
 
@@ -282,8 +310,14 @@ pub fn team_handoff(socket_path: &Path, args: HandoffArgs) -> Result<RouterAck, 
 /// `verify_dispatched` verdicts in [`SocketData::Synthesis`]. WRAPS headless claude → the
 /// LONG read window (`dial_op` resolves it via the per-op SSOT timeout). `goal` defaults
 /// to empty (the app substitutes a neutral consolidation objective).
-pub fn team_synthesize(socket_path: &Path, args: SynthesizeArgs) -> Result<RouterAck, MutationError> {
-    let req = SocketRequest::Synthesize { dir: args.dir, goal: args.goal.unwrap_or_default() };
+pub fn team_synthesize(
+    socket_path: &Path,
+    args: SynthesizeArgs,
+) -> Result<RouterAck, MutationError> {
+    let req = SocketRequest::Synthesize {
+        dir: args.dir,
+        goal: args.goal.unwrap_or_default(),
+    };
     map_router_reply(socket::dial_op(socket_path, &req))
 }
 
@@ -303,7 +337,9 @@ pub fn team_delegate(
     let req = SocketRequest::Delegate {
         parent_id,
         goal: args.goal,
-        max_workers: args.max_workers.unwrap_or(agent_teams_core::DELEGATE_MAX_WORKERS),
+        max_workers: args
+            .max_workers
+            .unwrap_or(agent_teams_core::DELEGATE_MAX_WORKERS),
         depth: args.depth.unwrap_or(1),
     };
     map_router_reply(socket::dial_op(socket_path, &req))
@@ -319,8 +355,12 @@ pub const DELEGATE_TOOLS: &[&str] = &["team_delegate"];
 
 /// The 06-03 Context Router tool names (registered alongside the mutation tools
 /// under `phase-b-mutations`). Listed so the gated surface is reviewable.
-pub const CONTEXT_ROUTER_TOOLS: &[&str] =
-    &["team_orchestrate", "team_broadcast", "team_handoff", "team_synthesize"];
+pub const CONTEXT_ROUTER_TOOLS: &[&str] = &[
+    "team_orchestrate",
+    "team_broadcast",
+    "team_handoff",
+    "team_synthesize",
+];
 
 #[cfg(test)]
 mod tests {
@@ -332,7 +372,13 @@ mod tests {
         // a panic and never a silent success.
         let nope = std::env::temp_dir().join("agent-teams-mut-DEFINITELY-ABSENT.sock");
         let _ = std::fs::remove_file(&nope);
-        let r = team_send_input(&nope, SendInputArgs { id: "w".into(), text: "approve".into() });
+        let r = team_send_input(
+            &nope,
+            SendInputArgs {
+                id: "w".into(),
+                text: "approve".into(),
+            },
+        );
         assert_eq!(r, Err(MutationError::AppNotRunning));
         let r = team_focus_workspace(&nope, FocusWorkspaceArgs { id: "w".into() });
         assert_eq!(r, Err(MutationError::AppNotRunning));
@@ -344,12 +390,17 @@ mod tests {
         // ok:true ⇒ ack
         assert_eq!(
             map_reply(Ok(SocketResponse::ok("sent"))),
-            Ok(MutationAck { ok: true, detail: "sent".into() })
+            Ok(MutationAck {
+                ok: true,
+                detail: "sent".into()
+            })
         );
         // ok:false (D30 dead-pane gate) ⇒ Rejected, NOT a silent vanish (AC-2)
         assert_eq!(
             map_reply(Ok(SocketResponse::err(response_code::DEAD_PANE, "dead"))),
-            Err(MutationError::Rejected(response_code::DEAD_PANE.to_string()))
+            Err(MutationError::Rejected(
+                response_code::DEAD_PANE.to_string()
+            ))
         );
         // transport failure ⇒ AppNotRunning (AC-3)
         assert_eq!(
@@ -376,10 +427,22 @@ mod tests {
         // reorder/drop or a constant drift that fell through to the generic arm
         // is caught (the existing test only checks AppNotRunning + MUTATIONS_DISABLED).
         assert!(mutation_error_message(&AppNotRunning).contains("not running"));
-        assert!(mutation_error_message(&Rejected(response_code::DEAD_PANE.to_string())).contains("no longer alive"));
-        assert!(mutation_error_message(&Rejected(response_code::UNKNOWN_WORKSPACE.to_string())).contains("no such workspace"));
-        assert!(mutation_error_message(&Rejected(response_code::MUTATIONS_DISABLED.to_string())).contains("mutations are off"));
-        assert!(mutation_error_message(&Rejected(response_code::FORBIDDEN.to_string())).contains("euid"));
+        assert!(
+            mutation_error_message(&Rejected(response_code::DEAD_PANE.to_string()))
+                .contains("no longer alive")
+        );
+        assert!(
+            mutation_error_message(&Rejected(response_code::UNKNOWN_WORKSPACE.to_string()))
+                .contains("no such workspace")
+        );
+        assert!(
+            mutation_error_message(&Rejected(response_code::MUTATIONS_DISABLED.to_string()))
+                .contains("mutations are off")
+        );
+        assert!(
+            mutation_error_message(&Rejected(response_code::FORBIDDEN.to_string()))
+                .contains("euid")
+        );
         // an UNRECOGNIZED code falls through to the generic arm (echoing the code).
         let g = mutation_error_message(&Rejected("WAT_UNKNOWN".to_string()));
         assert!(g.contains("rejected by the app") && g.contains("WAT_UNKNOWN"));
@@ -399,7 +462,12 @@ mod tests {
     fn context_router_tool_surface_is_stable() {
         assert_eq!(
             CONTEXT_ROUTER_TOOLS,
-            &["team_orchestrate", "team_broadcast", "team_handoff", "team_synthesize"]
+            &[
+                "team_orchestrate",
+                "team_broadcast",
+                "team_handoff",
+                "team_synthesize"
+            ]
         );
     }
 
@@ -410,7 +478,10 @@ mod tests {
 
         // ok + Mapping payload (the dispatch:false preview) flows through to the host.
         let resp = SocketResponse::ok("preview").with_data(SocketData::Mapping {
-            tasks: vec![DispatchEntry { id: "a".into(), task: "do A".into() }],
+            tasks: vec![DispatchEntry {
+                id: "a".into(),
+                task: "do A".into(),
+            }],
         });
         let ack = map_router_reply(Ok(resp)).expect("ok reply");
         assert!(ack.ok);
@@ -419,14 +490,18 @@ mod tests {
             other => panic!("expected Mapping, got {other:?}"),
         }
         // ok + Broadcast payload preserved.
-        let resp = SocketResponse::ok("broadcast")
-            .with_data(SocketData::Broadcast { sent: vec!["a".into()], skipped: vec!["d".into()] });
+        let resp = SocketResponse::ok("broadcast").with_data(SocketData::Broadcast {
+            sent: vec!["a".into()],
+            skipped: vec!["d".into()],
+        });
         let ack = map_router_reply(Ok(resp)).expect("ok reply");
         assert!(matches!(ack.data, Some(SocketData::Broadcast { .. })));
         // non-OK reply ⇒ Rejected (NOT a silent vanish), carrying the code.
         assert_eq!(
             map_router_reply(Ok(SocketResponse::err(response_code::DEAD_PANE, "dead"))),
-            Err(MutationError::Rejected(response_code::DEAD_PANE.to_string()))
+            Err(MutationError::Rejected(
+                response_code::DEAD_PANE.to_string()
+            ))
         );
         // transport failure ⇒ AppNotRunning.
         assert_eq!(
@@ -445,7 +520,13 @@ mod tests {
         let nope = std::env::temp_dir().join("agent-teams-router-DEFINITELY-ABSENT.sock");
         let _ = std::fs::remove_file(&nope);
         assert_eq!(
-            team_orchestrate(&nope, OrchestrateArgs { goal: "g".into(), dispatch: false }),
+            team_orchestrate(
+                &nope,
+                OrchestrateArgs {
+                    goal: "g".into(),
+                    dispatch: false
+                }
+            ),
             Err(MutationError::AppNotRunning)
         );
         assert_eq!(
@@ -455,7 +536,11 @@ mod tests {
         assert_eq!(
             team_handoff(
                 &nope,
-                HandoffArgs { from: "a".into(), to: "b".into(), instruction: "go".into() }
+                HandoffArgs {
+                    from: "a".into(),
+                    to: "b".into(),
+                    instruction: "go".into()
+                }
             ),
             Err(MutationError::AppNotRunning)
         );
@@ -466,7 +551,10 @@ mod tests {
         // The preview-first invariant at the args boundary: an MCP client that omits
         // `dispatch` must get the SAFE preview (false), never a blind fan-out.
         let args: OrchestrateArgs = serde_json::from_str(r#"{"goal":"ship it"}"#).unwrap();
-        assert!(!args.dispatch, "dispatch must default to false (preview-first)");
+        assert!(
+            !args.dispatch,
+            "dispatch must default to false (preview-first)"
+        );
         let args: OrchestrateArgs =
             serde_json::from_str(r#"{"goal":"ship it","dispatch":true}"#).unwrap();
         assert!(args.dispatch);

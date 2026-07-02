@@ -203,7 +203,10 @@ impl DaemonSpawnState {
             return None;
         }
         set.insert(id.to_string());
-        Some(InflightGuard { set: &self.inflight_ids, id: id.to_string() })
+        Some(InflightGuard {
+            set: &self.inflight_ids,
+            id: id.to_string(),
+        })
     }
 
     /// Atomically CLAIM `id` for a REAP/CLOSE — an op on an ALREADY-LIVE id (so, unlike
@@ -219,7 +222,10 @@ impl DaemonSpawnState {
             return None;
         }
         set.insert(id.to_string());
-        Some(InflightGuard { set: &self.inflight_ids, id: id.to_string() })
+        Some(InflightGuard {
+            set: &self.inflight_ids,
+            id: id.to_string(),
+        })
     }
 
     /// The primed-set handle for the C7 banner-prime ([`crate::handlers::maybe_prime_claude`]).
@@ -230,7 +236,10 @@ impl DaemonSpawnState {
     /// Forget any primed flag for `id` (a fresh pane at this id must re-prime; on close
     /// the entry is dropped). Mirrors `do_spawn:984`.
     fn forget_primed(&self, id: &str) {
-        self.primed.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        self.primed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
 
     fn set_child_pid(&self, id: &str, pid: u32) {
@@ -240,11 +249,17 @@ impl DaemonSpawnState {
             .insert(id.to_string(), pid);
     }
     fn remove_child_pid(&self, id: &str) {
-        self.child_pids.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        self.child_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
     /// A snapshot clone of the id→child-pid map (what `write_live_registry` consumes).
     pub fn child_pid_map(&self) -> HashMap<String, u32> {
-        self.child_pids.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.child_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn record_worktree(&self, id: &str, rec: WorktreeRecord) {
@@ -254,7 +269,10 @@ impl DaemonSpawnState {
             .insert(id.to_string(), rec);
     }
     fn take_worktree(&self, id: &str) -> Option<WorktreeRecord> {
-        self.worktrees.lock().unwrap_or_else(|e| e.into_inner()).remove(id)
+        self.worktrees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
     }
     /// id → `spawned_at` (millis) snapshot, read OUTSIDE the sups map lock so the reaper
     /// never nests the worktrees lock under the map lock.
@@ -274,10 +292,17 @@ impl DaemonSpawnState {
 
     /// Best-effort persist of the in-memory worktree map to the sibling file (crash-trail).
     fn persist_worktrees(&self, state_root: &Path) {
-        let Some(path) = Self::worktrees_path(state_root) else { return };
-        let map = self.worktrees.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(path) = Self::worktrees_path(state_root) else {
+            return;
+        };
+        let map = self
+            .worktrees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Ok(json) = serde_json::to_string(&map) {
-            let _ = std::fs::write(&path, json);
+            // tmp+rename so a crash-recovery reader never sees a torn/partial trail.
+            let _ = crate::fsutil::write_atomic(&path, json.as_bytes());
         }
     }
 }
@@ -308,7 +333,10 @@ struct InflightGuard<'a> {
 }
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
-        self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -440,7 +468,10 @@ pub fn handle_spawn<X: SpawnExec>(
     if spec.fresh_from_main && wt.reused && wt.dirty {
         return SocketResponse::err(
             response_code::UNCOMMITTED_WORK,
-            format!("UNCOMMITTED_WORK:{}:reused worktree has uncommitted changes", spec.id),
+            format!(
+                "UNCOMMITTED_WORK:{}:reused worktree has uncommitted changes",
+                spec.id
+            ),
         );
     }
     // 11. BUILD argv + open PTY + spawn (the daemon is the parent from birth — approach B).
@@ -451,7 +482,10 @@ pub fn handle_spawn<X: SpawnExec>(
             if wt.has_worktree {
                 exec.remove_worktree(&wt.git_root, &spec.id, &wt.root);
             }
-            return SocketResponse::err(response_code::SPAWN_REJECTED, format!("spawn failed: {e}"));
+            return SocketResponse::err(
+                response_code::SPAWN_REJECTED,
+                format!("spawn failed: {e}"),
+            );
         }
     };
     // 13a. CAPTURE child_pid BEFORE insert (D3) — `process_id` is None after reap.
@@ -469,7 +503,11 @@ pub fn handle_spawn<X: SpawnExec>(
     if wt.has_worktree {
         state.record_worktree(
             &spec.id,
-            WorktreeRecord { git_root: wt.git_root.clone(), root: wt.root.clone(), spawned_at: now_millis() },
+            WorktreeRecord {
+                git_root: wt.git_root.clone(),
+                root: wt.root.clone(),
+                spawned_at: now_millis(),
+            },
         );
     }
     if let Some(pid) = child_pid {
@@ -504,12 +542,16 @@ pub fn handle_close<X: SpawnExec>(
 ) -> SocketResponse {
     // Serialize against a concurrent Spawn/reap of the same id (same claim as the reaper): hold
     // the per-id claim across the map removal + worktree removal so a racing `Spawn{id}` cannot
-    // re-claim the freed id and reuse the worktree mid-cleanup. A claim failure means a spawn is
-    // mid-flight for this id (it is not yet live) → close is a no-op OK (idempotent, like an
-    // absent id; the caller re-Closes after the spawn settles).
+    // re-claim the freed id and reuse the worktree mid-cleanup. A claim failure means a spawn/
+    // reap/close is mid-flight for this id → answer a DISTINCT pending error, NOT ok("closed"):
+    // a false ok would let the caller drop its anchor while the in-flight spawn lands a live
+    // pane moments later (orphaned from the app's view). The caller retries once it settles.
     let _claim = match state.try_claim_id(id) {
         Some(g) => g,
-        None => return SocketResponse::ok("closed"),
+        None => return SocketResponse::err(
+            response_code::CLOSE_PENDING,
+            "a spawn/reap/close is in flight for this id — nothing closed; retry once it settles",
+        ),
     };
     match sups.remove(id) {
         Some(mut pane) => {
@@ -547,8 +589,10 @@ pub fn reaper_sweep<X: SpawnExec>(
     let times = state.spawned_at_times();
     let is_doomed = |id: &str, pane: &mut X::Pane| -> bool {
         let dead = !pane.is_alive();
-        let expired =
-            times.get(id).map(|t| now_ms.saturating_sub(*t) >= ttl_ms).unwrap_or(false);
+        let expired = times
+            .get(id)
+            .map(|t| now_ms.saturating_sub(*t) >= ttl_ms)
+            .unwrap_or(false);
         dead || expired
     };
     // Phase 1 (map lock): IDENTIFY dead/expired candidate ids — do NOT remove them yet.
@@ -582,7 +626,10 @@ pub fn reaper_sweep<X: SpawnExec>(
         // a `Close`/`kill_all` may have removed it (→ None) or it may have produced output and
         // gone live-again is impossible without a spawn — so the re-check only guards Close.
         let removed = sups.with_map_mut(|m| {
-            let still_doomed = m.get_mut(&id).map(|pane| is_doomed(&id, pane)).unwrap_or(false);
+            let still_doomed = m
+                .get_mut(&id)
+                .map(|pane| is_doomed(&id, pane))
+                .unwrap_or(false);
             if still_doomed {
                 m.remove(&id)
             } else {
@@ -640,6 +687,65 @@ pub fn kill_all<X: SpawnExec>(
     state.persist_worktrees(state_root);
 }
 
+/// `kill(pid, 0)` liveness probe. `false` for pid 0 / a dead pid / EPERM (exists but is
+/// another user's process — NOT ours to kill, so it counts as "not sweepable").
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// COLD-START ORPHAN SWEEP (crash recovery — the reader half of the durable trail).
+/// A daemon that crashed / was SIGKILLed left behind (a) the durable worktree trail
+/// (`agent-teams-daemon-worktrees.json`, previously written but NEVER read) and (b) a live
+/// registry stamped with its pid + its children's pids. On the next cold start:
+/// kill any recorded child pid that is still alive, remove every recorded worktree, then
+/// clear BOTH files. Best-effort throughout — a sweep failure never aborts startup.
+///
+/// GUARD: the live registry file is SHARED with the GUI app. If the prior registry's
+/// `app_pid` is still ALIVE, its writer (the GUI, or another daemon instance) is running
+/// and OWNS those panes — their pids are NOT orphans and are never killed. The daemon's
+/// own worktree trail is still swept (only the daemon writes it).
+pub fn cold_start_sweep(state_root: &Path) {
+    // (a) prior live registry → kill orphaned children (only when the writer is DEAD).
+    if let Some(reg) = agent_teams_core::read_registry(state_root) {
+        let writer_alive = reg.app_pid.map(pid_alive).unwrap_or(false);
+        if !writer_alive {
+            for ws in &reg.workspaces {
+                if let Some(pid) = ws.pid.filter(|p| *p > 0) {
+                    if pid_alive(pid) {
+                        // No cheap start-time check without proc-table parsing → kill-if-exists.
+                        // Accepted pid-reuse window: the pid belonged to our own same-euid agent
+                        // child; a reused pid owned by another user fails EPERM harmlessly (and
+                        // `pid_alive` already returned false for it).
+                        audit::audit_event(state_root, "cold_start_kill", &ws.id);
+                        unsafe {
+                            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // (b) the durable worktree trail → remove every recorded worktree.
+    let wt_path = DaemonSpawnState::worktrees_path(state_root);
+    let records: HashMap<String, WorktreeRecord> = wt_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for (id, rec) in &records {
+        let _ = supervisor::remove_worktree(&rec.git_root, id, &rec.root);
+        audit::audit_event(state_root, "cold_start_sweep", id);
+    }
+    // (c) clear both files (the trail is consumed; the registry restarts empty — AC-4).
+    if let Some(p) = wt_path {
+        let _ = std::fs::remove_file(&p);
+    }
+    clear_live_registry(state_root);
+}
+
 // ───────────────────────── live production wiring (feature only) ────────────────────────
 //
 // The real exec + the routing trait `server::SupRouter` calls. Compiled out by default —
@@ -652,12 +758,22 @@ pub struct RealSpawnExec {
     pub hooks_dir: PathBuf,
     pub state_root: PathBuf,
     pub sidecar_bin: PathBuf,
+    /// The phase-b (mutation) sidecar handed ONLY to Coordinator-role panes — the daemon-side
+    /// mirror of the app's capability-by-role gate (`resolve_coordinator_sidecar_bin` /
+    /// `chosen_sidecar` in `app/src-tauri/src/lib.rs`). Without this, a daemon `Spawn` that
+    /// parses `role=coordinator` would silently hand the coordinator the READ-ONLY sidecar.
+    pub coordinator_sidecar_bin: PathBuf,
 }
 
 #[cfg(feature = "daemon-spawn")]
 impl RealSpawnExec {
-    /// Resolve paths daemon-side. `AGENT_TEAMS_HOOKS_DIR` / `AGENT_TEAMS_SIDECAR_BIN`
-    /// override; otherwise fall back to siblings of the daemon binary. Best-effort.
+    /// Resolve paths daemon-side. `AGENT_TEAMS_HOOKS_DIR` / `AGENT_TEAMS_SIDECAR_BIN` /
+    /// `AGENT_TEAMS_MCP_COORDINATOR_BIN` override; otherwise fall back to siblings of the
+    /// daemon binary. Best-effort. The coordinator sidecar FAILS SAFE (mirror of the app's
+    /// `resolve_coordinator_sidecar_bin`): if the separate `agent-teams-mcp-coordinator`
+    /// binary is absent, coordinator panes get the read-only sidecar — a coordinator on a
+    /// build that never bundled the mutation binary simply cannot broadcast (never a silent
+    /// grant, never a spawn failure).
     pub fn resolve(state_root: &Path) -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -669,7 +785,20 @@ impl RealSpawnExec {
         let sidecar_bin = std::env::var("AGENT_TEAMS_SIDECAR_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|_| exe_dir.join("agent-teams-mcp"));
-        Self { hooks_dir, state_root: state_root.to_path_buf(), sidecar_bin }
+        let coordinator_sidecar_bin = std::env::var("AGENT_TEAMS_MCP_COORDINATOR_BIN")
+            .map(PathBuf::from)
+            .ok()
+            .or_else(|| {
+                let cand = exe_dir.join("agent-teams-mcp-coordinator");
+                cand.exists().then_some(cand)
+            })
+            .unwrap_or_else(|| sidecar_bin.clone());
+        Self {
+            hooks_dir,
+            state_root: state_root.to_path_buf(),
+            sidecar_bin,
+            coordinator_sidecar_bin,
+        }
     }
 }
 
@@ -720,7 +849,19 @@ impl SpawnExec for RealSpawnExec {
         // is_worker over the wire, so this is always a human-style pane: is_worker=false,
         // extra_dirs empty after the repo-scope check — workers stay local).
         let harness = supervisor::Harness::from_wire(&spec.harness).ok_or("unknown harness")?;
-        let role = spec.role.as_deref().and_then(|r| r.parse::<roles::AgentRole>().ok());
+        let role = spec
+            .role
+            .as_deref()
+            .and_then(|r| r.parse::<roles::AgentRole>().ok());
+        // Capability-by-role (mirror of app lib.rs `chosen_sidecar`): ONLY a Coordinator-role
+        // pane gets the phase-b mutation sidecar; every other pane gets the read-only sidecar
+        // and has no broadcast/send-input tool to call (least-privilege — the capability is
+        // absent, not merely refused at the socket gate).
+        let sidecar = if matches!(role, Some(roles::AgentRole::Coordinator)) {
+            &self.coordinator_sidecar_bin
+        } else {
+            &self.sidecar_bin
+        };
         let ws = supervisor::WorkspaceSpec {
             id: spec.id.clone(),
             harness,
@@ -732,7 +873,7 @@ impl SpawnExec for RealSpawnExec {
             extra_dirs: spec.extra_dirs.iter().map(PathBuf::from).collect(),
             model: spec.model.clone(),
         };
-        supervisor::Supervisor::spawn(&ws, &self.hooks_dir, &self.state_root, &self.sidecar_bin)
+        supervisor::Supervisor::spawn(&ws, &self.hooks_dir, &self.state_root, sidecar)
             .map_err(|e| e.to_string())
     }
 
@@ -762,6 +903,10 @@ pub trait DaemonSpawnRoutable: DaemonPane + crate::handlers::PaneStream + Sized 
     /// Drive one reaper sweep (D1/D2 + TTL) — the periodic daemon-side dead/expired sweep
     /// that relocates the app's `dead_pane_ids` sweep into the daemon.
     fn route_reap(sups: &DaemonSups<Self>, state: &DaemonSpawnState, state_root: &Path);
+    /// Kill EVERY daemon-owned pane + remove its worktree + clear both registries — the
+    /// graceful-termination path (`serve`'s SIGTERM watcher calls this before exiting so a
+    /// launchd unload/shutdown never orphans detached agents or their worktrees).
+    fn route_kill_all(sups: &DaemonSups<Self>, state: &DaemonSpawnState, state_root: &Path);
 }
 
 #[cfg(feature = "daemon-spawn")]
@@ -787,6 +932,10 @@ impl DaemonSpawnRoutable for supervisor::Supervisor {
     fn route_reap(sups: &DaemonSups<Self>, state: &DaemonSpawnState, state_root: &Path) {
         let exec = RealSpawnExec::resolve(state_root);
         reap_dead_and_expired(sups, state, state_root, &exec);
+    }
+    fn route_kill_all(sups: &DaemonSups<Self>, state: &DaemonSpawnState, state_root: &Path) {
+        let exec = RealSpawnExec::resolve(state_root);
+        kill_all(sups, state, state_root, &exec);
     }
 }
 
@@ -817,6 +966,7 @@ mod tests {
                 pid: Some(4242),
             }
         }
+        #[allow(dead_code)] // test-fixture constructor kept for future dead-pane cases
         fn dead(harness: &'static str) -> Self {
             let p = Self::new(harness);
             p.alive.store(false, Ordering::SeqCst);
@@ -980,8 +1130,15 @@ mod tests {
         assert!(!r.ok);
         assert_eq!(r.code, response_code::SPAWN_DISABLED);
         assert_eq!(sups.count_live(), 0, "nothing inserted");
-        assert!(exec.removed_ids().is_empty(), "no worktree op on a gated-off spawn");
-        assert_eq!(state.pending_count(), 0, "in-flight hold released on every exit");
+        assert!(
+            exec.removed_ids().is_empty(),
+            "no worktree op on a gated-off spawn"
+        );
+        assert_eq!(
+            state.pending_count(),
+            0,
+            "in-flight hold released on every exit"
+        );
     }
 
     #[test]
@@ -1000,7 +1157,11 @@ mod tests {
         s.set_gates(true, false);
         let r2 = handle_spawn(&sups, &state, s.state_root(), spec("ws-2"), &exec);
         assert_eq!(r2.code, response_code::SPAWN_DISABLED);
-        assert_eq!(sups.count_live(), 1, "the refused second spawn added nothing");
+        assert_eq!(
+            sups.count_live(),
+            1,
+            "the refused second spawn added nothing"
+        );
     }
 
     // ── re-validation rejections (WHAT) ──
@@ -1017,7 +1178,11 @@ mod tests {
         let r = handle_spawn(&sups, &state, s.state_root(), sp, &exec);
         assert!(!r.ok);
         assert_eq!(r.code, response_code::SPAWN_REJECTED);
-        assert_eq!(sups.count_live(), 0, "a worker spawn over the wire inserts nothing");
+        assert_eq!(
+            sups.count_live(),
+            0,
+            "a worker spawn over the wire inserts nothing"
+        );
     }
 
     #[test]
@@ -1029,9 +1194,16 @@ mod tests {
         let exec = FakeExec::ok();
         for bad in ["../escape", "a/b", "has space", ""] {
             let r = handle_spawn(&sups, &state, s.state_root(), spec(bad), &exec);
-            assert_eq!(r.code, response_code::SPAWN_REJECTED, "id {bad:?} must be rejected");
+            assert_eq!(
+                r.code,
+                response_code::SPAWN_REJECTED,
+                "id {bad:?} must be rejected"
+            );
         }
-        assert!(exec.removed_ids().is_empty(), "no worktree op for a rejected id");
+        assert!(
+            exec.removed_ids().is_empty(),
+            "no worktree op for a rejected id"
+        );
         assert_eq!(sups.count_live(), 0);
     }
 
@@ -1079,9 +1251,20 @@ mod tests {
         sp.fresh_from_main = true;
         let r = handle_spawn(&sups, &state, s.state_root(), sp, &exec);
         assert_eq!(r.code, response_code::UNCOMMITTED_WORK);
-        assert!(r.detail.starts_with("UNCOMMITTED_WORK:ws-1:"), "sentinel detail: {}", r.detail);
-        assert_eq!(sups.count_live(), 0, "no pane spawned over uncommitted work");
-        assert!(exec.removed_ids().is_empty(), "the reused dirty tree is left intact, never freshened/removed");
+        assert!(
+            r.detail.starts_with("UNCOMMITTED_WORK:ws-1:"),
+            "sentinel detail: {}",
+            r.detail
+        );
+        assert_eq!(
+            sups.count_live(),
+            0,
+            "no pane spawned over uncommitted work"
+        );
+        assert!(
+            exec.removed_ids().is_empty(),
+            "the reused dirty tree is left intact, never freshened/removed"
+        );
     }
 
     #[test]
@@ -1096,7 +1279,11 @@ mod tests {
         exec.root_override = Some(PathBuf::from("/repo/.agent-teams-worktrees/SOMEONE-ELSE"));
         let r = handle_spawn(&sups, &state, s.state_root(), spec("ws-1"), &exec);
         assert_eq!(r.code, response_code::SPAWN_REJECTED);
-        assert_eq!(exec.removed_ids(), vec!["ws-1".to_string()], "mismatched worktree rolled back");
+        assert_eq!(
+            exec.removed_ids(),
+            vec!["ws-1".to_string()],
+            "mismatched worktree rolled back"
+        );
         assert_eq!(sups.count_live(), 0);
     }
 
@@ -1124,7 +1311,11 @@ mod tests {
         exec.spawn_err = Some("pty open failed".into());
         let r = handle_spawn(&sups, &state, s.state_root(), spec("ws-1"), &exec);
         assert_eq!(r.code, response_code::SPAWN_REJECTED);
-        assert_eq!(exec.removed_ids(), vec!["ws-1".to_string()], "worktree removed on spawn error (no leak)");
+        assert_eq!(
+            exec.removed_ids(),
+            vec!["ws-1".to_string()],
+            "worktree removed on spawn error (no leak)"
+        );
         assert_eq!(sups.count_live(), 0);
     }
 
@@ -1142,7 +1333,10 @@ mod tests {
         let r = handle_spawn(&sups, &state, s.state_root(), spec("ws-1"), &exec);
         assert_eq!(r.code, response_code::ALREADY_LIVE);
         assert_eq!(sups.count_live(), 1, "the existing pane stays");
-        assert!(!existing.was_killed(), "reject-over-live-id must NOT kill the running pane");
+        assert!(
+            !existing.was_killed(),
+            "reject-over-live-id must NOT kill the running pane"
+        );
     }
 
     // ── anti-double-spawn TOCTOU (D5 hardening) + flag-injection (C6) ──
@@ -1159,11 +1353,16 @@ mod tests {
         let state = DaemonSpawnState::new();
         let exec = FakeExec::ok();
         // Hold the claim for "ws-1" (models the in-flight first spawn mid-fork/exec).
-        let held = state.claim_spawn_id("ws-1", &sups).expect("first claim succeeds");
+        let held = state
+            .claim_spawn_id("ws-1", &sups)
+            .expect("first claim succeeds");
         let r = handle_spawn(&sups, &state, s.state_root(), spec("ws-1"), &exec);
         assert_eq!(r.code, response_code::ALREADY_LIVE);
         assert_eq!(sups.count_live(), 0, "the racing spawn inserted no child");
-        assert!(exec.removed_ids().is_empty(), "no worktree op for the racing spawn");
+        assert!(
+            exec.removed_ids().is_empty(),
+            "no worktree op for the racing spawn"
+        );
         // Once the first spawn's claim releases, a fresh Spawn for ws-1 proceeds.
         drop(held);
         let r2 = handle_spawn(&sups, &state, s.state_root(), spec("ws-1"), &exec);
@@ -1185,12 +1384,20 @@ mod tests {
         let mut sp = spec("ws-1");
         sp.session_id = Some("--dangerously-skip-permissions".into());
         let r = handle_spawn(&sups, &state, s.state_root(), sp, &exec);
-        assert_eq!(r.code, response_code::SPAWN_REJECTED, "leading-'-' session_id rejected");
+        assert_eq!(
+            r.code,
+            response_code::SPAWN_REJECTED,
+            "leading-'-' session_id rejected"
+        );
         assert_eq!(sups.count_live(), 0);
         let mut sp2 = spec("ws-2");
         sp2.model = Some("--dangerously-skip-permissions".into());
         let r2 = handle_spawn(&sups, &state, s.state_root(), sp2, &exec);
-        assert_eq!(r2.code, response_code::SPAWN_REJECTED, "leading-'-' model rejected");
+        assert_eq!(
+            r2.code,
+            response_code::SPAWN_REJECTED,
+            "leading-'-' model rejected"
+        );
         assert_eq!(sups.count_live(), 0);
         // A legit UUID session_id + a real model id proceed (no false-positive).
         let mut sp3 = spec("ws-3");
@@ -1215,7 +1422,11 @@ mod tests {
         let exec = FakeExec::ok();
         let r = handle_spawn(&sups, &state, s.state_root(), spec("over-cap"), &exec);
         assert_eq!(r.code, response_code::CAP_EXCEEDED);
-        assert_eq!(sups.count_live(), MAX_DAEMON_PANES, "cap holds, nothing added");
+        assert_eq!(
+            sups.count_live(),
+            MAX_DAEMON_PANES,
+            "cap holds, nothing added"
+        );
     }
 
     // ── happy path: insert + registry + child-pid + worktree record ──
@@ -1235,7 +1446,13 @@ mod tests {
         // live registry written with the daemon pid + child pid.
         let reg = agent_teams_core::read_registry(s.state_root()).expect("registry written");
         assert_eq!(reg.app_pid, Some(std::process::id()));
-        assert_eq!(reg.workspaces.iter().find(|w| w.id == "ws-1").and_then(|w| w.pid), Some(4242));
+        assert_eq!(
+            reg.workspaces
+                .iter()
+                .find(|w| w.id == "ws-1")
+                .and_then(|w| w.pid),
+            Some(4242)
+        );
         // durable worktree registry mirror written.
         let wt_path = DaemonSpawnState::worktrees_path(s.state_root()).unwrap();
         assert!(wt_path.exists(), "durable worktree registry persisted");
@@ -1256,11 +1473,150 @@ mod tests {
         assert!(r.ok);
         assert_eq!(sups.count_live(), 0);
         assert!(pane.was_killed(), "close kills the child");
-        assert_eq!(exec.removed_ids(), vec!["ws-1".to_string()], "close removes the worktree");
-        assert!(state.child_pid_map().get("ws-1").is_none(), "child-pid dropped");
+        assert_eq!(
+            exec.removed_ids(),
+            vec!["ws-1".to_string()],
+            "close removes the worktree"
+        );
+        assert!(
+            !state.child_pid_map().contains_key("ws-1"),
+            "child-pid dropped"
+        );
         // idempotent-OK on an absent id.
         let r2 = handle_close(&sups, &state, s.state_root(), "ghost", &exec);
         assert!(r2.ok, "closing an absent id is a no-op OK");
+    }
+
+    #[test]
+    fn close_during_inflight_spawn_returns_close_pending_not_false_ok() {
+        // A `Close` that races a still-in-flight `Spawn` on the same id must NOT answer
+        // ok("closed") — the caller would drop its anchor while the spawn lands a live pane
+        // moments later. It answers the distinct CLOSE_PENDING busy error instead.
+        let s = Scratch::new("close-pending");
+        s.set_gates(true, true);
+        let sups: DaemonSups<FakePane> = DaemonSups::new();
+        let state = DaemonSpawnState::new();
+        let exec = FakeExec::ok();
+        // Model the in-flight spawn holding the per-id claim.
+        let held = state.claim_spawn_id("ws-1", &sups).expect("claim");
+        let r = handle_close(&sups, &state, s.state_root(), "ws-1", &exec);
+        assert!(!r.ok, "in-flight id must not be falsely closed: {r:?}");
+        assert_eq!(r.code, response_code::CLOSE_PENDING);
+        // Once the spawn settles (claim released), Close works normally.
+        drop(held);
+        assert!(handle_spawn(&sups, &state, s.state_root(), spec("ws-1"), &exec).ok);
+        let r2 = handle_close(&sups, &state, s.state_root(), "ws-1", &exec);
+        assert!(r2.ok, "{r2:?}");
+        assert_eq!(sups.count_live(), 0);
+    }
+
+    // ── cold-start orphan sweep (crash recovery) ──
+
+    /// Spawn a throwaway `sleep 60` child and return it (the "orphaned agent" stand-in).
+    fn spawn_sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("60")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleeper")
+    }
+
+    /// A pid guaranteed dead: spawn `true`, wait it out, return its pid.
+    fn dead_pid() -> u32 {
+        let mut c = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let pid = c.id();
+        let _ = c.wait();
+        pid
+    }
+
+    fn write_prior_registry(state_root: &Path, app_pid: Option<u32>, panes: &[(&str, u32)]) {
+        let reg = agent_teams_core::LiveRegistry {
+            schema: agent_teams_core::LIVE_REGISTRY_SCHEMA,
+            app_pid,
+            updated_at: Some(now_millis()),
+            workspaces: panes
+                .iter()
+                .map(|(id, pid)| agent_teams_core::LiveWorkspace {
+                    id: id.to_string(),
+                    pid: Some(*pid),
+                    harness: None,
+                    repo: None,
+                    spawned_at: None,
+                })
+                .collect(),
+        };
+        let path = agent_teams_core::registry_path(state_root).unwrap();
+        std::fs::write(&path, serde_json::to_string(&reg).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cold_start_sweep_kills_orphans_and_clears_both_files() {
+        let s = Scratch::new("cold-sweep");
+        // A crashed prior daemon: its app_pid is DEAD, its child is still alive (orphan).
+        let mut orphan = spawn_sleeper();
+        write_prior_registry(
+            s.state_root(),
+            Some(dead_pid()),
+            &[("ws-orphan", orphan.id())],
+        );
+        // …and it left a durable worktree record.
+        let wt_path = DaemonSpawnState::worktrees_path(s.state_root()).unwrap();
+        let mut records = HashMap::new();
+        records.insert(
+            "ws-orphan".to_string(),
+            WorktreeRecord {
+                git_root: s.root.join("no-such-repo"),
+                root: s.root.join("no-such-repo/.agent-teams-worktrees/ws-orphan"),
+                spawned_at: now_millis(),
+            },
+        );
+        std::fs::write(&wt_path, serde_json::to_string(&records).unwrap()).unwrap();
+
+        cold_start_sweep(s.state_root());
+
+        // the orphaned child was SIGKILLed (reaped within a bounded wait).
+        let mut reaped = false;
+        for _ in 0..40 {
+            if orphan.try_wait().unwrap().is_some() {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(reaped, "orphaned child killed by the cold-start sweep");
+        // both files cleared: the trail is gone, the registry is empty.
+        assert!(!wt_path.exists(), "durable worktree trail consumed");
+        let reg = agent_teams_core::read_registry(s.state_root()).expect("registry rewritten");
+        assert!(
+            reg.workspaces.is_empty() && reg.app_pid.is_none(),
+            "registry cleared"
+        );
+    }
+
+    #[test]
+    fn cold_start_sweep_never_kills_panes_of_a_live_writer() {
+        let s = Scratch::new("cold-sweep-live");
+        // The prior registry's writer is STILL ALIVE (this test process) → its panes are
+        // NOT orphans; the sweep must not kill them (they belong to a running GUI/daemon).
+        let mut child = spawn_sleeper();
+        write_prior_registry(
+            s.state_root(),
+            Some(std::process::id()),
+            &[("ws-live", child.id())],
+        );
+
+        cold_start_sweep(s.state_root());
+
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "live writer's pane NOT killed"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     // ── reaper (D1/D2) ──
@@ -1277,14 +1633,27 @@ mod tests {
         assert!(handle_spawn(&sups, &state, s.state_root(), spec("doomed"), &exec).ok);
         sups.with_mut("doomed", |p| p.alive.store(false, Ordering::SeqCst));
         // sweep at now=spawn-time so NOTHING is TTL-expired; only the dead one is reaped.
-        reaper_sweep(&sups, &state, s.state_root(), &exec, now_millis(), DAEMON_PANE_TTL);
+        reaper_sweep(
+            &sups,
+            &state,
+            s.state_root(),
+            &exec,
+            now_millis(),
+            DAEMON_PANE_TTL,
+        );
         assert_eq!(sups.count_live(), 1);
         assert!(sups.contains("live") && !sups.contains("doomed"));
         // the registry no longer lists the reaped id.
         let reg = agent_teams_core::read_registry(s.state_root()).unwrap();
         let ids: Vec<&str> = reg.workspaces.iter().map(|w| w.id.as_str()).collect();
-        assert!(ids.contains(&"live") && !ids.contains(&"doomed"), "registry rewritten: {ids:?}");
-        assert!(exec.removed_ids().contains(&"doomed".to_string()), "dead pane's worktree removed");
+        assert!(
+            ids.contains(&"live") && !ids.contains(&"doomed"),
+            "registry rewritten: {ids:?}"
+        );
+        assert!(
+            exec.removed_ids().contains(&"doomed".to_string()),
+            "dead pane's worktree removed"
+        );
     }
 
     #[test]
@@ -1296,9 +1665,19 @@ mod tests {
         let exec = FakeExec::ok();
         assert!(handle_spawn(&sups, &state, s.state_root(), spec("old"), &exec).ok);
         let pane = sups.with_snapshot("old", |p| p.clone()).unwrap();
-        assert!(sups.with_mut("old", |p| p.is_alive()).unwrap(), "still alive pre-sweep");
+        assert!(
+            sups.with_mut("old", |p| p.is_alive()).unwrap(),
+            "still alive pre-sweep"
+        );
         // sweep with a now FAR past the pane's spawn time and a tiny TTL → expired.
-        reaper_sweep(&sups, &state, s.state_root(), &exec, now_millis() + 10_000, Duration::from_millis(1));
+        reaper_sweep(
+            &sups,
+            &state,
+            s.state_root(),
+            &exec,
+            now_millis() + 10_000,
+            Duration::from_millis(1),
+        );
         assert_eq!(sups.count_live(), 0, "TTL-expired pane removed");
         assert!(pane.was_killed(), "an expired-but-alive pane is killed");
         assert!(exec.removed_ids().contains(&"old".to_string()));
@@ -1316,15 +1695,36 @@ mod tests {
         let exec = FakeExec::ok();
         assert!(handle_spawn(&sups, &state, s.state_root(), spec("ws-1"), &exec).ok);
         sups.with_mut("ws-1", |p| p.alive.store(false, Ordering::SeqCst)); // looks dead
-        // Hold the per-id claim (models a concurrent spawn/close mid-flight for ws-1).
+                                                                           // Hold the per-id claim (models a concurrent spawn/close mid-flight for ws-1).
         let held = state.try_claim_id("ws-1").expect("claim a free id");
-        reaper_sweep(&sups, &state, s.state_root(), &exec, now_millis(), DAEMON_PANE_TTL);
+        reaper_sweep(
+            &sups,
+            &state,
+            s.state_root(),
+            &exec,
+            now_millis(),
+            DAEMON_PANE_TTL,
+        );
         assert_eq!(sups.count_live(), 1, "a claimed id is NOT reaped");
-        assert!(exec.removed_ids().is_empty(), "a claimed id's worktree is NOT removed");
+        assert!(
+            exec.removed_ids().is_empty(),
+            "a claimed id's worktree is NOT removed"
+        );
         // Once the claim releases, the next sweep reaps the dead pane normally.
         drop(held);
-        reaper_sweep(&sups, &state, s.state_root(), &exec, now_millis(), DAEMON_PANE_TTL);
-        assert_eq!(sups.count_live(), 0, "dead pane reaped after the claim releases");
+        reaper_sweep(
+            &sups,
+            &state,
+            s.state_root(),
+            &exec,
+            now_millis(),
+            DAEMON_PANE_TTL,
+        );
+        assert_eq!(
+            sups.count_live(),
+            0,
+            "dead pane reaped after the claim releases"
+        );
         assert!(exec.removed_ids().contains(&"ws-1".to_string()));
     }
 
@@ -1353,7 +1753,10 @@ mod tests {
         assert!(reg.workspaces.is_empty() && reg.app_pid.is_none());
         let mut removed = exec.removed_ids();
         removed.sort();
-        assert_eq!(removed, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        assert_eq!(
+            removed,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
     }
 
     // ── in-flight hold (D4) ──
@@ -1374,6 +1777,10 @@ mod tests {
         let _ = handle_spawn(&sups, &state, s.state_root(), bad, &exec);
         assert_eq!(state.pending_count(), 0);
         let _ = handle_spawn(&sups, &state, s.state_root(), spec("ws-3"), &exec);
-        assert_eq!(state.pending_count(), 0, "happy path also releases the hold");
+        assert_eq!(
+            state.pending_count(),
+            0,
+            "happy path also releases the hold"
+        );
     }
 }

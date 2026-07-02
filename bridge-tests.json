@@ -11,6 +11,8 @@
     "core/daemon/Cargo.toml",
     "core/harness/Cargo.toml",
     "core/flywheel/Cargo.toml",
+    "core/agent/Cargo.toml",
+    "core/collision-radar/Cargo.toml",
     "agent-teams-mcp/Cargo.toml"
   ]
 }

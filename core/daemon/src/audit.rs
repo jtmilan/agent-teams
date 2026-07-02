@@ -72,8 +72,17 @@ pub fn audit_event(state_root: &Path, event: &str, id: &str) {
 /// Best-effort append of one JSON line + `\n`. A missing parent / write error is
 /// swallowed — auditing must never crash the daemon or fail a spawn.
 fn append_line(state_root: &Path, line: &str) {
-    let Some(path) = audit_path(state_root) else { return };
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    let Some(path) = audit_path(state_root) else {
+        return;
+    };
+    // 0600: the audit trail records repo paths / ids of detached agents — owner-only.
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+    {
         let _ = writeln!(f, "{line}");
     }
 }

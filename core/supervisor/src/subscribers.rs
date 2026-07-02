@@ -92,7 +92,10 @@ pub struct SubscriberSet {
 impl SubscriberSet {
     /// A new, empty registry.
     pub fn new() -> Self {
-        Self { subs: Vec::new(), dead: false }
+        Self {
+            subs: Vec::new(),
+            dead: false,
+        }
     }
 
     /// Register a subscription's bounded sender under the globally-unique `key`
@@ -154,7 +157,11 @@ impl SubscriberSet {
             return; // zero-cost on the common (no-subscriber) path
         }
         self.subs.retain(|s| {
-            let msg = OutputDelta { prev_total, new_total, data: data.to_vec() };
+            let msg = OutputDelta {
+                prev_total,
+                new_total,
+                data: data.to_vec(),
+            };
             match s.tx.try_send(msg) {
                 Ok(()) => true,
                 // FULL (slow client) or DISCONNECTED (receiver dropped) → drop the sub.
@@ -231,7 +238,13 @@ pub fn subscribe_to(
         }
         set.register(key, tx);
     }
-    Some(Subscription { baseline, snapshot, key, rx, registry: Arc::clone(subs) })
+    Some(Subscription {
+        baseline,
+        snapshot,
+        key,
+        rx,
+        registry: Arc::clone(subs),
+    })
     // both guards drop here
 }
 
@@ -282,21 +295,34 @@ mod tests {
         // pre-existing scrollback before the attach.
         push_and_fanout(&buf, &subs, b"hello ");
         let sub = subscribe_to(&buf, &subs, DEFAULT_SUB_CAPACITY).expect("live pane");
-        assert_eq!(sub.snapshot, b"hello ", "snapshot == retained window at attach");
+        assert_eq!(
+            sub.snapshot, b"hello ",
+            "snapshot == retained window at attach"
+        );
         assert_eq!(sub.baseline, 6, "baseline == total_pushed at attach");
 
         // subsequent reader chunks arrive as deltas with correct prev/new totals.
         push_and_fanout(&buf, &subs, b"world");
         let d1 = sub.rx.try_recv().expect("first delta");
-        assert_eq!((d1.prev_total, d1.new_total), (6, 11), "delta brackets the chunk");
+        assert_eq!(
+            (d1.prev_total, d1.new_total),
+            (6, 11),
+            "delta brackets the chunk"
+        );
         assert_eq!(d1.data, b"world");
-        assert_eq!(d1.prev_total, sub.baseline, "first delta is contiguous with the snapshot");
+        assert_eq!(
+            d1.prev_total, sub.baseline,
+            "first delta is contiguous with the snapshot"
+        );
 
         push_and_fanout(&buf, &subs, b"!");
         let d2 = sub.rx.try_recv().expect("second delta");
         assert_eq!((d2.prev_total, d2.new_total), (11, 12));
         assert_eq!(d2.data, b"!");
-        assert_eq!(d2.prev_total, d1.new_total, "deltas are contiguous (no gap in a live sub)");
+        assert_eq!(
+            d2.prev_total, d1.new_total,
+            "deltas are contiguous (no gap in a live sub)"
+        );
     }
 
     #[test]
@@ -311,10 +337,14 @@ mod tests {
 
         push_and_fanout(&buf, &subs, b"a"); // queued (1/2)
         push_and_fanout(&buf, &subs, b"b"); // queued (2/2 full)
-        // This push would block a naive sender; try_send drops the sub instead and the
-        // call RETURNS (proven by reaching the assert below).
+                                            // This push would block a naive sender; try_send drops the sub instead and the
+                                            // call RETURNS (proven by reaching the assert below).
         push_and_fanout(&buf, &subs, b"c"); // overflow → sub dropped
-        assert_eq!(subs.lock().unwrap().len(), 0, "overflowing sub is dropped from the set");
+        assert_eq!(
+            subs.lock().unwrap().len(),
+            0,
+            "overflowing sub is dropped from the set"
+        );
 
         // The reader keeps making progress on further pushes (no deadlock / no block).
         push_and_fanout(&buf, &subs, b"d");
@@ -342,10 +372,14 @@ mod tests {
 
         push_and_fanout(&buf, &subs, b"1"); // slow: queued(1/1 full); fast: queued
         push_and_fanout(&buf, &subs, b"2"); // slow: OVERFLOW→dropped; fast: queued
-        assert_eq!(subs.lock().unwrap().len(), 1, "only the slow sub was dropped");
+        assert_eq!(
+            subs.lock().unwrap().len(),
+            1,
+            "only the slow sub was dropped"
+        );
 
         push_and_fanout(&buf, &subs, b"3"); // fast still receives
-        // fast got all three deltas in order; slow only its first buffered frame.
+                                            // fast got all three deltas in order; slow only its first buffered frame.
         assert_eq!(fast.rx.try_recv().unwrap().data, b"1");
         assert_eq!(fast.rx.try_recv().unwrap().data, b"2");
         assert_eq!(fast.rx.try_recv().unwrap().data, b"3");
@@ -363,7 +397,10 @@ mod tests {
         let a = subscribe_to(&buf, &subs, 256).expect("live pane");
         let _b = subscribe_to(&buf, &subs, 256).expect("live pane");
         assert_eq!(subs.lock().unwrap().len(), 2);
-        assert_ne!(a.key, _b.key, "every subscription gets a globally-unique key");
+        assert_ne!(
+            a.key, _b.key,
+            "every subscription gets a globally-unique key"
+        );
 
         // Detach a (its key) — b persists.
         subs.lock().unwrap().deregister(a.key);
@@ -388,17 +425,27 @@ mod tests {
         let subs = new_subs();
         let a = subscribe_to(&buf, &subs, 256).expect("live pane"); // "connection A"
         let b = subscribe_to(&buf, &subs, 256).expect("live pane"); // "connection B"
-        assert_ne!(a.key, b.key, "distinct keys across attaches on the same shared registry");
+        assert_ne!(
+            a.key, b.key,
+            "distinct keys across attaches on the same shared registry"
+        );
         assert_eq!(subs.lock().unwrap().len(), 2);
 
         // Connection A detaches/closes (deregister by A's key only).
         subs.lock().unwrap().deregister(a.key);
-        assert_eq!(subs.lock().unwrap().len(), 1, "only A removed; B's subscriber survives");
+        assert_eq!(
+            subs.lock().unwrap().len(),
+            1,
+            "only A removed; B's subscriber survives"
+        );
 
         // B still receives — it was NOT collaterally torn down.
         push_and_fanout(&buf, &subs, b"to-B");
         assert_eq!(b.rx.try_recv().unwrap().data, b"to-B");
-        assert!(matches!(a.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        assert!(matches!(
+            a.rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]
@@ -410,7 +457,10 @@ mod tests {
         let buf = new_buf(1024);
         let subs = new_subs();
         close_subscribers(&subs); // reader exited
-        assert!(subscribe_to(&buf, &subs, 256).is_none(), "no zombie on a dead set");
+        assert!(
+            subscribe_to(&buf, &subs, 256).is_none(),
+            "no zombie on a dead set"
+        );
         assert_eq!(subs.lock().unwrap().len(), 0, "nothing registered");
     }
 
@@ -422,8 +472,14 @@ mod tests {
         let subs = new_subs();
         let _gone = subscribe_to(&buf, &subs, 1).expect("live pane");
         overflow_drop_subscribers(&subs);
-        assert!(!subs.lock().unwrap().is_dead(), "overflow drop is not death");
-        assert!(subscribe_to(&buf, &subs, 256).is_some(), "re-attach allowed after overflow");
+        assert!(
+            !subs.lock().unwrap().is_dead(),
+            "overflow drop is not death"
+        );
+        assert!(
+            subscribe_to(&buf, &subs, 256).is_some(),
+            "re-attach allowed after overflow"
+        );
     }
 
     #[test]
@@ -439,9 +495,15 @@ mod tests {
 
         // Each subscriber drains its buffered tail, THEN sees Disconnected (pane died).
         assert_eq!(a.rx.try_recv().unwrap().data, b"tail");
-        assert!(matches!(a.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        assert!(matches!(
+            a.rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
         assert_eq!(b.rx.try_recv().unwrap().data, b"tail");
-        assert!(matches!(b.rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        assert!(matches!(
+            b.rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]

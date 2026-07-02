@@ -1252,6 +1252,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::assertions_on_constants)] // the const bound IS the assertion target
     fn build_graph_bound_skips_suggested_keeps_hard_links() {
         // At/under the bound the suggested pass runs as before (covered elsewhere).
         // This asserts the const is a real, documented bound (> 0) and that the
@@ -1419,8 +1420,7 @@ mod tests {
         assert_eq!(k1, k2, "repo_key_for must be deterministic for one path");
         assert!(k1.starts_with("repo_"), "key shape: {k1}");
         assert!(
-            k1.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            k1.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "key must be path-safe (alnum/underscore only): {k1}"
         );
         // A different path yields a different key (no trivial collision).
@@ -1444,8 +1444,7 @@ mod tests {
             match id.strip_prefix("mem_") {
                 None => false,
                 Some(rest) => {
-                    !rest.is_empty()
-                        && rest.chars().all(|c| c.is_ascii_digit() || c == '_')
+                    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '_')
                 }
             }
         }
