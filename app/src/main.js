@@ -7030,6 +7030,92 @@ function buildSettings() {
   }
   card.appendChild(skinRow);
 
+  // --- TRUSTED REPOSITORIES — navigable allowlist (add / remove) instead of editing
+  //     trusted-repos.txt by hand. Arming a repo lets autonomous workers run its build/tests
+  //     in throwaway worktrees (NOT a sandbox — cargo runs arbitrary code), so ADD is
+  //     confirm-gated (two-click); REMOVE only revokes trust, so it needs no confirm. ---
+  const trLabel = document.createElement("div");
+  trLabel.className = "br-section-label";
+  trLabel.textContent = "TRUSTED REPOSITORIES";
+  card.appendChild(trLabel);
+
+  const trHint = document.createElement("p");
+  trHint.className = "modal-sub";
+  trHint.style.cssText = "margin:0 0 var(--s-2);";
+  trHint.textContent =
+    "Repos your agents may run autonomous workers in (build/tests in throwaway worktrees). " +
+    "Remove to revoke. Adding arms a repo — workers execute its code, so only add repos you trust.";
+  card.appendChild(trHint);
+
+  const trList = document.createElement("div");
+  trList.id = "trusted-repos-list";
+  trList.style.cssText =
+    "display:flex;flex-direction:column;gap:var(--s-1);margin:0 0 var(--s-2);max-height:180px;overflow:auto;";
+  card.appendChild(trList);
+
+  const trAddRow = document.createElement("div");
+  trAddRow.style.cssText = "display:flex;gap:var(--s-1);align-items:center;";
+  const trInput = document.createElement("input");
+  trInput.id = "trusted-repo-add-input";
+  trInput.type = "text";
+  trInput.placeholder = "/absolute/path/to/repo";
+  trInput.setAttribute("aria-label", "Repository path to trust");
+  trInput.style.cssText =
+    "flex:1;min-width:0;padding:var(--s-1) var(--s-2);border:1px solid var(--line);" +
+    "border-radius:var(--r-2);background:var(--bg);color:var(--fg);font-family:var(--font-mono);font-size:12px;";
+  const trAddBtn = document.createElement("button");
+  trAddBtn.id = "trusted-repo-add-btn";
+  trAddBtn.type = "button";
+  trAddBtn.textContent = "Add";
+  trAddBtn.style.cssText =
+    "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--line-strong);" +
+    "background:var(--surface-2);color:var(--fg);cursor:pointer;font-size:12px;white-space:nowrap;";
+  trAddRow.append(trInput, trAddBtn);
+  card.appendChild(trAddRow);
+
+  const trAddErr = document.createElement("p");
+  trAddErr.id = "trusted-repo-add-err";
+  trAddErr.className = "modal-sub";
+  trAddErr.style.cssText = "min-height:14px;margin:var(--s-1) 0 var(--s-3);";
+  card.appendChild(trAddErr);
+
+  trAddBtn.addEventListener("click", () => addTrustedRepoFromSettings());
+  trInput.addEventListener("keydown", (e) => { if (e.key === "Enter") addTrustedRepoFromSettings(); });
+
+  // --- CONFIG FILES — reveal the on-disk files (no hunting). The mutation-authority gates
+  //     (allow_mutations, flywheel_apply/ship, …) stay file-only BY DESIGN — a compromised
+  //     webview must not be able to flip mutation authority — so they're not editable here;
+  //     this just opens the file for the rare manual edit. ---
+  const cfgLabel = document.createElement("div");
+  cfgLabel.className = "br-section-label";
+  cfgLabel.textContent = "CONFIG FILES";
+  card.appendChild(cfgLabel);
+
+  const cfgHint = document.createElement("p");
+  cfgHint.className = "modal-sub";
+  cfgHint.style.cssText = "margin:0 0 var(--s-2);";
+  cfgHint.textContent =
+    "The mutation-authority gates (allow_mutations, flywheel_apply/ship, …) are file-only by " +
+    "design — reveal the file to edit them by hand. Live gate state shows in the arming section below.";
+  card.appendChild(cfgHint);
+
+  const cfgRow = document.createElement("div");
+  cfgRow.style.cssText = "display:flex;gap:var(--s-1);flex-wrap:wrap;margin:0 0 var(--s-3);";
+  const revealCfgBtn = document.createElement("button");
+  revealCfgBtn.type = "button";
+  revealCfgBtn.textContent = "Reveal mcp-config.json";
+  revealCfgBtn.style.cssText =
+    "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--line-strong);" +
+    "background:var(--surface-2);color:var(--fg);cursor:pointer;font-size:12px;";
+  const revealTrBtn = document.createElement("button");
+  revealTrBtn.type = "button";
+  revealTrBtn.textContent = "Reveal trusted-repos.txt";
+  revealTrBtn.style.cssText = revealCfgBtn.style.cssText;
+  revealCfgBtn.addEventListener("click", () => revealConfigFile("mcp_config"));
+  revealTrBtn.addEventListener("click", () => revealConfigFile("trusted_repos"));
+  cfgRow.append(revealCfgBtn, revealTrBtn);
+  card.appendChild(cfgRow);
+
   // --- subsection header ---
   const subLabel = document.createElement("div");
   subLabel.className = "br-section-label";
@@ -7318,10 +7404,112 @@ async function openSettings() {
   trapModalFocus(settingsEl);
   await refreshMcpHttpStatus();
   hideArmConfirm(); // P1.7: a prior session's revealed arm-confirm shouldn't persist
+  trustedAddPending = null; // don't carry a half-armed Add across opens
+  await refreshTrustedRepos(); // paint the trusted-repo list from backend truth
   await refreshDelegateGate(); // P1.7: paint the arming readout + toggle from backend truth
 }
 
 function closeSettings() { if (settingsEl) { settingsEl.classList.add("hidden"); releaseModalFocus(settingsEl); } }
+
+// ---- Trusted-repositories manager (Settings) --------------------------------------------
+let trustedAddPending = null;      // repo path awaiting the confirming 2nd Add click
+let trustedAddPendingAt = 0;       // timestamp of the 1st Add click (6s confirm window)
+
+// (Re)render the trusted-repo list from backend truth. Each row = path + Remove.
+async function refreshTrustedRepos() {
+  const list = document.getElementById("trusted-repos-list");
+  if (!list || !hasTauri()) return;
+  let repos = [];
+  try { repos = await invoke("list_trusted_repos"); } catch (_) { repos = []; }
+  if (!Array.isArray(repos)) repos = []; // older backend without the command → null
+  list.replaceChildren();
+  if (!repos.length) {
+    const empty = document.createElement("p");
+    empty.className = "modal-sub";
+    empty.style.cssText = "margin:0;opacity:0.75;";
+    empty.textContent = "No trusted repositories yet.";
+    list.appendChild(empty);
+    return;
+  }
+  for (const path of repos) {
+    const row = document.createElement("div");
+    row.style.cssText =
+      "display:flex;align-items:center;gap:var(--s-2);padding:var(--s-1) var(--s-2);" +
+      "border:1px solid var(--line);border-radius:var(--r-2);background:var(--bg);";
+    const p = document.createElement("span");
+    p.textContent = path;
+    p.title = path;
+    p.style.cssText =
+      "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" +
+      "direction:rtl;text-align:left;font-family:var(--font-mono);font-size:12px;color:var(--fg);";
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "Remove";
+    rm.setAttribute("aria-label", "Remove trusted repository " + path);
+    rm.style.cssText =
+      "padding:2px var(--s-2);border-radius:var(--r-1);border:1px solid var(--line-strong);" +
+      "background:transparent;color:var(--fg-secondary);cursor:pointer;font-size:11px;white-space:nowrap;";
+    rm.addEventListener("click", () => removeTrustedRepo(path));
+    row.append(p, rm);
+    list.appendChild(row);
+  }
+}
+
+// Add is privilege-escalating (workers run the repo's code) → two-click confirm, mirroring the
+// arm-confirm pattern used elsewhere (no window.confirm — WKWebView may no-op it).
+async function addTrustedRepoFromSettings() {
+  const input = document.getElementById("trusted-repo-add-input");
+  const err = document.getElementById("trusted-repo-add-err");
+  if (!input || !hasTauri()) return;
+  const path = (input.value || "").trim();
+  if (err) { err.style.color = "var(--warning)"; err.textContent = ""; }
+  if (!path) { if (err) { err.style.color = "var(--danger)"; err.textContent = "Enter a repository path."; } return; }
+
+  const now = Date.now();
+  if (trustedAddPending === path && now - trustedAddPendingAt < 6000) {
+    trustedAddPending = null;
+    try {
+      const armed = await invoke("trust_repo_cmd", { path });
+      input.value = "";
+      if (err) err.textContent = "";
+      showToast("Trusted: " + armed);
+      await refreshTrustedRepos();
+    } catch (e) {
+      if (err) { err.style.color = "var(--danger)"; err.textContent = String(e); }
+    }
+    return;
+  }
+  trustedAddPending = path;
+  trustedAddPendingAt = now;
+  if (err) {
+    err.style.color = "var(--warning)";
+    err.textContent = "⚠ Arming lets workers run this repo's build/tests. Click Add again within 6s to confirm.";
+  }
+}
+
+async function removeTrustedRepo(path) {
+  if (!hasTauri()) return;
+  try {
+    await invoke("untrust_repo_cmd", { path });
+    showToast("Removed from trusted repos.");
+    await refreshTrustedRepos();
+  } catch (e) {
+    showToast("Couldn't remove: " + e);
+  }
+}
+
+// Open a config file in Finder so the user doesn't have to hunt for it.
+async function revealConfigFile(which) {
+  if (!hasTauri()) return;
+  try {
+    const locs = await invoke("config_file_locations");
+    const path = which === "trusted_repos" ? locs.trusted_repos : locs.mcp_config;
+    if (!path) { showToast("Path unavailable."); return; }
+    await invoke("reveal_path", { path });
+  } catch (e) {
+    showToast("Couldn't reveal file: " + e);
+  }
+}
 
 // Toggle enable/disable. Backend writes http_enabled in mcp-config.json and ensures a
 // token exists on enable; binding only takes effect next launch, so we surface that note

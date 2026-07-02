@@ -474,6 +474,45 @@ fn trust_repo(allowlist: &Path, repo: &Path) {
     }
 }
 
+/// The current allowlist as canonical path strings (one per non-empty line, de-duplicated in
+/// insertion order). Missing file → empty list. Pure over the file; used by the Settings UI.
+fn read_trusted_repos(allowlist: &Path) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    if let Ok(s) = std::fs::read_to_string(allowlist) {
+        for line in s.lines() {
+            let l = line.trim();
+            if !l.is_empty() && seen.insert(l.to_string()) {
+                out.push(l.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Remove `repo` from the allowlist (canonical-path match, idempotent — no-op if absent). Rewrites
+/// the file atomically-ish (temp + rename) so a concurrent reader never sees a torn allowlist. Only
+/// ever REDUCES trust, so it needs no confirm gate. Returns whether a line was actually removed.
+fn untrust_repo(allowlist: &Path, repo: &Path) -> std::io::Result<bool> {
+    let want = canon_repo(repo);
+    let kept: Vec<String> = read_trusted_repos(allowlist)
+        .into_iter()
+        .filter(|l| l != &want)
+        .collect();
+    // Nothing there (or already absent) → don't touch the file.
+    if !allowlist.exists() || kept.len() == read_trusted_repos(allowlist).len() {
+        return Ok(false);
+    }
+    let tmp = allowlist.with_extension("txt.tmp");
+    let mut body = kept.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, allowlist)?;
+    Ok(true)
+}
+
 // ---- dev self-updater ---------------------------------------------------
 // Lets a dogfooded install (running from /Applications) notice when a fresh
 // `tauri build` lands in the dev tree and offer a one-click swap+relaunch —
@@ -8356,6 +8395,73 @@ fn delegate_is_repo_trusted(state: tauri::State<AppState>, path: String) -> bool
     is_trusted_repo(&trusted_repos_path(&state.state_root), Path::new(&path))
 }
 
+/// The trusted-repo allowlist, for the Settings list view (canonical paths, dedup'd).
+#[tauri::command]
+fn list_trusted_repos(state: tauri::State<AppState>) -> Vec<String> {
+    read_trusted_repos(&trusted_repos_path(&state.state_root))
+}
+
+/// Remove a repo from the allowlist (Settings "Remove" button). Only reduces trust → no confirm
+/// gate. Returns true if a line was removed, false if it wasn't in the list.
+#[tauri::command]
+fn untrust_repo_cmd(state: tauri::State<AppState>, path: String) -> Result<bool, String> {
+    if path.trim().is_empty() {
+        return Err("empty repo path".into());
+    }
+    untrust_repo(&trusted_repos_path(&state.state_root), Path::new(&path)).map_err(|e| e.to_string())
+}
+
+/// Add a repo to the allowlist from Settings. Requires the path to be an existing directory that is
+/// (or is inside) a git work-tree — arming a bogus path is a no-op footgun, and arming a non-repo
+/// grants nothing. Escalates privilege (workers may run its build/tests), so the UI still confirms
+/// before calling this. Returns the canonical path that was armed.
+#[tauri::command]
+fn trust_repo_cmd(state: tauri::State<AppState>, path: String) -> Result<String, String> {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("empty repo path".into());
+    }
+    let p = Path::new(raw);
+    let canon = std::fs::canonicalize(p).map_err(|_| format!("path does not exist: {raw}"))?;
+    if !canon.is_dir() {
+        return Err(format!("not a directory: {raw}"));
+    }
+    // Must resolve to a git work-tree (or be inside one) — matches the controller's own git_root
+    // requirement, so we never arm a path a worker could never actually run in.
+    let inside_git = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&canon)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false);
+    if !inside_git {
+        return Err(format!("not a git repository: {raw}"));
+    }
+    trust_repo(&trusted_repos_path(&state.state_root), &canon);
+    Ok(canon.to_string_lossy().into_owned())
+}
+
+/// Absolute paths of the two config files the Settings UI can reveal/copy: the mcp-config.json gate
+/// file and the trusted-repos.txt allowlist. Lets the user open them in Finder without hunting.
+#[tauri::command]
+fn config_file_locations(state: tauri::State<AppState>) -> ConfigFileLocations {
+    ConfigFileLocations {
+        mcp_config: mcp_config_path(&state.state_root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        trusted_repos: trusted_repos_path(&state.state_root)
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ConfigFileLocations {
+    mcp_config: String,
+    trusted_repos: String,
+}
+
 // ─────────────────── P3 §3.9-A — pre-flight repo-map (DEFINE enrichment) ───────────────────
 //
 // "Map before agents look": before any worker touches code, prepend a cheap, deterministic,
@@ -12604,6 +12710,10 @@ pub fn run() {
             delegate_set_autonomy,
             delegate_trust_repo,
             delegate_is_repo_trusted,
+            list_trusted_repos,
+            untrust_repo_cmd,
+            trust_repo_cmd,
+            config_file_locations,
             send_input,
             set_pane_roles,
             resize_pty,
@@ -14461,6 +14571,37 @@ mod integration_tests {
         let other = base.join("other");
         std::fs::create_dir_all(&other).unwrap();
         assert!(!is_trusted_repo(&allow, &other), "a different repo stays unarmed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Settings list/remove: list reflects arms, untrust removes only the named repo (idempotent).
+    #[test]
+    fn trusted_repo_list_and_untrust() {
+        let base = std::env::temp_dir().join(format!("at-untrust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let allow = base.join("trusted-repos.txt");
+        let a = base.join("a");
+        let b = base.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        assert!(read_trusted_repos(&allow).is_empty(), "empty when no file");
+        trust_repo(&allow, &a);
+        trust_repo(&allow, &b);
+        let listed = read_trusted_repos(&allow);
+        assert_eq!(listed.len(), 2, "both repos listed");
+        assert!(listed.iter().any(|p| p.ends_with("/a")));
+        assert!(listed.iter().any(|p| p.ends_with("/b")));
+
+        assert!(untrust_repo(&allow, &a).unwrap(), "removed a");
+        let after = read_trusted_repos(&allow);
+        assert_eq!(after.len(), 1, "only b remains");
+        assert!(after[0].ends_with("/b"));
+        assert!(!is_trusted_repo(&allow, &a), "a no longer trusted");
+        assert!(is_trusted_repo(&allow, &b), "b still trusted");
+
+        assert!(!untrust_repo(&allow, &a).unwrap(), "removing an absent repo is a no-op");
         let _ = std::fs::remove_dir_all(&base);
     }
 
