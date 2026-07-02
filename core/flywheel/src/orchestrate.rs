@@ -97,13 +97,20 @@ impl ClaudeUsage {
     /// Absent fields → 0 (never errors).
     pub fn from_value(v: &serde_json::Value) -> ClaudeUsage {
         let u = v.get("usage");
-        let g = |k: &str| u.and_then(|u| u.get(k)).and_then(|x| x.as_u64()).unwrap_or(0);
+        let g = |k: &str| {
+            u.and_then(|u| u.get(k))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+        };
         ClaudeUsage {
             input: g("input_tokens"),
             output: g("output_tokens"),
             cache_read: g("cache_read_input_tokens"),
             cache_creation: g("cache_creation_input_tokens"),
-            cost_usd: v.get("total_cost_usd").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            cost_usd: v
+                .get("total_cost_usd")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
         }
     }
 
@@ -186,10 +193,16 @@ pub fn build_orchestration_prompt(goal: &str, panes: &[PaneCtx], decompose: bool
         match role {
             Some(r) => {
                 any_role = true;
-                s.push_str(&format!("- id={}, harness={}, role={}, focus={}\n", p.id, p.harness, r, focus));
+                s.push_str(&format!(
+                    "- id={}, harness={}, role={}, focus={}\n",
+                    p.id, p.harness, r, focus
+                ));
             }
             None => {
-                s.push_str(&format!("- id={}, harness={}, focus={}\n", p.id, p.harness, focus));
+                s.push_str(&format!(
+                    "- id={}, harness={}, focus={}\n",
+                    p.id, p.harness, focus
+                ));
             }
         }
     }
@@ -313,7 +326,9 @@ pub fn parse_orchestration(
         _ => false,
     };
     let (two_wave, arr_str): (bool, String) = if is_object {
-        let end = result.rfind('}').ok_or("unterminated orchestration object")?;
+        let end = result
+            .rfind('}')
+            .ok_or("unterminated orchestration object")?;
         let o: serde_json::Value = serde_json::from_str(&result[obj_at.unwrap()..=end])
             .map_err(|e| format!("bad orchestration object: {e}"))?;
         let tw = o.get("two_wave").and_then(|b| b.as_bool()).unwrap_or(false);
@@ -323,7 +338,12 @@ pub fn parse_orchestration(
             .to_string();
         (tw, tasks)
     } else {
-        (false, extract_json_array(result).ok_or("no JSON array in synthesis result")?.to_string())
+        (
+            false,
+            extract_json_array(result)
+                .ok_or("no JSON array in synthesis result")?
+                .to_string(),
+        )
     };
     let parsed: Vec<Dispatch> =
         serde_json::from_str(&arr_str).map_err(|e| format!("bad task array: {e}"))?;
@@ -334,7 +354,11 @@ pub fn parse_orchestration(
     if kept.is_empty() {
         return Err("synthesis produced no tasks for the team's panes".into());
     }
-    Ok(Orchestration { two_wave, tasks: kept, ..Default::default() })
+    Ok(Orchestration {
+        two_wave,
+        tasks: kept,
+        ..Default::default()
+    })
 }
 
 /// Test-only thin wrapper preserving the pre-07-04 `Vec<Dispatch>` shape.
@@ -534,7 +558,12 @@ mod tests {
     use super::*;
 
     fn ctx(id: &str, harness: &str, focus: Option<&str>) -> PaneCtx {
-        PaneCtx { id: id.into(), harness: harness.into(), focus: focus.map(|s| s.into()), role: None }
+        PaneCtx {
+            id: id.into(),
+            harness: harness.into(),
+            focus: focus.map(|s| s.into()),
+            role: None,
+        }
     }
     fn ctx_role(id: &str, harness: &str, focus: Option<&str>, role: &str) -> PaneCtx {
         PaneCtx {
@@ -553,12 +582,21 @@ mod tests {
 
     #[test]
     fn prompt_lists_every_pane_and_goal() {
-        let panes = vec![ctx("ws-p0", "claude", Some("backend")), ctx("ws-p1", "cursor", None)];
+        let panes = vec![
+            ctx("ws-p0", "claude", Some("backend")),
+            ctx("ws-p1", "cursor", None),
+        ];
         let p = build_orchestration_prompt("ship a health endpoint", &panes, false);
-        assert!(p.contains("ws-p0") && p.contains("ws-p1"), "all pane ids present");
+        assert!(
+            p.contains("ws-p0") && p.contains("ws-p1"),
+            "all pane ids present"
+        );
         assert!(p.contains("backend"), "focus included");
         assert!(p.contains("ship a health endpoint"), "goal included");
-        assert!(p.contains("(no specific focus)"), "None focus rendered as placeholder");
+        assert!(
+            p.contains("(no specific focus)"),
+            "None focus rendered as placeholder"
+        );
     }
 
     #[test]
@@ -566,11 +604,26 @@ mod tests {
         let panes = vec![ctx("ws-p0", "claude", None), ctx("ws-p1", "claude", None)];
         let off = build_orchestration_prompt("optimize count_unique", &panes, false);
         let on = build_orchestration_prompt("optimize count_unique", &panes, true);
-        assert!(!off.contains("DECOMPOSE MODE"), "base prompt must not carry the decompose directive");
-        assert!(on.contains("DECOMPOSE MODE"), "decompose=true must inject the directive");
-        assert!(on.contains("EXACTLY ONE task"), "decompose must mandate atomic → one worker");
-        assert!(on.contains("NO \"pick the best\""), "decompose must drop the best-of-N framing");
-        assert!(on.contains("ZERO overlap"), "decompose must forbid overlapping/redundant tasks");
+        assert!(
+            !off.contains("DECOMPOSE MODE"),
+            "base prompt must not carry the decompose directive"
+        );
+        assert!(
+            on.contains("DECOMPOSE MODE"),
+            "decompose=true must inject the directive"
+        );
+        assert!(
+            on.contains("EXACTLY ONE task"),
+            "decompose must mandate atomic → one worker"
+        );
+        assert!(
+            on.contains("NO \"pick the best\""),
+            "decompose must drop the best-of-N framing"
+        );
+        assert!(
+            on.contains("ZERO overlap"),
+            "decompose must forbid overlapping/redundant tasks"
+        );
     }
 
     #[test]
@@ -580,9 +633,18 @@ mod tests {
             ctx("ws-p1", "claude", Some("backend")),
         ];
         let p = build_orchestration_prompt("ship a health endpoint", &panes, false);
-        assert!(p.contains("role=scout"), "typed role rendered on the scout pane");
-        assert!(p.contains("HONOR each role's mandate"), "role-honoring instruction present");
-        assert!(p.contains("MAPS the repository"), "scout mandate explained to the orchestrator");
+        assert!(
+            p.contains("role=scout"),
+            "typed role rendered on the scout pane"
+        );
+        assert!(
+            p.contains("HONOR each role's mandate"),
+            "role-honoring instruction present"
+        );
+        assert!(
+            p.contains("MAPS the repository"),
+            "scout mandate explained to the orchestrator"
+        );
         assert!(
             !p.contains("id=ws-p1, harness=claude, role="),
             "a role-less pane renders no role= field"
@@ -597,9 +659,15 @@ mod tests {
 
     #[test]
     fn prompt_no_roles_omits_honoring_instruction() {
-        let panes = vec![ctx("ws-p0", "claude", Some("backend")), ctx("ws-p1", "cursor", None)];
+        let panes = vec![
+            ctx("ws-p0", "claude", Some("backend")),
+            ctx("ws-p1", "cursor", None),
+        ];
         let p = build_orchestration_prompt("ship it", &panes, false);
-        assert!(!p.contains("HONOR each role's mandate"), "no role → no honoring block");
+        assert!(
+            !p.contains("HONOR each role's mandate"),
+            "no role → no honoring block"
+        );
         assert!(!p.contains("role="), "no role → no role= field anywhere");
     }
 
@@ -607,7 +675,10 @@ mod tests {
     fn prompt_blank_focus_collapses_to_placeholder() {
         let panes = vec![ctx("ws-p0", "claude", Some("   "))];
         let p = build_orchestration_prompt("ship it", &panes, false);
-        assert!(p.contains("(no specific focus)"), "blank focus → placeholder");
+        assert!(
+            p.contains("(no specific focus)"),
+            "blank focus → placeholder"
+        );
     }
 
     #[test]
@@ -617,23 +688,40 @@ mod tests {
             "malformed inner array → Err (dispatch nothing)"
         );
         assert!(
-            parse_dispatch(&serde_json::json!({ "type": "result" }).to_string(), &known(&["a"])).is_err(),
+            parse_dispatch(
+                &serde_json::json!({ "type": "result" }).to_string(),
+                &known(&["a"])
+            )
+            .is_err(),
             "missing .result → Err"
         );
         assert!(
-            parse_dispatch(&serde_json::json!({ "result": 7 }).to_string(), &known(&["a"])).is_err(),
+            parse_dispatch(
+                &serde_json::json!({ "result": 7 }).to_string(),
+                &known(&["a"])
+            )
+            .is_err(),
             ".result not a string → Err"
         );
     }
 
     #[test]
     fn prompt_asks_for_wave_classification() {
-        let panes = vec![ctx("ws-p0", "claude", Some("backend")), ctx("ws-p1", "claude", Some("QE"))];
+        let panes = vec![
+            ctx("ws-p0", "claude", Some("backend")),
+            ctx("ws-p1", "claude", Some("QE")),
+        ];
         let p = build_orchestration_prompt("ship it", &panes, false);
         assert!(p.contains("\"wave\""), "JSON schema includes a wave field");
         assert!(p.contains("code|verify"), "enumerates the two wave values");
-        assert!(p.contains("QE") && p.contains("review"), "names the verify-focus heuristics");
-        assert!(p.contains("two_wave"), "asks for the run-level two_wave flag");
+        assert!(
+            p.contains("QE") && p.contains("review"),
+            "names the verify-focus heuristics"
+        );
+        assert!(
+            p.contains("two_wave"),
+            "asks for the run-level two_wave flag"
+        );
     }
 
     #[test]
@@ -679,18 +767,29 @@ mod tests {
               {\"id\":\"b\",\"role\":\"scout\",\"task\":\"\",\"wave\":\"\"}]}",
         );
         let o = parse_orchestration(&env, &known(&["a", "b"])).unwrap();
-        assert_eq!(o.tasks.len(), 1, "idle pane (empty task) dropped, real task kept");
+        assert_eq!(
+            o.tasks.len(),
+            1,
+            "idle pane (empty task) dropped, real task kept"
+        );
         assert_eq!(o.tasks[0].id, "a");
         assert_eq!(o.tasks[0].wave, Wave::Code);
         let env2 = envelope("[{\"id\":\"a\",\"task\":\"y\",\"wave\":\"banana\"}]");
         let o2 = parse_orchestration(&env2, &known(&["a"])).unwrap();
-        assert_eq!(o2.tasks[0].wave, Wave::Code, "unknown wave string → Code, not Err");
+        assert_eq!(
+            o2.tasks[0].wave,
+            Wave::Code,
+            "unknown wave string → Code, not Err"
+        );
     }
 
     #[test]
     fn prompt_includes_legend_only_for_present_agent_harnesses() {
-        let panes =
-            vec![ctx("p0", "claude", None), ctx("p1", "cursor", None), ctx("p2", "bash", None)];
+        let panes = vec![
+            ctx("p0", "claude", None),
+            ctx("p1", "cursor", None),
+            ctx("p2", "bash", None),
+        ];
         let p = build_orchestration_prompt("goal", &panes, false);
         assert!(p.contains("- claude:"), "claude legend line present");
         assert!(p.contains("- cursor:"), "cursor legend line present");
@@ -701,8 +800,14 @@ mod tests {
     fn prompt_allows_fewer_panes_and_demands_object_schema() {
         let panes = vec![ctx("p0", "claude", None), ctx("p1", "claude", None)];
         let p = build_orchestration_prompt("tiny goal", &panes, false);
-        assert!(p.contains("may need only"), "right-size instruction present");
-        assert!(p.contains("Do NOT invent busywork"), "no-busywork instruction present");
+        assert!(
+            p.contains("may need only"),
+            "right-size instruction present"
+        );
+        assert!(
+            p.contains("Do NOT invent busywork"),
+            "no-busywork instruction present"
+        );
         assert!(p.contains("use fewer"), "surplus-pane instruction present");
         assert!(p.contains("\"two_wave\""), "object schema demands two_wave");
         assert!(p.contains("\"role\""), "asks for an inferred role");

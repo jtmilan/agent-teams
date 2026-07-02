@@ -309,11 +309,13 @@ pub fn changes_for_worktree(worktree: &Path, base_ref: &str) -> std::io::Result<
     // Committed delta since the fork point (skip if merge-base is unknown — e.g. an
     // orphan branch with no common ancestor; the working-tree pass still applies).
     if let Some(base) = merge_base {
-        if let Ok(out) = run_git(
-            worktree,
-            &["diff", "--name-only", &format!("{base}..HEAD")],
-        ) {
-            files.extend(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from));
+        if let Ok(out) = run_git(worktree, &["diff", "--name-only", &format!("{base}..HEAD")]) {
+            files.extend(
+                out.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from),
+            );
         }
     }
 
@@ -340,14 +342,11 @@ pub fn changes_for_worktree(worktree: &Path, base_ref: &str) -> std::io::Result<
 fn run_git(cwd: &Path, args: &[&str]) -> std::io::Result<String> {
     let out = Command::new("git").current_dir(cwd).args(args).output()?;
     if !out.status.success() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!(
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        ));
+        return Err(std::io::Error::other(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -411,10 +410,7 @@ mod tests {
 
     #[test]
     fn no_overlap_is_clean() {
-        let fleet = [
-            pc("p0", &["a.rs", "b.rs"]),
-            pc("p1", &["c.rs", "d.rs"]),
-        ];
+        let fleet = [pc("p0", &["a.rs", "b.rs"]), pc("p1", &["c.rs", "d.rs"])];
         let r = analyze(&fleet);
         assert!(r.clean);
         assert_eq!(r.pane_count, 2);
@@ -469,7 +465,10 @@ mod tests {
 
     #[test]
     fn single_pane_file_never_collides() {
-        let fleet = [pc("p0", &["solo.rs", "shared.rs"]), pc("p1", &["shared.rs"])];
+        let fleet = [
+            pc("p0", &["solo.rs", "shared.rs"]),
+            pc("p1", &["shared.rs"]),
+        ];
         let r = analyze(&fleet);
         // Only shared.rs collides; solo.rs is the lone-pane file.
         assert_eq!(r.collisions.len(), 1);
@@ -498,8 +497,22 @@ mod tests {
         ];
         let r = analyze(&fleet);
         // p0+p1 share {a,b}=2; p0+p2 share {c}=1; p1+p2 share nothing.
-        assert_eq!(r.pairs[0], PairOverlap { a: "p0".into(), b: "p1".into(), shared: 2 });
-        assert_eq!(r.pairs[1], PairOverlap { a: "p0".into(), b: "p2".into(), shared: 1 });
+        assert_eq!(
+            r.pairs[0],
+            PairOverlap {
+                a: "p0".into(),
+                b: "p1".into(),
+                shared: 2
+            }
+        );
+        assert_eq!(
+            r.pairs[1],
+            PairOverlap {
+                a: "p0".into(),
+                b: "p2".into(),
+                shared: 1
+            }
+        );
         assert_eq!(r.pairs.len(), 2);
     }
 
@@ -543,9 +556,21 @@ mod tests {
         std::fs::write(dir.join("dirty.rs"), "y").unwrap();
 
         let pc = changes_for_worktree(&dir, "main").unwrap();
-        assert!(pc.files.contains("committed.rs"), "committed delta missing: {:?}", pc.files);
-        assert!(pc.files.contains("dirty.rs"), "working-tree change missing: {:?}", pc.files);
-        assert!(!pc.files.contains("base.txt"), "pre-fork file must not appear: {:?}", pc.files);
+        assert!(
+            pc.files.contains("committed.rs"),
+            "committed delta missing: {:?}",
+            pc.files
+        );
+        assert!(
+            pc.files.contains("dirty.rs"),
+            "working-tree change missing: {:?}",
+            pc.files
+        );
+        assert!(
+            !pc.files.contains("base.txt"),
+            "pre-fork file must not appear: {:?}",
+            pc.files
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

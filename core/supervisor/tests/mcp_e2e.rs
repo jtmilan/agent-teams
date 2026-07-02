@@ -158,9 +158,13 @@ fn cursor_pane_lists_and_calls_team_get_queue() {
         task_scope: "e2e-p0".into(),
     };
     // cursor injection writes <wt>/.cursor/mcp.json and returns None
-    let none = inject_mcp_config(&cfg, InjectHarness::Cursor, &sidecar_bin()).expect("inject cursor");
+    let none =
+        inject_mcp_config(&cfg, InjectHarness::Cursor, &sidecar_bin()).expect("inject cursor");
     assert!(none.is_none(), "cursor config is discovered by path → None");
-    assert!(wt.join(".cursor/mcp.json").exists(), "cursor config written in worktree");
+    assert!(
+        wt.join(".cursor/mcp.json").exists(),
+        "cursor config written in worktree"
+    );
 
     let out = Command::new("cursor-agent")
         .current_dir(&wt)

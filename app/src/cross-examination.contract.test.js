@@ -333,7 +333,20 @@ describe("integration — flywheel + bridge gate alignment", () => {
     const gate = JSON.parse(raw);
     expect(Array.isArray(gate.manifests)).toBe(true);
     expect(gate.manifests.length).toBeGreaterThan(0);
-    expect(gate.manifests.every((m) => m.startsWith("core/"))).toBe(true);
+    // Path-safety invariant (the REAL contract): every entry is a repo-relative
+    // Cargo.toml path with no traversal — never absolute, never escaping the
+    // repo via "..". (The old `startsWith("core/")` check over-constrained:
+    // top-level workspace crates like agent-teams-mcp/Cargo.toml are legal gate
+    // members and broke it in #269.)
+    expect(
+      gate.manifests.every(
+        (m) =>
+          typeof m === "string" &&
+          m.endsWith("/Cargo.toml") &&
+          !m.startsWith("/") &&
+          !m.split("/").includes("..")
+      )
+    ).toBe(true);
   });
 
   it("prototype engine is importable from app vitest (same pattern as graph-core)", () => {

@@ -182,13 +182,14 @@ pub fn dial_http_op(state_dir: &Path, req: &SocketRequest) -> Result<SocketRespo
 
     // (2b) Identity challenge — NO Authorization header. Fresh per-dial nonce.
     let nonce = fresh_nonce_hex()?;
-    let challenge = IdentityChallenge { nonce: nonce.clone() };
+    let challenge = IdentityChallenge {
+        nonce: nonce.clone(),
+    };
     // Reuse the SocketRequest-shaped JSON tag the app classifies on: {"op":"identity_challenge","nonce":...}.
     let challenge_body = format!(
         r#"{{"op":"identity_challenge","nonce":{}}}"#,
-        serde_json::to_string(&challenge.nonce).map_err(|_| PhaseBError::Incomplete(
-            "http::dial: nonce serialize failed"
-        ))?
+        serde_json::to_string(&challenge.nonce)
+            .map_err(|_| PhaseBError::Incomplete("http::dial: nonce serialize failed"))?
     );
     let challenge_resp = http_post(
         &mut stream,
@@ -208,8 +209,8 @@ pub fn dial_http_op(state_dir: &Path, req: &SocketRequest) -> Result<SocketRespo
     // Parse the proof; an `ok` flag is advisory — we decide on the MAC match. A missing/
     // empty/short/long/non-hex `mac` is rejected inside `verify_challenge_mac` (the proof
     // type's `mac` is a NON-OPTIONAL String, so an absent field fails the parse → ABORT).
-    let proof: agent_teams_core::IdentityProof =
-        serde_json::from_slice(&challenge_resp.body).map_err(|_| {
+    let proof: agent_teams_core::IdentityProof = serde_json::from_slice(&challenge_resp.body)
+        .map_err(|_| {
             PhaseBError::Incomplete(
                 "http::dial: challenge proof unparseable (no/short mac) — ABORT, no Bearer",
             )
@@ -233,13 +234,14 @@ pub fn dial_http_op(state_dir: &Path, req: &SocketRequest) -> Result<SocketRespo
     let body = serde_json::to_string(req)
         .map_err(|_| PhaseBError::Incomplete("http::dial: request serialize failed"))?;
     let bearer = format!("Bearer {token}");
-    let mutation_resp = http_post(&mut stream, &host, &origin, Some(&bearer), &body).map_err(|_| {
-        // A broken stream here is exactly the H1 abort: the connection we proved the app on
-        // is gone. We do NOT reconnect — that could hand the Bearer to a re-bound squatter.
-        PhaseBError::Incomplete(
+    let mutation_resp =
+        http_post(&mut stream, &host, &origin, Some(&bearer), &body).map_err(|_| {
+            // A broken stream here is exactly the H1 abort: the connection we proved the app on
+            // is gone. We do NOT reconnect — that could hand the Bearer to a re-bound squatter.
+            PhaseBError::Incomplete(
             "http::dial: stream dropped after challenge (H1) — ABORT, never reconnect-and-Bearer",
         )
-    })?;
+        })?;
     if mutation_resp.status != 200 {
         // A non-200 on the mutation after a verified challenge is an app-level transport
         // failure (e.g. the app returned 401/400 unexpectedly). Surface as app-down-ish so
@@ -398,9 +400,8 @@ mod tests {
         }
         /// Write mcp-config.json (sibling of state_dir) with the given gate flags.
         fn write_config(&self, allow_mutations: bool, http_enabled: bool) {
-            let body = format!(
-                r#"{{"allow_mutations":{allow_mutations},"http_enabled":{http_enabled}}}"#
-            );
+            let body =
+                format!(r#"{{"allow_mutations":{allow_mutations},"http_enabled":{http_enabled}}}"#);
             std::fs::write(self.root.join("mcp-config.json"), body).unwrap();
         }
         /// Write the 0600 token (sibling of state_dir).
@@ -411,7 +412,11 @@ mod tests {
         }
         /// Write the port file (sibling of state_dir).
         fn write_port(&self, port: u16) {
-            std::fs::write(self.root.join("agent-teams-mcp-http.port"), port.to_string()).unwrap();
+            std::fs::write(
+                self.root.join("agent-teams-mcp-http.port"),
+                port.to_string(),
+            )
+            .unwrap();
         }
     }
     impl Drop for Scratch {
@@ -457,7 +462,9 @@ mod tests {
     /// Extract the 64-hex nonce from a challenge body `{"op":"identity_challenge","nonce":"..."}`.
     fn nonce_from(body: &str) -> Option<String> {
         let v: serde_json::Value = serde_json::from_str(body).ok()?;
-        v.get("nonce").and_then(|n| n.as_str()).map(|s| s.to_string())
+        v.get("nonce")
+            .and_then(|n| n.as_str())
+            .map(|s| s.to_string())
     }
 
     fn write_http_200_json(stream: &mut std::net::TcpStream, json: &str) {
@@ -507,7 +514,10 @@ mod tests {
         handle.join().unwrap();
 
         let (challenge_had_auth, mutation_had_auth) = *captured.lock().unwrap();
-        assert!(!challenge_had_auth, "AC-1: the challenge must carry NO Authorization");
+        assert!(
+            !challenge_had_auth,
+            "AC-1: the challenge must carry NO Authorization"
+        );
         assert!(mutation_had_auth, "the mutation must carry the Bearer");
     }
 
@@ -534,7 +544,10 @@ mod tests {
                     *saw.lock().unwrap() = true;
                 }
                 let wrong_mac = "0".repeat(64);
-                write_http_200_json(&mut stream, &format!(r#"{{"ok":true,"mac":"{wrong_mac}"}}"#));
+                write_http_200_json(
+                    &mut stream,
+                    &format!(r#"{{"ok":true,"mac":"{wrong_mac}"}}"#),
+                );
                 // If the dial (wrongly) sent a second request, capture its Authorization.
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
                 let (auth2, _b2) = read_one_http_request(&mut stream);
@@ -546,9 +559,15 @@ mod tests {
 
         let req = SocketRequest::Focus { id: "w1".into() };
         let r = dial_http_op(&s.state_dir(), &req);
-        assert!(r.is_err(), "a forged MAC must ABORT the dial (no Bearer sent)");
+        assert!(
+            r.is_err(),
+            "a forged MAC must ABORT the dial (no Bearer sent)"
+        );
         let _ = handle.join();
-        assert!(!*saw_auth.lock().unwrap(), "AC-2: the squatter must NEVER see a Bearer");
+        assert!(
+            !*saw_auth.lock().unwrap(),
+            "AC-2: the squatter must NEVER see a Bearer"
+        );
     }
 
     // AC-9 (dynamic squat — H1): the genuine listener answers the challenge correctly, THEN

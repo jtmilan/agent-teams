@@ -4,6 +4,7 @@
   "version": "0.9.0",
   "identifier": "com.jeffrymilan.agentteams",
   "build": {
+    "beforeBuildCommand": "bash ../scripts/fetch-whisper-model.sh",
     "frontendDist": "../src"
   },
   "app": {

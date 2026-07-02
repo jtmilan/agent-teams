@@ -12,9 +12,7 @@
 //! [`LiveRegistry`] / [`LiveWorkspace`] / [`LIVE_REGISTRY_SCHEMA`]) — never redefined
 //! here, so the GUI writer, the daemon writer, and the sidecar reader can never drift.
 
-use agent_teams_core::{
-    registry_path, LiveRegistry, LiveWorkspace, LIVE_REGISTRY_SCHEMA,
-};
+use agent_teams_core::{registry_path, LiveRegistry, LiveWorkspace, LIVE_REGISTRY_SCHEMA};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -57,10 +55,13 @@ pub fn build_registry(daemon_pid: u32, workspace_pids: &HashMap<String, u32>) ->
 /// swallowed (a failed registry write must never crash the daemon — the sidecar simply
 /// falls back to the discovered superset, exactly as it does when the app is down).
 pub fn write_live_registry(state_root: &Path, workspace_pids: &HashMap<String, u32>) {
-    let Some(path) = registry_path(state_root) else { return };
+    let Some(path) = registry_path(state_root) else {
+        return;
+    };
     let registry = build_registry(std::process::id(), workspace_pids);
     if let Ok(json) = serde_json::to_string(&registry) {
-        let _ = std::fs::write(&path, json);
+        // tmp+rename so a concurrent reader never sees a torn/partial registry.
+        let _ = crate::fsutil::write_atomic(&path, json.as_bytes());
     }
 }
 
@@ -68,7 +69,9 @@ pub fn write_live_registry(state_root: &Path, workspace_pids: &HashMap<String, u
 /// daemon's cold start (AC-4) so stale entries from a prior run never linger. Mirrors
 /// the GUI's startup stamp, but the daemon owns it once it is the PTY owner.
 pub fn clear_live_registry(state_root: &Path) {
-    let Some(path) = registry_path(state_root) else { return };
+    let Some(path) = registry_path(state_root) else {
+        return;
+    };
     let registry = LiveRegistry {
         schema: LIVE_REGISTRY_SCHEMA,
         app_pid: None,
@@ -76,7 +79,8 @@ pub fn clear_live_registry(state_root: &Path) {
         workspaces: Vec::new(),
     };
     if let Ok(json) = serde_json::to_string(&registry) {
-        let _ = std::fs::write(&path, json);
+        // tmp+rename so a concurrent reader never sees a torn/partial registry.
+        let _ = crate::fsutil::write_atomic(&path, json.as_bytes());
     }
 }
 
@@ -93,11 +97,19 @@ mod tests {
 
         let reg = build_registry(999, &pids);
         assert_eq!(reg.schema, LIVE_REGISTRY_SCHEMA);
-        assert_eq!(reg.app_pid, Some(999), "daemon pid is app_pid (not the GUI's)");
+        assert_eq!(
+            reg.app_pid,
+            Some(999),
+            "daemon pid is app_pid (not the GUI's)"
+        );
         // sorted by id → deterministic on-disk order
         assert_eq!(reg.workspaces.len(), 2);
         assert_eq!(reg.workspaces[0].id, "ws-1");
-        assert_eq!(reg.workspaces[0].pid, Some(111), "child pid POPULATED (GUI left None)");
+        assert_eq!(
+            reg.workspaces[0].pid,
+            Some(111),
+            "child pid POPULATED (GUI left None)"
+        );
         assert_eq!(reg.workspaces[1].id, "ws-2");
         assert_eq!(reg.workspaces[1].pid, Some(222));
     }

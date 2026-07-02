@@ -262,7 +262,9 @@ pub fn socket_path(state_root: &Path) -> Option<PathBuf> {
 /// The MCP config path: `<state_root>/../mcp-config.json`. `None` if `state_root`
 /// has no parent.
 pub fn mcp_config_path(state_root: &Path) -> Option<PathBuf> {
-    state_root.parent().map(|parent| parent.join(MCP_CONFIG_FILE))
+    state_root
+        .parent()
+        .map(|parent| parent.join(MCP_CONFIG_FILE))
 }
 
 /// The loopback-HTTP Bearer token path: `<state_root>/../agent-teams-mcp-http.token`
@@ -270,14 +272,18 @@ pub fn mcp_config_path(state_root: &Path) -> Option<PathBuf> {
 /// no parent. The app MUST create this file `0600`; its at-rest secrecy is the
 /// same-user boundary for the HTTP transport.
 pub fn http_token_path(state_root: &Path) -> Option<PathBuf> {
-    state_root.parent().map(|parent| parent.join(HTTP_TOKEN_FILE))
+    state_root
+        .parent()
+        .map(|parent| parent.join(HTTP_TOKEN_FILE))
 }
 
 /// The loopback-HTTP port-discovery path: `<state_root>/../agent-teams-mcp-http.port`
 /// (sibling of `state_root`, mirroring [`socket_path`]). `None` if `state_root` has
 /// no parent.
 pub fn http_port_path(state_root: &Path) -> Option<PathBuf> {
-    state_root.parent().map(|parent| parent.join(HTTP_PORT_FILE))
+    state_root
+        .parent()
+        .map(|parent| parent.join(HTTP_PORT_FILE))
 }
 
 /// One newline-delimited JSON request the sidecar writes to the socket. Tagged by
@@ -317,7 +323,11 @@ pub enum SocketRequest {
     /// Context Router (06-03): relay ONE single-line handoff message (provenance
     /// from `from` + the operator's `instruction`) to pane `to` through the gate.
     /// ONE relay hop — NO multi-turn agent-to-agent loop, NO second synthesizer.
-    Handoff { from: String, to: String, instruction: String },
+    Handoff {
+        from: String,
+        to: String,
+        instruction: String,
+    },
     /// Context Router (06-05): fan-in. Synthesize the dispatched panes' reports in run
     /// dir `dir` (its `manifest.json` is the authoritative id set; each `<id>.md` is a
     /// pane's self-report) into ONE consolidated `final.md`, and return its path PLUS
@@ -334,7 +344,12 @@ pub enum SocketRequest {
     /// normalized summary line of final.md back to `parent_id`. Workers auto-retire.
     /// `parent_id`+`depth` are stamped into manifest.json (forward-compat recursion guard).
     /// depth>1 is REJECTED in the MVP. Double-gated: `allow_mutations` AND `autonomy_ceiling>=1`.
-    Delegate { parent_id: String, goal: String, max_workers: u32, depth: u32 },
+    Delegate {
+        parent_id: String,
+        goal: String,
+        max_workers: u32,
+        depth: u32,
+    },
 
     // ───────────────── role-inversion read ops (08 Sub-build 3, §3.1) ─────────────────
     // All EUID-GATED ONLY (no `allow_mutations` check — MF-D): they expose only
@@ -504,11 +519,14 @@ pub fn delegate_worker_budget(max_concurrent: usize) -> usize {
 /// Mirrors the prototype `_clampWorkerSpawn` so sim and backend agree.
 pub fn delegate_admit(requested: u32, max_concurrent: usize) -> u32 {
     let budget = delegate_worker_budget(max_concurrent) as u32;
-    requested.min(budget).min(DELEGATE_MAX_WORKERS).max(1)
+    // DELEGATE_MAX_WORKERS >= 1, so clamp's max >= min invariant holds.
+    requested.min(budget).clamp(1, DELEGATE_MAX_WORKERS)
 }
 
 /// MVP pins depth=1 (no recursion). True only for depth==1.
-pub fn delegate_depth_ok(depth: u32) -> bool { depth == 1 }
+pub fn delegate_depth_ok(depth: u32) -> bool {
+    depth == 1
+}
 
 // ───────────────────── write-path payload defenses (08 Sub-build 3 / MF-E) ───────────────────
 //
@@ -662,7 +680,9 @@ pub fn validate_spawn_id(id: &str) -> bool {
     const MAX_ID_LEN: usize = 128;
     !id.is_empty()
         && id.len() <= MAX_ID_LEN
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Repo-scope an `extra_dir` (`--add-dir`, `supervisor::worker_args`) BEFORE it grants
@@ -702,7 +722,9 @@ pub fn validate_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_SESSION_ID_LEN
         && !id.starts_with('-')
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Validate a peer-supplied `model` override BEFORE it flows VERBATIM into the harness argv
@@ -719,7 +741,9 @@ pub fn validate_model(m: &str) -> bool {
     !m.is_empty()
         && m.len() <= MAX_MODEL_LEN
         && !m.starts_with('-')
-        && !m.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        && !m
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
 }
 
 /// One `{id, task}` entry in an `Orchestrate{dispatch:false}` preview mapping. The
@@ -769,7 +793,10 @@ pub enum SocketData {
     Mapping { tasks: Vec<DispatchEntry> },
     /// `Broadcast` (and a dispatched `Orchestrate`) fan-out result: the ids that
     /// received input vs the dead panes that were skipped (never silently dropped).
-    Broadcast { sent: Vec<String>, skipped: Vec<String> },
+    Broadcast {
+        sent: Vec<String>,
+        skipped: Vec<String>,
+    },
     /// `Delegate` accepted: the controller is running detached. `run_id` is the bridge
     /// run dir name; `workers` is the admitted worker count after the fairness clamp.
     Delegate { run_id: String, workers: u32 },
@@ -779,12 +806,20 @@ pub enum SocketData {
     /// `team_synthesize` to fan the reports into one final.md — the full orchestrate→synthesize
     /// loop with no GUI. `sent`/`skipped` partition the dispatched ids (dead / un-normalizable
     /// panes skipped, never silently dropped).
-    Dispatched { run_dir: String, sent: Vec<String>, skipped: Vec<String> },
+    Dispatched {
+        run_dir: String,
+        sent: Vec<String>,
+        skipped: Vec<String>,
+    },
     /// `Synthesize` fan-in result (06-05): the written consolidated report + the per-pane
     /// verdicts. `report_path` is the absolute `final.md`; `run_id` is the run dir name;
     /// `verdicts` is the `verify_dispatched` engine's answer to "did every dispatched
     /// harness produce a usable report" (so the host sees what was/wasn't consolidated).
-    Synthesis { report_path: String, run_id: String, verdicts: Vec<PaneVerdictWire> },
+    Synthesis {
+        report_path: String,
+        run_id: String,
+        verdicts: Vec<PaneVerdictWire>,
+    },
     /// `ListLive` reply (08 Sub-build 3, §3.2): the live workspace ids + optional
     /// metadata. Mirrors `LiveRegistry.workspaces`. `workspaces` may be omitted (serde
     /// default) for a minimal reply — when present it carries the per-id [`LiveWorkspace`]
@@ -823,11 +858,21 @@ pub struct SocketResponse {
 impl SocketResponse {
     /// Construct an `ok` response with [`response_code::OK`] and no payload.
     pub fn ok(detail: impl Into<String>) -> Self {
-        Self { ok: true, code: response_code::OK.to_string(), detail: detail.into(), data: None }
+        Self {
+            ok: true,
+            code: response_code::OK.to_string(),
+            detail: detail.into(),
+            data: None,
+        }
     }
     /// Construct a failure response with a [`response_code`] string and no payload.
     pub fn err(code: &str, detail: impl Into<String>) -> Self {
-        Self { ok: false, code: code.to_string(), detail: detail.into(), data: None }
+        Self {
+            ok: false,
+            code: code.to_string(),
+            detail: detail.into(),
+            data: None,
+        }
     }
     /// Attach a typed [`SocketData`] payload to a response (builder; 06-03).
     pub fn with_data(mut self, data: SocketData) -> Self {
@@ -917,6 +962,11 @@ pub mod response_code {
     /// the destructive freshen over the wire (decision 5 / C5) and returns this with detail
     /// `UNCOMMITTED_WORK:<id>:<summary>`; the GUI confirms + cleans app-side, then re-`Spawn`s.
     pub const UNCOMMITTED_WORK: &str = "UNCOMMITTED_WORK";
+    /// `Close` raced a still-in-flight `Spawn`/reap/close on the same id: the pane is not
+    /// (yet) removable, so nothing was closed. Distinct from the idempotent ok("closed") on
+    /// an absent id — answering ok here would let the caller drop its anchor while the
+    /// in-flight spawn lands a LIVE pane moments later. The caller retries once it settles.
+    pub const CLOSE_PENDING: &str = "CLOSE_PENDING";
 }
 
 /// MCP runtime config (SIBLING of `state_root`). SAFE defaults: every capability
@@ -941,7 +991,9 @@ pub mod response_code {
 /// (Keychain ACLs key on code identity, which an ad-hoc-signed app churns per
 /// build; deferred / out of scope for this draft). The chosen ephemeral port is
 /// published to a second sibling file ([`http_port_path`]) for discovery.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// NOTE: no `Eq` — the `extra` passthrough map holds `serde_json::Value` (floats),
+// which is only `PartialEq`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpConfig {
     /// Capability gate: are mutating ops (`send_input` / `focus`) permitted at
     /// all? Default `false` — fail SAFE, never fail open.
@@ -1095,6 +1147,16 @@ pub struct McpConfig {
     /// Coordinator pane built with the phase-b sidecar even HAS the tool).
     #[serde(default)]
     pub send_input_enabled: bool,
+    /// UNKNOWN-KEY PRESERVATION (Settings RMW safety): every key this build does not
+    /// model — a NEWER build's gate, or an unrelated tool's sibling setting kept in the
+    /// same file (e.g. `insforge_dashboard`, read as raw JSON elsewhere) — is captured
+    /// here on deserialize and re-emitted on serialize. Without this, a typed
+    /// read→modify→write of the config (the Settings toggles) silently DELETES other
+    /// writers' keys. `#[serde(flatten)]` keeps it invisible on the wire; compatible
+    /// with the per-field `#[serde(default)]`s (flatten only collects keys no typed
+    /// field consumed).
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 // Written explicitly (not `#[derive(Default)]`) so the SAFE default — every gate
@@ -1106,7 +1168,25 @@ pub struct McpConfig {
 #[allow(clippy::derivable_impls)]
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_mutations: false, http_enabled: false, autonomy_ceiling: 0, flywheel_apply: false, flywheel_ship: false, flywheel_remediate: false, flywheel_require_repo_pin: false, flywheel_prd_fast: false, flywheel_critique: false, loop_autonomy: false, flywheel_review: false, flywheel_crap: false, serena: false, daemon_spawn_enabled: false, daemon_spawn: false, send_input_enabled: false }
+        Self {
+            allow_mutations: false,
+            http_enabled: false,
+            autonomy_ceiling: 0,
+            flywheel_apply: false,
+            flywheel_ship: false,
+            flywheel_remediate: false,
+            flywheel_require_repo_pin: false,
+            flywheel_prd_fast: false,
+            flywheel_critique: false,
+            loop_autonomy: false,
+            flywheel_review: false,
+            flywheel_crap: false,
+            serena: false,
+            daemon_spawn_enabled: false,
+            daemon_spawn: false,
+            send_input_enabled: false,
+            extra: serde_json::Map::new(),
+        }
     }
 }
 
@@ -1173,10 +1253,7 @@ pub fn http_origin_allowed(origin_header: Option<&str>) -> bool {
     };
     // The authority is everything up to the first '/' (path), '?' (query) or
     // '#' (fragment). A bare origin usually has none of these.
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     // Drop a userinfo segment if any (`user@host`) — fail closed: a forged
     // `127.0.0.1@evil.com` must NOT be read as host 127.0.0.1.
     if authority.contains('@') {
@@ -1467,7 +1544,10 @@ mod tests {
     fn turn_end_uses_underscore_form_not_the_lib_bug() {
         let s = Scratch::new("turnend");
         // cursor stop → done/turn_end (the wire form, NOT `turnend`).
-        s.workspace("finished", r#"{"harness":"cursor","event":"stop","ts":2000}"#);
+        s.workspace(
+            "finished",
+            r#"{"harness":"cursor","event":"stop","ts":2000}"#,
+        );
         let row = get_workspace(s.path(), "finished").expect("row");
         assert_eq!(row.state, "done");
         assert_eq!(row.reason.as_deref(), Some("turn_end"));
@@ -1482,10 +1562,16 @@ mod tests {
         // rate_limit tests guard (a typo "err"/"errored" would ship silently). Also pins
         // reason_str(None) → JSON null (not the table's "-" placeholder).
         let s = Scratch::new("errorstate");
-        s.workspace("failed", r#"{"harness":"claude","event":"StopFailure","ts":3000}"#);
+        s.workspace(
+            "failed",
+            r#"{"harness":"claude","event":"StopFailure","ts":3000}"#,
+        );
         let row = get_workspace(s.path(), "failed").expect("row");
         assert_eq!(row.state, "error");
-        assert!(row.reason.is_none(), "an error carries no waiting-reason → null");
+        assert!(
+            row.reason.is_none(),
+            "an error carries no waiting-reason → null"
+        );
         assert!(!row.needs_human);
         assert_eq!(row.since, 3000);
     }
@@ -1496,7 +1582,10 @@ mod tests {
         // the app's off-spec `ratelimit`). The ONLY projected row that is state="waiting"
         // yet needs_human=false — proving a waiting row does not always need a human.
         let s = Scratch::new("ratelimit");
-        s.workspace("throttled", r#"{"harness":"cursor","event":"resource_exhausted","ts":2500}"#);
+        s.workspace(
+            "throttled",
+            r#"{"harness":"cursor","event":"resource_exhausted","ts":2500}"#,
+        );
         let row = get_workspace(s.path(), "throttled").expect("row");
         assert_eq!(row.state, "waiting");
         assert_eq!(row.reason.as_deref(), Some("rate_limit"));
@@ -1523,8 +1612,14 @@ mod tests {
     #[test]
     fn live_filter_drops_stale_workspaces() {
         let s = Scratch::new("live");
-        s.workspace("alive", r#"{"harness":"claude","event":"SessionStart","ts":1}"#);
-        s.workspace("stale", r#"{"harness":"claude","event":"SessionStart","ts":2}"#);
+        s.workspace(
+            "alive",
+            r#"{"harness":"claude","event":"SessionStart","ts":1}"#,
+        );
+        s.workspace(
+            "stale",
+            r#"{"harness":"claude","event":"SessionStart","ts":2}"#,
+        );
         let live: HashSet<String> = ["alive".to_string()].into_iter().collect();
         let rows = compute_queue(s.path(), Some(&live));
         assert_eq!(rows.len(), 1);
@@ -1534,8 +1629,14 @@ mod tests {
     #[test]
     fn list_workspaces_is_sorted_and_get_unknown_is_none() {
         let s = Scratch::new("list");
-        s.workspace("bbb", r#"{"harness":"claude","event":"SessionStart","ts":1}"#);
-        s.workspace("aaa", r#"{"harness":"claude","event":"SessionStart","ts":1}"#);
+        s.workspace(
+            "bbb",
+            r#"{"harness":"claude","event":"SessionStart","ts":1}"#,
+        );
+        s.workspace(
+            "aaa",
+            r#"{"harness":"claude","event":"SessionStart","ts":1}"#,
+        );
         assert_eq!(list_workspaces(s.path()), vec!["aaa", "bbb"]);
         assert!(get_workspace(s.path(), "nope").is_none());
     }
@@ -1548,10 +1649,13 @@ mod tests {
     #[test]
     fn empty_or_malformed_events_listed_but_not_projected() {
         let s = Scratch::new("illformed");
-        s.workspace("good", r#"{"harness":"claude","event":"SessionStart","ts":1}"#);
+        s.workspace(
+            "good",
+            r#"{"harness":"claude","event":"SessionStart","ts":1}"#,
+        );
         s.workspace("empty", ""); // events.jsonl with no non-empty line
         s.workspace("garbage", "{ not json"); // unparseable; no harness field
-        // discover includes ANY dir with an events.jsonl → all three, sorted.
+                                              // discover includes ANY dir with an events.jsonl → all three, sorted.
         assert_eq!(list_workspaces(s.path()), vec!["empty", "garbage", "good"]);
         // but only the parseable one projects a row.
         assert!(get_workspace(s.path(), "good").is_some());
@@ -1641,7 +1745,10 @@ mod tests {
         // round-trips
         assert_eq!(
             serde_json::from_str::<SocketRequest>(&s).unwrap(),
-            SocketRequest::SendInput { id: "w1".into(), text: "approve".into() }
+            SocketRequest::SendInput {
+                id: "w1".into(),
+                text: "approve".into()
+            }
         );
         // response constructors carry the canonical codes
         assert_eq!(SocketResponse::ok("done").code, response_code::OK);
@@ -1661,17 +1768,28 @@ mod tests {
             dispatch: false,
         })
         .unwrap();
-        assert_eq!(o, r#"{"op":"orchestrate","goal":"ship the login page","dispatch":false}"#);
+        assert_eq!(
+            o,
+            r#"{"op":"orchestrate","goal":"ship the login page","dispatch":false}"#
+        );
         assert_eq!(
             serde_json::from_str::<SocketRequest>(&o).unwrap(),
-            SocketRequest::Orchestrate { goal: "ship the login page".into(), dispatch: false }
+            SocketRequest::Orchestrate {
+                goal: "ship the login page".into(),
+                dispatch: false
+            }
         );
         // broadcast → {"op":"broadcast","text":..}
-        let b = serde_json::to_string(&SocketRequest::Broadcast { text: "status?".into() }).unwrap();
+        let b = serde_json::to_string(&SocketRequest::Broadcast {
+            text: "status?".into(),
+        })
+        .unwrap();
         assert_eq!(b, r#"{"op":"broadcast","text":"status?"}"#);
         assert_eq!(
             serde_json::from_str::<SocketRequest>(&b).unwrap(),
-            SocketRequest::Broadcast { text: "status?".into() }
+            SocketRequest::Broadcast {
+                text: "status?".into()
+            }
         );
         // handoff → {"op":"handoff","from":..,"to":..,"instruction":..}
         let h = serde_json::to_string(&SocketRequest::Handoff {
@@ -1680,10 +1798,17 @@ mod tests {
             instruction: "wire it up".into(),
         })
         .unwrap();
-        assert_eq!(h, r#"{"op":"handoff","from":"a1","to":"b2","instruction":"wire it up"}"#);
+        assert_eq!(
+            h,
+            r#"{"op":"handoff","from":"a1","to":"b2","instruction":"wire it up"}"#
+        );
         assert_eq!(
             serde_json::from_str::<SocketRequest>(&h).unwrap(),
-            SocketRequest::Handoff { from: "a1".into(), to: "b2".into(), instruction: "wire it up".into() }
+            SocketRequest::Handoff {
+                from: "a1".into(),
+                to: "b2".into(),
+                instruction: "wire it up".into()
+            }
         );
     }
 
@@ -1694,7 +1819,10 @@ mod tests {
         // ListLive → {"op":"list_live"} (unit variant, no fields).
         let l = serde_json::to_string(&SocketRequest::ListLive).unwrap();
         assert_eq!(l, r#"{"op":"list_live"}"#);
-        assert_eq!(serde_json::from_str::<SocketRequest>(&l).unwrap(), SocketRequest::ListLive);
+        assert_eq!(
+            serde_json::from_str::<SocketRequest>(&l).unwrap(),
+            SocketRequest::ListLive
+        );
         // Attach → {"op":"attach","id":..}
         let a = serde_json::to_string(&SocketRequest::Attach { id: "w1".into() }).unwrap();
         assert_eq!(a, r#"{"op":"attach","id":"w1"}"#);
@@ -1714,11 +1842,16 @@ mod tests {
     #[test]
     fn live_panes_payload_round_trips_with_and_without_workspaces() {
         // Minimal reply: ids only, `workspaces` omitted (serde default → no key on wire).
-        let minimal = SocketResponse::ok("live")
-            .with_data(SocketData::LivePanes { ids: vec!["a".into(), "b".into()], workspaces: None });
+        let minimal = SocketResponse::ok("live").with_data(SocketData::LivePanes {
+            ids: vec!["a".into(), "b".into()],
+            workspaces: None,
+        });
         let s = serde_json::to_string(&minimal).unwrap();
         assert!(s.contains(r#""kind":"live_panes""#));
-        assert!(!s.contains("workspaces"), "None workspaces is skipped on the wire");
+        assert!(
+            !s.contains("workspaces"),
+            "None workspaces is skipped on the wire"
+        );
         assert_eq!(serde_json::from_str::<SocketResponse>(&s).unwrap(), minimal);
         // Full reply: ids + the LiveWorkspace metadata rows.
         let full = SocketResponse::ok("live").with_data(SocketData::LivePanes {
@@ -1753,19 +1886,41 @@ mod tests {
     fn op_requires_mutations_false_for_read_ops_true_for_mutations() {
         // Read ops (MF-D): euid-gated only, no allow_mutations gate.
         assert!(!op_requires_mutations(&SocketRequest::ListLive));
-        assert!(!op_requires_mutations(&SocketRequest::Attach { id: "w".into() }));
-        assert!(!op_requires_mutations(&SocketRequest::Detach { id: "w".into() }));
-        // Mutating ops: behind allow_mutations.
-        assert!(op_requires_mutations(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
-        assert!(op_requires_mutations(&SocketRequest::Focus { id: "w".into() }));
-        assert!(op_requires_mutations(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
-        assert!(op_requires_mutations(&SocketRequest::Broadcast { text: "t".into() }));
-        assert!(op_requires_mutations(&SocketRequest::Handoff {
-            from: "a".into(), to: "b".into(), instruction: "i".into()
+        assert!(!op_requires_mutations(&SocketRequest::Attach {
+            id: "w".into()
         }));
-        assert!(op_requires_mutations(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
+        assert!(!op_requires_mutations(&SocketRequest::Detach {
+            id: "w".into()
+        }));
+        // Mutating ops: behind allow_mutations.
+        assert!(op_requires_mutations(&SocketRequest::SendInput {
+            id: "w".into(),
+            text: "y".into()
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Focus {
+            id: "w".into()
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Orchestrate {
+            goal: "g".into(),
+            dispatch: false
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Broadcast {
+            text: "t".into()
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Handoff {
+            from: "a".into(),
+            to: "b".into(),
+            instruction: "i".into()
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Synthesize {
+            dir: "d".into(),
+            goal: "g".into()
+        }));
         assert!(op_requires_mutations(&SocketRequest::Delegate {
-            parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1
+            parent_id: "p".into(),
+            goal: "g".into(),
+            max_workers: 1,
+            depth: 1
         }));
     }
 
@@ -1773,18 +1928,34 @@ mod tests {
     fn op_served_by_app_true_only_for_synthesis_ops() {
         // MF-D routing: the synthesis/orchestration ops are SERVED_BY_APP regardless of
         // the mutation gate (a routing fact, not a capability grant).
-        assert!(op_served_by_app(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false }));
-        assert!(op_served_by_app(&SocketRequest::Broadcast { text: "t".into() }));
-        assert!(op_served_by_app(&SocketRequest::Handoff {
-            from: "a".into(), to: "b".into(), instruction: "i".into()
+        assert!(op_served_by_app(&SocketRequest::Orchestrate {
+            goal: "g".into(),
+            dispatch: false
         }));
-        assert!(op_served_by_app(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
+        assert!(op_served_by_app(&SocketRequest::Broadcast {
+            text: "t".into()
+        }));
+        assert!(op_served_by_app(&SocketRequest::Handoff {
+            from: "a".into(),
+            to: "b".into(),
+            instruction: "i".into()
+        }));
+        assert!(op_served_by_app(&SocketRequest::Synthesize {
+            dir: "d".into(),
+            goal: "g".into()
+        }));
         assert!(op_served_by_app(&SocketRequest::Delegate {
-            parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1
+            parent_id: "p".into(),
+            goal: "g".into(),
+            max_workers: 1,
+            depth: 1
         }));
         // Daemon-local / read ops are NOT served by the app.
         assert!(!op_served_by_app(&SocketRequest::ListLive));
-        assert!(!op_served_by_app(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(!op_served_by_app(&SocketRequest::SendInput {
+            id: "w".into(),
+            text: "y".into()
+        }));
         assert!(!op_served_by_app(&SocketRequest::Focus { id: "w".into() }));
         assert!(!op_served_by_app(&SocketRequest::Attach { id: "w".into() }));
         assert!(!op_served_by_app(&SocketRequest::Detach { id: "w".into() }));
@@ -1811,9 +1982,14 @@ mod tests {
     #[test]
     fn spawn_and_close_round_trip_by_tag() {
         // Spawn → {"op":"spawn","spec":{…}} round-trips losslessly.
-        let spawn = SocketRequest::Spawn { spec: sample_spawn_spec() };
+        let spawn = SocketRequest::Spawn {
+            spec: sample_spawn_spec(),
+        };
         let s = serde_json::to_string(&spawn).unwrap();
-        assert!(s.starts_with(r#"{"op":"spawn","spec":{"#), "tagged spawn wire: {s}");
+        assert!(
+            s.starts_with(r#"{"op":"spawn","spec":{"#),
+            "tagged spawn wire: {s}"
+        );
         assert_eq!(serde_json::from_str::<SocketRequest>(&s).unwrap(), spawn);
         // Close → {"op":"close","id":..}
         let close = SocketRequest::Close { id: "ws-1".into() };
@@ -1827,13 +2003,19 @@ mod tests {
         // C5 / decision 5: the destructive freshen is UNREPRESENTABLE on the wire. The
         // serialized form must carry no `force_fresh` key…
         let s = serde_json::to_string(&sample_spawn_spec()).unwrap();
-        assert!(!s.contains("force_fresh"), "force_fresh must not exist on the wire: {s}");
+        assert!(
+            !s.contains("force_fresh"),
+            "force_fresh must not exist on the wire: {s}"
+        );
         // …and an attacker who INJECTS one is silently ignored (serde drops the unknown
         // field) — it can never reach `freshen_worktree`.
         let injected = r#"{"id":"ws-1","harness":"claude","repo":"/repo","force_fresh":true}"#;
         let spec: SpawnSpec = serde_json::from_str(injected).unwrap();
         assert_eq!(spec.id, "ws-1");
-        assert!(!spec.fresh_from_main, "the only freshen field is non-destructive fresh_from_main");
+        assert!(
+            !spec.fresh_from_main,
+            "the only freshen field is non-destructive fresh_from_main"
+        );
     }
 
     #[test]
@@ -1850,7 +2032,9 @@ mod tests {
 
     #[test]
     fn spawn_and_close_classify_mutating_daemon_local_and_spawn_gets_the_wide_window() {
-        let spawn = SocketRequest::Spawn { spec: sample_spawn_spec() };
+        let spawn = SocketRequest::Spawn {
+            spec: sample_spawn_spec(),
+        };
         let close = SocketRequest::Close { id: "ws-1".into() };
         // Mutating (euid + allow_mutations) …
         assert!(op_requires_mutations(&spawn));
@@ -1888,8 +2072,14 @@ mod tests {
         assert!(!validate_spawn_id("a.b"));
         assert!(!validate_spawn_id("a b"));
         assert!(!validate_spawn_id("a\nb"));
-        assert!(!validate_spawn_id(&"x".repeat(129)), "over the 128-char cap");
-        assert!(validate_spawn_id(&"x".repeat(128)), "exactly at the cap is allowed");
+        assert!(
+            !validate_spawn_id(&"x".repeat(129)),
+            "over the 128-char cap"
+        );
+        assert!(
+            validate_spawn_id(&"x".repeat(128)),
+            "exactly at the cap is allowed"
+        );
     }
 
     #[test]
@@ -1897,7 +2087,10 @@ mod tests {
         let repo = Path::new("/repo");
         // The repo root itself and any descendant are in scope.
         assert!(extra_dir_in_repo_scope(repo, Path::new("/repo")));
-        assert!(extra_dir_in_repo_scope(repo, Path::new("/repo/bridge/run/id")));
+        assert!(extra_dir_in_repo_scope(
+            repo,
+            Path::new("/repo/bridge/run/id")
+        ));
         // A sibling that merely shares a name PREFIX is NOT under the repo (whole-component).
         assert!(!extra_dir_in_repo_scope(repo, Path::new("/repo-evil")));
         // An out-of-repo absolute dir is rejected.
@@ -1911,7 +2104,10 @@ mod tests {
         assert!(extra_dir_in_repo_scope(repo, Path::new("/repo/./x")));
         // Relative paths (either side) are rejected (the daemon passes canonical absolutes).
         assert!(!extra_dir_in_repo_scope(repo, Path::new("relative/dir")));
-        assert!(!extra_dir_in_repo_scope(Path::new("repo"), Path::new("/repo/x")));
+        assert!(!extra_dir_in_repo_scope(
+            Path::new("repo"),
+            Path::new("/repo/x")
+        ));
     }
 
     #[test]
@@ -1930,8 +2126,14 @@ mod tests {
         assert!(!validate_session_id("a/b"));
         assert!(!validate_session_id("a.b"));
         assert!(!validate_session_id("a\nb"));
-        assert!(!validate_session_id(&"x".repeat(129)), "over the 128-char cap");
-        assert!(validate_session_id(&"x".repeat(128)), "exactly at the cap is allowed");
+        assert!(
+            !validate_session_id(&"x".repeat(129)),
+            "over the 128-char cap"
+        );
+        assert!(
+            validate_session_id(&"x".repeat(128)),
+            "exactly at the cap is allowed"
+        );
     }
 
     #[test]
@@ -1960,13 +2162,23 @@ mod tests {
         // Absent ⇒ OFF; missing field ⇒ serde default OFF; explicit false ⇒ OFF.
         assert!(!read_mcp_config(s.path()).daemon_spawn_enabled);
         fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
-        assert!(!read_mcp_config(s.path()).daemon_spawn_enabled, "absent field defaults OFF");
+        assert!(
+            !read_mcp_config(s.path()).daemon_spawn_enabled,
+            "absent field defaults OFF"
+        );
         fs::write(&p, r#"{"daemon_spawn_enabled":false}"#).unwrap();
         assert!(!read_mcp_config(s.path()).daemon_spawn_enabled);
         // Only an explicit true enables — and it is INDEPENDENT of allow_mutations.
-        fs::write(&p, r#"{"allow_mutations":false,"daemon_spawn_enabled":true}"#).unwrap();
+        fs::write(
+            &p,
+            r#"{"allow_mutations":false,"daemon_spawn_enabled":true}"#,
+        )
+        .unwrap();
         let cfg = read_mcp_config(s.path());
-        assert!(cfg.daemon_spawn_enabled && !cfg.allow_mutations, "separate axis from allow_mutations");
+        assert!(
+            cfg.daemon_spawn_enabled && !cfg.allow_mutations,
+            "separate axis from allow_mutations"
+        );
         // Malformed ⇒ STILL the locked-down default (never fail open).
         fs::write(&p, "{ not json").unwrap();
         assert!(!read_mcp_config(s.path()).daemon_spawn_enabled);
@@ -1982,11 +2194,17 @@ mod tests {
         // Absent ⇒ OFF; missing field ⇒ serde default OFF.
         assert!(!read_mcp_config(s.path()).daemon_spawn);
         fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
-        assert!(!read_mcp_config(s.path()).daemon_spawn, "absent routing field defaults OFF");
+        assert!(
+            !read_mcp_config(s.path()).daemon_spawn,
+            "absent routing field defaults OFF"
+        );
         // The two axes are INDEPENDENT: the daemon gate ON does not imply the GUI routes.
         fs::write(&p, r#"{"daemon_spawn_enabled":true}"#).unwrap();
         let cfg = read_mcp_config(s.path());
-        assert!(cfg.daemon_spawn_enabled && !cfg.daemon_spawn, "routing flag is its own axis");
+        assert!(
+            cfg.daemon_spawn_enabled && !cfg.daemon_spawn,
+            "routing flag is its own axis"
+        );
         // Only an explicit true steers the GUI to the daemon dial.
         fs::write(&p, r#"{"daemon_spawn":true}"#).unwrap();
         assert!(read_mcp_config(s.path()).daemon_spawn);
@@ -2006,11 +2224,17 @@ mod tests {
         // INDEPENDENT of allow_mutations: the broad gate ON does NOT arm send-input.
         fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
         let cfg = read_mcp_config(s.path());
-        assert!(cfg.allow_mutations && !cfg.send_input_enabled, "send-input is its own axis");
+        assert!(
+            cfg.allow_mutations && !cfg.send_input_enabled,
+            "send-input is its own axis"
+        );
         // And vice-versa: arming send-input does NOT enable the broad mutation surface.
         fs::write(&p, r#"{"send_input_enabled":true}"#).unwrap();
         let cfg = read_mcp_config(s.path());
-        assert!(cfg.send_input_enabled && !cfg.allow_mutations, "narrow arm doesn't widen the surface");
+        assert!(
+            cfg.send_input_enabled && !cfg.allow_mutations,
+            "narrow arm doesn't widen the surface"
+        );
         // Malformed ⇒ STILL locked down (never fail open).
         fs::write(&p, "{ not json").unwrap();
         assert!(!read_mcp_config(s.path()).send_input_enabled);
@@ -2039,10 +2263,20 @@ mod tests {
 
     #[test]
     fn harness_needs_split_submit_true_for_all_but_bash() {
-        for wire in ["claude", "cursor", "codex", "commandcode", "opencode", "cline"] {
+        for wire in [
+            "claude",
+            "cursor",
+            "codex",
+            "commandcode",
+            "opencode",
+            "cline",
+        ] {
             assert!(harness_needs_split_submit(wire), "{wire} must split-submit");
         }
-        assert!(!harness_needs_split_submit("bash"), "bash submits on a single write");
+        assert!(
+            !harness_needs_split_submit("bash"),
+            "bash submits on a single write"
+        );
     }
 
     #[test]
@@ -2069,8 +2303,14 @@ mod tests {
         // Mapping (the dispatch:false preview) carries the {id,task} rows.
         let mapping = SocketResponse::ok("preview").with_data(SocketData::Mapping {
             tasks: vec![
-                DispatchEntry { id: "a".into(), task: "do A".into() },
-                DispatchEntry { id: "b".into(), task: "do B".into() },
+                DispatchEntry {
+                    id: "a".into(),
+                    task: "do A".into(),
+                },
+                DispatchEntry {
+                    id: "b".into(),
+                    task: "do B".into(),
+                },
             ],
         });
         let s = serde_json::to_string(&mapping).unwrap();
@@ -2085,8 +2325,10 @@ mod tests {
             other => panic!("expected Mapping, got {other:?}"),
         }
         // Broadcast result carries the sent/skipped id partition.
-        let bc = SocketResponse::ok("broadcast")
-            .with_data(SocketData::Broadcast { sent: vec!["a".into()], skipped: vec!["dead".into()] });
+        let bc = SocketResponse::ok("broadcast").with_data(SocketData::Broadcast {
+            sent: vec!["a".into()],
+            skipped: vec!["dead".into()],
+        });
         let s = serde_json::to_string(&bc).unwrap();
         // `kind`-tagged enum is unambiguous on the wire.
         assert!(s.contains(r#""kind":"broadcast""#));
@@ -2113,21 +2355,43 @@ mod tests {
     fn op_timeout_is_long_only_for_orchestrate_fast_for_everything_else() {
         // GAP 2: only the synthesis-wrapping ops get the >120s window; the rest stay
         // bounded so a wedged peer on a fast op can't tie up the listener unbounded.
-        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true });
+        let long = op_timeout(&SocketRequest::Orchestrate {
+            goal: "g".into(),
+            dispatch: true,
+        });
         assert_eq!(long, ORCHESTRATE_TIMEOUT);
-        assert!(long.as_secs() > 120, "orchestrate must outlast the 180s kill-timeout");
+        assert!(
+            long.as_secs() > 120,
+            "orchestrate must outlast the 180s kill-timeout"
+        );
         // 06-05 / 06-18 #1: Synthesize wraps headless claude AND can chain up to three serial
         // passes (synthesis → independent adversary → decide) when a run has conflicts, so it
         // gets the WIDER window — else the socket read-wait aborts a conflict-bearing synthesis
         // and orphans both the finished final.md and the Opus tokens spent escalating.
-        let synth = op_timeout(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() });
-        assert_eq!(synth, SYNTHESIZE_TIMEOUT, "synthesize fan-in needs the 3-pass window");
-        assert!(synth.as_secs() >= 3 * 180, "covers up to three serial 180s synthesis passes");
+        let synth = op_timeout(&SocketRequest::Synthesize {
+            dir: "d".into(),
+            goal: "g".into(),
+        });
+        assert_eq!(
+            synth, SYNTHESIZE_TIMEOUT,
+            "synthesize fan-in needs the 3-pass window"
+        );
+        assert!(
+            synth.as_secs() >= 3 * 180,
+            "covers up to three serial 180s synthesis passes"
+        );
         for fast in [
-            SocketRequest::SendInput { id: "w".into(), text: "y".into() },
+            SocketRequest::SendInput {
+                id: "w".into(),
+                text: "y".into(),
+            },
             SocketRequest::Focus { id: "w".into() },
             SocketRequest::Broadcast { text: "hi".into() },
-            SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "go".into() },
+            SocketRequest::Handoff {
+                from: "a".into(),
+                to: "b".into(),
+                instruction: "go".into(),
+            },
         ] {
             assert_eq!(op_timeout(&fast), FAST_OP_TIMEOUT);
         }
@@ -2204,7 +2468,10 @@ mod tests {
         fs::write(&p, r#"{"loop_autonomy":true}"#).unwrap();
         let c = read_mcp_config(s.path());
         assert!(c.loop_autonomy);
-        assert!(!c.allow_mutations, "loop_autonomy is independent of allow_mutations");
+        assert!(
+            !c.allow_mutations,
+            "loop_autonomy is independent of allow_mutations"
+        );
         // Serialize → re-read preserves it (the read-modify-write discipline relies on this).
         let body = serde_json::to_string_pretty(&c).unwrap();
         let c2: McpConfig = serde_json::from_str(&body).unwrap();
@@ -2216,7 +2483,10 @@ mod tests {
     fn mcp_config_flywheel_review_defaults_off_and_round_trips() {
         // §3.6 (P5): the smart-PR-review arm — file-only, default OFF, fail-closed like every gate.
         let d = McpConfig::default();
-        assert!(!d.flywheel_review, "fresh install never runs the review-block downgrade");
+        assert!(
+            !d.flywheel_review,
+            "fresh install never runs the review-block downgrade"
+        );
 
         let s = Scratch::new("mcp-config-flywheel-review");
         let p = mcp_config_path(s.path()).unwrap();
@@ -2232,8 +2502,14 @@ mod tests {
         fs::write(&p, r#"{"flywheel_review":true}"#).unwrap();
         let c = read_mcp_config(s.path());
         assert!(c.flywheel_review);
-        assert!(!c.allow_mutations, "flywheel_review is independent of allow_mutations");
-        assert!(!c.flywheel_crap, "flywheel_review is independent of flywheel_crap");
+        assert!(
+            !c.allow_mutations,
+            "flywheel_review is independent of allow_mutations"
+        );
+        assert!(
+            !c.flywheel_crap,
+            "flywheel_review is independent of flywheel_crap"
+        );
         // Serialize → re-read preserves it (the read-modify-write discipline relies on this).
         let body = serde_json::to_string_pretty(&c).unwrap();
         let c2: McpConfig = serde_json::from_str(&body).unwrap();
@@ -2245,7 +2521,10 @@ mod tests {
     fn mcp_config_flywheel_crap_defaults_off_and_round_trips() {
         // §3.10 (P5): the CRAP-delta veto arm — file-only, default OFF, fail-closed like every gate.
         let d = McpConfig::default();
-        assert!(!d.flywheel_crap, "fresh install never runs the CRAP-delta downgrade");
+        assert!(
+            !d.flywheel_crap,
+            "fresh install never runs the CRAP-delta downgrade"
+        );
 
         let s = Scratch::new("mcp-config-flywheel-crap");
         let p = mcp_config_path(s.path()).unwrap();
@@ -2261,7 +2540,10 @@ mod tests {
         fs::write(&p, r#"{"flywheel_crap":true}"#).unwrap();
         let c = read_mcp_config(s.path());
         assert!(c.flywheel_crap);
-        assert!(!c.flywheel_review, "flywheel_crap is independent of flywheel_review");
+        assert!(
+            !c.flywheel_review,
+            "flywheel_crap is independent of flywheel_review"
+        );
         // Serialize → re-read preserves it.
         let body = serde_json::to_string_pretty(&c).unwrap();
         let c2: McpConfig = serde_json::from_str(&body).unwrap();
@@ -2340,7 +2622,9 @@ mod tests {
         // THE property test: a rebinding origin that merely STARTS WITH the
         // loopback string must be rejected (a prefix check would wrongly pass).
         assert!(!http_origin_allowed(Some("http://127.0.0.1.evil.com")));
-        assert!(!http_origin_allowed(Some("http://127.0.0.1.evil.com:54321")));
+        assert!(!http_origin_allowed(Some(
+            "http://127.0.0.1.evil.com:54321"
+        )));
         assert!(!http_origin_allowed(Some("http://localhost.evil.com")));
         // A userinfo trick must not be read as the loopback host.
         assert!(!http_origin_allowed(Some("http://127.0.0.1@evil.com")));
@@ -2425,21 +2709,21 @@ mod tests {
         // RFC 7235 (doc at lib.rs:568, locked by the existing test at lib.rs:1032)
         // and the CORRECT secret token was presented — only the scheme case varied.
         let corpus: &[(Option<&str>, bool)] = &[
-            (None, false),                              // missing header
-            (Some(""), false),                          // empty header (no space → malformed)
-            (Some("secret"), false),                    // bare word, no scheme
-            (Some("Bearer "), false),                   // scheme only, empty token
-            (Some("Bearer wrong"), false),              // wrong token
-            (Some("bearer s3cr3t-deadbeef"), true),     // lowercase scheme + correct token → intended TRUE
-            (Some("Bearer  s3cr3t-deadbeef"), false),   // double space → token has leading space
-            (Some("Bearer s3cr3t-deadbeef "), false),   // trailing space → not trimmed
-            (Some("Bearer s3cr3t-deadbee"), false),     // truncated by one byte
-            (Some("Bearer s3cr3t-deadbeefX"), false),   // padded by one byte
-            (Some("Bearer S3CR3T-DEADBEEF"), false),    // token compared case-SENSITIVELY
-            (Some("Bearer x3cr3t-deadbeef"), false),    // first byte differs
-            (Some("Token s3cr3t-deadbeef"), false),     // wrong scheme
-            (Some("s3cr3t-deadbeef"), false),           // no prefix at all
-            (Some("Bearer s3cr3t-deadbeef"), true),     // THE only authorizing credential
+            (None, false),                            // missing header
+            (Some(""), false),                        // empty header (no space → malformed)
+            (Some("secret"), false),                  // bare word, no scheme
+            (Some("Bearer "), false),                 // scheme only, empty token
+            (Some("Bearer wrong"), false),            // wrong token
+            (Some("bearer s3cr3t-deadbeef"), true), // lowercase scheme + correct token → intended TRUE
+            (Some("Bearer  s3cr3t-deadbeef"), false), // double space → token has leading space
+            (Some("Bearer s3cr3t-deadbeef "), false), // trailing space → not trimmed
+            (Some("Bearer s3cr3t-deadbee"), false), // truncated by one byte
+            (Some("Bearer s3cr3t-deadbeefX"), false), // padded by one byte
+            (Some("Bearer S3CR3T-DEADBEEF"), false), // token compared case-SENSITIVELY
+            (Some("Bearer x3cr3t-deadbeef"), false), // first byte differs
+            (Some("Token s3cr3t-deadbeef"), false), // wrong scheme
+            (Some("s3cr3t-deadbeef"), false),       // no prefix at all
+            (Some("Bearer s3cr3t-deadbeef"), true), // THE only authorizing credential
         ];
         for (header, want) in corpus {
             let got = bearer_token_matches(*header, BEARER_EXPECTED);
@@ -2470,7 +2754,10 @@ mod tests {
             let mut mutated = expected.to_vec();
             mutated[idx] ^= mask;
             // Sanity: the mutation actually diverged from the real token.
-            assert_ne!(mutated, expected, "mutation must differ from the real token");
+            assert_ne!(
+                mutated, expected,
+                "mutation must differ from the real token"
+            );
             let header = format!("Bearer {}", String::from_utf8_lossy(&mutated));
             assert!(
                 !bearer_token_matches(Some(&header), BEARER_EXPECTED),
@@ -2487,15 +2774,15 @@ mod tests {
         // pass — the validator strips scheme, cuts the authority, drops userinfo and
         // port, then requires host EQUALITY.
         let reject: &[&str] = &[
-            "http://127.0.0.1.evil.com",          // sibling domain (the canonical rebinding)
+            "http://127.0.0.1.evil.com", // sibling domain (the canonical rebinding)
             "http://127.0.0.1.attacker.com:1234", // sibling domain + port
-            "http://127.0.0.1@evil.com",          // userinfo trick → host is evil.com
-            "http://evil.com",                    // plain external
-            "http://localhost.evil.com",          // localhost as a label, not the host
-            "http://0x7f000001",                  // hex-encoded loopback IP (not the literal)
-            "http://127.0.0.1 .evil.com",         // embedded space → host != loopback
-            "http://[::1].evil",                  // IPv6-ish junk → rsplit(':') host = "[:"
-            "null",                               // schemeless sentinel → reject
+            "http://127.0.0.1@evil.com", // userinfo trick → host is evil.com
+            "http://evil.com",           // plain external
+            "http://localhost.evil.com", // localhost as a label, not the host
+            "http://0x7f000001",         // hex-encoded loopback IP (not the literal)
+            "http://127.0.0.1 .evil.com", // embedded space → host != loopback
+            "http://[::1].evil",         // IPv6-ish junk → rsplit(':') host = "[:"
+            "null",                      // schemeless sentinel → reject
         ];
         for o in reject {
             assert!(
@@ -2520,7 +2807,7 @@ mod tests {
         // client) must pass. "https://127.0.0.1" is verified TRUE (matches the
         // existing assert at lib.rs:1010).
         let accept: &[Option<&str>] = &[
-            None,                                // non-browser MCP client, no Origin
+            None, // non-browser MCP client, no Origin
             Some("http://127.0.0.1"),
             Some("http://127.0.0.1:8080"),
             Some("http://localhost"),
@@ -2542,16 +2829,16 @@ mod tests {
         // literal address+port we bound (127.0.0.1:54321). No hostname, no implicit
         // port, no leading zeros, no trailing cruft. Exactly one row is TRUE.
         let corpus: &[(Option<&str>, bool)] = &[
-            (Some("127.0.0.1:54321"), true),     // the only allowed Host
-            (None, false),                       // missing → fail closed
-            (Some("127.0.0.1"), false),          // bare IP, no port
-            (Some("127.0.0.1:54322"), false),    // wrong port
-            (Some("localhost:54321"), false),    // hostname not the literal IP
-            (Some("127.0.0.1:54321 "), false),   // trailing space
+            (Some("127.0.0.1:54321"), true),       // the only allowed Host
+            (None, false),                         // missing → fail closed
+            (Some("127.0.0.1"), false),            // bare IP, no port
+            (Some("127.0.0.1:54322"), false),      // wrong port
+            (Some("localhost:54321"), false),      // hostname not the literal IP
+            (Some("127.0.0.1:54321 "), false),     // trailing space
             (Some("127.0.0.1:54321.evil"), false), // trailing cruft
-            (Some("[::1]:54321"), false),        // IPv6 loopback ≠ literal 127.0.0.1
-            (Some("0.0.0.0:54321"), false),      // wildcard bind address
-            (Some("127.0.0.1:054321"), false),   // leading-zero port is not "54321"
+            (Some("[::1]:54321"), false),          // IPv6 loopback ≠ literal 127.0.0.1
+            (Some("0.0.0.0:54321"), false),        // wildcard bind address
+            (Some("127.0.0.1:054321"), false),     // leading-zero port is not "54321"
         ];
         for (host, want) in corpus {
             let got = http_host_allowed(*host, BOUND_PORT);
@@ -2707,7 +2994,10 @@ mod tests {
         // H4 / MAC-field strictness: missing/empty/short/long/non-hex all REJECT — the
         // MAC match is the decision, never an `ok:true` flag (which this primitive never
         // even sees).
-        assert!(!verify_challenge_mac(token, nonce, ""), "empty mac must reject");
+        assert!(
+            !verify_challenge_mac(token, nonce, ""),
+            "empty mac must reject"
+        );
         assert!(
             !verify_challenge_mac(token, nonce, &good[..62]),
             "short (62-hex) mac must reject"
@@ -2724,7 +3014,10 @@ mod tests {
         let mut wrong = good.clone();
         let last = wrong.pop().unwrap();
         wrong.push(if last == '0' { '1' } else { '0' });
-        assert!(!verify_challenge_mac(token, nonce, &wrong), "altered mac must reject");
+        assert!(
+            !verify_challenge_mac(token, nonce, &wrong),
+            "altered mac must reject"
+        );
 
         // A bad token (can't derive a key) ⇒ verify refuses even with a 64-hex candidate.
         assert!(!verify_challenge_mac("", nonce, &good));
@@ -2732,8 +3025,10 @@ mod tests {
 
     #[test]
     fn delegate_socket_data_round_trips_with_kind_tag() {
-        let ack = SocketResponse::ok("delegation accepted")
-            .with_data(SocketData::Delegate { run_id: "run-1".into(), workers: 3 });
+        let ack = SocketResponse::ok("delegation accepted").with_data(SocketData::Delegate {
+            run_id: "run-1".into(),
+            workers: 3,
+        });
         let s = serde_json::to_string(&ack).unwrap();
         // `kind`-tagged enum is unambiguous on the wire.
         assert!(s.contains(r#""kind":"delegate""#));
@@ -2839,7 +3134,11 @@ mod tests {
         let p = mcp_config_path(s.path()).unwrap();
         // absent ⇒ off; armed-stack-without-the-field ⇒ still off (fail safe).
         assert!(!read_mcp_config(s.path()).flywheel_require_repo_pin);
-        fs::write(&p, r#"{"flywheel_apply":true,"flywheel_ship":true,"flywheel_remediate":true}"#).unwrap();
+        fs::write(
+            &p,
+            r#"{"flywheel_apply":true,"flywheel_ship":true,"flywheel_remediate":true}"#,
+        )
+        .unwrap();
         assert!(!read_mcp_config(s.path()).flywheel_require_repo_pin);
         // explicit true enables.
         fs::write(&p, r#"{"flywheel_require_repo_pin":true}"#).unwrap();
@@ -2874,5 +3173,47 @@ mod tests {
         fs::write(&p, r#"{"flywheel_critique":true}"#).unwrap();
         assert!(read_mcp_config(s.path()).flywheel_critique);
         assert!(!read_mcp_config(s.path()).allow_mutations);
+    }
+
+    #[test]
+    fn mcp_config_unknown_keys_survive_typed_read_write_round_trip() {
+        // Settings-RMW safety: a key this build doesn't model (another writer's sibling
+        // setting, or a newer build's gate) must survive read → toggle → serialize —
+        // previously the typed round-trip silently DELETED it.
+        let s = Scratch::new("mcp-config-extra");
+        let p = mcp_config_path(s.path()).unwrap();
+        fs::write(
+            &p,
+            r#"{"allow_mutations":true,"insforge_dashboard":{"url":"http://x","pi":3.5},"future_gate":true}"#,
+        )
+        .unwrap();
+        let mut cfg = read_mcp_config(s.path());
+        assert!(cfg.allow_mutations, "typed field still parsed");
+        assert_eq!(cfg.extra.len(), 2, "unknown keys captured: {:?}", cfg.extra);
+        // the RMW: flip a typed field, write back the TYPED struct.
+        cfg.allow_mutations = false;
+        fs::write(&p, serde_json::to_string(&cfg).unwrap()).unwrap();
+        // re-read RAW: the unknown keys are still there, byte-value intact.
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(raw["insforge_dashboard"]["url"], "http://x");
+        assert_eq!(raw["insforge_dashboard"]["pi"], 3.5);
+        assert_eq!(raw["future_gate"], true);
+        assert_eq!(
+            raw["allow_mutations"], false,
+            "the toggled field wrote through"
+        );
+        // and the typed reader still round-trips cleanly.
+        let again = read_mcp_config(s.path());
+        assert!(!again.allow_mutations);
+        assert_eq!(again.extra.len(), 2);
+        // a config with NO unknown keys serializes without any extra noise.
+        let d = McpConfig::default();
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert!(
+            v.get("extra").is_none(),
+            "flatten: no literal `extra` key on the wire"
+        );
     }
 }
