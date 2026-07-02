@@ -274,6 +274,537 @@ html[data-skin="precision"] #terminal {
   background-size: auto, 100% 32px, 32px 100%;
 }
 
+/* ===================== LIQUID GLASS SKIN (opt-in html[data-skin="liquid-glass"]) =====================
+   Additive skin. Glass on CHROME ONLY (terminal stays opaque). Blur radii are HARD-CODED literals
+   (WebKit ignores CSS vars inside -webkit-backdrop-filter). Assembled from 3 spec sections. */
+
+/* == LG:tokens == */
+html[data-skin="liquid-glass"] {
+  /* §A.1 base token restatement — palette bones from aurora, tuned darker for glass legibility.
+     --bg stays near-black (#080a12): computeTermTheme reads it → keeps the terminal opaque + readable.
+     Glass surfaces NEVER use --bg as their fill; they use the --glass-* tint tokens below. */
+  --bg:#080a12; --panel:#0e1120; --elevated:#151a2e; --overlay:#1b2138;
+  --line:#2a3150; --line-strong:#3d4778; --hairline-hi:#4a5691;
+  --fg:#eef2fb; --fg-secondary:#b6c0dc; --muted:#8790ad; --disabled:#5a6280;
+  --display:#ffffff;
+
+  --accent:#5aa0ff; --accent-hover:#7db4ff; --accent-strong:#3d84f0; --on-accent:#04122b;
+  --accent-subtle:rgba(90,160,255,0.16);
+
+  --brand-1:#5aa0ff; --brand-2:#9d7bff; --brand-3:#57e0d0;
+  --grad-brand:linear-gradient(135deg,var(--brand-1) 0%,var(--brand-2) 100%);
+  --grad-brand-tri:linear-gradient(120deg,var(--brand-1) 0%,var(--brand-2) 52%,var(--brand-3) 100%);
+  --grad-brand-soft:linear-gradient(135deg,color-mix(in srgb,var(--brand-1) 22%,transparent),color-mix(in srgb,var(--brand-2) 18%,transparent));
+  --on-brand:#ffffff;
+  --glow-accent:0 0 0 1px color-mix(in srgb,var(--brand-1) 40%,transparent),0 8px 30px -8px color-mix(in srgb,var(--brand-2) 55%,transparent),inset 0 1px 0 rgba(255,255,255,.22);
+
+  --need:#f2b13d; --need-strong:#ffc766; --on-attention:#1a1205;
+  --success:#43d99b; --danger:#ff6b6b; --warning:#f2b13d; --info:#5aa0ff;
+
+  --bg-hover:rgba(70,86,140,.34); --selected:rgba(157,123,255,.16);
+  --attention-bg:rgba(242,177,61,.12); --attention-bg-hover:rgba(242,177,61,.18);
+
+  --scrim:rgba(6,8,16,.55);   /* lower alpha than nothing — the glass modal blur carries separation */
+  --focus:var(--display);
+
+  --font-ui:-apple-system,"SF Pro Text","Inter",system-ui,sans-serif;
+  --font-mono:"JetBrains Mono","SF Mono",Menlo,Monaco,monospace;
+  --font-display:"Sora",-apple-system,system-ui,sans-serif;
+  --fw-regular:400; --fw-medium:500; --fw-semibold:600;
+
+  /* §A.2 — the material.
+     TINT FILLS (tokenizable — used in `background`, NEVER inside a backdrop-filter).
+     alphas chosen so --fg / --fg-secondary / borders clear WCAG-AA even over worst-case
+     bright content behind a floating panel. Do NOT lower any alpha (see §A.3). */
+  --glass-chrome:  rgba(18,23,42,0.72);   /* rail, topbar, pane-head, dock — docked chrome, high tint */
+  --glass-elevated:rgba(24,30,54,0.76);   /* menus, toast, HUD, dock cards — small floaters */
+  --glass-modal:   rgba(20,26,48,0.82);   /* modal-card, wizard — highest tint (floats over ANY content) */
+  --glass-overlay: rgba(12,16,30,0.86);   /* board/graph/diff full-surface overlays — near-opaque, cover the terminal */
+  --glass-input:   rgba(9,12,24,0.66);    /* inset fields (inputs, bc-input) — darker well */
+
+  /* Edge / specular lighting (tokenizable) */
+  --glass-rim:        rgba(255,255,255,0.14);  /* base border color for glass edges */
+  --glass-rim-strong: rgba(255,255,255,0.22);  /* top/hover edge */
+  --glass-specular:   rgba(255,255,255,0.28);  /* inset top-highlight line */
+  --glass-specular-soft: rgba(255,255,255,0.10);
+  --glass-inner-shade: rgba(0,0,0,0.30);       /* inset bottom shade — gives thickness */
+
+  /* Depth shadow ladder (tokenizable) — each = rim light + specular inset + drop shadow */
+  --glass-shadow-chrome: inset 0 1px 0 var(--glass-specular-soft), 0 1px 0 rgba(0,0,0,.35);
+  --glass-shadow-float:  inset 0 1px 0 var(--glass-specular), inset 0 -1px 0 var(--glass-inner-shade),
+                         0 12px 34px -12px rgba(0,0,0,.66), 0 2px 8px -4px rgba(0,0,0,.5);
+  --glass-shadow-modal:  inset 0 1px 0 var(--glass-specular), inset 0 -1px 0 var(--glass-inner-shade),
+                         0 28px 70px -18px rgba(0,0,0,.72), 0 6px 20px -10px rgba(0,0,0,.55);
+
+  /* Base-sheet shadow overrides (so component base rules that read them get glass depth).
+     NOTE (§A.2 / §C constraint #3): the blur/saturate radii passed to backdrop-filter must be
+     HARD-CODED LITERALS — never var(). WebKit ignores custom properties inside a backdrop-filter,
+     so there is deliberately NO --glass-blur token. The three approved literal recipes are:
+       Chrome tier  (docked rail/topbar/pane-head/dock):  blur(20px) saturate(180%)
+       Float tier   (menus/toast/HUD/modal/wizard):       blur(28px) saturate(200%)
+       Overlay tier (board/graph/diff — cover terminal):  blur(16px) saturate(160%) */
+  --shadow-modal: var(--glass-shadow-modal);
+  --shadow-toast: var(--glass-shadow-float);
+}
+
+/* == LG:chrome (rail/topbar/pane-head/dock) == */
+/* §B.3 OPAQUE — NO GLASS EVER (constraint #2). Never put backdrop-filter,
+   -webkit-backdrop-filter, or a translucent background on any of these:
+     • #terminal                                  — the terminal viewport.
+     • .term-pane  +  #terminal.grid .term-pane   — the pane wrapper holding the xterm canvas;
+                                                     its background:var(--bg) near-black is load-bearing
+                                                     for text contrast.
+     • .pane-term                                 — the xterm mount.
+     • the xterm <canvas>/rows themselves         — rendered by xterm, not CSS-reachable; do not attempt.
+     • the diff CODE body  +  .graph-body render canvas — dark/opaque, no blur under render surfaces.
+   Also: DO NOT add an aurora-style radial-glow #terminal::before. Liquid Glass keeps the terminal a
+   clean opaque instrument; the glass drama lives entirely in chrome.
+   Glass is CHROME-ONLY; rows/chips/buttons inside a blurred parent get tint fills but NO own blur
+   (glass-in-glass banned). Chrome-tier blur literal = blur(20px) saturate(180%). */
+
+/* Left rail — B.1 */
+html[data-skin="liquid-glass"] #rail {
+  background: var(--glass-chrome);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+          backdrop-filter: blur(20px) saturate(180%);
+  border-right: 1px solid var(--glass-rim);
+  box-shadow: var(--glass-shadow-chrome);
+  isolation: isolate;
+}
+
+/* Rail sticky headers — sit ON the rail glass → transparent so the rail blur shows through;
+   strengthen the bottom edge to the rim light. No double-blur (glass-in-glass banned). */
+html[data-skin="liquid-glass"] #rail-head,
+html[data-skin="liquid-glass"] #ws-head,
+html[data-skin="liquid-glass"] #sched-head {
+  background: transparent;
+  border-bottom-color: var(--glass-rim);
+}
+
+/* Queue rows — inside rail blur → tint fill, NO own blur. Keep the accent left-tick
+   (.qrow.active::before, untouched) and the --need border on .qrow.needs. */
+html[data-skin="liquid-glass"] .qrow {
+  background: var(--glass-input);
+}
+html[data-skin="liquid-glass"] .qrow:hover {
+  border-color: var(--glass-rim-strong);
+}
+html[data-skin="liquid-glass"] .qrow.active {
+  background: color-mix(in srgb, var(--glass-elevated) 100%, transparent);
+  border-color: var(--glass-rim-strong);
+}
+html[data-skin="liquid-glass"] .qrow.needs {
+  border-color: var(--need);
+}
+
+/* Workspace rows — same treatment as .qrow: NO blur, tint fill, rim border.
+   .wsrow.active accent left-tick (.wsrow.active::before) stays untouched. */
+html[data-skin="liquid-glass"] .wsrow {
+  background: var(--glass-input);
+}
+html[data-skin="liquid-glass"] .wsrow:hover {
+  border-color: var(--glass-rim-strong);
+}
+html[data-skin="liquid-glass"] .wsrow.active {
+  background: color-mix(in srgb, var(--glass-elevated) 100%, transparent);
+  border-color: var(--glass-rim-strong);
+}
+
+/* Topbar — B.1 */
+html[data-skin="liquid-glass"] #topbar {
+  background: var(--glass-chrome);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+          backdrop-filter: blur(20px) saturate(180%);
+  border-bottom: 1px solid var(--glass-rim);
+  box-shadow: var(--glass-shadow-chrome);
+  isolation: isolate;
+}
+
+/* Topbar buttons — live ON topbar glass → NO own blur. Subtle inset well + rim border. */
+html[data-skin="liquid-glass"] .topbar-actions .tbtn,
+html[data-skin="liquid-glass"] #grid-btn,
+html[data-skin="liquid-glass"] #close-btn,
+html[data-skin="liquid-glass"] .topbar-sel {
+  background: var(--glass-input);
+  border-color: var(--glass-rim);
+}
+html[data-skin="liquid-glass"] .topbar-actions .tbtn:hover,
+html[data-skin="liquid-glass"] #grid-btn:hover,
+html[data-skin="liquid-glass"] #close-btn:hover,
+html[data-skin="liquid-glass"] .topbar-sel:hover {
+  border-color: var(--glass-rim-strong);
+}
+/* .tbtn-primary keeps its solid --display CTA fill — the one opaque CTA, do NOT glass it. */
+html[data-skin="liquid-glass"] .topbar-actions .tbtn.tbtn-primary {
+  background: var(--display);
+  border-color: var(--display);
+}
+
+/* Pane head (grid) — chrome, NOT terminal → glass allowed. Chrome-tier blur.
+   Do NOT blur #terminal.grid .term-pane (it wraps the canvas — see B.3). */
+html[data-skin="liquid-glass"] #terminal.grid .pane-head {
+  background: var(--glass-chrome);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+          backdrop-filter: blur(20px) saturate(180%);
+  border-bottom: 1px solid var(--glass-rim);
+}
+html[data-skin="liquid-glass"] .pane-head {
+  isolation: isolate;
+}
+
+/* Pane state ticks — no change to base color mapping; add an optional static soft glow
+   to the working / needs-input tick (box-shadow only — no new animation, so the existing
+   pulse + its reduced-motion guard in the base sheet are preserved). */
+html[data-skin="liquid-glass"] .pane-head[data-state="working"] .ph-id::before {
+  box-shadow: 0 0 6px var(--display);
+}
+html[data-skin="liquid-glass"] .pane-head[data-state="needs-input"] .ph-id::before {
+  box-shadow: 0 0 6px var(--need);
+}
+
+/* Bridge dock — B.1 */
+html[data-skin="liquid-glass"] #bridge-dock {
+  background: var(--glass-chrome);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+          backdrop-filter: blur(20px) saturate(180%);
+  border-left: 1px solid var(--glass-rim);
+  box-shadow: var(--glass-shadow-chrome);
+  isolation: isolate;
+}
+/* Dock header + composer sit ON dock glass → transparent, rim edge. No double-blur. */
+html[data-skin="liquid-glass"] #bc-head,
+html[data-skin="liquid-glass"] #bc-composer {
+  background: transparent;
+  border-color: var(--glass-rim);
+}
+
+/* Dock bubbles/cards — inside dock glass → NO blur, tint fill + rim border.
+   .bc-turn.you keeps its solid --accent fill (base rule untouched). */
+html[data-skin="liquid-glass"] .bc-turn.bridge,
+html[data-skin="liquid-glass"] .bc-card {
+  background: var(--glass-input);
+  border: 1px solid var(--glass-rim);
+  border-radius: var(--r-3);
+}
+
+/* Dock input — inset well, NO blur; focus → accent border. */
+html[data-skin="liquid-glass"] #bc-input {
+  background: var(--glass-input);
+  border-color: var(--glass-rim);
+}
+html[data-skin="liquid-glass"] #bc-input:focus {
+  border-color: var(--accent);
+}
+
+/* == LG:overlays (modals/board/graph/diff/wizard/menus/toast/hud) == */
+/* Liquid Glass §B.2 — overlay/float glass surfaces. USES --glass-* tokens only
+   (declared by the LG:tokens fragment — this fragment declares NONE).
+   HARD RULES honored here:
+     - Every blurred surface writes BOTH -webkit-backdrop-filter AND backdrop-filter,
+       with LITERAL blur/saturate radii (never var()).
+     - Blur lives ONLY on the top-level overlay/card/menu/toast/hud surface.
+       Inner rows/chips/fields/render-bodies get tint but NO own blur (glass-in-glass banned).
+     - isolation:isolate on every top-level glass surface; contain:paint on the
+       non-overflowing floaters (ph-menu/toast/dl-hud) per §D.4.
+     - Diff code body + graph render canvas stay OPAQUE dark (readability). */
+
+/* ---- Modal scrims — full-viewport wrappers. Light single-layer blur-behind is OK
+   here (static content). Keep the lowered-alpha --scrim; add a soft 6px blur. ---- */
+html[data-skin="liquid-glass"] #modal,
+html[data-skin="liquid-glass"] #bridge,
+html[data-skin="liquid-glass"] #delegate,
+html[data-skin="liquid-glass"] #speak,
+html[data-skin="liquid-glass"] #flywheel,
+html[data-skin="liquid-glass"] #history,
+html[data-skin="liquid-glass"] #loops {
+  background: var(--scrim);
+  -webkit-backdrop-filter: blur(6px);
+          backdrop-filter: blur(6px);
+}
+
+/* ---- Modal card — THE hero glass (float tier). ---- */
+html[data-skin="liquid-glass"] .modal-card {
+  background: var(--glass-modal);
+  -webkit-backdrop-filter: blur(28px) saturate(200%);
+          backdrop-filter: blur(28px) saturate(200%);
+  border: 1px solid var(--glass-rim-strong);
+  border-top-color: var(--glass-specular);
+  box-shadow: var(--glass-shadow-modal);
+  isolation: isolate;
+}
+
+/* ---- Modal fields — inset glass wells inside the modal glass → NO own blur. ---- */
+html[data-skin="liquid-glass"] .modal-card input,
+html[data-skin="liquid-glass"] .modal-card select,
+html[data-skin="liquid-glass"] .modal-card textarea {
+  background: var(--glass-input);
+  border-color: var(--glass-rim);
+}
+html[data-skin="liquid-glass"] .modal-card input:focus,
+html[data-skin="liquid-glass"] .modal-card select:focus,
+html[data-skin="liquid-glass"] .modal-card textarea:focus {
+  border-color: var(--accent);
+}
+
+/* ---- Board overlay — overlay tier (covers the terminal, near-opaque tint). ---- */
+html[data-skin="liquid-glass"] #board-overlay {
+  background: var(--glass-overlay);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+          backdrop-filter: blur(16px) saturate(160%);
+  isolation: isolate;
+}
+/* columns sit INSIDE the overlay glass → tint only, NO blur. */
+html[data-skin="liquid-glass"] .board-col {
+  background: var(--glass-input);
+  border: 1px solid var(--glass-rim);
+}
+html[data-skin="liquid-glass"] .board-head {
+  border-bottom-color: var(--glass-rim);
+}
+
+/* ---- Graph overlay — overlay tier. Render body stays a stable dark canvas
+   (NO blur under the SVG/graph). ---- */
+html[data-skin="liquid-glass"] #graph-overlay {
+  background: var(--glass-overlay);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+          backdrop-filter: blur(16px) saturate(160%);
+  isolation: isolate;
+}
+html[data-skin="liquid-glass"] .graph-body {
+  background: var(--glass-overlay);
+}
+
+/* ---- Diff overlay — overlay tier. The CODE body stays OPAQUE dark (readability —
+   treated like terminal content, no glass under the code pane). ---- */
+html[data-skin="liquid-glass"] #diff-overlay {
+  background: var(--glass-overlay);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+          backdrop-filter: blur(16px) saturate(160%);
+  isolation: isolate;
+}
+/* file toolbar sits inside the overlay glass → tint only, NO extra blur. */
+html[data-skin="liquid-glass"] .diff-files {
+  background: var(--glass-chrome);
+  border-bottom-color: var(--glass-rim);
+}
+html[data-skin="liquid-glass"] .diff-file-chip {
+  background: var(--glass-input);
+  border-color: var(--glass-rim);
+}
+/* code/scroll pane stays opaque near-black — no blur, no translucency under code. */
+html[data-skin="liquid-glass"] .diff-scroll {
+  background: var(--bg);
+}
+
+/* ---- Wizard — scrim gets the same light 6px scrim blur as the modal wrappers.
+   .wiz-card inherits ALL of .modal-card's float-tier glass automatically; its
+   width/height overrides live in the base rule → no glass rule needed here. ---- */
+html[data-skin="liquid-glass"] #wizard {
+  -webkit-backdrop-filter: blur(6px);
+          backdrop-filter: blur(6px);
+}
+
+/* ---- Pane menu — float-tier glass. #topbar-more-menu reuses .ph-menu → inherits
+   this automatically (no separate rule). ---- */
+html[data-skin="liquid-glass"] .ph-menu {
+  background: var(--glass-elevated);
+  -webkit-backdrop-filter: blur(28px) saturate(200%);
+          backdrop-filter: blur(28px) saturate(200%);
+  border: 1px solid var(--glass-rim-strong);
+  border-top-color: var(--glass-specular);
+  box-shadow: var(--glass-shadow-float);
+  isolation: isolate;
+  contain: paint;
+}
+
+/* ---- Toast — float-tier glass. ---- */
+html[data-skin="liquid-glass"] #toast {
+  background: var(--glass-elevated);
+  -webkit-backdrop-filter: blur(28px) saturate(200%);
+          backdrop-filter: blur(28px) saturate(200%);
+  border: 1px solid var(--glass-rim);
+  border-top-color: var(--glass-specular);
+  box-shadow: var(--glass-shadow-float);
+  isolation: isolate;
+  contain: paint;
+}
+
+/* ---- Delegate HUD — float-tier glass. .dl-hud-fill keeps its --accent bar. ---- */
+html[data-skin="liquid-glass"] .dl-hud {
+  background: var(--glass-elevated);
+  -webkit-backdrop-filter: blur(28px) saturate(200%);
+          backdrop-filter: blur(28px) saturate(200%);
+  border: 1px solid var(--glass-rim);
+  border-top-color: var(--glass-specular);
+  box-shadow: var(--glass-shadow-float);
+  isolation: isolate;
+  contain: paint;
+}
+
+/* == LG:polish (specular/depth/motion) == */
+/* Cross-cutting FINISH for the Liquid Glass skin. This section sets NO surface
+   background fills and NO backdrop-filter recipes — those are owned by
+   LG:chrome / LG:overlays. Here we add only the material's "light": a static
+   specular top-highlight on the hero floaters, a subtle hover-lift, focus-ring
+   tuning, and the optional soft glow on live pane-state ticks.
+
+   PERF (§D.4): the specular is a STATIC ::before (opacity/transform only — no
+   animated filters, never a blur-radius animation). Nothing here animates a
+   backdrop-filter. All floater ::before highlights are pointer-events:none so
+   they can never intercept a click.
+
+   COORDINATION NOTE: per §D.4 the `contain:paint` for the non-overflowing
+   floaters (#toast, .dl-hud, .ph-menu) is declared HERE (once) to avoid
+   duplicating it in the overlays fragment. It also cleanly clips the specular
+   ::before to each floater's rounded border box. If the overlays fragment also
+   sets contain:paint on these, the declarations are identical and idempotent. */
+
+/* --- static specular top-highlight (the "lit glass edge") -------------------
+   A thin white gradient that catches light on the top of each floating glass
+   surface. Rendered at z-index:-1 so it sits ABOVE the glass tint fill but
+   BELOW the card's content (text stays crisp for WCAG-AA). Each host already
+   gets isolation:isolate from the overlays fragment, so the negative-index
+   pseudo stays contained within the surface's own stacking context. */
+html[data-skin="liquid-glass"] .modal-card {
+  /* the only host that isn't already position:fixed — anchor its ::before.
+     Layout-only property; no background/blur touched here. */
+  position: relative;
+}
+html[data-skin="liquid-glass"] #toast,
+html[data-skin="liquid-glass"] .dl-hud,
+html[data-skin="liquid-glass"] .ph-menu {
+  /* clip painting (incl. the specular ::before) to the rounded box; the
+     surface's own outset drop-shadow is unaffected. §D.4 contain:paint owner. */
+  contain: paint;
+}
+html[data-skin="liquid-glass"] .modal-card::before,
+html[data-skin="liquid-glass"] .ph-menu::before,
+html[data-skin="liquid-glass"] #toast::before,
+html[data-skin="liquid-glass"] .dl-hud::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;      /* pin to the top edge, full width */
+  height: 44%;
+  z-index: -1;            /* above tint fill, below content */
+  pointer-events: none;   /* HARD: never block clicks */
+  border-top-left-radius: inherit;
+  border-top-right-radius: inherit;
+  background: linear-gradient(
+      180deg,
+      var(--glass-specular) 0%,
+      var(--glass-specular-soft) 34%,
+      transparent 100%);
+  opacity: 0.85;
+}
+
+/* --- subtle hover-lift on interactive glass floaters ------------------------
+   Transition is a user-initiated micro-interaction (transform/box-shadow),
+   not a keyframe animation, so it eases the lift without needing the
+   reduced-motion guard below (which targets sheen/lens keyframes). */
+html[data-skin="liquid-glass"] .ph-menu,
+html[data-skin="liquid-glass"] .dl-hud {
+  transition:
+      transform var(--dur-base) var(--ease-standard),
+      box-shadow var(--dur-base) var(--ease-standard),
+      opacity var(--dur-base) var(--ease-standard);
+}
+html[data-skin="liquid-glass"] .ph-menu:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--glass-shadow-modal);   /* deeper ladder rung = "lifted" */
+}
+html[data-skin="liquid-glass"] .dl-hud:hover {
+  /* the HUD may carry a JS-driven enter transform — lift with shadow only so
+     we never clobber its translate. */
+  box-shadow: var(--glass-shadow-modal);
+}
+
+/* --- focus-ring tuning ------------------------------------------------------
+   On glass, the base display-white ring can wash out over a bright blurred
+   backdrop. Tune focusable controls to the accent ring so focus reads clearly
+   against the tinted material. Outline-only — never overrides box-shadow, so a
+   focusable floater keeps its depth shadow. */
+html[data-skin="liquid-glass"] :where(button, select, input, textarea, [tabindex], [role="button"]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* --- optional soft glow on live pane-state ticks ----------------------------
+   Adds ONLY a box-shadow halo of the tick's own color. Background color mapping
+   (§B.1 / base sheet) and the existing needs-input pulse + its reduced-motion
+   guard are left intact — we never re-declare `background` or `animation` here,
+   so the amber pulse continues to ride this glow. */
+html[data-skin="liquid-glass"] .pane-head[data-state="working"] .ph-id::before {
+  box-shadow: 0 0 6px var(--display);
+}
+html[data-skin="liquid-glass"] .pane-head[data-state="needs-input"] .ph-id::before {
+  box-shadow: 0 0 6px var(--need);
+}
+
+
+/* == LG:fallbacks (reduced-transparency/@supports/reduced-motion) == */
+/* All three required §D blocks. Every selector scoped html[data-skin="liquid-glass"].
+   No var() inside any backdrop-filter (we only set `none` here). This fragment is
+   the LAST merge — see §F acceptance. */
+
+/* --- §D.1 reduced transparency → near-opaque, blur off ---------------------- */
+@media (prefers-reduced-transparency: reduce) {
+  html[data-skin="liquid-glass"] #rail,
+  html[data-skin="liquid-glass"] #topbar,
+  html[data-skin="liquid-glass"] .pane-head,
+  html[data-skin="liquid-glass"] #bridge-dock,
+  html[data-skin="liquid-glass"] .modal-card,
+  html[data-skin="liquid-glass"] .ph-menu,
+  html[data-skin="liquid-glass"] #toast,
+  html[data-skin="liquid-glass"] .dl-hud,
+  html[data-skin="liquid-glass"] #board-overlay,
+  html[data-skin="liquid-glass"] #graph-overlay,
+  html[data-skin="liquid-glass"] #diff-overlay {
+    -webkit-backdrop-filter: none !important;
+            backdrop-filter: none !important;
+    background: #12172a !important;   /* near-opaque chrome */
+  }
+  html[data-skin="liquid-glass"] .modal-card { background: #171d33 !important; }
+  html[data-skin="liquid-glass"] #board-overlay,
+  html[data-skin="liquid-glass"] #graph-overlay,
+  html[data-skin="liquid-glass"] #diff-overlay { background: #0c1120 !important; }
+}
+
+/* --- §D.2 no backdrop-filter support → opaque surfaces ----------------------
+   Same selector list as D.1, reusing D.1's opaque values. Mainly guards
+   non-WebKit / `?skin=` testing in other browsers and older engines. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  html[data-skin="liquid-glass"] #rail,
+  html[data-skin="liquid-glass"] #topbar,
+  html[data-skin="liquid-glass"] .pane-head,
+  html[data-skin="liquid-glass"] #bridge-dock,
+  html[data-skin="liquid-glass"] .modal-card,
+  html[data-skin="liquid-glass"] .ph-menu,
+  html[data-skin="liquid-glass"] #toast,
+  html[data-skin="liquid-glass"] .dl-hud,
+  html[data-skin="liquid-glass"] #board-overlay,
+  html[data-skin="liquid-glass"] #graph-overlay,
+  html[data-skin="liquid-glass"] #diff-overlay {
+    -webkit-backdrop-filter: none !important;
+            backdrop-filter: none !important;
+    background: #12172a !important;   /* near-opaque chrome */
+  }
+  html[data-skin="liquid-glass"] .modal-card { background: #171d33 !important; }
+  html[data-skin="liquid-glass"] #board-overlay,
+  html[data-skin="liquid-glass"] #graph-overlay,
+  html[data-skin="liquid-glass"] #diff-overlay { background: #0c1120 !important; }
+}
+
+/* --- §D.3 reduced motion → kill any NEW LG:polish sheen/lens animation ------
+   Defensive net. The LG:polish specular above is intentionally STATIC (no
+   keyframes), so this currently disables nothing new; it exists so any future
+   LG:polish lensing/sheen animation is auto-guarded. Existing app pulses (incl.
+   the needs-input tick) are already guarded globally by the base sheet. We NEVER
+   animate a backdrop-filter radius (constraint #6). */
+@media (prefers-reduced-motion: reduce) {
+  html[data-skin="liquid-glass"] * { animation: none !important; }
+}
+
+
 /* ---- SKIN PICKER tile (default-scoped helper for buildSettings) ----
    A .count-tile variant carrying a color swatch chip so the picker
    can preview each skin's accent. Lives in the default scope so it

@@ -16,6 +16,8 @@ import { initialChat, chatReduce, classifyInput, formatRoleBadge } from "./bridg
 import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
 import { isPaneSettled } from "./bridge-settle.js";
 import { layoutGraph, isEmptyGraph } from "./graph-core.js";
+import { svgIcon } from "./svg-icon-core.js";
+import { diffLineClass, renderUnifiedDiff } from "./diff-view-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -27,18 +29,8 @@ function invoke(cmd, args) {
   return f ? f(cmd, args) : Promise.reject(new Error("Tauri API unavailable"));
 }
 
-// Build an inline Lucide icon (<svg class="icon"><use href="#id"/></svg>) via DOM —
-// SVG needs its namespace + xlink for <use>, and this keeps icon markup off innerHTML.
-function svgIcon(symbolId) {
-  const NS = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(NS, "svg");
-  svg.setAttribute("class", "icon");
-  svg.setAttribute("aria-hidden", "true");
-  const use = document.createElementNS(NS, "use");
-  use.setAttribute("href", "#" + symbolId);
-  svg.appendChild(use);
-  return svg;
-}
+// svgIcon (inline Lucide <svg class="icon"><use href="#id"/></svg> builder) lives in
+// ./svg-icon-core.js (imported above) so it can be DOM-tested in isolation.
 
 const host = document.getElementById("terminal");
 const sessions = {}; // paneId -> { term, fit, el, consumed, pendingWrites, polling, webgl, webglBlocked, lastRows, lastCols }
@@ -103,7 +95,7 @@ function computeTermTheme() {
 // The whole look is driven by :root CSS custom properties; styles.css ships per-skin
 // overrides under html[data-skin="…"]. Switching skins = swapping that attribute. Nothing
 // is the default and is expressed as the BARE :root (no data-skin attribute at all).
-const SKINS = ["nothing", "aurora", "atelier", "phosphor", "precision"];
+const SKINS = ["nothing", "aurora", "atelier", "phosphor", "precision", "liquid-glass"];
 const SKIN_KEY = "at_skin";
 function isValidSkin(name) { return SKINS.includes(name); }
 // Active skin resolution order: (a) ?skin= URL param, (b) localStorage, (c) default nothing.
@@ -2675,36 +2667,8 @@ window.addEventListener("resize", () => {
 // ACTIVE pane, via the three read-only Tauri commands (diff_changed_files /
 // diff_unified / diff_read_file). Display only — no editor, no save, no write path.
 
-// Classify one unified-diff line for token-based coloring (added/removed/context, plus
-// meta/hunk headers). `+++`/`---` are file headers (meta), not add/remove content.
-function diffLineClass(line) {
-  if (line.startsWith("+++") || line.startsWith("---")) return "diff-meta";
-  if (line.startsWith("@@")) return "diff-hunk";
-  if (line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("new file") || line.startsWith("deleted file") || line.startsWith("rename ") || line.startsWith("similarity ")) return "diff-meta";
-  const c = line.charAt(0);
-  if (c === "+") return "diff-added";
-  if (c === "-") return "diff-removed";
-  return "diff-context";
-}
-
-function renderUnifiedDiff(text) {
-  const body = document.createElement("div");
-  body.className = "diff-body";
-  if (!text || !text.trim()) {
-    const empty = document.createElement("div");
-    empty.className = "diff-empty";
-    empty.textContent = "No uncommitted changes in this worktree.";
-    body.appendChild(empty);
-    return body;
-  }
-  for (const line of text.split("\n")) {
-    const row = document.createElement("div");
-    row.className = "diff-line " + diffLineClass(line);
-    row.textContent = line === "" ? " " : line;
-    body.appendChild(row);
-  }
-  return body;
-}
+// diffLineClass + renderUnifiedDiff (unified-diff → DOM builders) live in
+// ./diff-view-core.js (imported at top) so they can be DOM-tested in isolation.
 
 function ensureDiffOverlay() {
   let overlay = document.getElementById("diff-overlay");
@@ -7054,6 +7018,7 @@ function buildSettings() {
     ["atelier", "Atelier"],
     ["phosphor", "Phosphor"],
     ["precision", "Precision"],
+    ["liquid-glass", "Liquid Glass"],
   ];
   const active = currentSkin();
   for (const [name, display] of SKIN_TILES) {

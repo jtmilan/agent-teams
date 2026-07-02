@@ -1,0 +1,66 @@
+name: CI
+
+# The repo had NO CI. This gates the suites that were previously never run automatically:
+# the Rust workspace (core/* + agent-teams-mcp) and the frontend (vitest + DOM units).
+# macos-latest matches the dev platform — core crates use macOS-specific syscalls
+# (e.g. LOCAL_PEERPID / getpeereid), so a Linux runner would fail to compile.
+#
+# NOT gated here (documented, run locally): the Tauri APP crate (app/src-tauri) needs the
+# gitignored ~74 MB whisper model + a Tauri build — gate it with `bash scripts/test-app-crate.sh`.
+# Visual-regression runs but is advisory in CI (pixel baselines are machine-specific — AA/retina
+# differences across runners exceed the diff threshold); it is authoritative LOCALLY via
+# `cd app && npm run test:visual` before opening a PR.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust workspace (core + mcp)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The cargo workspace EXCLUDES app/src-tauri (the model-bound Tauri crate), so this
+      # covers every model-free crate: daemon, harness, flywheel, agent-teams-mcp, supervisor,
+      # state-adapter, mcp, memory, task, roles, agent, ringbuf, collision-radar.
+      - run: cargo test --workspace --locked
+
+  frontend:
+    name: Frontend (vitest + DOM units, visual advisory)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+      # HARD GATE: pure-logic + happy-dom DOM unit tests.
+      - name: vitest
+        run: npm test
+      # ADVISORY: theme visual-regression (machine-specific baselines — informational in CI).
+      - name: Install webkit for Playwright
+        run: npx playwright install webkit
+      - name: Visual regression (advisory)
+        id: visual
+        continue-on-error: true
+        run: npm run test:visual
+      - name: Upload visual diff report
+        if: steps.visual.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-visual-report
+          path: app/playwright-report
+          retention-days: 7
