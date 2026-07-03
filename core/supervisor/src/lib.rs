@@ -23,8 +23,8 @@ use std::thread;
 // supervisor and the agent-teams-cli share ONE source). Re-export it so the supervisor's public
 // API is unchanged and every internal `Harness::…` / `worker_spawn(…)` reference still resolves.
 pub use harness::{
-    effective_write_mode, worker_args, worker_git_deny_env, worker_spawn, Harness, HarnessDescriptor,
-    WorkerSpawn,
+    effective_write_mode, supports_end_of_options, worker_args, worker_git_deny_env, worker_spawn,
+    Harness, HarnessDescriptor, WorkerSpawn,
 };
 
 // 08 Sub-build 3 / slice 3: the per-pane output subscriber registry — the
@@ -130,7 +130,12 @@ fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec
         // codex + commandcode: no settable session id + no resume flag wired → fresh
         // spawn each time (like bash). Conversation-level resume is a deferred follow-up.
         // (commandcode HAS -r/-c, but wiring it needs an on-disk safety net like cursor's.)
-        Harness::Cursor | Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => {
+        Harness::Cursor
+        | Harness::Bash
+        | Harness::Codex
+        | Harness::CommandCode
+        | Harness::OpenCode
+        | Harness::Cline => {
             vec![]
         }
     }
@@ -149,9 +154,12 @@ fn session_args(harness: Harness, session_id: Option<&str>, resume: bool) -> Vec
 ///   failed) → `[]`, so a missing sidecar degrades to "no MCP in the pane", NEVER a
 ///   broken flag (AC-6).
 /// - **Cursor** → `--approve-mcps` (auto-approve all MCP servers; cursor discovers
-///   the in-worktree `.cursor/mcp.json` by path).
+///   the in-worktree `.cursor/mcp.json` by path). GATED on `!is_worker`: a delegate
+///   WORKER skips `inject_mcp_config` entirely (no `.cursor/mcp.json` is written), so
+///   auto-approving would grant blanket approval to whatever USER-scoped MCP servers the
+///   worker's cursor happens to discover — a capability widening, not a convenience.
 /// - **Bash** → `[]` (the test harness gets nothing — it never injects).
-fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
+fn mcp_args(harness: Harness, claude_cfg: Option<&Path>, is_worker: bool) -> Vec<String> {
     match harness {
         Harness::Claude => match claude_cfg {
             Some(p) => vec![
@@ -168,10 +176,15 @@ fn mcp_args(harness: Harness, claude_cfg: Option<&Path>) -> Vec<String> {
             ],
             None => vec![],
         },
+        Harness::Cursor if is_worker => vec![],
         Harness::Cursor => vec!["--approve-mcps".into()],
         // codex + commandcode + opencode: no read-only sidecar wired today (each consumes MCP
         // via its own config / `mcp` subcommand, not a CLI flag) → none, like bash.
-        Harness::Bash | Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => vec![],
+        Harness::Bash
+        | Harness::Codex
+        | Harness::CommandCode
+        | Harness::OpenCode
+        | Harness::Cline => vec![],
     }
 }
 
@@ -190,7 +203,9 @@ fn model_args(harness: Harness, model: Option<&str>) -> Vec<String> {
     }
     match harness {
         Harness::Claude | Harness::Cursor => vec!["--model".into(), m.into()],
-        Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => vec!["-m".into(), m.into()],
+        Harness::Codex | Harness::CommandCode | Harness::OpenCode | Harness::Cline => {
+            vec!["-m".into(), m.into()]
+        }
         Harness::Bash => vec![],
     }
 }
@@ -223,7 +238,11 @@ fan-out, NOT sequential or dependent subtasks (do those inline).";
 /// CLI system-prompt channel → `[]` (parity with the old `role_args(false, _)` == `[]`). The nudge
 /// is appended for NON-worker panes only — a worker must never be told to recurse (depth>1 is
 /// rejected and a worker has no sidecar anyway). Pure → unit-tested below.
-fn append_system_prompt_args(is_claude: bool, role: Option<roles::AgentRole>, is_worker: bool) -> Vec<String> {
+fn append_system_prompt_args(
+    is_claude: bool,
+    role: Option<roles::AgentRole>,
+    is_worker: bool,
+) -> Vec<String> {
     if !is_claude {
         return Vec::new();
     }
@@ -291,7 +310,11 @@ fn source_repo_claude_env_block(worktree: &Path) -> String {
     // `--git-common-dir` is relative to the worktree when not absolute.
     let common_path = {
         let p = PathBuf::from(&common);
-        if p.is_absolute() { p } else { worktree.join(p) }
+        if p.is_absolute() {
+            p
+        } else {
+            worktree.join(p)
+        }
     };
     // main repo root = parent of `<root>/.git`
     let Some(main_root) = common_path.parent() else {
@@ -375,7 +398,12 @@ pub fn add_worktree(selected: &Path, id: &str) -> std::io::Result<Worktree> {
             } else {
                 root.join(&subpath)
             };
-            return Ok(Worktree { cwd, root, git_root, branch });
+            return Ok(Worktree {
+                cwd,
+                root,
+                git_root,
+                branch,
+            });
         }
         // The path exists but is NOT a genuine worktree (a plain dir squatting it). Fail
         // LOUD rather than silently returning a main-rooted Worktree, and rather than
@@ -394,7 +422,14 @@ pub fn add_worktree(selected: &Path, id: &str) -> std::io::Result<Worktree> {
     // create the worktree but don't populate it yet (sparse decides what lands)
     let add = git_out(
         &git_root,
-        &["worktree", "add", "--no-checkout", "-B", &branch, &root.to_string_lossy()],
+        &[
+            "worktree",
+            "add",
+            "--no-checkout",
+            "-B",
+            &branch,
+            &root.to_string_lossy(),
+        ],
     )?;
     if !add.status.success() {
         if let Some(parent) = root.parent() {
@@ -431,7 +466,12 @@ pub fn add_worktree(selected: &Path, id: &str) -> std::io::Result<Worktree> {
         root.join(&subpath)
     };
 
-    Ok(Worktree { cwd, root, git_root, branch })
+    Ok(Worktree {
+        cwd,
+        root,
+        git_root,
+        branch,
+    })
 }
 
 /// Remove a workspace worktree and its branch (best-effort).
@@ -524,7 +564,11 @@ pub struct PaneBuffer {
 impl PaneBuffer {
     /// `cap` = retention target ([`RETAIN_CAP`] in production; tests shrink it).
     pub fn new(cap: usize) -> Self {
-        Self { buf: Vec::new(), base: 0, cap: cap.max(4) }
+        Self {
+            buf: Vec::new(),
+            base: 0,
+            cap: cap.max(4),
+        }
     }
 
     /// Append reader-thread bytes; compact (with hysteresis) once the buffer
@@ -622,6 +666,54 @@ pub struct Supervisor {
     /// bounded subscription. Empty by default → the fan-out is a no-op until something
     /// attaches, so the steady-state GUI read path pays nothing.
     subs: subscribers::SubscriberHandle,
+    /// cline ONLY: the pane's per-pane config root (`<state-sibling>-cline-homes/<id>`),
+    /// which carries a seeded COPY of the user's `~/.cline` OAuth credentials. Recorded
+    /// at spawn so `kill()`/`Drop` can delete it with the pane — otherwise closed panes
+    /// accumulate token copies on disk forever. `None` for every other harness (or when
+    /// the cline inject failed → the startup sweep reclaims any partial dir).
+    cline_home: Option<PathBuf>,
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        // Belt-and-suspenders for panes dropped WITHOUT an explicit `kill()` (e.g. a pane
+        // whose child already exited and is simply removed from the registry): the cline
+        // per-pane OAuth-copy home must not outlive the pane. Idempotent with `kill()`
+        // via the `take()`.
+        if let Some(home) = self.cline_home.take() {
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+}
+
+/// Startup sweep for STALE cline per-pane config roots: every dir under
+/// `<state-sibling>-cline-homes/` whose name has no matching LIVE pane (per the caller's
+/// `is_live` predicate) is deleted. Each of those dirs carries a seeded copy of the
+/// user's `~/.cline` OAuth credentials, so leftovers from crashed sessions must not
+/// accumulate. Returns the number of homes removed. Best-effort (errors skipped).
+pub fn sweep_stale_cline_homes(state_root: &Path, is_live: impl Fn(&str) -> bool) -> usize {
+    let homes = state_sibling(state_root, "cline-homes");
+    let Ok(entries) = std::fs::read_dir(&homes) else {
+        return 0;
+    };
+    let mut n = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(id) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if !is_live(&id) && std::fs::remove_dir_all(&path).is_ok() {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Write a synthetic `SessionStart` event for a STATE-BLIND harness (codex /
@@ -752,7 +844,9 @@ static CLAUDE_JSON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn claude_trust_patched_json(existing: &str, project_path: &str) -> Result<String, String> {
     let mut root: serde_json::Value =
         serde_json::from_str(existing).map_err(|e| format!("parse: {e}"))?;
-    let obj = root.as_object_mut().ok_or("~/.claude.json is not a JSON object")?;
+    let obj = root
+        .as_object_mut()
+        .ok_or("~/.claude.json is not a JSON object")?;
     let projects = obj
         .entry("projects")
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
@@ -763,14 +857,23 @@ fn claude_trust_patched_json(existing: &str, project_path: &str) -> Result<Strin
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
         .as_object_mut()
         .ok_or("project entry is not an object")?;
-    entry.insert("hasTrustDialogAccepted".into(), serde_json::Value::Bool(true));
-    entry.insert("hasCompletedProjectOnboarding".into(), serde_json::Value::Bool(true));
+    entry.insert(
+        "hasTrustDialogAccepted".into(),
+        serde_json::Value::Bool(true),
+    );
+    entry.insert(
+        "hasCompletedProjectOnboarding".into(),
+        serde_json::Value::Bool(true),
+    );
     let seen_ok = entry
         .get("projectOnboardingSeenCount")
         .and_then(|v| v.as_u64())
-        .map_or(false, |n| n >= 1);
+        .is_some_and(|n| n >= 1);
     if !seen_ok {
-        entry.insert("projectOnboardingSeenCount".into(), serde_json::Value::from(1));
+        entry.insert(
+            "projectOnboardingSeenCount".into(),
+            serde_json::Value::from(1),
+        );
     }
     serde_json::to_string(&root).map_err(|e| format!("serialize: {e}"))
 }
@@ -982,11 +1085,9 @@ impl Supervisor {
                     );
                 }
                 if let Some(role) = spec.role {
-                    if let Err(e) = inject_cursor_role(
-                        &spec.worktree,
-                        hooks_dir,
-                        roles::persona(role),
-                    ) {
+                    if let Err(e) =
+                        inject_cursor_role(&spec.worktree, hooks_dir, roles::persona(role))
+                    {
                         eprintln!(
                             "[agent-teams] inject_cursor_role failed (cursor pane will have no role persona): {e}"
                         );
@@ -998,8 +1099,9 @@ impl Supervisor {
         // commandcode is state-blind (no InjectHarness, so it skips the block above) but
         // a first-class MCP CLIENT: write its project-local `.mcp.json` at the pane cwd
         // (auto-discovered) so it reads the queue + the gated memory/task tools like
-        // cursor/codex (D56/D60). SEPARATE from hook injection (codex proved a state-blind
-        // harness still gets MCP). Best-effort — a write failure degrades to "no MCP in
+        // cursor (D56/D60). SEPARATE from hook injection: a state-blind harness can still be
+        // a first-class MCP client via a project-local `.mcp.json` — commandcode is the ONLY
+        // one wired today; codex/opencode get NO agent-teams MCP (deferred). Best-effort — a write failure degrades to "no MCP in
         // the pane", never a failed spawn (parity with the inject block above, AC-6).
         // Gated on `!is_worker` to mirror the inject_mcp_config gate above (PR #137 —
         // autonomous workers skip the sidecar); commandcode panes are never workers
@@ -1030,7 +1132,13 @@ impl Supervisor {
             let home = state_sibling(state_root, "cline-homes").join(&spec.id);
             let user_home = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cline");
             match inject_cline_mcp(
-                &home, &user_home, hooks_dir, sidecar_bin, state_root, &spec.id, &ws_key,
+                &home,
+                &user_home,
+                hooks_dir,
+                sidecar_bin,
+                state_root,
+                &spec.id,
+                &ws_key,
             ) {
                 Ok(_) => cline_home = Some(home),
                 Err(e) => eprintln!(
@@ -1112,7 +1220,7 @@ impl Supervisor {
         // inject the read-only MCP sidecar flags (16-01 / D56): claude additive
         // --mcp-config <abs>, cursor --approve-mcps, bash none. Appended AFTER
         // session_args so the existing conversation-selection argv is unchanged.
-        for arg in mcp_args(spec.harness, claude_mcp_cfg.as_deref()) {
+        for arg in mcp_args(spec.harness, claude_mcp_cfg.as_deref(), spec.is_worker) {
             cmd.arg(arg);
         }
         // model-at-spawn: optional per-pane model override (flags mirror the headless
@@ -1143,7 +1251,13 @@ impl Supervisor {
         // codex turn-end: per-pane `-c notify=...` override → codex-notify.sh appends a
         // `notify` event (→ Done/TurnEnd). `[]` for non-codex / worker panes; the user's
         // global notify is untouched.
-        for arg in codex_notify_args(spec.harness, spec.is_worker, hooks_dir, &spec.id, state_root) {
+        for arg in codex_notify_args(
+            spec.harness,
+            spec.is_worker,
+            hooks_dir,
+            &spec.id,
+            state_root,
+        ) {
             cmd.arg(arg);
         }
         // Gap #6 (accidental-`/` cwd): resolve the child's cwd DELIBERATELY — the
@@ -1218,6 +1332,9 @@ impl Supervisor {
             writer,
             output,
             subs,
+            // cline ONLY (None otherwise): recorded so kill()/Drop delete the per-pane
+            // OAuth-copy config root with the pane.
+            cline_home,
         })
     }
 
@@ -1285,6 +1402,24 @@ impl Supervisor {
 
     pub fn kill(&mut self) {
         let _ = self.child.kill();
+        // REAP: `kill()` alone never waits — the SIGKILLed child stays a ZOMBIE until
+        // someone waits on it, and for a closed pane nothing else ever does (`is_alive`
+        // is no longer polled once the pane leaves the registry). Bounded `try_wait`
+        // loop: a killed child normally reaps on the first tick; the bound keeps a rare
+        // unkillable child (uninterruptible I/O) from blocking the caller, which often
+        // holds the registry map lock.
+        for _ in 0..20 {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+        // cline ONLY: the per-pane config root carries a seeded COPY of the user's
+        // ~/.cline OAuth credentials (providers.json) — delete it with the pane so
+        // closed panes don't accumulate token copies on disk.
+        if let Some(home) = self.cline_home.take() {
+            let _ = std::fs::remove_dir_all(&home);
+        }
     }
 
     /// The spawned child's OS pid (portable-pty `Child::process_id`). `None` once the
@@ -1407,7 +1542,11 @@ mod tests {
 
         let log = root.join("ws9-p1/events.jsonl");
         let body = std::fs::read_to_string(&log).expect("events.jsonl written");
-        assert_eq!(body.lines().count(), 1, "exactly one synthetic event: {body:?}");
+        assert_eq!(
+            body.lines().count(),
+            1,
+            "exactly one synthetic event: {body:?}"
+        );
         let l = body.lines().next().unwrap();
         assert!(l.contains(r#""harness":"codex""#), "harness wire: {l}");
         assert!(l.contains(r#""event":"SessionStart""#), "event: {l}");
@@ -1454,22 +1593,35 @@ mod tests {
         // a real config has auth + other projects — all must survive the patch.
         let existing = r#"{"oauthAccount":{"token":"SECRET"},"projects":{"/old":{"hasTrustDialogAccepted":true}}}"#;
         let v: serde_json::Value =
-            serde_json::from_str(&claude_trust_patched_json(existing, "/new/worktree").unwrap()).unwrap();
+            serde_json::from_str(&claude_trust_patched_json(existing, "/new/worktree").unwrap())
+                .unwrap();
         assert_eq!(v["oauthAccount"]["token"], "SECRET"); // preserved
         assert_eq!(v["projects"]["/old"]["hasTrustDialogAccepted"], true); // preserved
-        assert_eq!(v["projects"]["/new/worktree"]["hasTrustDialogAccepted"], true);
-        assert_eq!(v["projects"]["/new/worktree"]["hasCompletedProjectOnboarding"], true);
-        assert_eq!(v["projects"]["/new/worktree"]["projectOnboardingSeenCount"], 1);
+        assert_eq!(
+            v["projects"]["/new/worktree"]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            v["projects"]["/new/worktree"]["hasCompletedProjectOnboarding"],
+            true
+        );
+        assert_eq!(
+            v["projects"]["/new/worktree"]["projectOnboardingSeenCount"],
+            1
+        );
     }
 
     #[test]
     fn claude_trust_patch_creates_projects_map_and_keeps_higher_seen_count() {
         // no projects map → created
-        let v: serde_json::Value = serde_json::from_str(&claude_trust_patched_json("{}", "/w").unwrap()).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&claude_trust_patched_json("{}", "/w").unwrap()).unwrap();
         assert_eq!(v["projects"]["/w"]["hasTrustDialogAccepted"], true);
         // a pre-existing higher seen count is NOT clobbered down to 1
-        let pre = serde_json::json!({"projects":{"/w":{"projectOnboardingSeenCount":5}}}).to_string();
-        let v2: serde_json::Value = serde_json::from_str(&claude_trust_patched_json(&pre, "/w").unwrap()).unwrap();
+        let pre =
+            serde_json::json!({"projects":{"/w":{"projectOnboardingSeenCount":5}}}).to_string();
+        let v2: serde_json::Value =
+            serde_json::from_str(&claude_trust_patched_json(&pre, "/w").unwrap()).unwrap();
         assert_eq!(v2["projects"]["/w"]["projectOnboardingSeenCount"], 5);
         assert_eq!(v2["projects"]["/w"]["hasTrustDialogAccepted"], true);
     }
@@ -1493,7 +1645,11 @@ mod tests {
         assert_eq!(a.len(), 2, "two args: -c <value>");
         assert_eq!(a[0], "-c");
         assert!(a[1].starts_with("notify=["), "TOML notify array: {}", a[1]);
-        assert!(a[1].contains("/abs/hooks/codex-notify.sh"), "script path: {}", a[1]);
+        assert!(
+            a[1].contains("/abs/hooks/codex-notify.sh"),
+            "script path: {}",
+            a[1]
+        );
         assert!(a[1].contains("ws7-p1"), "wsid: {}", a[1]);
         assert!(
             a[1].contains("Application Support/agent-teams"),
@@ -1546,7 +1702,10 @@ mod tests {
             b.push(&chunk);
             total += 7;
             assert_eq!(b.end(), total, "end() drifted at push {i}");
-            assert!(b.retained().len() <= 12, "len exceeded cap+slack at push {i}");
+            assert!(
+                b.retained().len() <= 12,
+                "len exceeded cap+slack at push {i}"
+            );
             assert_eq!(b.base() + b.retained().len() as u64, b.end());
         }
     }
@@ -1595,7 +1754,11 @@ mod tests {
         // equal the full retained window — the snapshot is never lossy inside this window.
         let mut b = PaneBuffer::new(8);
         b.push(b"abcdefghij"); // 10 bytes: > cap(8) but <= 12 → no compaction
-        assert_eq!(b.retained(), b"abcdefghij", "no compaction inside the hysteresis window");
+        assert_eq!(
+            b.retained(),
+            b"abcdefghij",
+            "no compaction inside the hysteresis window"
+        );
         let ring = b.recent_ring();
         assert_eq!(ring.recent(), b"abcdefghij");
         assert_eq!(ring.recent(), b.retained());
@@ -1605,7 +1768,11 @@ mod tests {
         b.push(b"abcdefghijklm"); // compacts → retained "fghijklm" (base 5)
         assert_eq!(b.retained(), b"fghijklm");
         let ring = b.recent_ring();
-        assert_eq!(ring.recent(), b"fghijklm", "recent reflects the bounded tail");
+        assert_eq!(
+            ring.recent(),
+            b"fghijklm",
+            "recent reflects the bounded tail"
+        );
         assert_eq!(ring.len(), 8);
         // and that is exactly what snapshot() reads (lossy UTF-8 of the recent window)
         assert_eq!(
@@ -1653,7 +1820,10 @@ mod tests {
             .lock()
             .map(|o| String::from_utf8_lossy(&o.recent_ring().recent()).to_string())
             .unwrap_or_default();
-        assert_eq!(snap, "", "poisoned lock → default empty (snapshot never panics)");
+        assert_eq!(
+            snap, "",
+            "poisoned lock → default empty (snapshot never panics)"
+        );
     }
 
     /// The compaction cut never lands mid-codepoint: it advances over UTF-8
@@ -1683,7 +1853,7 @@ mod tests {
         // is stripped (rsplit takes the LAST "-p"; the digit filter guards the rest).
         assert_eq!(workspace_key("my-project-p1-p0"), "my-project-p1");
         assert_eq!(workspace_key("my-project"), "my-project"); // "-project" not digits
-        // no pane suffix → whole id (degrades to per-pane, never wrong)
+                                                               // no pane suffix → whole id (degrades to per-pane, never wrong)
         assert_eq!(workspace_key("ws28901x0"), "ws28901x0");
         assert_eq!(workspace_key("plain"), "plain");
         // `-p` with a non-numeric tail is not a pane suffix
@@ -1695,16 +1865,41 @@ mod tests {
     /// → [] so an unset model leaves the spawn argv byte-identical (back-compat).
     #[test]
     fn model_args_per_harness_flags() {
-        assert_eq!(model_args(Harness::Claude, Some("claude-opus-4-8")), vec!["--model", "claude-opus-4-8"]);
-        assert_eq!(model_args(Harness::Cursor, Some("gpt-5.4")), vec!["--model", "gpt-5.4"]);
-        assert_eq!(model_args(Harness::Codex, Some("gpt-5.4-mini")), vec!["-m", "gpt-5.4-mini"]);
-        assert_eq!(model_args(Harness::CommandCode, Some("k3.5")), vec!["-m", "k3.5"]);
-        assert_eq!(model_args(Harness::OpenCode, Some("openai/gpt-5.4-mini")), vec!["-m", "openai/gpt-5.4-mini"]);
-        assert_eq!(model_args(Harness::Cline, Some("anthropic/claude-sonnet-4")), vec!["-m", "anthropic/claude-sonnet-4"]);
-        assert_eq!(model_args(Harness::Bash, Some("anything")), Vec::<String>::new());
+        assert_eq!(
+            model_args(Harness::Claude, Some("claude-opus-4-8")),
+            vec!["--model", "claude-opus-4-8"]
+        );
+        assert_eq!(
+            model_args(Harness::Cursor, Some("gpt-5.4")),
+            vec!["--model", "gpt-5.4"]
+        );
+        assert_eq!(
+            model_args(Harness::Codex, Some("gpt-5.4-mini")),
+            vec!["-m", "gpt-5.4-mini"]
+        );
+        assert_eq!(
+            model_args(Harness::CommandCode, Some("k3.5")),
+            vec!["-m", "k3.5"]
+        );
+        assert_eq!(
+            model_args(Harness::OpenCode, Some("openai/gpt-5.4-mini")),
+            vec!["-m", "openai/gpt-5.4-mini"]
+        );
+        assert_eq!(
+            model_args(Harness::Cline, Some("anthropic/claude-sonnet-4")),
+            vec!["-m", "anthropic/claude-sonnet-4"]
+        );
+        assert_eq!(
+            model_args(Harness::Bash, Some("anything")),
+            Vec::<String>::new()
+        );
         for h in Harness::all() {
             assert_eq!(model_args(h, None), Vec::<String>::new(), "{h:?} None → []");
-            assert_eq!(model_args(h, Some("")), Vec::<String>::new(), "{h:?} empty → []");
+            assert_eq!(
+                model_args(h, Some("")),
+                Vec::<String>::new(),
+                "{h:?} empty → []"
+            );
         }
     }
 
@@ -1716,7 +1911,10 @@ mod tests {
         let home = std::path::Path::new("/state-sib/agent-teams-dev-cline-homes/ws-cl-p0");
         assert_eq!(
             cline_config_args(Some(home)),
-            vec!["--config".to_string(), "/state-sib/agent-teams-dev-cline-homes/ws-cl-p0".to_string()],
+            vec![
+                "--config".to_string(),
+                "/state-sib/agent-teams-dev-cline-homes/ws-cl-p0".to_string()
+            ],
         );
     }
 
@@ -1726,7 +1924,9 @@ mod tests {
         let sr = std::path::Path::new("/Users/x/Library/Application Support/agent-teams-dev");
         assert_eq!(
             state_sibling(sr, "cline-homes"),
-            std::path::PathBuf::from("/Users/x/Library/Application Support/agent-teams-dev-cline-homes"),
+            std::path::PathBuf::from(
+                "/Users/x/Library/Application Support/agent-teams-dev-cline-homes"
+            ),
         );
         // it is NOT inside state_root (else it would be wiped each launch).
         assert!(!state_sibling(sr, "cline-homes").starts_with(sr));
@@ -1749,15 +1949,24 @@ mod tests {
             vec!["--resume", "abc"]
         );
         // reopen without a tracked id → continue most-recent-in-cwd
-        assert_eq!(session_args(Harness::Claude, None, true), vec!["--continue"]);
+        assert_eq!(
+            session_args(Harness::Claude, None, true),
+            vec!["--continue"]
+        );
     }
 
     #[test]
     fn session_args_cursor_create_none_reopen_continue() {
         assert!(session_args(Harness::Cursor, Some("abc"), false).is_empty());
         // cursor has no settable id; an id is ignored even on reopen
-        assert_eq!(session_args(Harness::Cursor, Some("abc"), true), vec!["--continue"]);
-        assert_eq!(session_args(Harness::Cursor, None, true), vec!["--continue"]);
+        assert_eq!(
+            session_args(Harness::Cursor, Some("abc"), true),
+            vec!["--continue"]
+        );
+        assert_eq!(
+            session_args(Harness::Cursor, None, true),
+            vec!["--continue"]
+        );
     }
 
     #[test]
@@ -1789,18 +1998,33 @@ mod tests {
         let cc = Harness::CommandCode.descriptor();
         assert_eq!(cc.command, "commandcode");
         assert_eq!(cc.wire, "commandcode");
-        assert!(cc.inject.is_none(), "commandcode is state-blind (no hook injection)");
+        assert!(
+            cc.inject.is_none(),
+            "commandcode is state-blind (no hook injection)"
+        );
         assert_eq!(cc.spawn_args, &["--skip-onboarding", "-t"]);
         // every OTHER harness has no static spawn args (so the spawn loop is a no-op).
-        for h in [Harness::Claude, Harness::Cursor, Harness::Bash, Harness::Codex] {
-            assert!(h.descriptor().spawn_args.is_empty(), "{h:?} has no spawn_args");
+        for h in [
+            Harness::Claude,
+            Harness::Cursor,
+            Harness::Bash,
+            Harness::Codex,
+        ] {
+            assert!(
+                h.descriptor().spawn_args.is_empty(),
+                "{h:?} has no spawn_args"
+            );
         }
     }
 
     #[test]
     fn harness_catalog_includes_codex_and_is_internally_consistent() {
         let all = Harness::all();
-        assert_eq!(all.len(), 7, "Claude, Cursor, Bash, Codex, CommandCode, OpenCode, Cline");
+        assert_eq!(
+            all.len(),
+            7,
+            "Claude, Cursor, Bash, Codex, CommandCode, OpenCode, Cline"
+        );
         assert!(all.contains(&Harness::Codex));
         assert!(all.contains(&Harness::CommandCode));
         assert!(all.contains(&Harness::OpenCode));
@@ -1808,13 +2032,19 @@ mod tests {
         let oc = Harness::OpenCode.descriptor();
         assert_eq!(oc.command, "opencode");
         assert_eq!(oc.wire, "opencode");
-        assert!(oc.inject.is_none(), "opencode is state-blind today (no hook injection)");
+        assert!(
+            oc.inject.is_none(),
+            "opencode is state-blind today (no hook injection)"
+        );
         let cl = Harness::Cline.descriptor();
         assert_eq!(cl.command, "cline");
         assert_eq!(cl.wire, "cline");
         assert_eq!(cl.display, "Cline");
         assert_eq!(cl.spawn_args, &["-i"]);
-        assert!(cl.inject.is_none(), "cline is state-blind (no hook injection)");
+        assert!(
+            cl.inject.is_none(),
+            "cline is state-blind (no hook injection)"
+        );
         // every descriptor is complete, wires are unique, and each round-trips through
         // the wire id (the table-driven parse_harness keys on exactly this).
         let mut wires: Vec<&str> = all.iter().map(|h| h.descriptor().wire).collect();
@@ -1825,7 +2055,10 @@ mod tests {
         let codex = Harness::Codex.descriptor();
         assert_eq!(codex.command, "codex");
         assert_eq!(codex.wire, "codex");
-        assert!(codex.inject.is_none(), "codex is state-blind today (no hook injection)");
+        assert!(
+            codex.inject.is_none(),
+            "codex is state-blind today (no hook injection)"
+        );
     }
 
     // 16-01 / D56: mcp_args mirrors session_args (pure, per-harness). Claude with a
@@ -1836,13 +2069,17 @@ mod tests {
     fn mcp_args_claude_strict_mcp_config() {
         let p = PathBuf::from("/staged/ws1-claude-mcp.json");
         assert_eq!(
-            mcp_args(Harness::Claude, Some(&p)),
-            vec!["--mcp-config", "/staged/ws1-claude-mcp.json", "--strict-mcp-config"]
+            mcp_args(Harness::Claude, Some(&p), false),
+            vec![
+                "--mcp-config",
+                "/staged/ws1-claude-mcp.json",
+                "--strict-mcp-config"
+            ]
         );
         // 06-06: strict IS present — claude loads only the agent-teams sidecar, so the
         // operator's user-scoped servers can't raise the "N setup issues: MCP" banner that
         // eats the first dispatched input.
-        assert!(mcp_args(Harness::Claude, Some(&p))
+        assert!(mcp_args(Harness::Claude, Some(&p), false)
             .iter()
             .any(|a| a == "--strict-mcp-config"));
     }
@@ -1850,39 +2087,81 @@ mod tests {
     #[test]
     fn mcp_args_claude_none_degrades_to_empty() {
         // resolution/inject failed → no flag, never a broken spawn (AC-6).
-        assert!(mcp_args(Harness::Claude, None).is_empty());
+        assert!(mcp_args(Harness::Claude, None, false).is_empty());
     }
 
     #[test]
     fn mcp_args_cursor_approve_mcps() {
         // cursor discovers .cursor/mcp.json by path; the flag auto-approves it.
-        assert_eq!(mcp_args(Harness::Cursor, None), vec!["--approve-mcps"]);
+        assert_eq!(
+            mcp_args(Harness::Cursor, None, false),
+            vec!["--approve-mcps"]
+        );
         // a claude cfg path is irrelevant to cursor (it ignores it).
         let p = PathBuf::from("/staged/x.json");
-        assert_eq!(mcp_args(Harness::Cursor, Some(&p)), vec!["--approve-mcps"]);
+        assert_eq!(
+            mcp_args(Harness::Cursor, Some(&p), false),
+            vec!["--approve-mcps"]
+        );
+    }
+
+    #[test]
+    fn mcp_args_cursor_worker_gets_no_approve_mcps() {
+        // A delegate WORKER skips inject_mcp_config (no .cursor/mcp.json is written), so
+        // --approve-mcps would blanket-approve whatever USER-scoped MCP servers cursor
+        // discovers — the flag is gated on !is_worker.
+        assert!(mcp_args(Harness::Cursor, None, true).is_empty());
+        let p = PathBuf::from("/staged/x.json");
+        assert!(mcp_args(Harness::Cursor, Some(&p), true).is_empty());
+        // claude workers were already flag-free via the None cfg path (unchanged).
+        assert!(mcp_args(Harness::Claude, None, true).is_empty());
+    }
+
+    #[test]
+    fn sweep_stale_cline_homes_removes_only_dead_panes() {
+        let root = std::env::temp_dir().join(format!("at-sup-clinesweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_root = root.join("agent-teams");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let homes = state_sibling(&state_root, "cline-homes");
+        // two per-pane homes (each would carry a seeded providers.json OAuth copy)
+        std::fs::create_dir_all(homes.join("ws-live").join("data/settings")).unwrap();
+        std::fs::create_dir_all(homes.join("ws-stale").join("data/settings")).unwrap();
+        let n = sweep_stale_cline_homes(&state_root, |id| id == "ws-live");
+        assert_eq!(n, 1, "exactly the stale home swept");
+        assert!(homes.join("ws-live").exists(), "live pane's home kept");
+        assert!(
+            !homes.join("ws-stale").exists(),
+            "stale OAuth-copy home removed"
+        );
+        // no homes dir at all → 0, no panic
+        let empty_state = root.join("other-agent-teams");
+        std::fs::create_dir_all(&empty_state).unwrap();
+        assert_eq!(sweep_stale_cline_homes(&empty_state, |_| true), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn mcp_args_bash_never() {
-        assert!(mcp_args(Harness::Bash, None).is_empty());
+        assert!(mcp_args(Harness::Bash, None, false).is_empty());
         let p = PathBuf::from("/staged/x.json");
-        assert!(mcp_args(Harness::Bash, Some(&p)).is_empty());
+        assert!(mcp_args(Harness::Bash, Some(&p), false).is_empty());
     }
 
     #[test]
     fn mcp_args_codex_never() {
         // codex consumes MCP via its own ~/.codex config, not a spawn-time CLI flag.
-        assert!(mcp_args(Harness::Codex, None).is_empty());
+        assert!(mcp_args(Harness::Codex, None, false).is_empty());
         let p = PathBuf::from("/staged/x.json");
-        assert!(mcp_args(Harness::Codex, Some(&p)).is_empty());
+        assert!(mcp_args(Harness::Codex, Some(&p), false).is_empty());
     }
 
     #[test]
     fn mcp_args_commandcode_never() {
         // commandcode consumes MCP via its own config, not a spawn-time CLI flag.
-        assert!(mcp_args(Harness::CommandCode, None).is_empty());
+        assert!(mcp_args(Harness::CommandCode, None, false).is_empty());
         let p = PathBuf::from("/staged/x.json");
-        assert!(mcp_args(Harness::CommandCode, Some(&p)).is_empty());
+        assert!(mcp_args(Harness::CommandCode, Some(&p), false).is_empty());
     }
 
     // 17-01 / AC2: a claude spec's role yields the --append-system-prompt persona
@@ -1898,14 +2177,20 @@ mod tests {
             roles::AgentRole::Coordinator,
         );
         assert!(a.iter().any(|x| x == "--append-system-prompt"));
-        assert_eq!(a.last().map(String::as_str), Some(roles::persona(roles::AgentRole::Coordinator)));
+        assert_eq!(
+            a.last().map(String::as_str),
+            Some(roles::persona(roles::AgentRole::Coordinator))
+        );
 
         // cursor spec → NO CLI role arg (its persona is the .cursor/rules file).
         let cursor = roles::role_args(
             matches!(Harness::Cursor, Harness::Claude),
             roles::AgentRole::Coordinator,
         );
-        assert!(cursor.is_empty(), "cursor gets no --append-system-prompt: {cursor:?}");
+        assert!(
+            cursor.is_empty(),
+            "cursor gets no --append-system-prompt: {cursor:?}"
+        );
 
         // bash spec → NO CLI role arg.
         let bash = roles::role_args(
@@ -1920,9 +2205,17 @@ mod tests {
     #[test]
     fn append_prompt_claude_noworker_norole_is_nudge_only() {
         let a = append_system_prompt_args(true, None, false);
-        assert_eq!(a.len(), 2, "exactly one --append-system-prompt flag (k/v): {a:?}");
+        assert_eq!(
+            a.len(),
+            2,
+            "exactly one --append-system-prompt flag (k/v): {a:?}"
+        );
         assert_eq!(a[0], "--append-system-prompt");
-        assert!(a[1].contains("team_delegate"), "payload carries the nudge: {}", a[1]);
+        assert!(
+            a[1].contains("team_delegate"),
+            "payload carries the nudge: {}",
+            a[1]
+        );
     }
 
     #[test]
@@ -1932,8 +2225,11 @@ mod tests {
         let a = append_system_prompt_args(true, Some(roles::AgentRole::Coordinator), false);
         assert_eq!(a.len(), 2);
         assert_eq!(a[0], "--append-system-prompt");
-        assert!(a[1].contains(roles::persona(roles::AgentRole::Coordinator)),
-            "persona preserved (not clobbered): {}", a[1]);
+        assert!(
+            a[1].contains(roles::persona(roles::AgentRole::Coordinator)),
+            "persona preserved (not clobbered): {}",
+            a[1]
+        );
         assert!(a[1].contains("team_delegate"), "nudge present: {}", a[1]);
     }
 
@@ -1943,7 +2239,11 @@ mod tests {
         let a = append_system_prompt_args(true, Some(roles::AgentRole::Builder), true);
         assert_eq!(a[0], "--append-system-prompt");
         assert!(a[1].contains(roles::persona(roles::AgentRole::Builder)));
-        assert!(!a[1].contains("team_delegate"), "worker is NOT nudged: {}", a[1]);
+        assert!(
+            !a[1].contains("team_delegate"),
+            "worker is NOT nudged: {}",
+            a[1]
+        );
     }
 
     #[test]
@@ -2007,7 +2307,11 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> std::process::Output {
-        Command::new("git").current_dir(dir).args(args).output().expect("git")
+        Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git")
     }
 
     fn test_nonce() -> u128 {
@@ -2049,13 +2353,22 @@ mod tests {
         );
 
         let frag = source_repo_claude_env_block(&wt.root);
-        assert!(frag.starts_with(",\n"), "leading comma to splice after hooks: {frag:?}");
-        assert!(frag.contains("CLAUDE_CODE_USE_BEDROCK"), "bedrock switch lifted: {frag:?}");
+        assert!(
+            frag.starts_with(",\n"),
+            "leading comma to splice after hooks: {frag:?}"
+        );
+        assert!(
+            frag.contains("CLAUDE_CODE_USE_BEDROCK"),
+            "bedrock switch lifted: {frag:?}"
+        );
         // splice into a minimal template stand-in → must be valid JSON carrying ONLY env (not perms)
         let merged = format!("{{\n  \"hooks\": {{}}{frag}\n}}");
         let v: serde_json::Value = serde_json::from_str(&merged).expect("merged is valid JSON");
         assert_eq!(v["env"]["AWS_PROFILE"], "staging", "aws profile merged");
-        assert!(v.get("permissions").is_none(), "only env is lifted, not the whole file");
+        assert!(
+            v.get("permissions").is_none(),
+            "only env is lifted, not the whole file"
+        );
 
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -2074,7 +2387,11 @@ mod tests {
         git(&repo, &["commit", "-q", "-m", "base"]);
 
         let wt = add_worktree(&repo, "envblk2").expect("add_worktree");
-        assert_eq!(source_repo_claude_env_block(&wt.root), "", "no source env → empty fragment");
+        assert_eq!(
+            source_repo_claude_env_block(&wt.root),
+            "",
+            "no source env → empty fragment"
+        );
 
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -2114,7 +2431,10 @@ mod tests {
         let diverged = String::from_utf8_lossy(&git(&wt.root, &["rev-parse", "HEAD"]).stdout)
             .trim()
             .to_string();
-        assert_ne!(diverged, base_sha, "precondition: worktree is ahead of base");
+        assert_ne!(
+            diverged, base_sha,
+            "precondition: worktree is ahead of base"
+        );
 
         freshen_worktree(&wt, &base_sha).expect("freshen");
 
@@ -2124,17 +2444,30 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(head, base_sha, "HEAD reset to pinned base");
-        assert_eq!(std::fs::read_to_string(wt.root.join("base.txt")).unwrap(), "v1");
-        assert!(!wt.root.join("committed-ahead.txt").exists(), "ahead commit's file gone");
-        assert!(!wt.root.join("untracked-dirty.txt").exists(), "untracked cleaned");
-        let branch = String::from_utf8_lossy(&git(&wt.root, &["rev-parse", "--abbrev-ref", "HEAD"]).stdout)
-            .trim()
-            .to_string();
+        assert_eq!(
+            std::fs::read_to_string(wt.root.join("base.txt")).unwrap(),
+            "v1"
+        );
+        assert!(
+            !wt.root.join("committed-ahead.txt").exists(),
+            "ahead commit's file gone"
+        );
+        assert!(
+            !wt.root.join("untracked-dirty.txt").exists(),
+            "untracked cleaned"
+        );
+        let branch =
+            String::from_utf8_lossy(&git(&wt.root, &["rev-parse", "--abbrev-ref", "HEAD"]).stdout)
+                .trim()
+                .to_string();
         assert!(branch.contains("freshen1"), "branch unchanged: {branch}");
 
         // idempotent no-op when already at target
         freshen_worktree(&wt, &base_sha).expect("freshen no-op");
-        assert_eq!(std::fs::read_to_string(wt.root.join("base.txt")).unwrap(), "v1");
+        assert_eq!(
+            std::fs::read_to_string(wt.root.join("base.txt")).unwrap(),
+            "v1"
+        );
 
         let _ = remove_worktree(&repo, "freshen1", &wt.root);
         let _ = std::fs::remove_dir_all(&repo);
@@ -2172,7 +2505,10 @@ mod tests {
         let head = String::from_utf8_lossy(&git(&wt.root, &["rev-parse", "HEAD"]).stdout)
             .trim()
             .to_string();
-        assert_eq!(head, base_sha, "precondition: worktree HEAD is AT the target SHA");
+        assert_eq!(
+            head, base_sha,
+            "precondition: worktree HEAD is AT the target SHA"
+        );
 
         freshen_worktree(&wt, &base_sha).expect("freshen");
 
@@ -2182,7 +2518,10 @@ mod tests {
             "v1",
             "uncommitted tracked edit discarded"
         );
-        assert!(!wt.root.join("untracked2.txt").exists(), "untracked file cleaned");
+        assert!(
+            !wt.root.join("untracked2.txt").exists(),
+            "untracked file cleaned"
+        );
 
         let _ = remove_worktree(&repo, "freshen2", &wt.root);
         let _ = std::fs::remove_dir_all(&repo);

@@ -21,11 +21,17 @@ fn main() {
 
     match mode {
         "once" => {
-            let dir = args.get(1).map(PathBuf::from).unwrap_or_else(default_state_dir);
+            let dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(default_state_dir);
             print!("{}", render(&dir));
         }
         "watch" => {
-            let dir = args.get(1).map(PathBuf::from).unwrap_or_else(default_state_dir);
+            let dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(default_state_dir);
             watch_loop(&dir);
         }
         "inject" => cmd_inject(&args),
@@ -47,7 +53,10 @@ fn cmd_inject(args: &[String]) {
         _ => fail(usage),
     };
     let wsid = args.get(2).cloned().unwrap_or_else(|| fail(usage));
-    let repo = args.get(3).map(PathBuf::from).unwrap_or_else(|| fail(usage));
+    let repo = args
+        .get(3)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fail(usage));
     let hooks = std::env::var("AGENT_TEAMS_HOOKS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| fail("AGENT_TEAMS_HOOKS_DIR unset (point it at core/hooks/)"));
@@ -121,7 +130,10 @@ fn render(dir: &Path) -> String {
     let rows = current_states(&discover(dir));
     let now = now_ms();
     let mut out = String::new();
-    out.push_str(&format!("Agent Teams — who needs you  ({})\n", dir.display()));
+    out.push_str(&format!(
+        "Agent Teams — who needs you  ({})\n",
+        dir.display()
+    ));
     out.push_str("  WORKSPACE            HARNESS  STATE     REASON     NEEDS YOU  WAIT\n");
     if rows.is_empty() {
         out.push_str("  (no workspaces — nothing waiting)\n");

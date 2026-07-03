@@ -15,7 +15,7 @@
     <script>
       (function () {
         try {
-          var allow = ["aurora", "atelier", "phosphor", "precision"];
+          var allow = ["aurora", "atelier", "phosphor", "precision", "liquid-glass"];
           var q = new URLSearchParams(location.search).get("skin");
           var s = q || localStorage.getItem("at_skin") || "";
           if (allow.indexOf(s) !== -1) document.documentElement.dataset.skin = s;
@@ -71,6 +71,9 @@
     </style>
   </head>
   <body>
+    <!-- a11y: skip-link — first tabbable element; jumps keyboard/SR users past the rail nav
+         straight to the main content region. Visually hidden until focused (see .skip-link). -->
+    <a href="#main" class="skip-link">Skip to content</a>
     <svg id="icon-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
       <symbol id="i-zap" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></symbol>
       <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
@@ -94,15 +97,18 @@
       <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
     </svg>
     <div id="app">
-      <aside id="rail">
+      <nav id="rail" aria-label="Who needs you and workspaces">
         <div class="rail-brand">
           <svg class="brand-logo" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z" opacity=".92"/><path d="M12 7.5 7 10v4l5 2.5 5-2.5v-4z" fill="#000000" opacity=".55"/></svg>
           <span class="brand-mark">Agent Teams</span>
         </div>
         <div id="rail-head">
-          <span>WHO NEEDS YOU</span>
+          <span id="queue-head">WHO NEEDS YOU</span>
         </div>
-        <ul id="queue"></ul>
+        <ul id="queue" aria-labelledby="queue-head"></ul>
+        <!-- a11y: SR-only live region — announces "N agents need you" only when a row newly
+             gains needs_human (the visible amber pulse is silent to screen readers). -->
+        <div id="queue-sr-status" class="sr-only" role="status" aria-live="polite"></div>
         <div id="sched-head">
           <span id="sched-label">Scheduler · 0/3</span>
           <span class="sched-head-actions">
@@ -112,18 +118,18 @@
         </div>
         <ul id="scheduler" style="display:none"></ul>
         <div id="ws-head">
-          <span>WORKSPACES</span>
+          <span id="ws-head-label">WORKSPACES</span>
           <span class="ws-head-actions">
             <button id="ws-quick-btn" title="Quick create — repeat last workspace (folder/harness/count)" aria-label="Quick create workspace"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg></button>
             <button id="ws-new-btn" title="New workspace (⌘N)">+ New</button>
-            <button id="ws-collapse" title="Collapse">▾</button>
+            <button id="ws-collapse" title="Collapse" aria-label="Collapse workspaces">▾</button>
           </span>
         </div>
-        <ul id="workspaces"></ul>
+        <ul id="workspaces" aria-labelledby="ws-head-label"></ul>
         <button id="update-pill" class="hidden" title="A new build is ready — click to update &amp; relaunch"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg> Update Now</button>
         <div id="hint">⌘⇧J → jump to top of queue</div>
-      </aside>
-      <main id="main">
+      </nav>
+      <main id="main" tabindex="-1">
         <div id="topbar">
           <button id="rail-toggle" class="rail-toggle" title="Hide / show the sidebar (⌘\)" aria-label="Toggle sidebar" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
           <span id="active-label">no session</span>
@@ -147,7 +153,7 @@
             <button id="loops-btn" class="tbtn" title="Loops — saved goals that re-run until they pass"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg> Loops</button>
             <span class="tb-sep" aria-hidden="true"></span>
             <!-- OVERFLOW -->
-            <button id="topbar-more-btn" class="tbtn" title="More" aria-haspopup="true">⋯ More</button>
+            <button id="topbar-more-btn" class="tbtn" title="More" aria-haspopup="true" aria-expanded="false" aria-controls="topbar-more-menu">⋯ More</button>
             <div id="topbar-more-menu" class="ph-menu hidden" role="menu">
               <button class="ph-menu-item" data-more="speak" role="menuitem"><span class="ph-menu-ico"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg></span><span class="ph-menu-label">Speak — reply to top of queue</span></button>
               <button class="ph-menu-item" data-more="live" role="menuitem"><span class="ph-menu-ico"><svg class="icon" aria-hidden="true"><use href="#i-radio"/></svg></span><span class="ph-menu-label">Live workers</span></button>
@@ -198,13 +204,13 @@
       <aside id="bridge-dock" class="hidden">
         <div id="bc-head">
           <span class="bc-title"><span class="bc-dot"></span> Orchestrate</span>
-          <button id="bc-close" class="ph-btn" title="Hide dock (the run keeps going)">✕</button>
+          <button id="bc-close" class="ph-btn" title="Hide dock (the run keeps going)" aria-label="Hide Orchestrate dock">✕</button>
         </div>
         <div id="bc-thread"></div>
         <div id="bc-composer">
           <button id="bc-action" class="primary hidden"></button>
           <form id="bc-form" autocomplete="off">
-            <textarea id="bc-input" rows="2" placeholder="Tell Orchestrate what to build…"></textarea>
+            <textarea id="bc-input" rows="2" placeholder="Tell Orchestrate what to build…" aria-label="Tell Orchestrate what to build"></textarea>
             <button type="submit" id="bc-send" class="primary" aria-label="Send"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg></button>
           </form>
           <label class="modal-sub bc-toggles"><input type="checkbox" id="bc-unify" /> Ship mode — PRD → Flywheel → one PR</label>
@@ -220,7 +226,7 @@
           </span>
         </div>
         <div id="browser-urlbar">
-          <input id="b-url" placeholder="enter a url to open" spellcheck="false" />
+          <input id="b-url" placeholder="enter a url to open" aria-label="URL to open" spellcheck="false" />
           <button id="b-go">Go</button>
           <button id="b-reload" title="Reload" aria-label="Reload"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg></button>
         </div>
@@ -233,7 +239,7 @@
       </aside>
     </div>
 
-    <div id="modal" class="hidden">
+    <div id="modal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal-card">
         <h2 id="modal-title">Set up your workspace</h2>
         <p class="modal-sub" id="modal-sub">Name it, pick a folder, and how many agents to spawn.</p>
@@ -291,13 +297,13 @@
           <button id="f-cancel">Cancel</button>
           <button id="f-create" class="primary">Create</button>
         </div>
-        <p id="f-error"></p>
+        <p id="f-error" role="alert"></p>
       </div>
     </div>
 
-    <div id="bridge" class="hidden">
+    <div id="bridge" class="hidden" role="dialog" aria-modal="true" aria-labelledby="bridge-title">
       <div class="modal-card">
-        <h2>⌖ Orchestrate the team</h2>
+        <h2 id="bridge-title">⌖ Orchestrate the team</h2>
         <p class="modal-sub">One goal → a tailored task per open pane. Broadcast sends the same keystrokes; Orchestrate splits the work.</p>
         <label>Goal<textarea id="br-goal" rows="3" placeholder="e.g. add a /health endpoint returning {status:ok}, wire it up, and test it"></textarea></label>
         <div class="br-section-label">Runner</div>
@@ -344,7 +350,7 @@
           <div id="br-hl-harness" class="chip-row" role="group" aria-label="Worker harness"></div>
           <label>Model <span class="fw-note">— quick-pick, or type any model below (blank = harness default)</span> <span id="br-hl-model-src" class="fw-note"></span></label>
           <div id="br-hl-model" class="chip-row" role="group" aria-label="Model quick-pick"></div>
-          <input id="br-hl-model-text" type="text" class="fw-model-text" list="br-hl-model-list" placeholder="model id (blank = the harness's account default)" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <input id="br-hl-model-text" type="text" class="fw-model-text" list="br-hl-model-list" placeholder="model id (blank = the harness's account default)" aria-label="Worker model id" autocomplete="off" autocapitalize="off" spellcheck="false" />
           <datalist id="br-hl-model-list"></datalist>
           <label id="br-hl-repo-row" class="hidden">Repo folder <span class="fw-note">— no agent open; the cycle will auto-create a 1-pane workspace here</span><input id="br-hl-repo" type="text" class="fw-model-text" placeholder="/path/to/your/repo" autocomplete="off" autocapitalize="off" spellcheck="false" /></label>
           <p class="modal-sub dl-trust">⚠ Workers run your repo's build/tests in throwaway worktrees, swept when done. Not a sandbox — only run in a repo you trust.</p>
@@ -378,20 +384,13 @@
               <option value="parallel">Parallel</option>
             </select>
           </label>
-          <label>Schedule
-            <select id="br-loop-schedule" class="topbar-sel">
-              <option value="manual" selected>Manual — fire on demand (this phase)</option>
-              <option value="interval" disabled>Interval (P4)</option>
-              <option value="cron" disabled>Cron (P4)</option>
-            </select>
-          </label>
         </div>
         <div id="br-hl-gate" class="dl-gate hidden"></div>
         <div class="modal-actions">
           <button id="br-cancel">Cancel</button>
           <button id="br-primary" class="primary">Plan tasks →</button>
         </div>
-        <p id="br-error"></p>
+        <p id="br-error" role="alert"></p>
       </div>
     </div>
 
@@ -416,7 +415,7 @@
           <button id="dl-cancel">Cancel</button>
           <button id="dl-fire" class="primary">Delegate →</button>
         </div>
-        <p id="dl-error"></p>
+        <p id="dl-error" role="alert"></p>
       </div>
     </div>
 
@@ -488,22 +487,22 @@
         <div id="fw-harness" class="chip-row" role="group" aria-label="Worker harness"></div>
         <label>Model <span class="fw-note">— quick-pick, or type any model below (blank = harness default)</span> <span id="fw-model-src" class="fw-note"></span></label>
         <div id="fw-model" class="chip-row" role="group" aria-label="Model quick-pick"></div>
-        <input id="fw-model-text" type="text" class="fw-model-text" list="fw-model-list" placeholder="model id (blank = the harness's account default)" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <input id="fw-model-text" type="text" class="fw-model-text" list="fw-model-list" placeholder="model id (blank = the harness's account default)" aria-label="Worker model id" autocomplete="off" autocapitalize="off" spellcheck="false" />
         <datalist id="fw-model-list"></datalist>
         <p class="modal-sub dl-trust">⚠ Workers run your repo's build/tests in throwaway worktrees, swept when done. Not a sandbox — only run in a repo you trust.</p>
-        <p class="modal-sub fw-phase">Phase 0: this build runs the audit → synthesize → verdict cycle. Autonomous code-fix + auto-PR are gated (behind the arm + a security review) — for now, open the PR yourself from the result card. See <code>.paul/analysis/flywheel/PLAN.md</code>.</p>
+        <p id="fw-phase" class="modal-sub fw-phase"></p>
         <div id="fw-gate" class="dl-gate"></div>
         <div class="modal-actions">
           <button id="fw-cancel">Cancel</button>
           <button id="fw-fire" class="primary">Start cycle →</button>
         </div>
-        <p id="fw-error"></p>
+        <p id="fw-error" role="alert"></p>
       </div>
     </div>
 
-    <div id="speak" class="hidden">
+    <div id="speak" class="hidden" role="dialog" aria-modal="true" aria-labelledby="speak-title">
       <div class="modal-card">
-        <h2><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg> Speak &amp; Send</h2>
+        <h2 id="speak-title"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg> Speak &amp; Send</h2>
         <p class="modal-sub">Reply to the agent at the top of “who needs you”. You author and send every reply — nothing is auto-generated or auto-sent.</p>
         <div class="sp-target">
           <span class="sp-target-label">Replying to</span>
@@ -522,7 +521,7 @@
           <button id="sp-cancel">Cancel</button>
           <button id="sp-send" class="primary"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg> Speak &amp; Send</button>
         </div>
-        <p id="sp-error"></p>
+        <p id="sp-error" role="alert"></p>
       </div>
     </div>
 
@@ -563,7 +562,7 @@
           <label>Initial prompt (optional, sent to every agent)<textarea id="wiz-prompt" rows="2"></textarea></label>
           <button type="button" id="wiz-save-preset">＋ Save as preset</button>
         </section>
-        <p id="wiz-error"></p>
+        <p id="wiz-error" role="alert"></p>
         <div class="modal-actions">
           <button type="button" id="wiz-cancel">Cancel</button>
           <button type="button" id="wiz-back">‹ Back</button>

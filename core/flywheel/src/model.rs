@@ -68,13 +68,19 @@ mod tests {
             resolve_headless_model(&root, "claude-haiku-4-5"),
             "us.anthropic.claude-haiku-4-5-20251001-v1:0"
         );
-        assert_eq!(resolve_headless_model(&root, "claude-opus-4-8"), "us.anthropic.claude-opus-4-8[1m]");
+        assert_eq!(
+            resolve_headless_model(&root, "claude-opus-4-8"),
+            "us.anthropic.claude-opus-4-8[1m]"
+        );
         assert_eq!(
             resolve_headless_model(&root, "claude-sonnet-4-6"),
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0[1m]"
         );
         // a model with no tier token is left untouched
-        assert_eq!(resolve_headless_model(&root, "some-other-model"), "some-other-model");
+        assert_eq!(
+            resolve_headless_model(&root, "some-other-model"),
+            "some-other-model"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -85,7 +91,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("at-nobedrock-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         // no settings file at all
-        assert_eq!(resolve_headless_model(&root, "claude-haiku-4-5"), "claude-haiku-4-5");
+        assert_eq!(
+            resolve_headless_model(&root, "claude-haiku-4-5"),
+            "claude-haiku-4-5"
+        );
 
         // settings present but Bedrock OFF
         std::fs::create_dir_all(root.join(".claude")).unwrap();
@@ -94,7 +103,10 @@ mod tests {
             r#"{"env":{"ANTHROPIC_DEFAULT_HAIKU_MODEL":"us.anthropic.claude-haiku-4-5-20251001-v1:0"}}"#,
         )
         .unwrap();
-        assert_eq!(resolve_headless_model(&root, "claude-haiku-4-5"), "claude-haiku-4-5");
+        assert_eq!(
+            resolve_headless_model(&root, "claude-haiku-4-5"),
+            "claude-haiku-4-5"
+        );
 
         // Bedrock ON but the matching default is absent → passthrough (don't fabricate an id)
         std::fs::write(
@@ -102,7 +114,10 @@ mod tests {
             r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#,
         )
         .unwrap();
-        assert_eq!(resolve_headless_model(&root, "claude-opus-4-8"), "claude-opus-4-8");
+        assert_eq!(
+            resolve_headless_model(&root, "claude-opus-4-8"),
+            "claude-opus-4-8"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

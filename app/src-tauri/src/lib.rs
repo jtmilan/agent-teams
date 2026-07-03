@@ -13,8 +13,8 @@ use agent_teams_core::{
 use agent_teams_core::{
     external_spawn_harness_allowed, external_spawn_role_allowed, op_external_orchestrator_allowed,
     op_external_spawn_allowed,
-    op_requires_mutations, op_timeout, read_mcp_config, read_output_cap, response_code,
-    socket_path, validate_spawn_id,
+    op_requires_mutations, op_timeout, read_mcp_config, read_mcp_config_checked, read_output_cap,
+    response_code, socket_path, validate_spawn_id,
     DispatchEntry, PaneSpec, PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
     EXTERNAL_SPAWN_MAX_PANES,
 };
@@ -24,10 +24,14 @@ use agent_teams_core::{
 // core/mcp (pure, dep-free, unit-tested THERE); this file IMPORTS and USES them — it
 // does NOT re-implement them. http_token_path / http_port_path mirror socket_path's
 // sibling-of-state_root convention.
-use agent_teams_core::{
-    bearer_token_matches, http_host_allowed, http_origin_allowed, http_port_path,
-    http_token_path, mcp_config_path, McpConfig,
-};
+use agent_teams_core::{http_token_path, mcp_config_path, McpConfig};
+// HTTP-gate validators — imported ONLY when the phase-b-http listener (or its tests) is
+// compiled: the pure classify gate uses the first three, spawn_http_listener the port path.
+// Split out so the default (no-HTTP-server) build carries no unused import.
+#[cfg(all(unix, any(feature = "phase-b-http", test)))]
+use agent_teams_core::{bearer_token_matches, http_host_allowed, http_origin_allowed};
+#[cfg(all(unix, feature = "phase-b-http"))]
+use agent_teams_core::http_port_path;
 use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
 use state_adapter::State as AdapterState;
@@ -168,6 +172,14 @@ struct AppState {
     // on a dedicated capture thread (see `start_dictation`). AppState holds only the
     // Send control handle (a stop signal + the join handle + the raw-WAV path).
     dictation: Mutex<Option<Dictation>>,
+    // Per-pane WRITE SERIALIZER (perf: send_input off the main thread): `write_to_pane` holds a
+    // pane's entry for the WHOLE write — claude Esc-prime settle + body + split-submit settle +
+    // deferred `\r` — so the settle sleeps can run off the main thread (`send_input` is
+    // `(async)`) while later writes to the SAME pane queue behind them. The registry mutex
+    // itself is still only held for the µs-scale write closures (never across a sleep). Entries
+    // are tiny (`Arc<Mutex<()>>`) keyed by pane id; ids from closed panes are bounded by the
+    // session's pane count and cost bytes, so no eviction pass is needed.
+    pane_write_locks: Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>,
     // 06-02 Phase-B HTTP transport (DRAFT): the LIVE bound port of the loopback-HTTP
     // listener, set when `spawn_http_listener` binds (None if http_enabled=false or the
     // bind failed). mcp_http_status reports this — it's the source of truth for
@@ -219,15 +231,107 @@ struct WtEntry {
     id: String,
     repo: PathBuf,
     worktree: PathBuf,
+    /// Process-GROUP id of the headless delegate worker owning this worktree (pgid == pid,
+    /// the worker is a group leader via `process_group(0)`). Recorded so the startup sweep
+    /// and the app-quit handler can reap a worker the crashed/quit app orphaned — a worker
+    /// outlives its worktree record's usefulness otherwise (it keeps burning tokens headless).
+    /// `None` for PTY panes (their child dies with the PTY master) and pre-this-build lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pgid: Option<u32>,
+    /// Wall-clock ms when the pgid was recorded — the pid-reuse guard: before killing, the
+    /// sweeper compares the LIVE process's start time against this and refuses on mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_ms: Option<u64>,
 }
 
-/// Append a worktree to the persistent registry (best-effort).
-fn registry_add(registry: &std::path::Path, id: &str, repo: &std::path::Path, worktree: &std::path::Path) {
+/// Append a worktree to the persistent registry (best-effort). `pgid` = the owning headless
+/// worker's process-group id (None for PTY panes — see [`WtEntry::pgid`]).
+fn registry_add(
+    registry: &std::path::Path,
+    id: &str,
+    repo: &std::path::Path,
+    worktree: &std::path::Path,
+    pgid: Option<u32>,
+) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(registry) {
-        let line = serde_json::json!({ "id": id, "repo": repo, "worktree": worktree }).to_string();
-        let _ = writeln!(f, "{line}");
+        let mut v = serde_json::json!({ "id": id, "repo": repo, "worktree": worktree });
+        if let Some(p) = pgid {
+            v["pgid"] = p.into();
+            v["started_ms"] = now_millis().into();
+        }
+        let _ = writeln!(f, "{v}");
     }
+}
+
+/// Elapsed-seconds of a live process via `ps -o etime=` (deterministic `[[dd-]hh:]mm:ss`
+/// format — `lstart` is locale-dependent). `None` = process gone / unparseable.
+fn process_elapsed_secs(pid: u32) -> Option<u64> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "etime=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+    // [[dd-]hh:]mm:ss
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, s.as_str()),
+    };
+    let parts: Vec<u64> = rest.split(':').map(|p| p.parse::<u64>().ok()).collect::<Option<_>>()?;
+    let (h, m, sec) = match parts.as_slice() {
+        [h, m, s] => (*h, *m, *s),
+        [m, s] => (0, *m, *s),
+        _ => return None,
+    };
+    Some(days * 86_400 + h * 3_600 + m * 60 + sec)
+}
+
+/// Best-effort SIGKILL of a RECORDED worker process group, guarded against pid reuse: the
+/// pid must still exist AND (when a start stamp was recorded) its `ps etime`-derived start
+/// time must match the recorded `started_ms` within a generous 5-minute skew — a RECYCLED
+/// pid (some unrelated process) is never killed. Called by the startup orphan sweep and the
+/// app-quit handler for registry lines carrying a pgid.
+fn kill_recorded_worker_group(pgid: u32, started_ms: Option<u64>) {
+    let Some(elapsed) = process_elapsed_secs(pgid) else {
+        return; // already gone — nothing to reap
+    };
+    if let Some(rec) = started_ms {
+        let now_s = now_millis() / 1000;
+        let actual_start = now_s.saturating_sub(elapsed);
+        let recorded_start = rec / 1000;
+        if actual_start.abs_diff(recorded_start) > 300 {
+            eprintln!(
+                "[agent-teams] refusing to kill pgid {pgid}: start-time mismatch (recorded {recorded_start}, actual {actual_start}) — pid likely reused"
+            );
+            return;
+        }
+    }
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-9", &format!("-{pgid}")])
+        .output();
+}
+
+/// Read the exec shim's pidfile (`<run_dir>/<id>.pid`), polling briefly — the shim writes it
+/// as its first act, but the read races the spawn by a few ms. `None` (after ~500ms) = the
+/// shim never started (spawn failed fast) → the registry line simply carries no pgid.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn read_worker_pidfile(path: &Path) -> Option<u32> {
+    for _ in 0..20 {
+        if let Some(pid) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            return Some(pid);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    None
 }
 
 /// Rewrite the registry as proper JSONL — one record per line, EVERY line newline-terminated.
@@ -240,7 +344,10 @@ fn registry_rewrite(registry: &std::path::Path, kept: &[String]) {
     if !out.is_empty() {
         out.push('\n');
     }
-    let _ = std::fs::write(registry, out);
+    // Atomic temp+rename: a crash mid-write must not truncate the worktree registry (a
+    // read→filter→rewrite-whole RMW); the trailing newline the readers rely on is
+    // load-bearing, so a torn write could strand a half-line the sweep can't parse.
+    let _ = write_atomic(registry, out.as_bytes());
 }
 
 /// Drop a worktree from the registry by id (rewrite without that line).
@@ -275,6 +382,13 @@ fn sweep_orphan_worktrees(registry: &std::path::Path) {
             kept.push(line.to_string());
             continue;
         };
+        // A recorded headless-worker pgid means a prior app instance died/quit with the worker
+        // possibly still running (RunContext::Drop never ran) — reap the whole group FIRST
+        // (existence + start-time verified inside; pid reuse never kills an innocent process)
+        // so the dirty-check below isn't racing a live writer and the worker stops burning tokens.
+        if let Some(pgid) = e.pgid {
+            kill_recorded_worker_group(pgid, e.started_ms);
+        }
         let dirty = std::process::Command::new("git")
             .arg("-C")
             .arg(&e.worktree)
@@ -360,8 +474,18 @@ fn is_trusted_repo(allowlist: &Path, repo: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Process-global lock serializing every trusted-repos.txt MUTATION (trust append vs untrust
+/// rewrite). Without it a `trust` append that lands after an `untrust` read is silently clobbered by
+/// untrust's rename, and two concurrent untrusts can leave a repo the user asked to remove still
+/// trusted (last-writer-wins). Tauri command handlers run on separate threads, so this is reachable.
+fn allowlist_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 /// Arm `repo` (idempotent — no-op if already trusted). Append-only, one canonical path per line.
 fn trust_repo(allowlist: &Path, repo: &Path) {
+    let _g = allowlist_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if is_trusted_repo(allowlist, repo) {
         return;
     }
@@ -369,6 +493,46 @@ fn trust_repo(allowlist: &Path, repo: &Path) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(allowlist) {
         let _ = writeln!(f, "{}", canon_repo(repo));
     }
+}
+
+/// The current allowlist as canonical path strings (one per non-empty line, de-duplicated in
+/// insertion order). Missing file → empty list. Pure over the file; used by the Settings UI.
+fn read_trusted_repos(allowlist: &Path) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    if let Ok(s) = std::fs::read_to_string(allowlist) {
+        for line in s.lines() {
+            let l = line.trim();
+            if !l.is_empty() && seen.insert(l.to_string()) {
+                out.push(l.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Remove `repo` from the allowlist (canonical-path match, idempotent — no-op if absent). Rewrites
+/// the file atomically-ish (temp + rename) so a concurrent reader never sees a torn allowlist. Only
+/// ever REDUCES trust, so it needs no confirm gate. Returns whether a line was actually removed.
+fn untrust_repo(allowlist: &Path, repo: &Path) -> std::io::Result<bool> {
+    let _g = allowlist_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let want = canon_repo(repo);
+    let current = read_trusted_repos(allowlist);
+    let kept: Vec<String> = current.iter().filter(|l| *l != &want).cloned().collect();
+    // Nothing there (or already absent) → don't touch the file.
+    if !allowlist.exists() || kept.len() == current.len() {
+        return Ok(false);
+    }
+    // pid-unique temp so two concurrent rewrites (if the lock is ever bypassed) can't collide.
+    let fname = allowlist.file_name().and_then(|s| s.to_str()).unwrap_or("trusted-repos.txt");
+    let tmp = allowlist.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
+    let mut body = kept.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, allowlist)?;
+    Ok(true)
 }
 
 // ---- dev self-updater ---------------------------------------------------
@@ -545,7 +709,12 @@ async fn list_harness_models(harness: String) -> serde_json::Value {
             Some(Harness::CommandCode) => run_model_list("commandcode", &["--list-models"], parse_commandcode_models),
             Some(Harness::OpenCode) => run_model_list("opencode", &["models"], parse_opencode_models),
             Some(Harness::Codex) => codex_cache_models(),
-            _ => None, // claude (no list command — it's a billed trap), bash (no model)
+            // cline: NO verified credit-free list command (its CLI takes `-m <model>` but a
+            // generic probe risks the codex-style billed trap) → fallback tiles until one is
+            // verified. Explicit arm so a reader doesn't mistake it for an oversight.
+            Some(Harness::Cline) => None,
+            // claude (no list command — it's a billed trap), bash (no model), unknown wire.
+            Some(Harness::Claude) | Some(Harness::Bash) | None => None,
         }
     })
     .await
@@ -712,6 +881,21 @@ fn append_run(path: &std::path::Path, r: &RunRecord) {
         // emits the payload and the '\n' as two separate write() syscalls.
         let _ = f.write_all(format!("{}\n", run_log_line(r)).as_bytes());
     }
+    // runs.jsonl is a state_root SIBLING → it survives the startup wipe and would otherwise grow one
+    // line per pane spawn FOREVER. Mirror the delegate-runs cap: stat-gated (common path is pure
+    // append), rewrite to the newest RUNS_CAP lines only when the file gets fat. Atomic rewrite.
+    const RUNS_CAP: usize = 2000;
+    const RUNS_TRIM_AT_BYTES: u64 = 1_000_000;
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) <= RUNS_TRIM_AT_BYTES {
+        return;
+    }
+    if let Ok(body) = std::fs::read_to_string(path) {
+        let lines: Vec<&str> = body.lines().collect();
+        if lines.len() > RUNS_CAP {
+            let kept = lines[lines.len() - RUNS_CAP..].join("\n");
+            let _ = write_atomic(path, format!("{kept}\n").as_bytes());
+        }
+    }
 }
 
 /// Read all run records (tolerant: skips blank/garbage lines). The reader half of
@@ -733,15 +917,39 @@ fn read_runs(path: &std::path::Path) -> Vec<RunRecord> {
 /// array; callers choose how to treat None (bridge_ready → empty rows; bridge_synthesize
 /// → `*.md` glob fallback). Non-string `panes` entries are dropped. SSOT for the parse
 /// the two readers previously duplicated inline.
+///
+/// Every id is validated with [`agent_teams_core::validate_spawn_id`] (only `[A-Za-z0-9_-]`)
+/// and non-conforming ids are DROPPED. Over the socket the manifest is caller-supplied
+/// (`Synthesize{dir}`), and consumers `join("{id}.md")` — an absolute or `..`-bearing id
+/// would otherwise escape the run dir (arbitrary same-user `*.md` read → exfil). Legit
+/// dispatched pane ids already satisfy this contract (it's the same one `add_worktree`/the
+/// registry key on), so filtering here is a no-op for real runs and closes the traversal.
 fn read_manifest_panes(dir: &std::path::Path) -> Option<Vec<String>> {
     std::fs::read_to_string(dir.join("manifest.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| {
             v.get("panes").and_then(|p| p.as_array()).map(|a| {
-                a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| agent_teams_core::validate_spawn_id(s))
+                    .map(|s| s.to_string())
+                    .collect()
             })
         })
+}
+
+/// Synthetic report injected for a manifest id whose `<id>.md` never appeared (or is empty):
+/// the worker was killed at its deadline or died before writing. Fed into the fan-in in place
+/// of the missing doc so synthesis + verdict SEE the absence instead of silently dropping the
+/// id (which laundered a dead worker's task out of the run). Shared by `bridge_synthesize`
+/// (live panes) and `delegate_synthesize` (headless workers).
+fn missing_report_doc(id: &str) -> String {
+    format!(
+        "# {id} — NO REPORT\n\nworker produced no report (killed at deadline or died). \
+Treat this worker's assigned task as NOT DONE unless the git truth rows prove otherwise; \
+any uncommitted/unreported changes from it are unreviewed.\n"
+    )
 }
 
 /// One persisted per-pane plan row: the EXACT prompt a pane was dispatched with (provenance,
@@ -891,7 +1099,7 @@ fn working_count(
 /// F1: is pane `id` owned by the DAEMON (daemon-spawned)? `id` is in `sups` (App) XOR
 /// `daemon_panes` (Daemon); absence ⇒ App. Consulted at every type/close/resize/read site.
 fn pane_owner_is_daemon(state: &AppState, id: &str) -> bool {
-    state.daemon_panes.lock().unwrap().contains(id)
+    state.daemon_panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(id)
 }
 
 /// Q4 attach-streaming: ensure the long-lived `Attach` reader for a daemon-owned `id` is
@@ -900,7 +1108,7 @@ fn pane_owner_is_daemon(state: &AppState, id: &str) -> bool {
 /// into the per-id buffer `read_output_delta` serves. INERT on a default build: only ever
 /// called for an id in `daemon_panes`, which is empty unless `daemon_spawn` is ON.
 fn ensure_daemon_stream(state: &AppState, id: &str) {
-    let mut m = state.daemon_streams.lock().unwrap();
+    let mut m = state.daemon_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if !m.contains_key(id) {
         m.insert(id.to_string(), daemon_stream::start(state.state_root.clone(), id.to_string()));
     }
@@ -910,7 +1118,7 @@ fn ensure_daemon_stream(state: &AppState, id: &str) {
 /// reader wakes within its read-poll, best-effort `Detach`es, and exits — no thread leak, no
 /// blocking in the caller). No-op if absent.
 fn stop_daemon_stream(state: &AppState, id: &str) {
-    state.daemon_streams.lock().unwrap().remove(id);
+    state.daemon_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
 }
 
 /// Q4 attach-streaming: the per-id stream-buffer handle the read path serves a cursor delta
@@ -943,14 +1151,14 @@ fn daemon_stream_handle(
     state: &AppState,
     id: &str,
 ) -> Option<std::sync::Arc<Mutex<daemon_stream::StreamBuf>>> {
-    let mut m = state.daemon_streams.lock().unwrap();
+    let mut m = state.daemon_streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(ds) = m.get(id) {
         return Some(ds.handle()); // existing reader (started at spawn/adopt or a prior read)
     }
     // No reader yet: lazily start one ONLY if the id is STILL daemon-owned. The membership
     // re-check happens WHILE we hold `m` (daemon_streams), so a concurrent close that already
     // removed the id from `daemon_panes` is observed here and we refuse to resurrect it.
-    if state.daemon_panes.lock().unwrap().contains(id) {
+    if state.daemon_panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(id) {
         let ds = m
             .entry(id.to_string())
             .or_insert_with(|| daemon_stream::start(state.state_root.clone(), id.to_string()));
@@ -1033,17 +1241,41 @@ fn daemon_ahead_write(path: &std::path::Path, ids: &[String]) {
     if let Ok(json) = serde_json::to_string(ids) {
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("daemon-spawned.json");
         let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::remove_file(&tmp); // never leave a stray temp behind
-            }
+        if std::fs::write(&tmp, json.as_bytes()).is_ok()
+            && std::fs::rename(&tmp, path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp); // never leave a stray temp behind
         }
     }
 }
 
+/// Atomic whole-file write: temp sibling + `rename` over `path`, so a concurrent READER never sees
+/// a truncated/torn file. Used for the shared-read files a bare `std::fs::write` would leave in a
+/// half-written state during the truncate→write window — most importantly `mcp-config.json` (read
+/// fresh on every socket request; a torn parse → `unwrap_or_default()` → a spurious all-gates-OFF
+/// refusal) and `final.md` (now concurrently reachable via the threaded accept loop). The temp name
+/// carries the pid so a crashed prior process's temp can't collide with this rename.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Temp name is unique PER CALL, not just per-pid: the #271 threaded accept loop means two
+    // connections on the SAME process (e.g. two Synthesize on one run dir, or two concurrent
+    // Settings toggles rewriting mcp-config.json) run on different threads sharing one pid — a
+    // pid-only temp name would let them both write the same `.name.<pid>.tmp` and interleave into a
+    // torn file (or race the rename → ENOENT). The atomic counter makes every write its own temp.
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmpfile");
+    let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Add `id` to the write-ahead store (idempotent) under the RMW lock.
 fn daemon_ahead_add(state: &AppState, id: &str) {
-    let _g = state.daemon_spawn_ahead_lock.lock().unwrap();
+    let _g = state.daemon_spawn_ahead_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut ids = daemon_ahead_read(&state.daemon_spawn_ahead);
     if !ids.iter().any(|x| x == id) {
         ids.push(id.to_string());
@@ -1053,7 +1285,7 @@ fn daemon_ahead_add(state: &AppState, id: &str) {
 
 /// Drop `id` from the write-ahead store under the RMW lock.
 fn daemon_ahead_remove(state: &AppState, id: &str) {
-    let _g = state.daemon_spawn_ahead_lock.lock().unwrap();
+    let _g = state.daemon_spawn_ahead_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut ids = daemon_ahead_read(&state.daemon_spawn_ahead);
     ids.retain(|x| x != id);
     daemon_ahead_write(&state.daemon_spawn_ahead, &ids);
@@ -1086,7 +1318,7 @@ fn do_spawn_via_daemon(state: &AppState, ps: &PendingSpawn) -> Result<(), String
     match daemon_client::daemon_spawn(&state.state_root, &spec) {
         Ok(()) => {
             // F1: ONLY `daemon_panes` (the daemon owns the worktree, live registry, child).
-            state.daemon_panes.lock().unwrap().insert(ps.id.clone());
+            state.daemon_panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(ps.id.clone());
             // Q4 attach-streaming: open the long-lived Attach reader so the new daemon pane
             // renders (snapshot + live deltas → the per-id buffer read_output_delta serves).
             ensure_daemon_stream(state, &ps.id);
@@ -1293,8 +1525,8 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
     // orphaned by a crash/restart. Only when a real worktree exists — never the
     // fallback, so we never sweep the user's actual repo.
     let wt_meta = wt.map(|w| {
-        let _g = state.worktree_registry_lock.lock().unwrap();
-        registry_add(&state.worktree_registry, &ps.id, &w.git_root, &w.root);
+        let _g = state.worktree_registry_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry_add(&state.worktree_registry, &ps.id, &w.git_root, &w.root, None);
         (w.git_root, w.root)
     });
     // Kill-on-replace (perf-review F1): commands left the main thread (async attr), so a
@@ -1303,10 +1535,10 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
     if let Some(mut old) = state.sups.insert(ps.id.clone(), sup) {
         old.kill();
     }
-    state.meta.lock().unwrap().insert(ps.id.clone(), wt_meta);
+    state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(ps.id.clone(), wt_meta);
     // 06-06: a fresh pane at this id must re-prime (the new claude process shows its own
     // startup banner) — drop any stale primed flag from a prior pane that held this id.
-    state.claude_primed.lock().unwrap().remove(&ps.id);
+    state.claude_primed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&ps.id);
 
     // Durable run-log record (best-effort; never fail the spawn on log I/O).
     let now = now_millis();
@@ -1356,6 +1588,7 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
 /// (async): worktree creation + PTY spawn are subprocess/disk work — run on the
 /// async runtime, never the main thread (perf-2026-06-10 async-command policy).
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)] // Tauri command: the args ARE the frontend invoke() contract
 fn spawn_workspace(
     state: tauri::State<AppState>,
     id: String,
@@ -1406,7 +1639,7 @@ fn spawn_workspace(
         // arrives while a slot happens to be free: the gate would fall through to
         // do_spawn, then the timer would pop+spawn the same id a second time.)
         {
-            let pend = state.pending.lock().unwrap();
+            let pend = state.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(i) = pend.iter().position(|p| p.id == id) {
                 return Ok(SpawnResult { queued: true, position: i + 1 });
             }
@@ -1415,11 +1648,11 @@ fn spawn_workspace(
         // occupies a working slot). Union the two ownership sets.
         let mut live: std::collections::HashSet<String> =
             state.sups.live_ids().into_iter().collect();
-        live.extend(state.daemon_panes.lock().unwrap().iter().cloned());
+        live.extend(state.daemon_panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned());
         let wc = working_count(&state.state_root, &live);
-        let max = *state.max_concurrent.lock().unwrap();
+        let max = *state.max_concurrent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !admit_decision(wc, max) {
-            let mut pend = state.pending.lock().unwrap();
+            let mut pend = state.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !pend.iter().any(|p| p.id == id) {
                 pend.push_back(PendingSpawn {
                     id: id.clone(),
@@ -1475,16 +1708,19 @@ fn spawn_workspace(
 #[tauri::command]
 fn set_max_concurrent(state: tauri::State<AppState>, n: usize) -> usize {
     let clamped = n.max(1);
-    *state.max_concurrent.lock().unwrap() = clamped;
+    *state.max_concurrent.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = clamped;
     clamped
 }
 
 /// Force-admit a specific pending spawn NOW, bypassing the cap (the "run now"
 /// override). Errs if the id isn't currently pending.
-#[tauri::command]
+/// (async): `do_spawn` runs `git worktree add` + `git status` subprocesses and a PTY
+/// spawn — run on the async runtime, never the main thread (perf async-command policy,
+/// mirrors `spawn_workspace`).
+#[tauri::command(async)]
 fn run_now(state: tauri::State<AppState>, app: tauri::AppHandle, id: String) -> Result<(), String> {
     let popped = {
-        let mut pend = state.pending.lock().unwrap();
+        let mut pend = state.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let pos = pend
             .iter()
             .position(|p| p.id == id)
@@ -1515,7 +1751,7 @@ fn run_now(state: tauri::State<AppState>, app: tauri::AppHandle, id: String) -> 
 #[tauri::command]
 fn mcp_http_status(state: tauri::State<AppState>) -> serde_json::Value {
     let enabled = read_mcp_config(&state.state_root).http_enabled;
-    let port = *state.http_port.lock().unwrap();
+    let port = *state.http_port.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let token_present = http_token_path(&state.state_root)
         .map(|p| p.exists())
         .unwrap_or(false);
@@ -1533,12 +1769,13 @@ fn mcp_http_status(state: tauri::State<AppState>) -> serde_json::Value {
 #[tauri::command]
 fn mcp_http_set_enabled(state: tauri::State<AppState>, enabled: bool) -> Result<(), String> {
     // Read-modify-write the WHOLE McpConfig so allow_mutations survives untouched.
-    let mut cfg: McpConfig = read_mcp_config(&state.state_root);
+    let mut cfg: McpConfig = read_mcp_config_checked(&state.state_root)
+        .map_err(|e| format!("refusing to write mcp-config.json: it is present but malformed ({e}); fix or remove it so the write can't wipe your gates"))?;
     cfg.http_enabled = enabled;
     let path = mcp_config_path(&state.state_root)
         .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
     let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    write_atomic(&path, body.as_bytes()).map_err(|e| e.to_string())?;
     // On enable, make sure the at-rest secret exists (0600) so it's ready next launch.
     if enabled {
         ensure_http_token(&state.state_root).map_err(|e| e.to_string())?;
@@ -1555,12 +1792,13 @@ fn mcp_http_set_enabled(state: tauri::State<AppState>, enabled: bool) -> Result<
 /// fresh) — no respawn. Disarm is immediate (safe direction).
 #[tauri::command]
 fn set_send_input_enabled(state: tauri::State<AppState>, enabled: bool) -> Result<(), String> {
-    let mut cfg: McpConfig = read_mcp_config(&state.state_root);
+    let mut cfg: McpConfig = read_mcp_config_checked(&state.state_root)
+        .map_err(|e| format!("refusing to write mcp-config.json: it is present but malformed ({e}); fix or remove it so the write can't wipe your gates"))?;
     cfg.send_input_enabled = enabled;
     let path = mcp_config_path(&state.state_root)
         .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
     let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    write_atomic(&path, body.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1584,14 +1822,23 @@ fn mcp_http_reveal_token(state: tauri::State<AppState>) -> Result<String, String
 /// (async): `remove_worktree` is a git subprocess + `remove_dir_all` is disk I/O.
 #[tauri::command(async)]
 fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), String> {
+    // Drop the one-shot claude priming flag for this pane id up front, on EVERY close path
+    // (local or daemon-owned). It is inserted on a local claude spawn (see `claude_primed`)
+    // but was previously never removed on close, so the set grew one id per closed claude
+    // pane (an unbounded leak over a long session). `remove` is a no-op when the id was never
+    // primed (e.g. a daemon-owned pane), so this is safe to run before the daemon branch.
+    state.claude_primed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
     // F1 (Q4 Stage-4): a Daemon-owned pane is closed via the daemon's `Close` op (the daemon
     // owns the child kill + worktree removal + live registry + audit-log). SKIP every local
     // cleanup — the app holds none of it. Only on a SUCCESSFUL close drop the F1 ownership +
     // write-ahead id; a transport failure surfaces (`?`) and KEEPS the pane tracked so a retry
     // (or a relaunch reconcile off the daemon's authoritative ListLive) still owns it.
     if pane_owner_is_daemon(&state, &id) {
+        // CLOSE_PENDING (spawn still in flight) surfaces as an Err here — the pane
+        // stays tracked (anchor kept) and a later retry closes it; that is the
+        // intended handling, not a failure to special-case.
         daemon_client::daemon_close(&state.state_root, &id)?;
-        state.daemon_panes.lock().unwrap().remove(&id);
+        state.daemon_panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
         // Q4 attach-streaming: stop the Attach reader (Drop sets the stop flag; the reader
         // best-effort Detaches + exits — no thread leak).
         stop_daemon_stream(&state, &id);
@@ -1601,11 +1848,14 @@ fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), Stri
     if let Some(mut sup) = state.sups.remove(&id) {
         sup.kill();
     }
-    if let Some(Some((git_root, wt_root))) = state.meta.lock().unwrap().remove(&id) {
+    // Drop this pane's per-pane write lock — otherwise the map grows one entry per distinct pane id
+    // over a long high-churn session (thousands of opens/closes) and never shrinks.
+    state.pane_write_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+    if let Some(Some((git_root, wt_root))) = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id) {
         let _ = remove_worktree(&git_root, &id, &wt_root);
     }
     {
-        let _g = state.worktree_registry_lock.lock().unwrap();
+        let _g = state.worktree_registry_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         registry_remove(&state.worktree_registry, &id);
     }
     // Drop this workspace from the live registry (D37) — it is no longer live, so the
@@ -1669,25 +1919,42 @@ async fn capture_region() -> Result<String, String> {
 
 /// Open a URL in the user's default browser (escape hatch for sites that refuse
 /// framing via X-Frame-Options). Direct `open` spawn → no extra Tauri capability.
+/// Validated: only `http(s)://` URLs or an EXISTING non-flag file path — `open` can
+/// otherwise be steered (`-a <app>`, arbitrary schemes like `file:`/`x-man-page:`).
+/// `.spawn()` (fire-and-forget), never `.status()` — don't block on `/usr/bin/open`.
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    let is_existing_file =
+        !trimmed.starts_with('-') && std::path::Path::new(trimmed).exists();
+    if !(is_http || is_existing_file) {
+        return Err("open_external: only http(s):// URLs or an existing file path are allowed".into());
+    }
     std::process::Command::new("open")
-        .arg(&url)
-        .status()
+        .arg(trimmed)
+        .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
 }
 
 /// Open a synthesized delegate result (`final.md` / `final.HELD.md`) in the user's default
-/// app — the "Open final" button on the Delegations completion card (P0.3). The path is
-/// BACKEND-supplied (the delegate run dir carried in the `delegate-run-result` event), never
-/// worker stdout, so a direct `open` spawn is safe. Always-compiled (no `delegate-live` gate):
-/// in a default build the event never fires, so nothing calls it.
+/// app — the "Open final" button on the Delegations card + the #274 "Reveal config file" buttons.
+/// Callers pass BACKEND-supplied paths (delegate run dir, `config_file_locations`), but this is a
+/// webview-invokable `open` sink, so it is VALIDATED like `open_external`: only an EXISTING non-flag
+/// file path (or http(s)://) — otherwise `open` can be steered (`-a <app>`, `x-man-page:`/`vnc:`
+/// scheme handlers). `.spawn()` (fire-and-forget), never `.status()`.
 #[tauri::command]
 fn reveal_path(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    let is_existing_file = !trimmed.starts_with('-') && std::path::Path::new(trimmed).exists();
+    if !(is_http || is_existing_file) {
+        return Err("reveal_path: only an existing file path (or http(s):// URL) is allowed".into());
+    }
     std::process::Command::new("open")
-        .arg(&path)
-        .status()
+        .arg(trimmed)
+        .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1704,6 +1971,33 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
     if pane_owner_is_daemon(state, id) {
         return daemon_client::daemon_send_input(&state.state_root, id, data);
     }
+    // ── Per-pane WRITE SERIALIZER ──
+    // Hold THIS pane's write lock across the WHOLE write, INCLUDING the Esc-prime settle and
+    // the split-submit settle sleeps below. This is the CONSERVATIVE ordering design: every
+    // caller (the `(async)` send_input command, the MCP socket threads, the delegate/bridge
+    // paths) serializes per pane on this lock, so a deferred `\r` can never interleave with a
+    // later write to the same pane — write order per pane == lock-acquisition order.
+    // TRADEOFF (documented per the review item): with `send_input` now `(async)`, the strict
+    // main-thread arrival ordering is replaced by lock-acquisition ordering — two keystrokes
+    // dispatched within the same scheduler quantum could in principle swap, which the sync
+    // main-thread path made impossible. In exchange the 250ms prime + the 120-1200ms settle
+    // no longer block the UI thread; typing latency during a settle = a wait on THIS pane's
+    // lock only (other panes are unaffected). A per-pane queue + dedicated writer would keep
+    // strict arrival order AND fast-ack, but loses the synchronous D30 dead-pane error the
+    // socket callers surface — judged too risky for this pass.
+    let pane_lock = {
+        let mut locks = state
+            .pane_write_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks
+            .entry(id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+            .clone()
+    };
+    let _pane_write_guard = pane_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // 06-06 claude banner prime: claude Code v2.1.181 shows a "N setup issues: MCP" startup
     // banner that INTERCEPTS Enter, so the first dispatched line buffers but never submits
     // (observed: re-sends just glue more text onto the unsent line). An Esc dismisses it
@@ -1717,7 +2011,7 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
             state.sups.with_snapshot(id, |s| s.harness),
             Some(Harness::Claude)
         );
-        is_claude && state.claude_primed.lock().unwrap().insert(id.to_string())
+        is_claude && state.claude_primed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.to_string())
     };
     if needs_prime {
         // `with_mut` runs the closure under the registry lock and RELEASES it on return,
@@ -1752,7 +2046,12 @@ fn write_to_pane(state: &AppState, id: &str, data: &[u8]) -> Result<(), String> 
                 return Err("workspace is no longer alive".into());
             }
             match data.strip_suffix(b"\r") {
-                Some(body) if harness_needs_split_submit(sup.harness) => {
+                // Only split when there's an actual BODY to let the coalescer flush. A bare
+                // `\r` (interactive Enter, or a programmatic lone-`\r` submit) has nothing to
+                // coalesce, so it takes the fast `_` arm — a direct single write of the `\r`,
+                // no settle sleep. This is the common typing path; splitting it would sleep
+                // the (sync, main-thread) command 100-200ms per Enter for zero benefit.
+                Some(body) if !body.is_empty() && harness_needs_split_submit(sup.harness) => {
                     sup.write(body).map_err(|e| e.to_string())?;
                     Ok(Some((sup.harness, body.len())))
                 }
@@ -1823,7 +2122,11 @@ fn harness_needs_split_submit(h: Harness) -> bool {
 
 /// Send input bytes to a session's PTY (what the user types). Thin wrapper over the
 /// shared gated [`write_to_pane`].
-#[tauri::command]
+/// (async): the claude Esc-prime settle (250ms) and the split-submit settle (120-1200ms)
+/// inside `write_to_pane` used to run on the MAIN thread (PR #269 fixed only bare-Enter).
+/// Per-pane ordering is preserved by the write serializer in `write_to_pane` — see the
+/// tradeoff comment there.
+#[tauri::command(async)]
 fn send_input(state: tauri::State<AppState>, id: String, data: String) -> Result<(), String> {
     write_to_pane(&state, &id, data.as_bytes())
 }
@@ -1972,7 +2275,7 @@ async fn read_output_delta_batch(
     // before. OFF byte-identical: with `daemon_spawn` OFF `daemon_panes` is empty ⇒ the daemon
     // partition is empty ⇒ EVERY req falls to the unchanged `sups` block below.
     let (daemon_reqs, app_reqs): (Vec<DeltaReq>, Vec<DeltaReq>) = {
-        let owned = state.daemon_panes.lock().unwrap();
+        let owned = state.daemon_panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         reqs.into_iter().partition(|r| owned.contains(&r.id))
     };
     let mut out = Vec::with_capacity(daemon_reqs.len() + app_reqs.len());
@@ -2121,13 +2424,25 @@ fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
 /// `&mut` call typechecks (a `filter` closure would borrow the tuple immutably).
 /// (async): N waitpid syscalls per call at 1 Hz — cheap, but off the main thread
 /// per the perf-2026-06-10 async-command policy (only typing-order paths stay sync).
+///
+/// LOCK DISCIPLINE: snapshot the id set under ONE brief lock, then poll each pane's
+/// `try_wait` under its OWN short `with_mut` acquisition — the registry mutex is never
+/// held across the whole N-pane sweep, so a concurrent `send_input` queues behind at
+/// most one non-blocking waitpid instead of all N. (A fully off-lock `try_wait` needs
+/// `core/supervisor` to expose a shared child handle — the `child` is a `Box<dyn Child>`
+/// owned by the Supervisor; filed as the core-crate follow-up.) An id that vanishes
+/// between snapshot and poll was CLOSED (not dead) → skipped.
 #[tauri::command(async)]
 fn dead_pane_ids(state: tauri::State<AppState>) -> Vec<String> {
-    state.sups.with_map_mut(|m| {
-        m.iter_mut()
-            .filter_map(|(id, sup)| (!sup.is_alive()).then(|| id.clone()))
-            .collect()
-    })
+    let ids = state.sups.live_ids();
+    ids.into_iter()
+        .filter(|id| {
+            state
+                .sups
+                .with_mut(id, |sup| !sup.is_alive())
+                .unwrap_or(false) // absent = closed while sweeping, not dead
+        })
+        .collect()
 }
 
 /// D6 reconcile-on-startup (Q4 Stage-4): the relaunched GUI calls this BEFORE its localStorage
@@ -2153,7 +2468,7 @@ fn reconcile_daemon_panes_inner(state: &AppState) -> Result<Vec<String>, String>
     // reconcile → return `[]` WITHOUT dialing — which preserves default-build INERTNESS (a default
     // install never wrote the store, so this never touches the absent daemon socket).
     let stored_empty = {
-        let _g = state.daemon_spawn_ahead_lock.lock().unwrap();
+        let _g = state.daemon_spawn_ahead_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         daemon_ahead_read(&state.daemon_spawn_ahead).is_empty()
     };
     if stored_empty {
@@ -2168,11 +2483,11 @@ fn reconcile_daemon_panes_inner(state: &AppState) -> Result<Vec<String>, String>
     // stored-but-dead id. Re-anchor the store + mark ownership under the RMW lock.
     let adopt = reconcile_adopt(&live_set);
     {
-        let _g = state.daemon_spawn_ahead_lock.lock().unwrap();
+        let _g = state.daemon_spawn_ahead_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         daemon_ahead_write(&state.daemon_spawn_ahead, &adopt);
     }
     {
-        let mut owned = state.daemon_panes.lock().unwrap();
+        let mut owned = state.daemon_panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for id in &adopt {
             owned.insert(id.clone());
         }
@@ -2216,7 +2531,9 @@ fn live_registry_write(
         workspaces,
     };
     if let Ok(json) = serde_json::to_string(&reg) {
-        let _ = std::fs::write(&path, json);
+        // Atomic: the sidecar/collision-radar read this file live; a torn read → the reader
+        // misses live panes. (#271 made the daemon writer atomic but left this app writer bare.)
+        let _ = write_atomic(&path, json.as_bytes());
     }
 }
 
@@ -2225,7 +2542,7 @@ fn live_registry_write(
 /// the RMW so a concurrent spawn/retire can't drop an entry). Preserves `app_pid`
 /// across rewrites; starts from an empty set if the registry is absent/unreadable.
 fn live_registry_update(state: &AppState, f: impl FnOnce(&mut Vec<LiveWorkspace>)) {
-    let _guard = state.live_registry_lock.lock().unwrap();
+    let _guard = state.live_registry_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let existing = read_registry(&state.state_root);
     let app_pid = existing.as_ref().and_then(|r| r.app_pid);
     let active = existing.as_ref().and_then(|r| r.active.clone()); // preserve across rewrites
@@ -3146,6 +3463,40 @@ fn contain_in_bridge_readable(path: &std::path::Path) -> Result<PathBuf, String>
     Err("path not under an allowed bridge run directory".into())
 }
 
+/// Directory analogue of [`contain_in_bridge_readable`] for a Bridge *run dir* (`Synthesize`).
+/// The socket `Synthesize{dir}` is caller-supplied and the handler WRITES `final.md` into it
+/// (plus reads `<id>.md` under it), so an unconfined `dir` is an arbitrary-write / read-base
+/// primitive. Accepts only a canonicalized directory that is EITHER under the App-Support
+/// `agent-teams-bridge/` base OR a `<repo>/bridge/<run>` dir whose run segment is its own
+/// `sanitize_run_label` (same allow-set as the read path). Pure → unit-testable on a tempdir.
+fn contain_in_bridge_dir(dir: &std::path::Path) -> Result<PathBuf, String> {
+    let canon = dir
+        .canonicalize()
+        .map_err(|e| format!("run dir not accessible: {e}"))?;
+    if !canon.is_dir() {
+        return Err("run path is not a directory".into());
+    }
+    if let Some(base) = default_state_root()
+        .parent()
+        .map(|p| p.join("agent-teams-bridge"))
+    {
+        if let Ok(b) = base.canonicalize() {
+            if canon.starts_with(&b) {
+                return Ok(canon);
+            }
+        }
+    }
+    // `<repo>/bridge/<run>` shape: immediate parent named `bridge`, run seg == its sanitized form.
+    let parent = canon.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    let run = canon.file_name().and_then(|n| n.to_str());
+    if let (Some("bridge"), Some(run)) = (parent, run) {
+        if !run.is_empty() && run == sanitize_run_label(run) {
+            return Ok(canon);
+        }
+    }
+    Err("run dir not under an allowed bridge directory".into())
+}
+
 /// READ-ONLY: the changed-file list for a pane's worktree (`git status --porcelain`).
 /// (async): git subprocess.
 #[tauri::command(async)]
@@ -3154,7 +3505,7 @@ fn diff_changed_files(
     id: String,
 ) -> Result<Vec<ChangedFile>, String> {
     let (_git_root, wt) = {
-        let m = state.meta.lock().unwrap();
+        let m = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         worktree_from_meta(&m, &id)?
     };
     let out = git_capture(&wt, &changed_files_args())
@@ -3166,7 +3517,7 @@ fn diff_changed_files(
 #[tauri::command(async)]
 fn diff_unified(state: tauri::State<AppState>, id: String) -> Result<String, String> {
     let (_git_root, wt) = {
-        let m = state.meta.lock().unwrap();
+        let m = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         worktree_from_meta(&m, &id)?
     };
     git_capture(&wt, &unified_diff_args())
@@ -3187,7 +3538,7 @@ fn branch_name_args() -> [&'static str; 3] {
 #[tauri::command(async)]
 fn pane_branch(state: tauri::State<AppState>, id: String) -> Result<String, String> {
     let (_git_root, wt) = {
-        let m = state.meta.lock().unwrap();
+        let m = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         worktree_from_meta(&m, &id)?
     };
     git_capture(&wt, &branch_name_args())
@@ -3204,19 +3555,64 @@ fn diff_read_file(
     rel_path: String,
 ) -> Result<String, String> {
     let (_git_root, wt) = {
-        let m = state.meta.lock().unwrap();
+        let m = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         worktree_from_meta(&m, &id)?
     };
     let safe = contain_in_worktree(&wt, &rel_path)?;
     std::fs::read_to_string(&safe).map_err(|e| e.to_string())
 }
 
+/// Is `canon` under at least one of `roots`? Each root is canonicalized (skip on failure)
+/// so symlinked registrations still match. Pure over its inputs → unit-testable.
+fn path_under_known_root(canon: &std::path::Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|r| {
+        r.canonicalize()
+            .map(|cr| canon.starts_with(&cr))
+            .unwrap_or(false)
+    })
+}
+
+/// The roots `read_text_file` may serve from: the App-Support base (parent of state_root —
+/// where `agent-teams-bridge/` and every state sibling live), plus every REGISTERED repo /
+/// worktree (live panes via `meta`, crash-surviving ones via the persistent worktree registry).
+fn known_read_roots(state: &AppState) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(p) = state.state_root.parent() {
+        roots.push(p.to_path_buf());
+    }
+    if let Some(p) = default_state_root().parent() {
+        roots.push(p.to_path_buf());
+    }
+    {
+        let m = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for v in m.values().flatten() {
+            roots.push(v.0.clone());
+            roots.push(v.1.clone());
+        }
+    }
+    if let Ok(content) = std::fs::read_to_string(&state.worktree_registry) {
+        for line in content.lines().filter(|l| !l.trim().is_empty()) {
+            if let Ok(e) = serde_json::from_str::<WtEntry>(line) {
+                roots.push(e.repo);
+                roots.push(e.worktree);
+            }
+        }
+    }
+    roots
+}
+
 /// READ-ONLY: text contents of a Bridge run artifact (`final.md`, pane reports,
 /// `integration.json`). Path must resolve under `<repo>/bridge/<run>/…` or the App
-/// Support bridge fallback — NOT an arbitrary absolute path. Capped at 4 MB.
-#[tauri::command]
-fn read_text_file(path: String) -> Result<String, String> {
+/// Support bridge fallback — NOT an arbitrary absolute path — AND (defense-in-depth)
+/// under a KNOWN root: a registered repo/worktree or the App-Support base, so a
+/// `/anywhere/bridge/<run>/x.md` shape outside anything we manage is refused.
+/// Capped at 4 MB. (async): disk read (sibling `diff_read_file` is async too).
+#[tauri::command(async)]
+fn read_text_file(state: tauri::State<AppState>, path: String) -> Result<String, String> {
     let safe = contain_in_bridge_readable(std::path::Path::new(&path))?;
+    if !path_under_known_root(&safe, &known_read_roots(&state)) {
+        return Err("path not under a registered repo/worktree or the app data dir".into());
+    }
     let md = std::fs::metadata(&safe).map_err(|e| e.to_string())?;
     if md.len() > 4_000_000 {
         return Err("file too large to load".into());
@@ -3752,8 +4148,8 @@ fn fence_one_line(s: &str) -> String {
 
 /// Render ONE finding as a `<<<PEER-CRITIQUE … PEER-CRITIQUE>>>` block for an LLM, operating
 /// C3 at the read boundary (#2). The header is built ONLY from controller-controlled
-/// enum/validated fields — `role` is the CONTROLLER-stamped posting role (not `f`), `domain`
-/// + `severity` are enums (`as_str`), `loc` is one-lined + neutralized. Free prose
+/// enum/validated fields — `role` is the CONTROLLER-stamped posting role (not `f`),
+/// `domain` + `severity` are enums (`as_str`), `loc` is one-lined + neutralized. Free prose
 /// (`claim`/`remediation`) is neutralized + placed strictly INSIDE the fence, so the only
 /// `PEER-CRITIQUE>>>` line in the output is the real closer.
 #[allow(dead_code)]
@@ -4427,7 +4823,7 @@ fn compute_pane_ready(state: &AppState, dirp: &Path) -> Vec<PaneReady> {
     // (<repo>/bridge/<label> → parent → parent == repo root). Used by `panes_with_commits`
     // to check whether each pane's `agent-teams/<id>` branch has ≥1 commit past its fork-point.
     let git_root: Option<PathBuf> = {
-        let m = state.meta.lock().unwrap();
+        let m = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         panes
             .iter()
             .find_map(|id| m.get(id).and_then(|o| o.as_ref()).map(|(g, _)| g.clone()))
@@ -4601,11 +4997,22 @@ async fn bridge_synthesize(
     let manifest_ids: Option<Vec<String>> = read_manifest_panes(&dirp);
     let mut docs: Vec<(String, String)> = Vec::new();
     if let Some(ids) = &manifest_ids {
+        let mut missing: Vec<String> = Vec::new();
         for id in ids {
-            if let Ok(body) = std::fs::read_to_string(dirp.join(format!("{id}.md"))) {
-                if !body.trim().is_empty() {
-                    docs.push((id.clone(), body));
-                }
+            match std::fs::read_to_string(dirp.join(format!("{id}.md"))) {
+                Ok(body) if !body.trim().is_empty() => docs.push((id.clone(), body)),
+                _ => missing.push(id.clone()),
+            }
+        }
+        // A dispatched id with a missing/empty report used to be silently DROPPED from the
+        // fan-in — the synthesizer + verdict never saw the absence (a dead pane's task was
+        // laundered out of the run). Inject a synthetic report per missing id so its absence
+        // is adjudicated (its truth row is still gathered from the real worktree below).
+        // Only when ≥1 REAL report exists: pressing Synthesize before any pane wrote still
+        // errors "no agent outputs found yet" rather than synthesizing pure absence.
+        if !docs.is_empty() {
+            for id in &missing {
+                docs.push((id.clone(), missing_report_doc(id)));
             }
         }
     } else {
@@ -4632,7 +5039,7 @@ async fn bridge_synthesize(
     // (Send-safe) BEFORE the spawn_blocking truth-gather. Fall back to the run dir's
     // git root (repo = <run-dir>/../.. since the dir is <repo>/bridge/<label>).
     let (pane_wts, git_root): (Vec<(String, Option<PathBuf>)>, Option<PathBuf>) = {
-        let m = state.meta.lock().unwrap();
+        let m = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let wts = docs
             .iter()
             .map(|(id, _)| (id.clone(), m.get(id).and_then(|o| o.as_ref()).map(|(_g, w)| w.clone())))
@@ -5081,21 +5488,67 @@ fn read_integration_target(run_dir: &std::path::Path) -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// Sweep EVERY prior `bridge-integ-*` integration worktree under
+/// How long a run's `integration.json` reference PROTECTS its integ worktree from the sweep.
+/// A marker younger than this belongs to a plausibly in-flight / not-yet-shipped run (the
+/// marker carries no shipped bit, so recency is the proxy); older referenced trees are
+/// reclaimed like unreferenced ones.
+const INTEG_GC_SHIP_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// The integ-worktree paths still referenced by a RECENT (< ship TTL) run marker: scan every
+/// `<git_root>/bridge/<run>/integration.json`, keep the `worktree` value when the marker file
+/// is young. Best-effort (unreadable/garbled markers contribute nothing).
+fn recently_referenced_integrations(git_root: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(runs) = std::fs::read_dir(git_root.join("bridge")) else { return out };
+    for run in runs.flatten() {
+        let marker = integration_marker_path(&run.path());
+        let young = std::fs::metadata(&marker)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|e| e.as_secs() < INTEG_GC_SHIP_TTL_SECS)
+            .unwrap_or(false);
+        if !young {
+            continue;
+        }
+        if let Some(wt) = std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("worktree").and_then(|w| w.as_str()).map(PathBuf::from))
+        {
+            out.push(wt);
+        }
+    }
+    out
+}
+
+/// Sweep prior `bridge-integ-*` integration worktrees under
 /// `<git_root>/.agent-teams-worktrees/` (each is a full checkout → they must not accumulate
 /// across runs; the per-run label is unique so removing only this run's would never reclaim
 /// a previous run's). The dir name == worktree id == branch `agent-teams/<name>`, so
 /// `remove_worktree` works directly. Best-effort: a busy/locked tree is left, never errors.
+/// EXEMPT: a tree still referenced by a RECENT run's `integration.json` (< ship TTL) — the
+/// wave-2 verify/ship tail may still be reading it; sweeping it mid-run yanked the assembled
+/// tree out from under an un-shipped run.
 fn gc_stale_integrations(git_root: &std::path::Path) {
     let wt_parent = git_root.join(".agent-teams-worktrees");
     let entries = match std::fs::read_dir(&wt_parent) {
         Ok(e) => e,
         Err(_) => return,
     };
+    let protected = recently_referenced_integrations(git_root);
     for ent in entries.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
         if name.starts_with("bridge-integ-") {
-            let _ = remove_worktree(git_root, &name, &ent.path());
+            let path = ent.path();
+            let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let referenced = protected
+                .iter()
+                .any(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == canon);
+            if referenced {
+                continue; // an un-shipped (recent) run still points here — keep it
+            }
+            let _ = remove_worktree(git_root, &name, &path);
         }
     }
 }
@@ -5244,7 +5697,7 @@ async fn bridge_assemble_integration(
     let dirp = PathBuf::from(&dir);
     // resolve git_root from any live pane's meta, else the run dir's repo (<repo>/bridge/<label>).
     let git_root: PathBuf = {
-        let m = state.meta.lock().unwrap();
+        let m = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         code_panes
             .iter()
             .find_map(|id| m.get(id).and_then(|o| o.as_ref()).map(|(g, _)| g.clone()))
@@ -5336,16 +5789,21 @@ fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
     // leaf hash → same DR → the grant is preserved. The churn is the cost of moving
     // off ad-hoc, paid a single time; the ad-hoc fallback below stays as the safety
     // net so the app is never left unsigned/dead when no identity exists.
+    // Steps are `&&`-chained (NOT `;`): a FAILED ditto (source gone / disk full / killed) must not
+    // proceed to codesign+open a half-overwritten bundle — that bricks the install silently. Each
+    // step gates the next, and `open` fires only after `codesign --verify` confirms a valid bundle.
+    // (A full fix would ditto to a staging path + atomic swap; this at least never launches — and
+    // never vouches for — a broken copy.)
     let script = format!(
         "while /bin/kill -0 {pid} 2>/dev/null; do /bin/sleep 0.3; done; \
-         /usr/bin/ditto '{src}' '{dest}'; \
-         if /usr/bin/security find-identity -p codesigning 2>/dev/null | /usr/bin/grep -qF '\"Agent Teams Dev\"'; then \
-           /usr/bin/codesign --force --deep -s 'Agent Teams Dev' '{dest}'; \
-         else \
-           /usr/bin/codesign --force --deep -s - '{dest}'; \
-         fi; \
+         /usr/bin/ditto '{src}' '{dest}' && \
+         {{ if /usr/bin/security find-identity -p codesigning 2>/dev/null | /usr/bin/grep -qF '\"Agent Teams Dev\"'; then \
+              /usr/bin/codesign --force --deep -s 'Agent Teams Dev' '{dest}'; \
+            else \
+              /usr/bin/codesign --force --deep -s - '{dest}'; \
+            fi; }} && \
          /usr/bin/xattr -dr com.apple.quarantine '{dest}'; \
-         /usr/bin/open '{dest}'",
+         if /usr/bin/codesign --verify --deep '{dest}' 2>/dev/null; then /usr/bin/open '{dest}'; fi",
         pid = pid,
         src = src.display(),
         dest = dest,
@@ -5498,11 +5956,11 @@ fn our_euid() -> u32 {
 /// non-Coordinator role are refused. This is the hard half of "only the coordinator can
 /// broadcast/prompt": capability-by-role already withholds the team_broadcast TOOL from
 /// non-coordinator panes; this stops a worker that hand-rolls a raw socket client.
+// Thin wrapper over the shared pure gate in `core/roles` (single source of truth; the daemon uses
+// the same `roles::coordinator_gate` so the two can never drift). Behavior: Some(Coordinator)=>Ok,
+// everything else (incl. None) => Err — fail closed.
 fn coordinator_gate(caller_role: Option<roles::AgentRole>) -> Result<(), ()> {
-    match caller_role {
-        Some(roles::AgentRole::Coordinator) => Ok(()),
-        _ => Err(()),
-    }
+    roles::coordinator_gate(caller_role)
 }
 
 /// Read the connected peer's PID via `getsockopt(LOCAL_PEERPID)` (macOS). `None` on any
@@ -5560,34 +6018,38 @@ fn parent_pid(pid: u32) -> Option<u32> {
     }
 }
 
-/// Resolve the coordinator-only gate's CALLER role: walk the socket peer's pid up its
-/// parent-pid ancestry (bounded to 32 hops — pid-reuse + cycle guard) until a pid matches
-/// a LIVE pane's harness child pid, returning that pane's role. `None` when no tracked
-/// pane owns the connection (external client / reparented dialer) → the gate refuses.
+/// PURE ancestry walk behind [`caller_pane_role`] — resolve a socket peer's role by walking
+/// its parent-pid chain (bounded to 32 hops — pid-reuse + cycle guard) until a pid matches a
+/// LIVE pane's harness child pid. `roles` = {harness child pid → role}; `parent` = the ppid
+/// lookup (prod: the `/bin/ps`-backed [`parent_pid`]; tests: an injected map). `None` when no
+/// tracked pane owns the connection (external client / reparented dialer) → the gate refuses.
+/// Within ONE walk each pid's parent is looked up AT MOST ONCE (memoized): the prod lookup
+/// shells `/bin/ps` per hop, and a cycling ancestry would otherwise re-shell it up to 32×.
+/// The `ps` MECHANISM itself is unchanged (a sysctl-based lookup is the deferred follow-up).
+#[cfg_attr(not(all(unix, target_os = "macos")), allow(dead_code))] // prod caller is macOS-only
+// Thin wrapper over the shared pure ancestry walk in `core/roles` (SSOT with the daemon). NOTE the
+// arg order differs: the shared fn is `(peer_pid, pid_roles, parent)`; this app-local order is kept
+// so existing call sites/tests are unchanged.
+fn resolve_caller_role_via_ancestry(
+    pid_roles: &HashMap<u32, Option<roles::AgentRole>>,
+    parent: impl Fn(u32) -> Option<u32>,
+    peer_pid: u32,
+) -> Option<roles::AgentRole> {
+    roles::resolve_role_from_ancestry(peer_pid, pid_roles, parent)
+}
+
+/// Resolve the coordinator-only gate's CALLER role: snapshot {harness child pid → role} for
+/// every live pane under the registry lock, then run the pure ancestry walk above with the
+/// `/bin/ps`-backed ppid lookup.
 #[cfg(all(unix, target_os = "macos"))]
 fn caller_pane_role(app: &tauri::AppHandle, peer_pid: u32) -> Option<roles::AgentRole> {
-    // Snapshot {harness child pid -> role} for every live pane under the registry lock.
     let st = app.state::<AppState>();
-    let pid_roles: Vec<(u32, Option<roles::AgentRole>)> = st.sups.with_map(|m| {
+    let pid_roles: HashMap<u32, Option<roles::AgentRole>> = st.sups.with_map(|m| {
         m.values()
             .filter_map(|sup| sup.process_id().map(|pid| (pid, sup.role)))
             .collect()
     });
-    if pid_roles.is_empty() {
-        return None;
-    }
-    let mut cur = peer_pid;
-    for _ in 0..32 {
-        if let Some((_, role)) = pid_roles.iter().find(|(pid, _)| *pid == cur) {
-            return *role;
-        }
-        match parent_pid(cur) {
-            None => break,
-            Some(p) if p == cur || p == 0 => break, // defensive: no self/zero loop
-            Some(p) => cur = p,
-        }
-    }
-    None
+    resolve_caller_role_via_ancestry(&pid_roles, parent_pid, peer_pid)
 }
 
 /// Absolute executable path of `pid` (macOS) via `proc_pidpath`. `None` on any error.
@@ -6124,7 +6586,13 @@ fn socket_handoff(app: &tauri::AppHandle, from: &str, to: &str, instruction: &st
 /// claude passes — the synthesis plus the independent two-pass conflict adversary when a run
 /// has cross-pane conflicts — so a conflict-bearing fan-in is never aborted by the read-wait.
 fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketResponse {
-    let dirp = PathBuf::from(dir);
+    // `dir` is caller-supplied over the socket and this handler WRITES `final.md` into it and
+    // reads `<id>.md` under it — confine it to an allowed Bridge run dir before any fs access so
+    // it can't become an arbitrary-write / read-base primitive (mirrors the read path's guard).
+    let dirp = match contain_in_bridge_dir(std::path::Path::new(dir)) {
+        Ok(p) => p,
+        Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, format!("{e}: {dir}")),
+    };
     // manifest is the authoritative dispatched-id set; absent ⇒ this isn't a run dir.
     let Some(ids) = read_manifest_panes(&dirp) else {
         return SocketResponse::err(
@@ -6202,7 +6670,9 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
     // Gather the dispatched per-pane prompts into the PRD (provenance, non-forgeable).
     let doc = with_planned_assignments(&dirp, doc);
     let write_path = dirp.join("final.md");
-    if let Err(e) = std::fs::write(&write_path, &doc) {
+    // Atomic: two Synthesize on the same run dir can now run concurrently (threaded accept loop,
+    // #271), so a bare write could interleave into a torn final.md.
+    if let Err(e) = write_atomic(&write_path, doc.as_bytes()) {
         return SocketResponse::err(response_code::BAD_REQUEST, format!("write final.md: {e}"));
     }
     let run_id = dirp
@@ -6330,6 +6800,107 @@ fn socket_read_output(app: &tauri::AppHandle, id: &str, max_bytes: Option<u64>) 
     .with_data(SocketData::Output { content, truncated })
 }
 
+/// The config bits the socket gate reads — a VIEW of `McpConfig` so the pure gate fn is
+/// testable without disk I/O.
+#[derive(Clone, Copy)]
+struct SocketGateCfg {
+    allow_mutations: bool,
+    send_input_enabled: bool,
+    /// #262 external CONTROL axis (visible-pane op subset; default OFF, pid-pinned).
+    allow_external_orchestrator: bool,
+    /// #262 ext external SPAWN axis (CreateWorkspace/AddPane; its OWN opt-in, default OFF).
+    allow_external_spawn: bool,
+}
+
+/// PURE capability/role gate for one socket request — `Ok(_)` = proceed to routing,
+/// `Err(resp)` = the exact structured refusal `handle_socket_request` returns. Extracted so
+/// the security-critical gate ORDER and deny codes are pinned by a table test without an
+/// AppHandle. The order is LOAD-BEARING and preserved exactly:
+///
+///   (1) `SendInput` → its OWN narrow axis `send_input_enabled` (SEND_INPUT_DISABLED),
+///       DECOUPLED from the broad `allow_mutations`: arming the Settings toggle enables
+///       ONLY send-input, never the rest of the mutation surface;
+///       `ReadOutput` → EXEMPT from the mutation gate (gap-7: it is a READ op — the
+///       honest-none fix is useless if the read needs the whole mutation surface armed);
+///       every OTHER op → `allow_mutations` (MUTATIONS_DISABLED);
+///   (2) Coordinator-only HARD gate: EVERY mutating Context-Router op (the exact
+///       `op_requires_mutations` SSOT set, so the two can never drift) may be driven ONLY
+///       by a pane whose role is Coordinator (FORBIDDEN otherwise). The caller is the
+///       socket-peer-pid → owning-pane role (NOT a self-declared wire field), so a worker
+///       pane hand-rolling a raw socket client is refused even though euid +
+///       allow_mutations both pass. Read ops (ListLive/Attach/Detach) stay role-ungated.
+///       #262 ADDITIVE OR: a NON-pane caller whose pid ancestry resolved to the pinned
+///       external binary (`ancestry_match`, kernel-reported — computed by the CALLER, false
+///       for the HTTP path) is admitted for ONLY the allowlisted op subsets — CONTROL ops
+///       under `allow_external_orchestrator`, SPAWN ops under `allow_external_spawn` (its
+///       own axis, so spawn can't ride the control opt-in). `Ok(true)` = admitted via that
+///       external path — the caller MUST audit it (`audit_external_mutation`).
+///   (3) gap-7 `ReadOutput` admission: pane CONTENT crossing the socket must NOT be
+///       euid-only (scrollback-exfil primitive) — admit a Coordinator pane OR the
+///       pid-pinned external orchestrator; fail closed. The read itself is audited in
+///       `socket_read_output` (id + byte count, never content).
+// `SocketResponse` is the shared core wire enum returned all along this socket path; boxing the
+// Err here alone would diverge from every other SocketResponse-returning fn for no real gain.
+#[allow(clippy::result_large_err)]
+fn gate_socket_request(
+    cfg: SocketGateCfg,
+    caller_role: Option<roles::AgentRole>,
+    ancestry_match: bool,
+    req: &SocketRequest,
+) -> Result<bool, SocketResponse> {
+    if matches!(req, SocketRequest::SendInput { .. }) {
+        if !cfg.send_input_enabled {
+            return Err(SocketResponse::err(
+                response_code::SEND_INPUT_DISABLED,
+                "send_input_enabled is false in mcp-config.json (arm it in Settings → agent→agent send-input)",
+            ));
+        }
+    } else if matches!(req, SocketRequest::ReadOutput { .. }) {
+        // gap-7: READ op — exempt from allow_mutations; its OWN admission is step (3).
+    } else if mutation_gate(cfg.allow_mutations).is_err() {
+        return Err(SocketResponse::err(
+            response_code::MUTATIONS_DISABLED,
+            "allow_mutations is false in mcp-config.json",
+        ));
+    }
+    let mut external_admitted = false;
+    if op_requires_mutations(req) && coordinator_gate(caller_role).is_err() {
+        let admitted = external_orchestrator_admit(
+            cfg.allow_external_orchestrator,
+            op_external_orchestrator_allowed(req),
+            ancestry_match,
+        ) || external_spawn_admit(
+            cfg.allow_external_spawn,
+            op_external_spawn_allowed(req),
+            ancestry_match,
+        );
+        if admitted {
+            external_admitted = true;
+        } else {
+            return Err(SocketResponse::err(
+                response_code::FORBIDDEN,
+                "coordinator-only: the calling pane is not an AgentRole::Coordinator",
+            ));
+        }
+    }
+    if matches!(req, SocketRequest::ReadOutput { .. }) && coordinator_gate(caller_role).is_err() {
+        let admitted = external_orchestrator_admit(
+            cfg.allow_external_orchestrator,
+            op_external_orchestrator_allowed(req),
+            ancestry_match,
+        );
+        if !admitted {
+            return Err(SocketResponse::err(
+                response_code::FORBIDDEN,
+                "read_output: caller is neither a Coordinator pane nor the pid-pinned \
+                 external orchestrator (arm allow_external_orchestrator + \
+                 external_orchestrator_path in mcp-config.json)",
+            ));
+        }
+    }
+    Ok(external_admitted)
+}
+
 /// Handle ONE already-authorized (peer euid checked) [`SocketRequest`] → a
 /// [`SocketResponse`]. Re-checks the capability gate (the app is authoritative).
 /// Routes `SendInput` through the EXISTING gated [`write_to_pane`] (inherits the D30
@@ -6343,105 +6914,44 @@ fn handle_socket_request(
     caller_role: Option<roles::AgentRole>,
     peer_pid: Option<u32>,
 ) -> SocketResponse {
-    // Capability gate (authoritative; absent/malformed config ⇒ off, fail safe). `SendInput`
-    // (agent→agent PTY prompting) has its OWN narrow axis `send_input_enabled`, DECOUPLED from the
-    // broad `allow_mutations`: arming it from the Settings toggle enables ONLY send-input, never the
-    // rest of the mutation surface (orchestrate/broadcast/delegate/spawn stay behind allow_mutations).
-    // Both are read FRESH from the file → flipping either off refuses the next call (no respawn). The
-    // coordinator HARD gate below ALSO applies to SendInput (it's in op_requires_mutations).
+    // Capability gates — extracted into the PURE `gate_socket_request` (order + deny codes
+    // pinned by the per-op table test) so the security-critical decision is unit-testable
+    // without an AppHandle. Config is read FRESH from the file per request → flipping a gate
+    // off refuses the next call (no respawn).
     let cfg = {
         let st = app.state::<AppState>();
         read_mcp_config(&st.state_root)
     };
-    if matches!(req, SocketRequest::SendInput { .. }) {
-        if !cfg.send_input_enabled {
-            return SocketResponse::err(
-                response_code::SEND_INPUT_DISABLED,
-                "send_input_enabled is false in mcp-config.json (arm it in Settings → agent→agent send-input)",
-            );
-        }
-    } else if matches!(req, SocketRequest::ReadOutput { .. }) {
-        // gap-7: the live-scrollback read is a READ op (op_requires_mutations=false) —
-        // it must work with allow_mutations OFF (the honest-none fix is useless if the
-        // read needs the whole mutation surface armed). Its OWN admission (coordinator
-        // pane OR the pid-pinned external-orchestrator gate) is enforced just below.
-    } else if mutation_gate(cfg.allow_mutations).is_err() {
-        return SocketResponse::err(
-            response_code::MUTATIONS_DISABLED,
-            "allow_mutations is false in mcp-config.json",
-        );
-    }
-    // Coordinator-only HARD gate: EVERY mutating Context-Router op (SendInput / Orchestrate
-    // / Broadcast / Handoff / Synthesize / Delegate / Focus — the exact set behind the
-    // allow_mutations gate, via the `op_requires_mutations` SSOT so the two can never drift)
-    // may be driven ONLY by a pane whose role is Coordinator. The caller is identified by the
-    // socket peer pid → owning-pane role (NOT a self-declared wire field), so a worker pane
-    // that hand-rolls a raw socket client is refused even though euid + allow_mutations both
-    // pass. The TARGET of SendInput/Handoff/Delegate (id/from/to/parent_id) is unaffected — a
-    // coordinator legitimately routes input/work TO any pane. Read ops (ListLive / Attach /
-    // Detach) stay role-ungated (euid-only). Gating the full mutating set (not just the 4
-    // broadcast/prompt ops) closes the Synthesize/Delegate input-injection + spawn bypass.
-    if op_requires_mutations(&req) && coordinator_gate(caller_role).is_err() {
-        // #262 UNBLOCK — trusted EXTERNAL orchestrator path (additive OR; coordinator panes
-        // are unaffected above). Admit a NON-pane caller for ONLY the visible-pane op subset
-        // (`op_external_orchestrator_allowed`) when (1) the operator opted in
-        // (`allow_external_orchestrator`, default OFF), (2) the op is in that subset, and
-        // (3) the caller's pid ancestry resolves to the configured authorized binary
-        // (kernel-reported, unforgeable). Delegate/Synthesize/Spawn stay refused (not in the
-        // subset) → autonomous-worker + lifecycle surface remains coordinator-only. UDS-only:
-        // the HTTP path passes peer_pid None → never admitted. Every admit is audited.
-        let ancestry_match = peer_pid
+    // Capability + role gates — extracted into the PURE `gate_socket_request` (order + deny
+    // codes pinned by the per-op table test) so the security-critical decision is
+    // unit-testable without an AppHandle. Kernel pid-ancestry is the ONE OS-dependent input:
+    // resolved HERE (lazily — only when a coordinator-gated op has a non-coordinator caller,
+    // exactly the cases the gate consults it) and passed in as a plain bool. UDS-only: the
+    // HTTP path passes peer_pid None → ancestry_match false → never admitted externally.
+    let need_ancestry = (op_requires_mutations(&req)
+        || matches!(req, SocketRequest::ReadOutput { .. }))
+        && coordinator_gate(caller_role).is_err();
+    let ancestry_match = need_ancestry
+        && peer_pid
             .map(|p| caller_is_external_orchestrator(p, cfg.external_orchestrator_path.as_deref()))
             .unwrap_or(false);
-        // Two SEPARATE external axes, both pid-pinned, both default-OFF: CONTROL of visible
-        // panes (`allow_external_orchestrator`) and CREATION of visible panes
-        // (`allow_external_spawn`). Spawn is gated on its own op-subset + flag so it can't ride
-        // the control opt-in. WHAT-validation for spawn (trusted repo, harness allowlist, count
-        // cap) happens in the CreateWorkspace/AddPane arms below — this only answers WHO.
-        let admitted = external_orchestrator_admit(
-            cfg.allow_external_orchestrator,
-            op_external_orchestrator_allowed(&req),
-            ancestry_match,
-        ) || external_spawn_admit(
-            cfg.allow_external_spawn,
-            op_external_spawn_allowed(&req),
-            ancestry_match,
-        );
-        if admitted {
-            audit_external_mutation(app, &req, peer_pid);
-        } else {
-            return SocketResponse::err(
-                response_code::FORBIDDEN,
-                "coordinator-only: the calling pane is not an AgentRole::Coordinator",
-            );
-        }
-    }
-    // gap-7 admission for the live-scrollback READ op. `op_requires_mutations` is false
-    // for ReadOutput (it mutates nothing), so the block above never sees it — but pane
-    // CONTENT crossing the socket must NOT be euid-only (that would hand every same-user
-    // process a scrollback exfil primitive). MIRROR the external-orchestrator gate
-    // exactly: admit a Coordinator pane (role from kernel peer-pid, never a wire field)
-    // OR the pid-pinned external orchestrator (`allow_external_orchestrator` +
-    // `external_orchestrator_path` ancestry match + the op allowlisted in
-    // `op_external_orchestrator_allowed`). Fail closed; the read itself is audited (id +
-    // byte count, NEVER content) in `socket_read_output`.
-    if matches!(req, SocketRequest::ReadOutput { .. }) && coordinator_gate(caller_role).is_err() {
-        let ancestry_match = peer_pid
-            .map(|p| caller_is_external_orchestrator(p, cfg.external_orchestrator_path.as_deref()))
-            .unwrap_or(false);
-        let admitted = external_orchestrator_admit(
-            cfg.allow_external_orchestrator,
-            op_external_orchestrator_allowed(&req),
-            ancestry_match,
-        );
-        if !admitted {
-            return SocketResponse::err(
-                response_code::FORBIDDEN,
-                "read_output: caller is neither a Coordinator pane nor the pid-pinned \
-                 external orchestrator (arm allow_external_orchestrator + \
-                 external_orchestrator_path in mcp-config.json)",
-            );
-        }
+    match gate_socket_request(
+        SocketGateCfg {
+            allow_mutations: cfg.allow_mutations,
+            send_input_enabled: cfg.send_input_enabled,
+            allow_external_orchestrator: cfg.allow_external_orchestrator,
+            allow_external_spawn: cfg.allow_external_spawn,
+        },
+        caller_role,
+        ancestry_match,
+        &req,
+    ) {
+        // Admitted via the #262 external path → every admit is audited (WHO passed; the
+        // WHAT-validation for spawn ops — trusted repo, harness allowlist, count cap —
+        // happens in the CreateWorkspace/AddPane arms below).
+        Ok(true) => audit_external_mutation(app, &req, peer_pid),
+        Ok(false) => {}
+        Err(deny) => return deny,
     }
     match req {
         SocketRequest::SendInput { id, text } => {
@@ -6642,6 +7152,7 @@ fn delegate_precheck(
 /// (`prototype/autonomous-workers/REVIEW-REQUEST.md`). The default build ships this gated
 /// handler + the ack contract but refuses with `DELEGATE_UNAVAILABLE` rather than spawning
 /// unreviewed workers.
+#[allow(clippy::too_many_arguments)] // mirrors the `delegate` command's wire args 1:1 (parity, not a bundle)
 fn socket_delegate(
     app: &tauri::AppHandle,
     parent_id: &str,
@@ -6659,7 +7170,7 @@ fn socket_delegate(
     let (autonomy_ceiling, cap, parent_known) = {
         let st = app.state::<AppState>();
         let autonomy_ceiling = read_mcp_config(&st.state_root).autonomy_ceiling;
-        let cap = *st.max_concurrent.lock().unwrap();
+        let cap = *st.max_concurrent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let parent_known = st.sups.contains(parent_id);
         (autonomy_ceiling, cap, parent_known)
     };
@@ -6679,7 +7190,7 @@ fn socket_delegate(
         // The controller's RAII DelegateGuard releases the slot on every exit path.
         {
             let st = app.state::<AppState>();
-            let mut slot = st.delegation_in_flight.lock().unwrap();
+            let mut slot = st.delegation_in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = slot.as_ref() {
                 return SocketResponse::err(
                     agent_teams_core::response_code::DELEGATION_IN_FLIGHT,
@@ -6905,13 +7416,35 @@ fn loops_path(state_root: &Path) -> PathBuf {
     state_sibling(state_root, "loops.json")
 }
 
+/// Serializes every read_loops→write_loops read-modify-write pair (loop_create/update/delete/
+/// set_enabled on command threads, loop_record_fire/loop_mark_terminal on the HUD scheduler tick +
+/// the detached controller — they CAN overlap, and a lost update drops a loop or a last_run
+/// stamp). Process-global (same class as `worktree_registry_lock`) because the fire/terminal
+/// writers only carry `state_root`, not AppState. Poison-recovering: loops.json is re-read whole
+/// under the lock, so a panicked holder leaves no torn in-memory state.
+fn loops_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Read the WHOLE managed loop list (empty on absent/malformed — NEVER errors, fail-soft like
 /// `read_mcp_config`). Preserves order. The read half of every read-modify-write-whole mutation.
 fn read_loops(state_root: &Path) -> Vec<LoopConfig> {
-    std::fs::read_to_string(loops_path(state_root))
-        .ok()
-        .and_then(|body| serde_json::from_str::<Vec<LoopConfig>>(&body).ok())
-        .unwrap_or_default()
+    let Ok(body) = std::fs::read_to_string(loops_path(state_root)) else {
+        return Vec::new(); // absent → empty (fine; nothing to lose)
+    };
+    // PER-ELEMENT salvage: parse the array as raw Values, then each element independently. A single
+    // schema-drifted/corrupt loop no longer collapses the WHOLE list to empty (which the write-whole
+    // mutation would then persist, erasing every OTHER saved loop). A wholly non-array file still
+    // yields empty. The write side (`write_loops`) additionally backs up the prior file so even a
+    // dropped element is recoverable.
+    match serde_json::from_str::<Vec<serde_json::Value>>(&body) {
+        Ok(vals) => vals
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<LoopConfig>(v).ok())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Write the WHOLE managed loop list back (pretty), atomically (temp + rename) so a crash mid-write
@@ -6922,10 +7455,15 @@ fn read_loops(state_root: &Path) -> Vec<LoopConfig> {
 /// array entries.
 fn write_loops(state_root: &Path, loops: &[LoopConfig]) -> Result<(), String> {
     let path = loops_path(state_root);
+    // Data-loss safety net: keep the PRIOR file as `loops.json.bak` before every overwrite. If a
+    // benign schema drift ever made `read_loops` drop an element, the mutation that follows would
+    // persist the truncation — but the `.bak` still holds the user's real prior state for recovery.
+    // Best-effort (never fails the write).
+    if path.exists() {
+        let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+    }
     let body = serde_json::to_string_pretty(loops).map_err(|e| e.to_string())?;
-    let tmp = state_sibling(state_root, "loops.json.tmp");
-    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    write_atomic(&path, body.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// The §5-P4/§6 minimum interval (in seconds) a SHIP loop may auto-fire at. Each scheduled ship
@@ -7012,6 +7550,7 @@ fn loop_create(state: tauri::State<AppState>, cfg: LoopConfig) -> Result<String,
     let ts = now_millis();
     cfg.id = id.clone();
     cfg.updated_at = ts;
+    let _g = loops_lock(); // hold across the whole read→modify→write (RMW race guard)
     let mut loops = read_loops(&state.state_root);
     // UPSERT by the stable id: same (repo, goal) → update in place (preserve the original created_at),
     // never append a duplicate row.
@@ -7052,6 +7591,7 @@ fn loop_create(state: tauri::State<AppState>, cfg: LoopConfig) -> Result<String,
 /// fields overwrite the stored ones. Bumps updated_at. Errs if the id is unknown.
 #[tauri::command]
 fn loop_update(state: tauri::State<AppState>, id: String, patch: serde_json::Value) -> Result<(), String> {
+    let _g = loops_lock(); // hold across the whole read→modify→write (RMW race guard)
     let mut loops = read_loops(&state.state_root);
     let Some(existing) = loops.iter_mut().find(|l| l.id == id) else {
         return Err(format!("LOOP_NOT_FOUND: no loop with id '{id}'"));
@@ -7100,6 +7640,7 @@ fn loop_update(state: tauri::State<AppState>, id: String, patch: serde_json::Val
 /// `loop_delete` — remove ONE loop by id (read-retain-write whole). No-op if absent (idempotent).
 #[tauri::command]
 fn loop_delete(state: tauri::State<AppState>, id: String) -> Result<(), String> {
+    let _g = loops_lock(); // hold across the whole read→retain→write (RMW race guard)
     let mut loops = read_loops(&state.state_root);
     let before = loops.len();
     loops.retain(|l| l.id != id);
@@ -7112,6 +7653,7 @@ fn loop_delete(state: tauri::State<AppState>, id: String) -> Result<(), String> 
 /// `loop_set_enabled` — pause/resume ONE loop (read-modify-write whole). Bumps updated_at.
 #[tauri::command]
 fn loop_set_enabled(state: tauri::State<AppState>, id: String, enabled: bool) -> Result<(), String> {
+    let _g = loops_lock(); // hold across the whole read→modify→write (RMW race guard)
     let mut loops = read_loops(&state.state_root);
     let Some(existing) = loops.iter_mut().find(|l| l.id == id) else {
         return Err(format!("LOOP_NOT_FOUND: no loop with id '{id}'"));
@@ -7130,6 +7672,7 @@ fn loop_set_enabled(state: tauri::State<AppState>, id: String, enabled: bool) ->
 /// prevents an overlap, and the run-history fallback recovers the last-fire on the next tick.
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live scheduler tick + Run-Now
 fn loop_record_fire(state_root: &Path, id: &str, run_id: &str, ts_ms: u64) {
+    let _g = loops_lock(); // hold across the whole read→modify→write (RMW race guard)
     let mut loops = read_loops(state_root);
     if let Some(existing) = loops.iter_mut().find(|l| l.id == id) {
         let prev_iters = existing.last_run.as_ref().map(|r| r.iters).unwrap_or(0);
@@ -7152,6 +7695,7 @@ fn loop_record_fire(state_root: &Path, id: &str, run_id: &str, ts_ms: u64) {
 /// next tick re-evaluates and either re-stops or, if the gate flipped, declines to fire).
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live scheduler driver tick
 fn loop_mark_terminal(state_root: &Path, id: &str, verdict: &str, pr_url: Option<String>, ts_ms: u64) {
+    let _g = loops_lock(); // hold across the whole read→modify→write (RMW race guard)
     let mut loops = read_loops(state_root);
     if let Some(existing) = loops.iter_mut().find(|l| l.id == id) {
         let prev_iters = existing.last_run.as_ref().map(|r| r.iters).unwrap_or(0);
@@ -7503,12 +8047,12 @@ fn cron_fires_subhourly(expr: &str) -> bool {
 /// single-flight / prior-iteration-returned — this never fires anything). Semantics by schedule:
 ///   - `Manual`            → NEVER due (no timer; Run-Now only).
 ///   - `Interval{every}`   → due when `now_ms >= last_fire_ms + every*1000`. A first-ever fire
-///                           (`last_fire_ms == None`) is immediately due. (`every` is already floored
-///                           by `normalize_loop_config`; multiply by 1000 — ts is MILLIS.)
+///     (`last_fire_ms == None`) is immediately due. (`every` is already floored
+///     by `normalize_loop_config`; multiply by 1000 — ts is MILLIS.)
 ///   - `Cron{durable}`     → durable is the launchd tier (P7) → the in-app timer NEVER fires it (false).
-///                           A non-durable cron is due when the current local minute matches AND we
-///                           have not already fired within THIS minute (`now_ms - last_fire_ms >= 60s`,
-///                           so a 1s tick storm in the matching minute fires exactly once).
+///     A non-durable cron is due when the current local minute matches AND we
+///     have not already fired within THIS minute (`now_ms - last_fire_ms >= 60s`,
+///     so a 1s tick storm in the matching minute fires exactly once).
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live scheduler tick + tests
 fn loop_is_due(schedule: &Schedule, now_ms: u64, last_fire_ms: Option<u64>) -> bool {
     match schedule {
@@ -7539,15 +8083,22 @@ fn loop_is_due(schedule: &Schedule, now_ms: u64, last_fire_ms: Option<u64>) -> b
 /// newest `delegate-runs.jsonl` record tagged with this loop_id (so a loop that fired before
 /// last_run was ever populated still computes a correct interval). None ⇒ first-ever fire (immediately
 /// due). PURE w.r.t. its inputs → unit-tested.
-#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+#[allow(dead_code)] // str-shaped twin kept for the unit tests' pinning (prod uses the _from twin)
 fn loop_last_fire_ms(cfg: &LoopConfig, runs_jsonl_body: &str) -> Option<u64> {
+    loop_last_fire_ms_from(cfg, &parse_delegate_runs(runs_jsonl_body))
+}
+
+/// Records-based twin of `loop_last_fire_ms` — the scheduler tick feeds it the shared
+/// (mtime,len)-cached parse instead of re-parsing the whole jsonl body each tick.
+#[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
+fn loop_last_fire_ms_from(cfg: &LoopConfig, records: &[DelegateRunRecord]) -> Option<u64> {
     if let Some(lr) = cfg.last_run.as_ref() {
         if lr.ts_ms > 0 {
             return Some(lr.ts_ms);
         }
     }
-    // Fall back to the newest run-history record for this loop (parse_loop_run_history is newest-first).
-    parse_loop_run_history(runs_jsonl_body, &cfg.id)
+    // Fall back to the newest run-history record for this loop (fold is newest-first).
+    fold_loop_run_history(records, &cfg.id)
         .first()
         .map(|r| r.ts_ms)
         .filter(|&ts| ts > 0)
@@ -7578,6 +8129,7 @@ fn loop_branch_key(loop_id: &str, base_sha: &str) -> String {
 ///     held_reason: `Stop(...)` → SchedulerAction::Stop(reason) (the loop is marked terminal, no
 ///     fire); `Continue` → fire the next iteration.
 ///   - `iters_done >= max_iters` → Stop(MaxIters) regardless (the hard ceiling — never unbounded).
+///
 /// `gates_ok`/`cancelled` are the WHOLE-stack-re-read-this-tick flags; a false `gates_ok` STOPs even a
 /// fresh loop (fail-closed). NEVER constructs a Pass — only STOP or FIRE; a Pass is reachable only as
 /// the controller's pure `bridge_verdict`.
@@ -7641,7 +8193,7 @@ fn resolve_loop_parent_pane(state: &AppState, workspace_id: &str, repo: &str) ->
     // what determines the run's target repo. A loop carries its OWN `repo`; we MUST pick a pane on that
     // repo, never "the first git-backed pane" (that bug ran a flywheel-verify loop against whatever else
     // happened to be open). Match a live pane whose resolved git_root == the loop's repo.
-    let meta = state.meta.lock().unwrap();
+    let meta = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if !repo.trim().is_empty() {
         let want = std::fs::canonicalize(repo).ok();
         let on_repo = meta.iter().find_map(|(id, o)| {
@@ -7741,9 +8293,7 @@ fn ensure_loop_parent_pane(app: &tauri::AppHandle, cfg: &LoopConfig) -> Result<S
 /// passed). Pure-ish (reads the jsonl) → the assembly is unit-testable via `build_loop_define`.
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by loop_iteration (delegate-live) + tests
 fn loop_define_preamble(state_root: &Path, loop_id: &str) -> String {
-    let body = std::fs::read_to_string(state_sibling(state_root, "delegate-runs.jsonl"))
-        .unwrap_or_default();
-    let history = parse_loop_run_history(&body, loop_id); // newest-first
+    let history = fold_loop_run_history(&read_delegate_runs_cached(state_root), loop_id); // newest-first
     let prior: Vec<String> = history
         .iter()
         .filter(|r| !r.held_reason.trim().is_empty())
@@ -7813,11 +8363,21 @@ fn loop_iteration(
     cfg: &LoopConfig,
     state_root: &Path,
 ) -> Result<serde_json::Value, String> {
+    // GATE (fresh-read, fail-closed — same style as the socket path): a loop iteration spawns
+    // write-capable workers, so it MUST honor the master `allow_mutations` capability gate.
+    // Previously loop_run_now/scheduler_tick reached the controller on `loop_autonomy` alone,
+    // bypassing the arm every other mutation path enforces.
+    if !read_mcp_config(state_root).allow_mutations {
+        return Err(
+            "MUTATIONS_DISABLED: allow_mutations is false in mcp-config.json — arm delegation before running a loop iteration"
+                .into(),
+        );
+    }
     // STAMP the loop id so the ship-tail run record is tagged (read in the DelegateRunRecord literal).
     // Cleared (to "") when a one-shot manual delegate run fires; set here for the loop fire.
     {
         let st = app.state::<AppState>();
-        *st.delegate_loop_id.lock().unwrap() = cfg.id.clone();
+        *st.delegate_loop_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = cfg.id.clone();
     }
     // Resolve a live parent pane in the loop's workspace (the controller branches worktrees off its
     // git_root). No live pane → refuse cleanly (cannot isolate workers).
@@ -7905,7 +8465,7 @@ fn scheduler_tick(app: &tauri::AppHandle, state_root: &Path) {
     // skip the WHOLE due-scan this tick (a fired iteration would just bounce off DELEGATION_IN_FLIGHT).
     {
         let st = app.state::<AppState>();
-        if st.delegation_in_flight.lock().unwrap().is_some() {
+        if st.delegation_in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() {
             return;
         }
     }
@@ -7920,8 +8480,9 @@ fn scheduler_tick(app: &tauri::AppHandle, state_root: &Path) {
     // mirrors the controller's closure (delegate_cancel OR autonomy<1). `gates_ok` re-reads
     // loop_autonomy (already true here) — a flip-off between now and the driver decision is caught next
     // tick; we recompute per-loop below so a mid-scan disarm can't fire a later loop.
-    let runs_body =
-        std::fs::read_to_string(state_sibling(state_root, "delegate-runs.jsonl")).unwrap_or_default();
+    // Shared (mtime,len)-cached parse — this ~1s tick no longer re-reads + re-parses the whole
+    // jsonl unless the file actually changed.
+    let runs = read_delegate_runs_cached(state_root);
     let loops = read_loops(state_root);
     for cfg in &loops {
         // ENABLED + headless (Delegate) only; Manual never auto-fires; durable Cron is the launchd tier.
@@ -7929,7 +8490,7 @@ fn scheduler_tick(app: &tauri::AppHandle, state_root: &Path) {
             continue;
         }
         // TIMING gate: is this loop DUE right now? (Interval elapsed / cron minute match / first-ever.)
-        let last_fire = loop_last_fire_ms(cfg, &runs_body);
+        let last_fire = loop_last_fire_ms_from(cfg, &runs);
         if !loop_is_due(&cfg.schedule, now_millis(), last_fire) {
             continue;
         }
@@ -7940,7 +8501,7 @@ fn scheduler_tick(app: &tauri::AppHandle, state_root: &Path) {
                 || read_mcp_config(state_root).autonomy_ceiling < 1
         };
         let gates_ok = read_mcp_config(state_root).loop_autonomy; // the scheduler's re-trigger authority
-        let history = parse_loop_run_history(&runs_body, &cfg.id); // newest-first, this loop only
+        let history = fold_loop_run_history(&runs, &cfg.id); // newest-first, this loop only
         let max_iters = cfg.stop.max_iters(); // clamped to [1, LOOP_MAX_ITERS_CEILING]
         match scheduler_decide(&history, max_iters, cancelled, gates_ok) {
             SchedulerAction::Stop(reason) => {
@@ -7988,7 +8549,7 @@ fn scheduler_tick(app: &tauri::AppHandle, state_root: &Path) {
 /// `<state_root>/delegate-runs.jsonl` when a run completes, read back by `delegate_run_history`
 /// so the History view survives app restarts (the in-memory completion card does not). Every
 /// field `#[serde(default)]` so an older/partial line still deserializes.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct DelegateRunRecord {
     run_id: String,
     #[serde(default)]
@@ -8108,12 +8669,9 @@ fn append_delegate_run_record(state_root: &Path, rec: &DelegateRunRecord) {
         let lines: Vec<&str> = body.lines().collect();
         if lines.len() > DELEGATE_RUNS_CAP {
             let kept = lines[lines.len() - DELEGATE_RUNS_CAP..].join("\n");
-            // Atomic: write a temp sibling then rename OVER the log, so a crash mid-rewrite can't
-            // leave a truncated/empty audit trail (we just restored this feature — don't lose it).
-            let tmp = state_sibling(state_root, "delegate-runs.jsonl.tmp");
-            if std::fs::write(&tmp, format!("{kept}\n")).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            // Atomic with a PER-CALL-unique temp (write_atomic) so this rewrite can't collide with a
+            // concurrent backfill_pr_url rewrite on the shared fixed tmp name.
+            let _ = write_atomic(&path, format!("{kept}\n").as_bytes());
         }
     }
 }
@@ -8151,15 +8709,81 @@ fn backfill_pr_url(state_root: &Path, run_id: &str, url: &str) {
 /// lines skipped (never errors). The human filter is the History contract: the view shows the runs
 /// YOU fired, never an autonomous agent's self-delegations. Extracted so ordering/tolerance/filter
 /// are unit-testable without a Tauri State.
+#[cfg_attr(not(test), allow(dead_code))] // str-shaped twin kept for the unit tests' pinning
 fn parse_run_history(body: &str) -> Vec<DelegateRunRecord> {
-    let mut out: Vec<DelegateRunRecord> = body
-        .lines()
+    fold_run_history(&parse_delegate_runs(body))
+}
+
+/// Parse the raw delegate-runs.jsonl body → EVERY record, oldest→newest (append order).
+/// Malformed lines skipped. The shared parse step the (mtime,len) cache stores once.
+fn parse_delegate_runs(body: &str) -> Vec<DelegateRunRecord> {
+    body.lines()
         .filter_map(|l| serde_json::from_str::<DelegateRunRecord>(l).ok())
+        .collect()
+}
+
+/// Fold parsed records → the History view shape (human-initiated, newest-first, capped).
+fn fold_run_history(records: &[DelegateRunRecord]) -> Vec<DelegateRunRecord> {
+    let mut out: Vec<DelegateRunRecord> = records
+        .iter()
         .filter(|r| r.initiator == "human") // YOUR prompts only — agent self-delegations are hidden
+        .cloned()
         .collect();
     out.reverse(); // appended oldest→newest; show newest first
     out.truncate(200);
     out
+}
+
+/// Fold parsed records → ONE loop's history (newest-first, capped, no human filter — see
+/// `parse_loop_run_history` for the contract rationale).
+fn fold_loop_run_history(records: &[DelegateRunRecord], loop_id: &str) -> Vec<DelegateRunRecord> {
+    let mut out: Vec<DelegateRunRecord> = records
+        .iter()
+        .filter(|r| !loop_id.is_empty() && r.loop_id == loop_id)
+        .cloned()
+        .collect();
+    out.reverse(); // appended oldest→newest; show newest first
+    out.truncate(200);
+    out
+}
+
+/// One cached parse of delegate-runs.jsonl: the `(mtime, len)` the parse was taken at plus the
+/// parsed records (oldest→newest, unfiltered). Shared by `delegate_run_history`,
+/// `loop_run_history`, and the ~1s `scheduler_tick` so the whole-file re-read + re-parse happens
+/// once per file CHANGE, not once per poll. Same (mtime,len)-EQUALITY discipline as
+/// `core/state-adapter::watch`'s TailEntry — clock skew / a shrunk (rotated) file both invalidate.
+struct DelegateRunsCacheEntry {
+    path: PathBuf,
+    mtime: std::time::SystemTime,
+    len: u64,
+    records: std::sync::Arc<Vec<DelegateRunRecord>>,
+}
+
+/// Read + parse delegate-runs.jsonl through the process-global (mtime,len) cache. Absent /
+/// unreadable file ⇒ empty (and the entry is dropped so a later recreate can't false-hit).
+fn read_delegate_runs_cached(state_root: &Path) -> std::sync::Arc<Vec<DelegateRunRecord>> {
+    static CACHE: std::sync::Mutex<Option<DelegateRunsCacheEntry>> = std::sync::Mutex::new(None);
+    let path = state_sibling(state_root, "delegate-runs.jsonl");
+    let mut guard = CACHE
+        .lock()
+        // poisoned = a panic while refreshing; the entry is still structurally valid (worst
+        // case one stale parse → the next file change re-reads). Recover, never propagate.
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        *guard = None;
+        return std::sync::Arc::new(Vec::new());
+    };
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    let len = meta.len();
+    if let Some(e) = guard.as_ref() {
+        if e.path == path && e.mtime == mtime && e.len == len {
+            return e.records.clone();
+        }
+    }
+    let body = std::fs::read_to_string(&path).unwrap_or_default();
+    let records = std::sync::Arc::new(parse_delegate_runs(&body));
+    *guard = Some(DelegateRunsCacheEntry { path, mtime, len, records: records.clone() });
+    records
 }
 
 /// P3 per-loop history (§3.2): parse the SAME jsonl audit log but scoped to ONE loop and WITHOUT
@@ -8168,31 +8792,26 @@ fn parse_run_history(body: &str) -> Vec<DelegateRunRecord> {
 /// show EVERY iteration of THIS loop regardless of initiator, so it filters by `loop_id` instead.
 /// NEWEST-first, capped. Pure → unit-testable without a Tauri State. Reused by the REMEMBER preamble
 /// (it reads the PRIOR iteration's `held_reason` from here) and by the Loops UI per-loop run list.
+#[cfg_attr(not(test), allow(dead_code))] // str-shaped twin kept for the unit tests' pinning
 fn parse_loop_run_history(body: &str, loop_id: &str) -> Vec<DelegateRunRecord> {
-    let mut out: Vec<DelegateRunRecord> = body
-        .lines()
-        .filter_map(|l| serde_json::from_str::<DelegateRunRecord>(l).ok())
-        .filter(|r| !loop_id.is_empty() && r.loop_id == loop_id)
-        .collect();
-    out.reverse(); // appended oldest→newest; show newest first
-    out.truncate(200);
-    out
+    fold_loop_run_history(&parse_delegate_runs(body), loop_id)
 }
 
 /// (async): disk read of the whole runs JSONL, scoped to one loop (§3.2 per-loop history view).
+/// Served from the shared (mtime,len) parse cache — a poll with an unchanged file is one stat.
 #[tauri::command(async)]
 fn loop_run_history(state: tauri::State<AppState>, loop_id: String) -> Vec<DelegateRunRecord> {
-    let body = std::fs::read_to_string(state_sibling(&state.state_root, "delegate-runs.jsonl"))
-        .unwrap_or_default();
-    parse_loop_run_history(&body, &loop_id)
+    let records = read_delegate_runs_cached(&state.state_root);
+    fold_loop_run_history(&records, &loop_id)
 }
 
-/// (async): disk read of the whole runs JSONL (grows with history).
+/// (async): disk read of the whole runs JSONL (grows with history). Served from the shared
+/// (mtime,len) parse cache — a poll with an unchanged file is one stat.
 #[tauri::command(async)]
 fn delegate_run_history(state: tauri::State<AppState>) -> Vec<DelegateRunRecord> {
     // SIBLING of state_root (survives the startup wipe) — must match append_delegate_run_record.
-    let body = std::fs::read_to_string(state_sibling(&state.state_root, "delegate-runs.jsonl")).unwrap_or_default();
-    parse_run_history(&body)
+    let records = read_delegate_runs_cached(&state.state_root);
+    fold_run_history(&records)
 }
 
 /// HEARTBEAT: bump the in-flight slot's `last_tick_ms` (and `phase`, if a non-empty progress line is
@@ -8203,7 +8822,7 @@ fn delegate_run_history(state: tauri::State<AppState>) -> Vec<DelegateRunRecord>
 #[cfg(feature = "delegate-live")]
 fn beat_in_flight(app: &tauri::AppHandle, run_id: &str, phase: &str) {
     let st = app.state::<AppState>();
-    let mut slot = st.delegation_in_flight.lock().unwrap();
+    let mut slot = st.delegation_in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // P10.3 (§5 "Phase / heartbeat — the live feed"): emit ONLY on a coarse phase CHANGE, not on
     // every 1.2s beat. `say_back` lines are free-form, so classify each to one of the schema phase
     // words and compare against the PRIOR message's class (`f.phase` before we overwrite it). A no-op
@@ -8229,7 +8848,7 @@ fn beat_in_flight(app: &tauri::AppHandle, run_id: &str, phase: &str) {
     }
     drop(slot); // release the in-flight lock before the (fire-and-forget) emit
     if let Some(p) = phase_change {
-        let loop_id = st.delegate_loop_id.lock().unwrap().clone();
+        let loop_id = st.delegate_loop_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         insforge_emit::emit_phase(&st.state_root, run_id, &loop_id, p);
     }
 }
@@ -8268,7 +8887,7 @@ fn classify_run_phase(line: &str) -> &'static str {
 /// `refused`/`detail` explanation.
 #[tauri::command]
 fn delegate_force_clear_in_flight(state: tauri::State<AppState>) -> serde_json::Value {
-    let mut slot = state.delegation_in_flight.lock().unwrap();
+    let mut slot = state.delegation_in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match slot.as_ref() {
         None => serde_json::json!({ "cleared": serde_json::Value::Null, "detail": "nothing in flight" }),
         Some(f) => {
@@ -8297,12 +8916,13 @@ fn delegate_force_clear_in_flight(state: tauri::State<AppState>) -> serde_json::
 /// in THIS crate's Cargo.toml, so the webview shows/disables controls with no conditional frontend
 /// compilation. `in_flight`/`active` let the UI show a live run (phase + elapsed) and detect a stuck
 /// lock. REPORTS only — never flips a gate. `read_mcp_config` fails SAFE (absent ⇒ all-OFF).
-#[tauri::command]
+/// (async): reads mcp-config.json from disk — keep the 1s HUD poll off the main thread.
+#[tauri::command(async)]
 fn delegate_gate_status(state: tauri::State<AppState>) -> serde_json::Value {
     let cfg = read_mcp_config(&state.state_root);
     // HUD heartbeat: the live run's phase + elapsed + staleness (stuck-lock detection). `null` when idle.
     let active = {
-        let slot = state.delegation_in_flight.lock().unwrap();
+        let slot = state.delegation_in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         slot.as_ref().map(|f| {
             let now = now_millis();
             let idle_ms = now.saturating_sub(f.last_tick_ms);
@@ -8333,6 +8953,9 @@ fn delegate_gate_status(state: tauri::State<AppState>) -> serde_json::Value {
         // paints the toggle from this. Note: tool PRESENCE is a separate spawn-time axis — on a build
         // without the coordinator phase-b sidecar, this can read armed while no pane can actually send.
         "send_input_enabled": cfg.send_input_enabled,
+        // P4 LOOP scheduler auto-fire authority — surfaced so the frontend can render the REAL
+        // ship-mode gate set (additive field; older frontends ignore it).
+        "loop_autonomy": cfg.loop_autonomy,
     })
 }
 
@@ -8346,6 +8969,7 @@ fn delegate_gate_status(state: tauri::State<AppState>) -> serde_json::Value {
 /// button path. `socket_delegate` then applies the autonomy + depth/goal/parent gates, and a
 /// non-`delegate-live` build returns `DELEGATE_UNAVAILABLE`. The full triple gate is preserved.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri command: the args ARE the frontend invoke() contract
 fn delegate(
     app: tauri::AppHandle,
     parent_id: String,
@@ -8426,12 +9050,13 @@ fn delegate_stop(state: tauri::State<AppState>) -> Result<(), String> {
 /// that gate has blast radius beyond delegation, so it stays file-only by design in this slice.
 #[tauri::command]
 fn delegate_set_autonomy(state: tauri::State<AppState>, ceiling: u8) -> Result<(), String> {
-    let mut cfg: McpConfig = read_mcp_config(&state.state_root);
+    let mut cfg: McpConfig = read_mcp_config_checked(&state.state_root)
+        .map_err(|e| format!("refusing to write mcp-config.json: it is present but malformed ({e}); fix or remove it so the write can't wipe your gates"))?;
     cfg.autonomy_ceiling = ceiling;
     let path = mcp_config_path(&state.state_root)
         .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
     let body = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    write_atomic(&path, body.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -8451,6 +9076,80 @@ fn delegate_trust_repo(state: tauri::State<AppState>, path: String) -> Result<bo
 #[tauri::command]
 fn delegate_is_repo_trusted(state: tauri::State<AppState>, path: String) -> bool {
     is_trusted_repo(&trusted_repos_path(&state.state_root), Path::new(&path))
+}
+
+/// The trusted-repo allowlist, for the Settings list view (canonical paths, dedup'd).
+#[tauri::command]
+fn list_trusted_repos(state: tauri::State<AppState>) -> Vec<String> {
+    read_trusted_repos(&trusted_repos_path(&state.state_root))
+}
+
+/// Remove a repo from the allowlist (Settings "Remove" button). Only reduces trust → no confirm
+/// gate. Returns true if a line was removed, false if it wasn't in the list.
+#[tauri::command]
+fn untrust_repo_cmd(state: tauri::State<AppState>, path: String) -> Result<bool, String> {
+    if path.trim().is_empty() {
+        return Err("empty repo path".into());
+    }
+    untrust_repo(&trusted_repos_path(&state.state_root), Path::new(&path)).map_err(|e| e.to_string())
+}
+
+/// Add a repo to the allowlist from Settings. Requires the path to be an existing directory that is
+/// (or is inside) a git work-tree — arming a bogus path is a no-op footgun, and arming a non-repo
+/// grants nothing. Escalates privilege (workers may run its build/tests), so the UI still confirms
+/// before calling this. Returns the canonical path that was armed.
+#[tauri::command]
+fn trust_repo_cmd(state: tauri::State<AppState>, path: String) -> Result<String, String> {
+    let canon = validate_trust_repo_path(&path)?;
+    trust_repo(&trusted_repos_path(&state.state_root), &canon);
+    Ok(canon.to_string_lossy().into_owned())
+}
+
+/// Validate a Settings "Add trusted repo" path: non-empty, canonicalizes to an existing directory
+/// that is (or is inside) a git work-tree. Canonicalize BEFORE the checks so a symlink can only arm
+/// its real git target, and the fully-resolved path is what gets stored (matching the controller's
+/// `git_root` check). Pure over the filesystem + git → unit-testable. Returns the canonical path.
+fn validate_trust_repo_path(raw: &str) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("empty repo path".into());
+    }
+    let canon =
+        std::fs::canonicalize(Path::new(raw)).map_err(|_| format!("path does not exist: {raw}"))?;
+    if !canon.is_dir() {
+        return Err(format!("not a directory: {raw}"));
+    }
+    let inside_git = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&canon)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false);
+    if !inside_git {
+        return Err(format!("not a git repository: {raw}"));
+    }
+    Ok(canon)
+}
+
+/// Absolute paths of the two config files the Settings UI can reveal/copy: the mcp-config.json gate
+/// file and the trusted-repos.txt allowlist. Lets the user open them in Finder without hunting.
+#[tauri::command]
+fn config_file_locations(state: tauri::State<AppState>) -> ConfigFileLocations {
+    ConfigFileLocations {
+        mcp_config: mcp_config_path(&state.state_root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        trusted_repos: trusted_repos_path(&state.state_root)
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ConfigFileLocations {
+    mcp_config: String,
+    trusted_repos: String,
 }
 
 // ─────────────────── P3 §3.9-A — pre-flight repo-map (DEFINE enrichment) ───────────────────
@@ -8875,7 +9574,7 @@ impl Drop for DelegateGuard {
             {
                 // Drop the persistent worktree-registry entry recorded at spawn, under the RMW lock so
                 // a concurrent human do_spawn append isn't clobbered. Idempotent.
-                let _g = st.worktree_registry_lock.lock().unwrap();
+                let _g = st.worktree_registry_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 registry_remove(&st.worktree_registry, wid);
             }
             let _ = std::fs::remove_dir_all(st.state_root.join(wid));
@@ -8885,7 +9584,7 @@ impl Drop for DelegateGuard {
             );
         }
         {
-            let mut slot = st.delegation_in_flight.lock().unwrap();
+            let mut slot = st.delegation_in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if slot.as_ref().map(|f| f.run_id.as_str()) == Some(self.run_id.as_str()) {
                 *slot = None;
                 // Clear the one-shot cancel flag ONLY when this guard owns the in-flight slot (P1
@@ -9126,10 +9825,14 @@ fn default_max_concurrent() -> usize {
 }
 
 /// Count OCCUPIED concurrency slots among the live panes, for the delegate budget gate. A
-/// slot is "free" ONLY when its pane reports a SETTLED idle/done state — and only Claude/
-/// Cursor panes emit the hook events that produce that state. State-blind harnesses
-/// (codex/commandcode/opencode/bash), fresh spawns with no event yet, and working/waiting
-/// panes are all conservatively OCCUPIED, so the budget can never oversubscribe the hard cap
+/// slot is "free" ONLY when its pane reports a SETTLED idle/done state. Turn-end matrix
+/// today (pinned by core/harness's `state_blind` test): Claude/Cursor emit real lifecycle
+/// hooks; codex reaches `done` via its notify override and opencode via its auto-loaded
+/// plugin; commandcode and cline are the STATE-BLIND ones (no turn-end signal — they read
+/// Working forever), and bash never enters the agent state machine. State-blind panes,
+/// fresh spawns with no event
+/// yet, and working/waiting panes are all conservatively OCCUPIED, so the budget can never
+/// oversubscribe the hard cap
 /// (an idle multi-pane workspace stops eating the WHOLE budget, but a busy one still can't
 /// exceed the ceiling). `live_ids` = the registry keys (PTY panes); `queue` = `compute_queue`.
 /// This is the P2 fix for "a 4-pane workspace + cap 3 = budget 0" without weakening the bound.
@@ -9442,7 +10145,7 @@ fn delegate_controller(
     // <repo>/bridge/<run_id>. A parent with no git repo (bare folder) can't isolate workers.
     let repo = {
         let st = app.state::<AppState>();
-        let m = st.meta.lock().unwrap();
+        let m = st.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         m.get(parent_id)
             .and_then(|o| o.as_ref())
             .map(|(git_root, _wt)| git_root.to_string_lossy().to_string())
@@ -9571,7 +10274,7 @@ fn delegate_controller(
     // stamp ("" for a one-shot manual run → NULL loop_id). Fail-soft, default-OFF, write-only.
     {
         let st = app.state::<AppState>();
-        let loop_id = st.delegate_loop_id.lock().unwrap().clone();
+        let loop_id = st.delegate_loop_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         insforge_emit::insert_run(&st.state_root, run_id, &loop_id, &repo, goal);
     }
 
@@ -9585,7 +10288,7 @@ fn delegate_controller(
         let st = app.state::<AppState>();
         let live: std::collections::HashSet<String> =
             st.sups.live_ids().into_iter().collect();
-        let cap = *st.max_concurrent.lock().unwrap();
+        let cap = *st.max_concurrent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let queue = compute_queue(&st.state_root, Some(&live));
         let occupied = occupied_slots(&live, &queue);
         (workers as usize).min(cap.saturating_sub(occupied))
@@ -9635,18 +10338,11 @@ fn delegate_controller(
         let c = read_mcp_config(&st.state_root);
         (c.flywheel_apply, c.flywheel_ship, c.flywheel_remediate)
     };
-    // opencode is GATED to report-only: it escaped the worktree sandbox (committed onto the parent
-    // repo's `main`, polluting it + collapsing the PR-gate diff → no PR), and the `--dir` isolation
-    // fix is not yet live-verified to confine its writes (supervisor::effective_write_mode). Downgrade
-    // here so the WHOLE tail (commit/fold/test/PR) runs report-only for an opencode run, and tell the
-    // operator why. ship is moot without write, but gate it too for clarity.
-    let write_mode = {
-        let eff = supervisor::effective_write_mode(harness, write_mode);
-        if write_mode && !eff {
-            say_back("[delegate] opencode write-mode is gated to report-only pending --dir isolation verify — running report-only (no commit / no PR)");
-        }
-        eff
-    };
+    // NOTE: the old opencode report-only DOWNGRADE lived here (opencode once escaped the
+    // worktree sandbox; its write-mode was force-gated off). `core/harness`'s
+    // `effective_write_mode` is a PASSTHROUGH now (the `--dir` isolation shipped + verified),
+    // so the branch was dead code and has been removed — every harness honors the requested
+    // write mode. ship is moot without write, so it is gated on write_mode.
     let ship_mode = ship_mode && write_mode;
     // BRANCH-BASE GATE: the auto-PR always targets `main`. If the workspace HEAD is AHEAD of main
     // (a feature branch), folding + PR'ing to main would re-propose the whole branch delta as a
@@ -9709,6 +10405,11 @@ fn delegate_controller(
         }
         let wrapped = prepend_repo_map(&repo_map, &delegate_wrap_task(&d.task, &dir, &d.id, write_mode));
         let log_path = PathBuf::from(&dir).join(format!("{}.log", d.id));
+        // pgid capture for the orphan-reap (registry `pgid` field): RunContext spawns the worker
+        // as its process-group LEADER (`process_group(0)` ⇒ pgid == pid) but exposes no pid
+        // accessor, so the exec shim below writes its own `$$` — preserved across `exec` — here.
+        let pid_path = PathBuf::from(&dir).join(format!("{}.pid", d.id));
+        let pid_path_for_closure = pid_path.clone();
         let run_dir_for_closure = PathBuf::from(&dir);
         // Reproduce spawn_headless_worker's Command build EXACTLY (per-harness invocation + the §9.2
         // push-denial env), AGAINST the real worktree cwd. RunContext sets cwd/PATH/stdio/process-
@@ -9730,14 +10431,24 @@ fn delegate_controller(
             // built against the real worktree cwd (opencode's `--dir <cwd>` bakes here). `--add-dir
             // <run_dir>` via extra_dirs, exactly as before.
             let spec = supervisor::worker_spawn(harness, model_ref, write_mode, &[run_dir_for_closure.clone()], wt_cwd);
-            let mut cmd = std::process::Command::new(&spec.program);
+            // exec SHIM for pgid capture: `sh -c 'echo "$$" > "$0"; exec "$@"' <pidfile>
+            // <program> <args…>` — the shell writes its pid (== the group-leader pgid after
+            // RunContext's `process_group(0)`, and `exec` PRESERVES the pid) to `<run_dir>/<id>.pid`,
+            // then becomes the real harness. The script is a CONSTANT (the pidfile path travels as
+            // `$0`, an argument — never interpolated), stdin/argv/env pass through `exec` untouched,
+            // and RunContext's trailing positional prompt lands as the last member of `"$@"` exactly
+            // as before. Same `/bin/sh -c exec` wrapper the cursor pane injection already relies on.
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(r#"echo "$$" > "$0"; exec "$@""#)
+                .arg(&pid_path_for_closure)
+                .arg(&spec.program);
             cmd.args(&spec.args);
-            if !spec.prompt_via_stdin {
-                // `--` ends option parsing BEFORE RunContext appends the trailing positional prompt (a
-                // task that begins with `-`/`--` would otherwise be misparsed as a flag by the
-                // commander.js/clap non-claude CLIs → no task). claude (prompt_via_stdin) is unaffected.
-                cmd.arg("--");
-            }
+            // NOTE: the `--`/leading-dash-prompt decision is now OWNED by RunContext::spawn_worker,
+            // gated on `end_of_options_supported` (below). We no longer blind-append `--` here — that
+            // over-emitted it to CLIs whose `--` support is unverified (commandcode ends in `-p`,
+            // cursor splits argv), which was itself a latent spawn-break. spawn_worker adds `--` only
+            // for a `-`-leading prompt on a harness that supports it, else rejects the prompt.
             // §9.2 structural push-denial — applied VERBATIM (ssh/askpass forced false + synthetic
             // identity + the GITHUB_TOKEN/GH_TOKEN/SSH_AUTH_SOCK scrub). PATH is owned by RunContext.
             let (git_sets, git_removes) = supervisor::worker_git_deny_env();
@@ -9747,17 +10458,24 @@ fn delegate_controller(
             for k in git_removes {
                 cmd.env_remove(k);
             }
-            flywheel::worker::WorkerSpec { cmd, prompt_via_stdin: spec.prompt_via_stdin }
+            flywheel::worker::WorkerSpec {
+                cmd,
+                prompt_via_stdin: spec.prompt_via_stdin,
+                end_of_options_supported: supervisor::supports_end_of_options(harness),
+            }
         };
         match ctx.spawn_worker(&d.id, build, Some(&wrapped), Some(log_path.clone())) {
             Ok(()) => {
                 // PERSISTENT on-disk registry (P1 review Q4/Q5): RunContext's Drop reclaims the worktree
                 // on a NORMAL exit, but an ABNORMAL exit (SIGKILL/power-loss) needs the startup
                 // `sweep_orphan_worktrees` to find it. git_root == repo (the resolved git toplevel).
+                // The recorded pgid (from the exec shim's pidfile) lets the sweep ALSO reap a worker
+                // process the dead app orphaned, not just its worktree.
                 if let Some(root) = ctx.worktree_of(&d.id) {
+                    let pgid = read_worker_pidfile(&pid_path);
                     let st = app.state::<AppState>();
-                    let _g = st.worktree_registry_lock.lock().unwrap();
-                    registry_add(&st.worktree_registry, &d.id, Path::new(&repo), root);
+                    let _g = st.worktree_registry_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    registry_add(&st.worktree_registry, &d.id, Path::new(&repo), root, pgid);
                 }
                 dispatched_ids.push(d.id.clone());
                 // The guard owns app-only teardown (retired event + state-dir + registry_remove); it
@@ -9794,7 +10512,7 @@ fn delegate_controller(
     // dispatched worker (the per-worker timeline). Fail-soft, default-OFF, write-only.
     {
         let st = app.state::<AppState>();
-        let loop_id = st.delegate_loop_id.lock().unwrap().clone();
+        let loop_id = st.delegate_loop_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         // Compact {id,task} list (the orchestrator's disjoint decompose) for the dashboard.
         let decompose: Vec<serde_json::Value> = mapping
             .tasks
@@ -10041,6 +10759,7 @@ enum TestSuite {
 ///      ONE auto pytest suite, run the way the repo itself runs it (`uv.lock` → `uv run
 ///      pytest`, else `python3 -m pytest`).
 ///   4. else empty → run_authoritative_tests reports Unverified (NEVER a silent Pass).
+///
 /// Pure (FS reads only) → unit-testable against a temp dir.
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
 fn resolve_test_suites(target: &std::path::Path) -> (Vec<TestSuite>, Vec<String>) {
@@ -10757,7 +11476,7 @@ fn flywheel_tail(
                     // delegate/flywheel run (no loop_id) keeps the per-run `agent-teams/bridge-integ-<run>`
                     // branch (re-pressing opens a NEW PR, as before). The loop_id was stamped into
                     // `delegate_loop_id` by loop_iteration before the controller spawned ("" otherwise).
-                    let loop_id_for_branch = app.state::<AppState>().delegate_loop_id.lock().unwrap().clone();
+                    let loop_id_for_branch = app.state::<AppState>().delegate_loop_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                     let branch = if loop_id_for_branch.is_empty() {
                         format!("agent-teams/bridge-integ-{}", sanitize_run_label(run_id))
                     } else {
@@ -10848,7 +11567,7 @@ fn flywheel_tail(
                     .state::<AppState>()
                     .delegate_loop_id
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone(),
                 // P3 REMEMBER: a compact NON-AUTHORITATIVE held reason the next iteration's DEFINE
                 // preamble reads back so the loop converges. Empty on a Pass/advisory. Never re-trusted
@@ -11110,15 +11829,22 @@ fn delegate_synthesize(
 ) -> Result<DelegateResult, String> {
     let manifest_ids = read_manifest_panes(dirp).ok_or("no manifest in run dir")?;
     let mut docs: Vec<(String, String)> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
     for id in &manifest_ids {
-        if let Ok(body) = std::fs::read_to_string(dirp.join(format!("{id}.md"))) {
-            if !body.trim().is_empty() {
-                docs.push((id.clone(), body));
-            }
+        match std::fs::read_to_string(dirp.join(format!("{id}.md"))) {
+            Ok(body) if !body.trim().is_empty() => docs.push((id.clone(), body)),
+            _ => missing.push(id.clone()),
         }
     }
     if docs.is_empty() {
         return Err("no worker outputs to synthesize (all timed out / empty)".into());
+    }
+    // A manifest id with a missing/empty report used to be silently DROPPED — the synthesizer
+    // + verdict never saw the absence (a deadline-killed/dead worker was laundered out of the
+    // run). Inject a synthetic report per missing id so synthesis adjudicates the absence; its
+    // truth row is still gathered from the real worktree (`ctx.worktree_of`) below.
+    for id in &missing {
+        docs.push((id.clone(), missing_report_doc(id)));
     }
     // Resolve each worker's worktree from the owning `RunContext` (NOT `state.meta` — a headless
     // delegate worker is NOT a PTY Supervisor, so it never lands in meta; RunContext owns its
@@ -11307,6 +12033,34 @@ fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::Uni
 /// failure is NON-FATAL — logged; reads keep working app-independently. One bad
 /// connection can never kill the listener (each is contained in `serve_socket_conn`).
 #[cfg(unix)]
+/// Connect-probe: true iff a live listener is currently accepting on the Unix-domain socket
+/// at `path`. A local `connect` is effectively instant — `Ok` means a peer is bound and
+/// accepting; `Err` (ECONNREFUSED / missing) means the path is stale or absent. Used so a
+/// second app instance never unlinks a first instance's LIVE socket (the multi-instance
+/// collision: clobbering the first's socket file strands it on an orphaned, unreachable inode).
+#[cfg(unix)]
+fn socket_has_live_peer(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// Single-instance guard: take a non-blocking exclusive `flock` on an `instance.lock` file that
+/// is a SIBLING of `state_root` (so it survives the startup wipe and is never itself wiped).
+/// Returns `Some(file)` when acquired — the caller MUST keep the handle alive for the process
+/// lifetime (dropping it releases the lock). Returns `None` when another live instance already
+/// holds it (two apps sharing one `state_root`). The lock keys on the `state_root` path, so the
+/// isolated-dev sandbox (nested state dir) never false-collides with prod, and a clean relaunch
+/// after quit re-acquires immediately (the OS frees the lock when the prior process exits).
+#[cfg(unix)]
+fn acquire_instance_lock(state_root: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let path = state_sibling(state_root, "instance.lock");
+    // truncate(false): the fd exists ONLY to `flock`; we never write bytes, so nothing to clobber.
+    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path).ok()?;
+    // LOCK_EX | LOCK_NB: fail fast (EWOULDBLOCK) rather than block if another fd holds it.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 { Some(file) } else { None }
+}
+
 fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -11315,6 +12069,16 @@ fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) 
         eprintln!("[agent-teams] mcp socket: no parent for state_root — listener disabled");
         return;
     };
+    // Connect-probe BEFORE unlinking: if another live instance is already accepting here,
+    // unlinking its socket would strand that peer on an orphaned inode (the multi-instance
+    // collision bug). Leave mutations disabled for THIS instance; reads don't use the socket.
+    if socket_has_live_peer(&path) {
+        eprintln!(
+            "[agent-teams] mcp socket: another instance is live at {} — mutations disabled for this instance (reads unaffected)",
+            path.display()
+        );
+        return;
+    }
     // Remove a stale socket left by a prior run (bind fails on an existing path).
     let _ = std::fs::remove_file(&path);
     let listener = match UnixListener::bind(&path) {
@@ -11334,15 +12098,63 @@ fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) 
     eprintln!("[agent-teams] mcp socket listening at {}", path.display());
 
     std::thread::spawn(move || {
+        // CONCURRENT accept: each connection is served on its OWN thread, bounded to
+        // MAX_SOCKET_CONNS in flight. The old serial loop meant ONE long op (Synthesize's
+        // 780s budget) starved every other pane's 5s-timeout dial — every concurrent MCP
+        // tool call from other panes timed out for the duration. Beyond the bound the
+        // connection gets an immediate structured BUSY (not a silent hang), so a stuck
+        // long op can never pile up unbounded threads either.
+        const MAX_SOCKET_CONNS: usize = 16;
+        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for conn in listener.incoming() {
             match conn {
-                Ok(stream) => serve_socket_conn(&app, stream),
+                Ok(stream) => {
+                    use std::sync::atomic::Ordering;
+                    // claim a slot; over the cap → refuse loud + drop the connection.
+                    if in_flight.fetch_add(1, Ordering::SeqCst) >= MAX_SOCKET_CONNS {
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        write_busy_response(&stream);
+                        continue;
+                    }
+                    let app2 = app.clone();
+                    let slots = in_flight.clone();
+                    std::thread::spawn(move || {
+                        // RAII slot release — runs even if serve_socket_conn's read path
+                        // panics (its handler panics are already caught internally).
+                        struct Slot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                        impl Drop for Slot {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                        let _slot = Slot(slots);
+                        serve_socket_conn(&app2, stream);
+                    });
+                }
                 Err(e) => {
                     eprintln!("[agent-teams] mcp socket: accept error: {e} (continuing)");
                 }
             }
         }
     });
+}
+
+/// Immediate structured refusal for a connection over the in-flight cap. Best-effort,
+/// short write timeout — never blocks the accept loop.
+#[cfg(unix)]
+fn write_busy_response(stream: &std::os::unix::net::UnixStream) {
+    use std::io::Write;
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    let resp = SocketResponse::err(
+        response_code::BUSY,
+        "socket at max concurrent connections — retry shortly",
+    );
+    if let Ok(mut out) = serde_json::to_string(&resp) {
+        out.push('\n');
+        let mut s = stream;
+        let _ = s.write_all(out.as_bytes());
+        let _ = s.flush();
+    }
 }
 // ════════════════ 06-02 phase-b socket seam [END] ════════════════
 
@@ -11375,6 +12187,7 @@ fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) 
 const HTTP_TOKEN_BYTES: usize = 32;
 /// Cap the request body so a connected caller can't grow app memory unbounded. Mirrors
 /// the UDS listener's 64 KiB request cap.
+#[cfg(all(unix, any(feature = "phase-b-http", test)))] // used only by the HTTP gate + its tests
 const HTTP_MAX_BODY_BYTES: u64 = 64 * 1024;
 
 /// Write `bytes` as lowercase hex to `path`, creating the file `0600` ATOMICALLY (the
@@ -11477,7 +12290,7 @@ fn read_http_token(state_root: &std::path::Path) -> std::io::Result<String> {
 /// `handle_socket_request`. Returns the `Response` to send. Every branch yields a
 /// response (the caller always responds → the connection never hangs). NOTHING touches
 /// the body before the Bearer check passes.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "phase-b-http"))]
 fn serve_http_request(
     app: &tauri::AppHandle,
     req: &mut tiny_http::Request,
@@ -11573,10 +12386,16 @@ fn serve_http_request(
 /// terminal response that NEVER runs `handle_socket_request` (no pane write). Extracted as a
 /// pure fn so the H2 non-bypass guarantees (AC-4, AC-10) are unit-testable without an
 /// `AppHandle`/`tiny_http::Request`.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "phase-b-http", test)))]
 enum HttpGateDecision {
-    /// A terminal HTTP error (405/403/413/400/401), executes nothing.
-    Reject { status: u16, body: &'static str },
+    /// A terminal HTTP error (405/403/413/400/401), executes nothing. `body` is read only by
+    /// `serve_http_request` (the HTTP server); in a no-`phase-b-http` test build the classify
+    /// unit tests assert on `status` alone, so the field is legitimately unread there.
+    Reject {
+        status: u16,
+        #[cfg_attr(not(feature = "phase-b-http"), allow(dead_code))]
+        body: &'static str,
+    },
     /// The verify-before-send identity proof: a 200 JSON `{"ok":true,"mac":...}` body.
     ChallengeProof(String),
     /// Passed every gate (incl. Bearer) AND parsed as a SocketRequest — dispatch to the
@@ -11590,7 +12409,7 @@ enum HttpGateDecision {
 /// a VALID 64-hex nonce earns a MAC answer. EVERYTHING else — an unparseable body, ANY
 /// SocketRequest mutation variant, OR an identity_challenge with a MALFORMED nonce — falls
 /// through to the Bearer gate on the already-buffered body BEFORE any handler runs.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "phase-b-http", test)))]
 #[allow(clippy::too_many_arguments)]
 fn classify_http_request(
     method_is_post: bool,
@@ -11680,7 +12499,7 @@ fn classify_http_request(
 /// ensure the token exists (0600), bind, publish the chosen port to a sibling file +
 /// AppState, then serve. Bind failure is NON-FATAL (logged; reads/UDS unaffected). Each
 /// request error is contained to that request — one bad request never kills the listener.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "phase-b-http"))]
 fn spawn_http_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
     // Bind gate: do NOTHING unless http_enabled. Default install ⇒ no listener.
     if !read_mcp_config(&state_root).http_enabled {
@@ -11725,7 +12544,7 @@ fn spawn_http_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
     // (discovery, mirroring socket_path). Best-effort on the file.
     {
         let st = app.state::<AppState>();
-        *st.http_port.lock().unwrap() = Some(bound_port);
+        *st.http_port.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bound_port);
     }
     if let Some(port_path) = http_port_path(&state_root) {
         if let Err(e) = std::fs::write(&port_path, bound_port.to_string()) {
@@ -11858,6 +12677,7 @@ fn resolve_whisper_bin() -> Result<PathBuf, String> {
 /// 3. Dev fallback — PREFER the committed `binaries/agent-teams-mcp-<triple>`
 ///    prebuilt (ALWAYS present in the tree), then a fresher local
 ///    `target/{release,debug}/agent-teams-mcp` if one exists (a `cargo build`).
+///
 /// If nothing resolves, return the (possibly-absent) `current_exe`-adjacent path
 /// as a best-effort last resort — the supervisor degrades gracefully on a miss.
 fn resolve_sidecar_bin() -> PathBuf {
@@ -11896,9 +12716,11 @@ fn resolve_sidecar_bin() -> PathBuf {
 /// Resolve the phase-b (mutation) sidecar handed ONLY to Coordinator-role panes — the
 /// capability half of the coordinator-only broadcast gate. Precedence mirrors
 /// [`resolve_sidecar_bin`] but targets a SEPARATE `agent-teams-mcp-coordinator` binary:
-/// 1. `AGENT_TEAMS_MCP_COORDINATOR_BIN` override (dev/tests); 2. the bundled
-/// `agent-teams-mcp-coordinator` beside the running app; 3. dev fallback — a local
-/// `target/{release,debug}/agent-teams-mcp` (a `--features phase-b-mutations` build).
+/// 1. `AGENT_TEAMS_MCP_COORDINATOR_BIN` override (dev/tests).
+/// 2. The bundled `agent-teams-mcp-coordinator` beside the running app.
+/// 3. Dev fallback — a local `target/{release,debug}/agent-teams-mcp` (a
+///    `--features phase-b-mutations` build).
+///
 /// If NONE resolve, fall back to [`resolve_sidecar_bin`] (read-only) so a coordinator
 /// pane on a build that never bundled the mutation binary simply CANNOT broadcast —
 /// fail SAFE: never a silent grant, never a spawn failure.
@@ -11968,11 +12790,13 @@ fn wav_spec_for(channels: u16, sample_rate: u32, is_float: bool, bits: u16) -> h
 /// NEVER panics (mirrors the 05-01 notification auth-degrade); the frontend disables
 /// PTT + toasts, and typed replies keep working (AC-4). Idempotent-ish: a second
 /// start while one is in flight returns an error rather than leaking a thread.
-#[tauri::command]
+/// (async): blocks up to 15s on `ready_rx.recv_timeout` waiting for the mic/TCC
+/// prompt — run on the async runtime, never the main thread.
+#[tauri::command(async)]
 fn start_dictation(state: tauri::State<AppState>) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     {
-        let g = state.dictation.lock().unwrap();
+        let g = state.dictation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if g.is_some() {
             return Err("dictation already in progress".into());
         }
@@ -12113,7 +12937,15 @@ fn start_dictation(state: tauri::State<AppState>) -> Result<(), String> {
     // generous timeout so a slow first-time TCC prompt doesn't false-fail.
     match ready_rx.recv_timeout(std::time::Duration::from_secs(15)) {
         Ok(Ok(())) => {
-            *state.dictation.lock().unwrap() = Some(Dictation { stop, handle, raw_wav });
+            let mut slot = state.dictation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Stop any prior in-flight capture before overwriting the slot — otherwise the previous
+            // thread (which holds its OWN stop-flag Arc) parks in its 50ms poll loop forever, holding
+            // the mic stream open (a double-start without an intervening stop_dictation leaks it).
+            if let Some(prev) = slot.take() {
+                prev.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = prev.handle.join();
+            }
+            *slot = Some(Dictation { stop, handle, raw_wav });
             Ok(())
         }
         Ok(Err(e)) => {
@@ -12134,13 +12966,15 @@ fn start_dictation(state: tauri::State<AppState>) -> Result<(), String> {
 /// the stream + finalizes the raw WAV), then shell `afconvert` to produce the 16 kHz
 /// mono s16le WAV whisper wants. Returns the converted WAV path. Typed Err (never
 /// panics) if no capture was in flight or any step fails.
-#[tauri::command]
+/// (async): joins the capture thread and blocks on the `afconvert` subprocess — run
+/// on the async runtime, never the main thread.
+#[tauri::command(async)]
 fn stop_dictation(state: tauri::State<AppState>) -> Result<String, String> {
     use std::sync::atomic::Ordering;
     let d = state
         .dictation
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take()
         .ok_or("no dictation in progress")?;
     d.stop.store(true, Ordering::Relaxed);
@@ -12170,12 +13004,24 @@ fn stop_dictation(state: tauri::State<AppState>) -> Result<String, String> {
 /// sidecar with a kill-timeout (reuses `run_capture_cmd`, D43) → trimmed transcript.
 /// File-only: the sidecar never opens the mic, so it needs NO TCC. Typed Err (never
 /// panics) if the sidecar/model can't be resolved or the run fails.
-#[tauri::command]
+/// (async): blocks on the whisper sidecar subprocess (≤60s kill-ceiling) — run on the
+/// async runtime, never the main thread.
+#[tauri::command(async)]
 fn transcribe(app: tauri::AppHandle, wav_path: String) -> Result<String, String> {
+    // Guard: a flag-like path (leading `-`) would be parsed by whisper-cli as an
+    // option, not a file. Require an existing, non-flag path (the sole legitimate
+    // caller passes the dictation WAV we just wrote).
+    if wav_path.starts_with('-') {
+        return Err("invalid wav path (leading '-')".into());
+    }
+    let wav = std::path::Path::new(&wav_path);
+    if !wav.is_file() {
+        return Err(format!("wav path does not exist: {wav_path}"));
+    }
     let bin = resolve_whisper_bin()?;
     let model = resolve_whisper_model(&app)?;
     let mut cmd = std::process::Command::new(&bin);
-    cmd.args(whisper_args(&model, std::path::Path::new(&wav_path)));
+    cmd.args(whisper_args(&model, wav));
     // 60s ceiling: tiny.en on a short PTT clip is sub-second warm; this only guards a
     // wedged process, it is not the expected latency.
     let out = run_capture_cmd(cmd, std::time::Duration::from_secs(60))?;
@@ -12283,9 +13129,40 @@ pub fn run() {
             // are kept; run before the state-dir wipe (the registry is a sibling,
             // so the wipe spares it).
             sweep_orphan_worktrees(&worktree_registry);
+            // Per-pane cline homes carry OAuth-token copies; sessions don't survive
+            // restart (D7), so every home from a prior run is stale — sweep them all.
+            let swept_cline = supervisor::sweep_stale_cline_homes(&state_root, |_| false);
+            if swept_cline > 0 {
+                eprintln!("[agent-teams] swept {swept_cline} stale cline home(s)");
+            }
+            // Single-instance guard (multi-instance collision fix): take an exclusive flock on
+            // an `instance.lock` sibling BEFORE the destructive wipe. If ANOTHER live app already
+            // holds it, two instances are sharing this state_root — do NOT wipe (that would nuke
+            // the running instance's live queue/state out from under it). Held for the process
+            // lifetime via the intentional forget below (freed by the OS on exit, so a clean
+            // relaunch re-acquires). Keyed on state_root, so the isolated-dev sandbox never
+            // false-collides with prod.
+            #[cfg(unix)]
+            let instance_lock = acquire_instance_lock(&state_root);
+            #[cfg(unix)]
+            let single_instance = instance_lock.is_some();
+            #[cfg(not(unix))]
+            let single_instance = true;
             // within-session only (D7): clear stale per-workspace event files from
-            // prior runs so the queue reflects only sessions live in THIS process.
-            let _ = std::fs::remove_dir_all(&state_root);
+            // prior runs so the queue reflects only sessions live in THIS process. SKIP on a
+            // detected second instance so we don't clobber the first instance's state.
+            if single_instance {
+                let _ = std::fs::remove_dir_all(&state_root);
+            } else {
+                eprintln!(
+                    "[agent-teams] another instance holds {} — preserving state_root (skipping startup wipe)",
+                    state_sibling(&state_root, "instance.lock").display()
+                );
+            }
+            // Hold the single-instance lock for the whole process lifetime (intentional fd
+            // leak — the OS releases it on exit, which is exactly the singleton's lifetime).
+            #[cfg(unix)]
+            std::mem::forget(instance_lock);
             // hooks_dir needs the app handle (to find bundled resources), so build
             // and register state here rather than before the builder.
             let hooks_dir = resolve_hooks_dir(app);
@@ -12304,7 +13181,7 @@ pub fn run() {
             let state_root_socket = state_root.clone();
             // clone for the 06-02 Phase-B HTTP listener thread (computed like the
             // socket one; the bind is gated on http_enabled inside the spawn).
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "phase-b-http"))]
             let state_root_http = state_root.clone();
             // (Re)initialize the live registry for THIS app instance (Phase A→B seam,
             // D37): stamp our pid + an EMPTY workspace set, which CLEARS any stale
@@ -12340,6 +13217,8 @@ pub fn run() {
                 worktree_registry_lock: Mutex::new(()),
                 // 05-04: no capture in flight at launch (push-to-talk fills this).
                 dictation: Mutex::new(None),
+                // per-pane write serializer: filled lazily on first write to each pane.
+                pane_write_locks: Mutex::new(HashMap::new()),
                 // 06-02 Phase-B HTTP: no listener bound yet (filled by
                 // spawn_http_listener iff http_enabled).
                 http_port: Mutex::new(None),
@@ -12370,8 +13249,9 @@ pub fn run() {
             // handle_socket_request. Returns early unless http_enabled (the BIND gate);
             // binds 127.0.0.1:0 only; Bearer + Host/Origin gated. Non-fatal on any
             // failure (UDS/reads unaffected). DOUBLE GATE: even when bound, mutating ops
-            // still pass allow_mutations inside the handler.
-            #[cfg(unix)]
+            // still pass allow_mutations inside the handler. Compiled ONLY under the
+            // `phase-b-http` feature (default builds ship no HTTP server).
+            #[cfg(all(unix, feature = "phase-b-http"))]
             spawn_http_listener(app.handle().clone(), state_root_http);
 
             // OS-global ⌘⇧J: raise the window + tell the frontend to jump to the
@@ -12467,7 +13347,7 @@ pub fn run() {
                         // spawn path (`spawn_workspace`, which already unions `daemon_panes`);
                         // otherwise the tick UNDERCOUNTS working daemon panes and `admit_pending`
                         // can breach `max_concurrent` (D33). INERT when OFF (daemon_panes empty).
-                        live.extend(st.daemon_panes.lock().unwrap().iter().cloned());
+                        live.extend(st.daemon_panes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned());
                         live
                     };
                     let rows = compute_queue(&state_root_timer, Some(&live));
@@ -12502,7 +13382,7 @@ pub fn run() {
                     // A spawn error drops that pending entry (logged), never blocks.
                     {
                         let st = timer_handle.state::<AppState>();
-                        let max = *st.max_concurrent.lock().unwrap();
+                        let max = *st.max_concurrent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         // Derive the working count from the `rows` THIS tick already
                         // computed (perf-2026-06-10): `compute_queue(_, Some(&live))`
                         // is the same full state scan `working_count` would redo,
@@ -12514,7 +13394,7 @@ pub fn run() {
                         let _ = admit_pending(
                             wc,
                             max,
-                            || st.pending.lock().unwrap().pop_front(),
+                            || st.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop_front(),
                             |ps: &PendingSpawn| {
                                 let r = do_spawn(st.inner(), ps);
                                 match &r {
@@ -12613,6 +13493,10 @@ pub fn run() {
             delegate_set_autonomy,
             delegate_trust_repo,
             delegate_is_repo_trusted,
+            list_trusted_repos,
+            untrust_repo_cmd,
+            trust_repo_cmd,
+            config_file_locations,
             send_input,
             set_pane_roles,
             resize_pty,
@@ -12670,12 +13554,37 @@ pub fn run() {
             #[cfg(unix)]
             mcp_http_reveal_token
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app_handle, event| {
+            // App-quit orphan reap: the delegate controller runs on a DETACHED thread, so a
+            // quit kills it before `RunContext::Drop` can SIGKILL its worker process groups —
+            // the headless workers survived the app and kept burning tokens. On ExitRequested:
+            // flip the shared kill-switch (a controller that gets a beat still aborts cleanly),
+            // then reap every registry-recorded worker pgid (existence + start-time verified —
+            // pid reuse never kills an innocent process; a finished run's group is a no-op).
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                let st = app_handle.state::<AppState>();
+                st.delegate_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _g = st
+                    .worktree_registry_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Ok(content) = std::fs::read_to_string(&st.worktree_registry) {
+                    for line in content.lines().filter(|l| !l.trim().is_empty()) {
+                        if let Ok(e) = serde_json::from_str::<WtEntry>(line) {
+                            if let Some(pgid) = e.pgid {
+                                kill_recorded_worker_group(pgid, e.started_ms);
+                            }
+                        }
+                    }
+                }
+            }
+        });
 }
 
 /// One Phase-14 task projected for the alt-view board.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, Clone)]
 struct McpTaskRow {
     id: String,
     title: String,
@@ -12684,25 +13593,87 @@ struct McpTaskRow {
     created_at: u64,
 }
 
+/// `(mtime, len)` stat key for the mcp-tasks cache. `None` = file absent/unreadable —
+/// distinct from any real stat so create-after-absent invalidates. EQUALITY-checked
+/// (never ordered) like the `core/state-adapter::watch` TailEntry, so truncation/rotation
+/// and clock skew all invalidate.
+type FileStatKey = Option<(std::time::SystemTime, u64)>;
+
+fn file_stat_key(path: &Path) -> FileStatKey {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len()))
+}
+
+/// Cache for `list_mcp_tasks` (the ~1s board poll): the parsed transition log keyed by the
+/// log file's (mtime,len), plus the fully folded board rows keyed by (log key, store key).
+/// A full hit is two stats + a Vec clone; a store-only change re-folds but does NOT re-parse
+/// the (much larger) transition log; a log change re-parses once.
+struct McpTasksCache {
+    log_path: PathBuf,
+    log_key: FileStatKey,
+    log: Vec<agent_teams_task::Transition>,
+    store_path: PathBuf,
+    store_key: FileStatKey,
+    rows: Vec<McpTaskRow>,
+}
+
 /// Read-only projection of the Phase-14 task model (MCP task log/store) for the
 /// board. Folds the append-only transition log ONCE — operator-store tasks (with
 /// their folded lifecycle) ∪ log-only agent-created tasks, the store winning on id
 /// overlap — mirroring `agent-teams-mcp::list_views`. Never mutates.
 ///
-/// PERF: this is the full-log read flagged by the filed task "core/task read_*: no
-/// tail-cache". Acceptable here — the log is cap-bounded and the frontend only polls
-/// this while the board overlay is open; a tail-cache is the follow-up, not this slice.
-#[tauri::command]
+/// PERF: served through a process-global (mtime,len)-keyed cache (`McpTasksCache`) so the
+/// 1s board poll costs two stats when nothing changed — the whole-log re-parse and the
+/// O(tasks×transitions) refold only run when the log/store file actually changes.
+/// (async): disk reads (stat + possible whole-file parse) — off the main thread.
+#[tauri::command(async)]
 fn list_mcp_tasks(state: tauri::State<AppState>) -> Vec<McpTaskRow> {
     use agent_teams_task::{
         current_lifecycle, genesis_title, log_task_ids, read_tasks, read_transitions,
         tasks_log_path, tasks_path,
     };
+    static CACHE: std::sync::Mutex<Option<McpTasksCache>> = std::sync::Mutex::new(None);
     let root = state.state_root.as_path();
-    let log = tasks_log_path(root)
-        .map(|p| read_transitions(&p))
-        .unwrap_or_default();
-    let store = tasks_path(root).map(|p| read_tasks(&p)).unwrap_or_default();
+    let log_path = tasks_log_path(root).unwrap_or_default();
+    let store_path = tasks_path(root).unwrap_or_default();
+    let log_key = file_stat_key(&log_path);
+    let store_key = file_stat_key(&store_path);
+
+    let mut guard = CACHE
+        .lock()
+        // poisoned = a panic mid-refresh; the entry is still a valid (path,key,parse) triple —
+        // worst case one stale board render until the next file change. Recover, don't propagate.
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // FULL hit: both files unchanged → the folded rows are current, no parse, no refold.
+    if let Some(c) = guard.as_ref() {
+        if c.log_path == log_path
+            && c.store_path == store_path
+            && c.log_key == log_key
+            && c.store_key == store_key
+        {
+            return c.rows.clone();
+        }
+    }
+
+    // Log parse: reuse the cached transitions when ONLY the store changed.
+    let log: Vec<agent_teams_task::Transition> = match guard.as_ref() {
+        Some(c) if c.log_path == log_path && c.log_key == log_key && log_key.is_some() => {
+            c.log.clone()
+        }
+        _ => {
+            if log_path.as_os_str().is_empty() {
+                Vec::new()
+            } else {
+                read_transitions(&log_path)
+            }
+        }
+    };
+    let store = if store_path.as_os_str().is_empty() {
+        Vec::new()
+    } else {
+        read_tasks(&store_path)
+    };
     let store_ids: std::collections::BTreeSet<&str> = store.iter().map(|t| t.id.as_str()).collect();
     let mut out: Vec<McpTaskRow> = store
         .iter()
@@ -12730,6 +13701,14 @@ fn list_mcp_tasks(state: tauri::State<AppState>) -> Vec<McpTaskRow> {
             id,
         });
     }
+    *guard = Some(McpTasksCache {
+        log_path,
+        log_key,
+        log,
+        store_path,
+        store_key,
+        rows: out.clone(),
+    });
     out
 }
 
@@ -12782,12 +13761,8 @@ struct CreateAgentPayload {
 /// failure or a duplicate id (`AlreadyExists`). NEVER spawns a Supervisor or
 /// PTY — this is a pure data write.
 ///
-/// # Registration note (steward)
-///
-/// This function body is complete but the command is NOT yet registered in
-/// `generate_handler![]` and the `agent-teams-agent` dep is NOT yet in
-/// `app/src-tauri/Cargo.toml` — both are returned in `steward_registrations`
-/// for the Wave-A fold.
+/// Registered in `generate_handler![]` (see `create_agent,` in the handler list) with the
+/// `agent-teams-agent` dep wired in `app/src-tauri/Cargo.toml` — the Wave-A steward fold landed.
 #[tauri::command]
 fn create_agent(
     state: tauri::State<AppState>,
@@ -13049,7 +14024,8 @@ fn list_tasks_kanban(state: tauri::State<AppState>) -> Vec<TaskRow> {
 /// view. Pure read-only: re-projects the note set on every call (no durable graph
 /// file, same as `build_graph` in `core/memory`). Returns an empty graph when the
 /// notes dir does not yet exist rather than erroring.
-#[tauri::command]
+/// (async): re-reads + re-projects the whole notes dir from disk on every call.
+#[tauri::command(async)]
 fn memory_graph(state: tauri::State<AppState>) -> agent_teams_memory::MemoryGraph {
     use agent_teams_memory::{build_graph, list_notes, memory_root, repo_dir, repo_key_for};
 
@@ -13087,6 +14063,9 @@ fn column_display_ord(col: &agent_teams_task::Column) -> u8 {
         Column::Doing => 1,
         Column::Review => 2,
         Column::Done => 3,
+        // A future/unknown wire column (serde(other) fallback) sorts to the front like Backlog
+        // rather than dropping the card — matches the "never silently lose a task" data-integrity goal.
+        Column::Unknown => 0,
     }
 }
 
@@ -13336,7 +14315,7 @@ mod task_kanban_tests {
         // Expected: midpoint(0, 10) = 5.
         let dest_orders: Vec<(i64, &str)> = vec![(0, "A"), (10, "B")];
         let before_id = Some("B");
-        let pos = dest_orders.iter().position(|(_, id)| Some(*id) == before_id.as_deref());
+        let pos = dest_orders.iter().position(|(_, id)| Some(*id) == before_id);
         let new_order = match pos {
             Some(0) => dest_orders[0].0 - 1,
             Some(i) => {
@@ -13476,6 +14455,19 @@ mod diff_viewer_tests {
         assert!(contain_in_bridge_readable(&run.join("integration.json")).is_ok());
         assert!(contain_in_bridge_readable(&base.join("secret.md")).is_err());
         assert!(contain_in_bridge_readable(std::path::Path::new("/etc/hosts")).is_err());
+
+        // Deep-review item 17 (defense-in-depth layer on read_text_file): even a
+        // bridge-shaped path must ALSO sit under a KNOWN root.
+        let file = run.join("final.md").canonicalize().unwrap();
+        assert!(
+            path_under_known_root(&file, &[base.join("myrepo")]),
+            "under a registered repo root → allowed"
+        );
+        assert!(
+            !path_under_known_root(&file, &[base.join("other-repo")]),
+            "not under any known root → refused"
+        );
+        assert!(!path_under_known_root(&file, &[]), "no roots → refused");
 
         std::fs::remove_dir_all(&base).ok();
     }
@@ -13674,12 +14666,14 @@ mod worker_log_pump_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    /// Run the pump on a thread, returning (sender, collected-batches, join).
-    fn pump_harness() -> (
+    /// (sender, collected-batches, join) — the pump harness triple.
+    type PumpHarness = (
         std::sync::mpsc::Sender<String>,
         Arc<Mutex<Vec<Vec<String>>>>,
         std::thread::JoinHandle<()>,
-    ) {
+    );
+    /// Run the pump on a thread, returning (sender, collected-batches, join).
+    fn pump_harness() -> PumpHarness {
         let (tx, rx) = channel::<String>();
         let batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = batches.clone();
@@ -14310,10 +15304,10 @@ mod integration_tests {
         let reg = std::env::temp_dir().join(format!("at-regtest-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&reg);
         let p = Path::new("/r");
-        registry_add(&reg, "a", p, Path::new("/r/.w/a"));
-        registry_add(&reg, "b", p, Path::new("/r/.w/b"));
+        registry_add(&reg, "a", p, Path::new("/r/.w/a"), None);
+        registry_add(&reg, "b", p, Path::new("/r/.w/b"), None);
         registry_remove(&reg, "a"); // rewrite — must leave a trailing newline
-        registry_add(&reg, "c", p, Path::new("/r/.w/c")); // blind append — must NOT concatenate
+        registry_add(&reg, "c", p, Path::new("/r/.w/c"), None); // blind append — must NOT concatenate
         let content = std::fs::read_to_string(&reg).unwrap();
         let ids: Vec<String> = content
             .lines()
@@ -14332,7 +15326,7 @@ mod integration_tests {
         registry_remove(&reg, "b");
         registry_remove(&reg, "c");
         assert_eq!(std::fs::read_to_string(&reg).unwrap(), "");
-        registry_add(&reg, "d", p, Path::new("/r/.w/d"));
+        registry_add(&reg, "d", p, Path::new("/r/.w/d"), None);
         let content = std::fs::read_to_string(&reg).unwrap();
         assert_eq!(serde_json::from_str::<WtEntry>(content.trim()).unwrap().id, "d");
         let _ = std::fs::remove_file(&reg);
@@ -14361,6 +15355,161 @@ mod integration_tests {
         let other = base.join("other");
         std::fs::create_dir_all(&other).unwrap();
         assert!(!is_trusted_repo(&allow, &other), "a different repo stays unarmed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Settings list/remove: list reflects arms, untrust removes only the named repo (idempotent).
+    #[test]
+    fn trusted_repo_list_and_untrust() {
+        let base = std::env::temp_dir().join(format!("at-untrust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let allow = base.join("trusted-repos.txt");
+        let a = base.join("a");
+        let b = base.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        assert!(read_trusted_repos(&allow).is_empty(), "empty when no file");
+        trust_repo(&allow, &a);
+        trust_repo(&allow, &b);
+        let listed = read_trusted_repos(&allow);
+        assert_eq!(listed.len(), 2, "both repos listed");
+        assert!(listed.iter().any(|p| p.ends_with("/a")));
+        assert!(listed.iter().any(|p| p.ends_with("/b")));
+
+        assert!(untrust_repo(&allow, &a).unwrap(), "removed a");
+        let after = read_trusted_repos(&allow);
+        assert_eq!(after.len(), 1, "only b remains");
+        assert!(after[0].ends_with("/b"));
+        assert!(!is_trusted_repo(&allow, &a), "a no longer trusted");
+        assert!(is_trusted_repo(&allow, &b), "b still trusted");
+
+        assert!(!untrust_repo(&allow, &a).unwrap(), "removing an absent repo is a no-op");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #274 Settings "Add trusted repo" validation: existing git work-tree accepted; a plain dir,
+    // a file, and a missing path all rejected (arming a non-repo grants nothing a worker can use).
+    #[test]
+    fn validate_trust_repo_path_requires_existing_git_worktree() {
+        let base = std::env::temp_dir().join(format!("at-vtrp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(validate_trust_repo_path("").is_err(), "empty rejected");
+        assert!(validate_trust_repo_path("   ").is_err(), "whitespace rejected");
+        let missing = base.join("nope");
+        assert!(validate_trust_repo_path(missing.to_str().unwrap()).is_err(), "missing path rejected");
+
+        let plain = base.join("plaindir");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(validate_trust_repo_path(plain.to_str().unwrap()).is_err(), "non-git dir rejected");
+
+        let file = base.join("f.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(validate_trust_repo_path(file.to_str().unwrap()).is_err(), "file rejected");
+
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ok = std::process::Command::new("git").arg("-C").arg(&repo).arg("init").arg("-q").status();
+        if ok.map(|s| s.success()).unwrap_or(false) {
+            let got = validate_trust_repo_path(repo.to_str().unwrap());
+            assert!(got.is_ok(), "git work-tree accepted, got {got:?}");
+            // canonical path returned (symlink/.. resolved)
+            assert_eq!(got.unwrap(), std::fs::canonicalize(&repo).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // write_atomic replaces the file via temp+rename, so a reader never sees a torn file.
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp() {
+        let base = std::env::temp_dir().join(format!("at-wa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("cfg.json");
+        write_atomic(&path, b"first").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        write_atomic(&path, b"second-longer-content").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second-longer-content");
+        // no stray temp sibling left behind
+        let strays: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "no .tmp left, found {strays:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // A5: registry_rewrite is atomic (temp+rename, no torn file) and keeps the load-bearing
+    // trailing newline; an empty rewrite leaves an empty file and no stray temp.
+    #[test]
+    fn registry_rewrite_is_atomic_and_newline_terminated() {
+        let base = std::env::temp_dir().join(format!("at-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let reg = base.join("worktrees.jsonl");
+        registry_rewrite(&reg, &["a".to_string(), "b".to_string()]);
+        assert_eq!(std::fs::read_to_string(&reg).unwrap(), "a\nb\n");
+        registry_rewrite(&reg, &[]);
+        assert_eq!(std::fs::read_to_string(&reg).unwrap(), "", "empty rewrite → empty file");
+        let strays: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "no .tmp left, found {strays:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // A5: the single-instance flock creates its `instance.lock` sibling, acquires on a free
+    // state_root, and — because dropping the handle closes the fd and the OS frees the lock —
+    // a clean relaunch re-acquires. These are the deterministic parts of the guard.
+    //
+    // NOTE: the cross-process guarantee (a 2nd LIVE instance is refused) is the flock's
+    // OS-level property and is verified operationally (the dual-instance GUI check). It is
+    // deliberately NOT asserted here: two `flock(LOCK_EX|LOCK_NB)` calls from two fds in the
+    // SAME process are not reliably mutually-exclusive across platforms (macOS granted the
+    // second ~1/8 of the time under parallel test load), so an in-process contention assert
+    // is flaky. Production always contends across separate processes, where flock is reliable.
+    #[cfg(unix)]
+    #[test]
+    fn acquire_instance_lock_creates_and_re_acquires() {
+        let base = std::env::temp_dir().join(format!("at-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let state_root = base.join("state");
+        let first = acquire_instance_lock(&state_root);
+        assert!(first.is_some(), "acquire on a free state_root succeeds");
+        assert!(
+            state_sibling(&state_root, "instance.lock").exists(),
+            "the lockfile is created as a sibling of state_root (survives the wipe)"
+        );
+        drop(first); // closes the fd → OS releases the flock
+        let again = acquire_instance_lock(&state_root);
+        assert!(again.is_some(), "re-acquire after release succeeds (clean relaunch)");
+        drop(again);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // A5: the socket connect-probe distinguishes a LIVE listener (do-not-unlink) from a stale
+    // socket file left by a dead instance (safe to unlink+bind) — the multi-instance guard that
+    // stops a 2nd app clobbering a 1st app's live socket onto an orphaned inode.
+    #[cfg(unix)]
+    #[test]
+    fn socket_probe_detects_live_and_stale() {
+        use std::os::unix::net::UnixListener;
+        let base = std::env::temp_dir().join(format!("at-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("probe.sock");
+        assert!(!socket_has_live_peer(&path), "absent socket has no live peer");
+        let listener = UnixListener::bind(&path).unwrap();
+        assert!(socket_has_live_peer(&path), "bound listener is a live peer");
+        drop(listener); // closes the listener but leaves the socket FILE (the stale-inode case)
+        assert!(!socket_has_live_peer(&path), "closed listener → stale, not a live peer");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -14834,7 +15983,7 @@ mod integration_tests {
         std::fs::create_dir_all(&run2).unwrap();
         let out2 = synthesize_core(
             &docs,
-            &vec![clean_truth("p1")],
+            &[clean_truth("p1")],
             RepoTarget { git_root: root2.clone(), integ_target: None, refreshed_fold: None },
             SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: true, retry_inadequate: true, review_on: false, crap_on: false },
             &fake_synth,
@@ -14920,7 +16069,7 @@ mod integration_tests {
         std::fs::create_dir_all(&run_refold).unwrap();
         let out_refold = synthesize_core(
             &docs,
-            &vec![clean_truth("p1")],
+            &[clean_truth("p1")],
             RepoTarget { git_root: root.clone(), integ_target: None, refreshed_fold: Some(refreshed.clone()) },
             SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: false, retry_inadequate: true, review_on: false, crap_on: false },
             &fake_synth,
@@ -14937,7 +16086,7 @@ mod integration_tests {
         std::fs::create_dir_all(&run_norefold).unwrap();
         let out_norefold = synthesize_core(
             &docs,
-            &vec![clean_truth("p1")],
+            &[clean_truth("p1")],
             RepoTarget { git_root: root.clone(), integ_target: None, refreshed_fold: None },
             SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: false, retry_inadequate: true, review_on: false, crap_on: false },
             &fake_synth,
@@ -15064,6 +16213,36 @@ mod integration_tests {
         assert!(!wt_parent.join("bridge-integ-2026-01-01-000000").exists(), "prior run's integ swept");
         assert!(!wt_parent.join("bridge-integ-2026-02-02-111111").exists(), "another run's integ swept");
         assert!(wt_parent.join("ws-p0").exists(), "ordinary pane worktree untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_exempts_integ_worktree_referenced_by_recent_run_marker() {
+        // item 15: a bridge-integ-* tree still referenced by a RECENT (< ship TTL) run's
+        // integration.json is an un-shipped run's assembled tree — the sweep must keep it.
+        // An unreferenced sibling is still reclaimed in the same pass.
+        let root = fixture();
+        for id in ["bridge-integ-referenced", "bridge-integ-orphaned"] {
+            let wt = supervisor::add_worktree(&root, id).expect("add_worktree");
+            assert!(wt.root.exists());
+        }
+        let wt_parent = root.join(".agent-teams-worktrees");
+        let run_dir = root.join("bridge").join("run-live");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let body = serde_json::json!({
+            "worktree": wt_parent.join("bridge-integ-referenced").to_string_lossy()
+        })
+        .to_string();
+        std::fs::write(integration_marker_path(&run_dir), body).unwrap(); // fresh mtime < TTL
+        gc_stale_integrations(&root);
+        assert!(
+            wt_parent.join("bridge-integ-referenced").exists(),
+            "referenced-by-recent-marker integ tree kept"
+        );
+        assert!(
+            !wt_parent.join("bridge-integ-orphaned").exists(),
+            "unreferenced integ tree still swept"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -15662,6 +16841,42 @@ mod synth_timeout_tests {
             read_manifest_panes(&dir_with("mixed", Some(r#"{"panes":["a",2,"b"]}"#))),
             Some(vec!["a".to_string(), "b".to_string()])
         );
+        // SECURITY: ids failing validate_spawn_id (path separators / `..` / abs paths) are
+        // DROPPED so a consumer's `join("{id}.md")` can never escape the run dir. A legit pane
+        // id (`ws1x0-p0`) survives; the traversal ids do not.
+        assert_eq!(
+            read_manifest_panes(&dir_with(
+                "traversal",
+                Some(r#"{"panes":["ws1x0-p0","../../etc/passwd","/abs/secret",".hidden","a/b"]}"#)
+            )),
+            Some(vec!["ws1x0-p0".to_string()])
+        );
+    }
+
+    // SECURITY: the Synthesize run-dir confinement. Accepts a `<repo>/bridge/<run>` dir whose
+    // run seg is its own sanitize_run_label; rejects a dir outside any bridge base and a
+    // `..`-traversal that resolves outside. (The App-Support base is covered implicitly; here
+    // we assert the repo-shape allow + the reject paths that matter.)
+    #[test]
+    fn contain_in_bridge_dir_confines_synthesize_run_dir() {
+        let base = fresh_dir("cbd");
+        // Legit: <base>/bridge/<run>
+        let ok = base.join("bridge").join("2026-06-27-101010");
+        std::fs::create_dir_all(&ok).unwrap();
+        assert!(contain_in_bridge_dir(&ok).is_ok(), "legit <repo>/bridge/<run> must pass");
+        // Reject: a directory NOT under any bridge/ dir.
+        let outside = base.join("not-bridge").join("run");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(contain_in_bridge_dir(&outside).is_err(), "non-bridge dir must be refused");
+        // Reject: parent is `bridge` but a `..` escapes on canonicalize (resolves to base, whose
+        // parent is not `bridge`).
+        let escape = ok.join("..").join("..");
+        assert!(
+            contain_in_bridge_dir(&escape).is_err(),
+            "a `..` that climbs out of bridge/<run> must be refused"
+        );
+        // Reject: a non-existent dir (canonicalize fails → not accessible).
+        assert!(contain_in_bridge_dir(&base.join("bridge").join("nope")).is_err());
     }
 
 
@@ -16093,13 +17308,20 @@ mod socket_seam_tests {
     #[test]
     fn split_submit_only_for_paste_coalescing_harnesses() {
         // Every interactive agent TUI coalesces a glued submit \r → needs it as a SEPARATE
-        // PTY write. Only bash (raw shell, ICRNL maps CR→LF) submits on the single concat write.
-        assert!(harness_needs_split_submit(Harness::Codex));
-        assert!(harness_needs_split_submit(Harness::CommandCode));
-        assert!(harness_needs_split_submit(Harness::Cursor));
-        assert!(harness_needs_split_submit(Harness::Claude)); // 06-06: v2.1.181 coalesces glued \r
-        assert!(harness_needs_split_submit(Harness::OpenCode)); // 06-08: joined (long-paste coalesce)
-        assert!(!harness_needs_split_submit(Harness::Bash));
+        // PTY write. Only bash (raw shell, ICRNL maps CR→LF) submits on the single concat
+        // write. EXHAUSTIVE over `Harness::all()` (the cline lesson: the old per-variant
+        // list silently omitted a newly added harness — this can't) with the invariant
+        // `needs_split_submit == (wire != "bash")`.
+        for h in Harness::all() {
+            let expect = h.descriptor().wire != "bash";
+            assert_eq!(
+                harness_needs_split_submit(h),
+                expect,
+                "harness {:?} (wire {}) split-submit expectation",
+                h,
+                h.descriptor().wire
+            );
+        }
     }
 
     #[test]
@@ -16702,27 +17924,328 @@ mod socket_seam_tests {
     #[test]
     fn context_router_ops_are_subject_to_the_same_capability_gate() {
         // AC-4: the 06-03 ops are rejected exactly as 06-02's are when mutations are
-        // off. `handle_socket_request` checks `mutation_gate(allow)` ONCE at the top,
-        // BEFORE matching the op — so Orchestrate/Broadcast/Handoff inherit the gate
-        // identically to SendInput/Focus. Confirm the SAFE default (absent config) is
-        // off, so any of these ops is denied with MUTATIONS_DISABLED before routing.
+        // off. FIXED (deep-review item 20): the old version built the op list into an
+        // unused `let _gated` array and asserted only `mutation_gate` in isolation —
+        // nothing proved the ops actually route through the gate. Now each op is fed
+        // through the REAL extracted `gate_socket_request` (the exact fn
+        // `handle_socket_request` calls first) under the SAFE default config
+        // (mutations-off) and the deny code is asserted per-op.
         let tmp = std::env::temp_dir().join(format!("at-router-cfg-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let state_root = tmp.join("state");
         let _ = std::fs::create_dir_all(&state_root);
-        let allow = read_mcp_config(&state_root).allow_mutations;
-        assert!(!allow, "default config must be mutations-off");
-        assert!(
-            mutation_gate(allow).is_err(),
-            "with mutations off, the gate denies — Orchestrate/Broadcast/Handoff never route"
-        );
-        // The ops the gate guards (documented so the reviewer sees the gated surface).
-        let _gated = [
+        let cfg_file = read_mcp_config(&state_root);
+        assert!(!cfg_file.allow_mutations, "default config must be mutations-off");
+        let cfg = SocketGateCfg {
+            allow_mutations: cfg_file.allow_mutations,
+            send_input_enabled: cfg_file.send_input_enabled,
+            allow_external_orchestrator: cfg_file.allow_external_orchestrator,
+            allow_external_spawn: cfg_file.allow_external_spawn,
+        };
+        let gated = [
             SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None },
             SocketRequest::Broadcast { text: "x".into() },
             SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "go".into() },
+            SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() },
+            SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 },
+            SocketRequest::Focus { id: "w".into() },
         ];
+        for req in &gated {
+            // Even a Coordinator caller is denied when mutations are off — the capability
+            // gate comes FIRST, the role gate second.
+            let deny = gate_socket_request(cfg, Some(roles::AgentRole::Coordinator), false, req)
+                .expect_err("mutations-off must deny");
+            assert_eq!(deny.code, response_code::MUTATIONS_DISABLED, "{req:?}");
+        }
+        // SendInput is on its OWN axis: with send_input_enabled ALSO off (the default),
+        // it denies with its dedicated code, never MUTATIONS_DISABLED.
+        let deny = gate_socket_request(
+            cfg,
+            Some(roles::AgentRole::Coordinator),
+            false,
+            &SocketRequest::SendInput { id: "w".into(), text: "y".into() },
+        )
+        .expect_err("send-input-off must deny");
+        assert_eq!(deny.code, response_code::SEND_INPUT_DISABLED);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Deep-review item 19: the FULL gate table — for EVERY `SocketRequest` op, which gate
+    /// denies it under each (send_input_enabled × allow_mutations × caller_role) combo, in
+    /// the exact deny-code vocabulary. Pins the load-bearing gate ORDER:
+    /// SEND_INPUT_DISABLED / MUTATIONS_DISABLED fire BEFORE the coordinator FORBIDDEN.
+    #[test]
+    fn gate_socket_request_full_op_table() {
+        fn every_op() -> Vec<SocketRequest> {
+            vec![
+                SocketRequest::SendInput { id: "w".into(), text: "y".into() },
+                SocketRequest::Focus { id: "w".into() },
+                SocketRequest::Orchestrate { goal: "g".into(), dispatch: false },
+                SocketRequest::Broadcast { text: "x".into() },
+                SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "go".into() },
+                SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() },
+                SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 },
+                SocketRequest::ListLive,
+                SocketRequest::Attach { id: "w".into() },
+                SocketRequest::Detach { id: "w".into() },
+                SocketRequest::Spawn {
+                    spec: agent_teams_core::SpawnSpec {
+                        id: "w".into(),
+                        harness: "claude".into(),
+                        repo: "/r".into(),
+                        session_id: None,
+                        resume: false,
+                        role: None,
+                        is_worker: false,
+                        extra_dirs: vec![],
+                        model: None,
+                        fresh_from_main: false,
+                        require_worktree: false,
+                    },
+                },
+                SocketRequest::Close { id: "w".into() },
+                // gap-7: live-scrollback READ — exempt from allow_mutations, but its OWN
+                // content-exfil admission (coordinator OR external orchestrator) applies.
+                SocketRequest::ReadOutput { id: "w".into(), max_bytes: None },
+                // #262 ext: the external-spawn ops — mutating (op_requires_mutations) and on
+                // their OWN external axis (allow_external_spawn, never the control opt-in).
+                SocketRequest::CreateWorkspace {
+                    repo: "/r".into(),
+                    harness: "claude".into(),
+                    count: 1,
+                    role: None,
+                    model: None,
+                    panes: vec![],
+                    tag: None,
+                },
+                SocketRequest::AddPane {
+                    harness: None,
+                    role: None,
+                    model: None,
+                    target_workspace: None,
+                },
+            ]
+        }
+        // Exhaustiveness guard: a NEW SocketRequest variant that isn't added to `every_op()` (and
+        // thus escapes this whole security-gate table) is a COMPILE error here — the match has no
+        // `_` arm. The count assert ties `every_op` to the variant total so the two can't drift.
+        fn _all_variants_covered(r: &SocketRequest) {
+            match r {
+                SocketRequest::SendInput { .. }
+                | SocketRequest::Focus { .. }
+                | SocketRequest::Orchestrate { .. }
+                | SocketRequest::Broadcast { .. }
+                | SocketRequest::Handoff { .. }
+                | SocketRequest::Synthesize { .. }
+                | SocketRequest::Delegate { .. }
+                | SocketRequest::ListLive
+                | SocketRequest::Attach { .. }
+                | SocketRequest::Detach { .. }
+                | SocketRequest::Spawn { .. }
+                | SocketRequest::Close { .. }
+                | SocketRequest::ReadOutput { .. }
+                | SocketRequest::CreateWorkspace { .. }
+                | SocketRequest::AddPane { .. } => {}
+            }
+        }
+        assert_eq!(every_op().len(), 15, "every_op() must enumerate every SocketRequest variant");
+        let roles_matrix: [Option<roles::AgentRole>; 3] = [
+            None,                                 // unresolved caller (external client)
+            Some(roles::AgentRole::Builder),      // a tracked but non-coordinator pane
+            Some(roles::AgentRole::Coordinator),  // the only role the FORBIDDEN gate admits
+        ];
+        for send_on in [false, true] {
+            for mut_on in [false, true] {
+                // External axes OFF + ancestry false here — the pane-caller matrix. The
+                // #262 external-admit combos get their own focused table below.
+                let cfg = SocketGateCfg {
+                    allow_mutations: mut_on,
+                    send_input_enabled: send_on,
+                    allow_external_orchestrator: false,
+                    allow_external_spawn: false,
+                };
+                for role in roles_matrix {
+                    for req in every_op() {
+                        let is_send = matches!(req, SocketRequest::SendInput { .. });
+                        let is_read = matches!(req, SocketRequest::ReadOutput { .. });
+                        let is_coord = matches!(role, Some(roles::AgentRole::Coordinator));
+                        // The SSOT expectation, derived from the pinned gate order:
+                        // (1) SendInput → send_input_enabled axis; ReadOutput → exempt
+                        //     from the mutation gate; every other op → allow_mutations
+                        //     axis; (2) op_requires_mutations set → coordinator-only;
+                        //     (3) ReadOutput → its own coordinator-or-external admission.
+                        let expect: Option<&str> = if is_send {
+                            if !send_on {
+                                Some(response_code::SEND_INPUT_DISABLED)
+                            } else if !is_coord {
+                                Some(response_code::FORBIDDEN)
+                            } else {
+                                None
+                            }
+                        } else if is_read {
+                            if !is_coord { Some(response_code::FORBIDDEN) } else { None }
+                        } else if !mut_on {
+                            Some(response_code::MUTATIONS_DISABLED)
+                        } else if op_requires_mutations(&req) && !is_coord {
+                            Some(response_code::FORBIDDEN)
+                        } else {
+                            None
+                        };
+                        let got = gate_socket_request(cfg, role, false, &req);
+                        match expect {
+                            None => assert!(
+                                got.is_ok(),
+                                "expected ALLOW for {req:?} (send_on={send_on}, mut_on={mut_on}, role={role:?}), got {:?}",
+                                got.err().map(|r| r.code)
+                            ),
+                            Some(code) => {
+                                let deny = got.expect_err(&format!(
+                                    "expected {code} for {req:?} (send_on={send_on}, mut_on={mut_on}, role={role:?})"
+                                ));
+                                assert_eq!(
+                                    deny.code, code,
+                                    "{req:?} (send_on={send_on}, mut_on={mut_on}, role={role:?})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // #262 external-admit table: a NON-pane caller (role None) with kernel-verified
+        // ancestry. Axis separation is the load-bearing property: spawn ops admit ONLY via
+        // allow_external_spawn, control ops ONLY via allow_external_orchestrator — and an
+        // external admit reports Ok(true) so the caller audits it.
+        let base = SocketGateCfg {
+            allow_mutations: true,
+            send_input_enabled: true,
+            allow_external_orchestrator: false,
+            allow_external_spawn: false,
+        };
+        for req in every_op() {
+            let ext_ctl = op_external_orchestrator_allowed(&req);
+            let ext_spawn = op_external_spawn_allowed(&req);
+            // Control axis armed only:
+            let ctl_cfg = SocketGateCfg { allow_external_orchestrator: true, ..base };
+            let got = gate_socket_request(ctl_cfg, None, true, &req);
+            if op_requires_mutations(&req) {
+                if ext_ctl {
+                    assert_eq!(got, Ok(true), "control-allowlisted op admits externally: {req:?}");
+                } else {
+                    assert_eq!(
+                        got.expect_err(&format!("non-allowlisted op stays refused: {req:?}")).code,
+                        response_code::FORBIDDEN,
+                        "{req:?}"
+                    );
+                }
+            } else if matches!(req, SocketRequest::ReadOutput { .. }) {
+                assert_eq!(got, Ok(false), "external read admits WITHOUT the mutation audit: {req:?}");
+            }
+            // Spawn axis armed only — spawn ops admit; control ops must NOT ride it:
+            let spawn_cfg = SocketGateCfg { allow_external_spawn: true, ..base };
+            let got = gate_socket_request(spawn_cfg, None, true, &req);
+            if ext_spawn {
+                assert_eq!(got, Ok(true), "spawn-allowlisted op admits externally: {req:?}");
+            } else if op_requires_mutations(&req) {
+                assert_eq!(
+                    got.expect_err(&format!("control op can't ride the spawn axis: {req:?}")).code,
+                    response_code::FORBIDDEN,
+                    "{req:?}"
+                );
+            }
+            // No ancestry ⇒ never admitted externally, both axes armed:
+            let both = SocketGateCfg {
+                allow_external_orchestrator: true,
+                allow_external_spawn: true,
+                ..base
+            };
+            if op_requires_mutations(&req) || matches!(req, SocketRequest::ReadOutput { .. }) {
+                assert!(
+                    gate_socket_request(both, None, false, &req).is_err(),
+                    "no pid-ancestry match ⇒ refused: {req:?}"
+                );
+            }
+        }
+    }
+
+    /// Deep-review item 21: the pure ancestry walk behind `caller_pane_role` — hit, miss,
+    /// cycle, hop-cap, and the per-walk ppid memoization (repeated ancestors cost ONE
+    /// lookup, not one `/bin/ps` shell-out per revisit).
+    #[test]
+    fn resolve_caller_role_via_ancestry_hit_miss_cycle_hopcap() {
+        use std::cell::RefCell;
+        let mut roles_map: HashMap<u32, Option<roles::AgentRole>> = HashMap::new();
+        roles_map.insert(100, Some(roles::AgentRole::Coordinator));
+        roles_map.insert(200, Some(roles::AgentRole::Builder));
+        roles_map.insert(300, None); // tracked pane spawned with NO role
+
+        // HIT: direct match (peer IS the harness pid), and a 2-hop descendant.
+        let parents: HashMap<u32, u32> = HashMap::from([(555, 444), (444, 100)]);
+        let lookup = |p: u32| parents.get(&p).copied();
+        assert_eq!(
+            resolve_caller_role_via_ancestry(&roles_map, lookup, 100),
+            Some(roles::AgentRole::Coordinator)
+        );
+        assert_eq!(
+            resolve_caller_role_via_ancestry(&roles_map, lookup, 555),
+            Some(roles::AgentRole::Coordinator),
+            "descendant resolves through the ancestry walk"
+        );
+        assert_eq!(
+            resolve_caller_role_via_ancestry(&roles_map, lookup, 200),
+            Some(roles::AgentRole::Builder)
+        );
+        // A tracked pane with no role resolves to None (→ coordinator_gate refuses).
+        assert_eq!(resolve_caller_role_via_ancestry(&roles_map, lookup, 300), None);
+
+        // MISS: an ancestry that never reaches a tracked pid.
+        assert_eq!(
+            resolve_caller_role_via_ancestry(&roles_map, |_| None, 999),
+            None,
+            "unresolvable peer → None (fail closed)"
+        );
+        // Empty roles map short-circuits without a single parent lookup.
+        let called = RefCell::new(0u32);
+        let counting = |_p: u32| {
+            *called.borrow_mut() += 1;
+            None
+        };
+        assert_eq!(resolve_caller_role_via_ancestry(&HashMap::new(), counting, 1), None);
+        assert_eq!(*called.borrow(), 0, "empty role set → zero ppid lookups");
+
+        // CYCLE: a↔b never resolves AND the memo caps lookups at one per distinct pid
+        // (the walk revisits a/b up to the 32-hop cap but only shells the lookup twice).
+        let cyc = RefCell::new(0u32);
+        let cycle_lookup = |p: u32| {
+            *cyc.borrow_mut() += 1;
+            match p {
+                10 => Some(20),
+                20 => Some(10),
+                _ => None,
+            }
+        };
+        assert_eq!(resolve_caller_role_via_ancestry(&roles_map, cycle_lookup, 10), None);
+        assert_eq!(*cyc.borrow(), 2, "memoized: one lookup per DISTINCT pid, even cycling");
+
+        // HOP-CAP: a chain longer than 32 hops never reaches the tracked pid at its end.
+        let mut long: HashMap<u32, u32> = HashMap::new();
+        for i in 0..40u32 {
+            long.insert(1000 + i, 1000 + i + 1);
+        }
+        let mut deep_roles: HashMap<u32, Option<roles::AgentRole>> = HashMap::new();
+        deep_roles.insert(1040, Some(roles::AgentRole::Coordinator)); // 40 hops away
+        assert_eq!(
+            resolve_caller_role_via_ancestry(&deep_roles, |p| long.get(&p).copied(), 1000),
+            None,
+            "beyond the 32-hop cap → refused"
+        );
+        // …but a pane INSIDE the cap resolves.
+        let mut near_roles: HashMap<u32, Option<roles::AgentRole>> = HashMap::new();
+        near_roles.insert(1010, Some(roles::AgentRole::Coordinator)); // 10 hops away
+        assert_eq!(
+            resolve_caller_role_via_ancestry(&near_roles, |p| long.get(&p).copied(), 1000),
+            Some(roles::AgentRole::Coordinator)
+        );
     }
 
     #[test]
@@ -18245,6 +19768,7 @@ mod daemon_spawn_routing_tests {
                 live_registry_lock: Mutex::new(()),
                 worktree_registry_lock: Mutex::new(()),
                 dictation: Mutex::new(None),
+                pane_write_locks: Mutex::new(HashMap::new()),
                 http_port: Mutex::new(None),
                 delegation_in_flight: Mutex::new(None),
                 delegate_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

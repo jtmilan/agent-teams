@@ -1,0 +1,200 @@
+name: CI
+
+# The repo had NO CI. This gates the suites that were previously never run automatically:
+# the Rust workspace (core/* + agent-teams-mcp) and the frontend (vitest + DOM units).
+# macos-latest matches the dev platform — core crates use macOS-specific syscalls
+# (e.g. LOCAL_PEERPID / getpeereid), so a Linux runner would fail to compile.
+#
+# The Tauri APP crate (app/src-tauri) is gated by the `app-crate` job via
+# `bash scripts/test-app-crate.sh` — the script fetches the gitignored ~74 MB whisper model
+# on absence (and SKIPs loudly, exit 0, if the fetch fails offline), so the job caches the
+# model dir to avoid re-downloading it every run.
+# Visual-regression runs but is advisory in CI (pixel baselines are machine-specific — AA/retina
+# differences across runners exceed the diff threshold); it is authoritative LOCALLY via
+# `cd app && npm run test:visual` before opening a PR.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust workspace (core + mcp)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The cargo workspace EXCLUDES app/src-tauri (the model-bound Tauri crate), so this
+      # covers every model-free crate: daemon, harness, flywheel, agent-teams-mcp, supervisor,
+      # state-adapter, mcp, memory, task, roles, agent, ringbuf, collision-radar.
+      - run: cargo test --workspace --locked
+      # Security-critical code that only compiles under a feature flag is otherwise NEVER
+      # type-checked in CI (a type error there ships undetected). Compile them explicitly:
+      #   daemon-spawn      = the daemon's PTY-ownership route/spawn/reaper + the coordinator gate
+      #   phase-b-mutations = the MCP mutation router (orchestrate/broadcast/handoff/send-input)
+      - name: Type-check feature-gated security code
+        run: |
+          cargo check -p agent-teams-daemon --features daemon-spawn --locked
+          cargo check -p agent-teams-mcp --features phase-b-mutations --locked
+
+  app-crate:
+    name: Tauri app crate (whisper-model gated)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      # The app crate is its OWN cargo workspace (excluded from the repo root
+      # workspace), so point rust-cache at it explicitly.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      # scripts/test-app-crate.sh fetches the gitignored ~74 MB ggml-tiny.en.bin on
+      # absence (idempotent: skips when present and >1 MB). Cache it so CI does not
+      # re-download 74 MB every run — the upstream Hugging Face file is immutable,
+      # so a stable key is correct; bump the suffix if the model file ever changes.
+      - name: Cache whisper model
+        uses: actions/cache@v4
+        with:
+          path: app/src-tauri/models
+          key: whisper-ggml-tiny-en-v1
+      # Runs `cargo test` on app/src-tauri, then type-checks the compiled-out
+      # delegate-live controller spine (`cargo check --features delegate-live`).
+      # If the model fetch fails (offline runner) the script SKIPs loudly with
+      # exit 0 — a non-gate, never a false REJECT.
+      - name: App-crate tests + delegate-live type-check
+        run: bash scripts/test-app-crate.sh
+      # HARD GATE: the app crate is EXCLUDED from the root workspace, so the `lint` job's
+      # `cargo clippy --workspace` never covered it — its clippy warnings went ungated until
+      # now. Runs here (not in `lint`) because this job already has the app-crate cache warmed.
+      - name: cargo clippy -D warnings (app crate)
+        # Lint BOTH build configs: default (HTTP gated out) + phase-b-http (the tiny_http
+        # server bodies), so a clippy regression inside the feature-gated HTTP path can't
+        # pass CI silently.
+        run: |
+          cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets --features phase-b-http -- -D warnings
+
+  lint:
+    name: Lint (fmt + clippy)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # HARD GATES: the tree was made fmt/clippy-clean on 2026-07-02
+      # (deep-review backend PR); these now block new drift.
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: cargo clippy -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  sidecar-drift:
+    name: Sidecar binaries drift-guard
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Rebuild the THREE agent-teams sidecars from source (whisper-cli is EXCLUDED —
+      # it is a third-party whisper.cpp build, not our source). These scripts
+      # `cargo build --release` the crates and cp the Mach-O into
+      # app/src-tauri/binaries/agent-teams-{mcp,mcp-coordinator,daemon}-<triple>.
+      #
+      # HARD gate: the rebuild itself is NOT continue-on-error, so a compile break in
+      # any sidecar source (incl. the phase-b-mutations coordinator feature) FAILS CI
+      # here — the primary value of this job. build-mcp-sidecar.sh builds both the
+      # read-only pane sidecar AND the coordinator (phase-b) sidecar.
+      - name: Rebuild MCP + coordinator sidecars from source
+        run: bash scripts/build-mcp-sidecar.sh
+      - name: Rebuild daemon sidecar from source
+        run: bash scripts/build-daemon-sidecar.sh
+      # ADVISORY drift check (continue-on-error): a BYTE-EXACT diff of committed vs
+      # freshly-built binaries is deliberately advisory, NOT a hard gate. Rust release
+      # Mach-O output is not bit-reproducible across toolchains — the CI `stable`
+      # rustc will differ from whatever patch version the committer built locally, so
+      # a hard `git diff --exit-code` would flake on nearly every run for reasons
+      # unrelated to source drift. So we REPORT the diff (surfaces genuine "forgot to
+      # rebuild + commit the sidecar" drift for a human to eyeball) while the compile
+      # step above is the real hard gate. Promote to a hard gate only if/when the
+      # build is made reproducible (e.g. pinned rustc + --remap-path-prefix).
+      - name: Drift check (advisory — committed vs rebuilt)
+        continue-on-error: true
+        run: |
+          echo "== git diff --stat of rebuilt sidecar binaries =="
+          git diff --stat -- \
+            app/src-tauri/binaries/agent-teams-mcp-* \
+            app/src-tauri/binaries/agent-teams-daemon-*
+          git diff --exit-code -- \
+            app/src-tauri/binaries/agent-teams-mcp-* \
+            app/src-tauri/binaries/agent-teams-daemon-* \
+          && echo "OK: committed sidecar binaries match a fresh source build." \
+          || echo "::warning::Committed sidecar binaries differ from a fresh source build (may be toolchain nondeterminism, or a stale committed binary — verify with a local rebuild)."
+
+  cargo-audit:
+    name: cargo audit (advisory)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # RustSec advisory scan of the workspace dependency tree (Cargo.lock).
+      # ADVISORY on first landing (continue-on-error): this is the first run and may
+      # surface pre-existing transitive advisories that need triage before they can
+      # legitimately block PRs. FLIP to a hard gate (drop continue-on-error) once the
+      # advisory backlog is triaged / allowlisted (see `cargo audit --ignore RUSTSEC-…`).
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: cargo audit
+        continue-on-error: true
+        run: cargo audit
+
+  frontend:
+    name: Frontend (vitest + DOM units, visual advisory)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+      # ADVISORY: first JS lint in the repo (eslint flat config). no-undef is a hard error
+      # in the config (already clean), but ~236 pre-existing no-unused-vars/no-empty warnings
+      # remain in main.js — so the step is advisory for now. `npm run lint` currently exits 0
+      # (warnings don't fail), and continue-on-error keeps a future promote-to-error from
+      # blocking the frontend job unexpectedly. FLIP to a hard gate (drop continue-on-error)
+      # once the warning count reaches zero — see app/eslint.config.js.
+      - name: eslint (advisory)
+        continue-on-error: true
+        run: npm run lint
+      # HARD GATE: pure-logic + happy-dom DOM unit tests.
+      - name: vitest
+        run: npm test
+      # ADVISORY: theme visual-regression (machine-specific baselines — informational in CI).
+      - name: Install webkit for Playwright
+        run: npx playwright install webkit
+      - name: Visual regression (advisory)
+        id: visual
+        continue-on-error: true
+        run: npm run test:visual
+      - name: Upload visual diff report
+        if: steps.visual.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-visual-report
+          path: app/playwright-report
+          retention-days: 7

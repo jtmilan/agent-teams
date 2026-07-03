@@ -9,10 +9,6 @@ import {
   getPreset,
   savePreset,
   deletePreset,
-  duplicatePreset,
-  renamePreset,
-  presetFromWorkspace,
-  presetToCreateArgs,
   getActivePresetId,
   setActivePresetId,
   expandHarnesses,
@@ -59,9 +55,8 @@ describe("built-ins", () => {
       expect(b.unspawnable).toBe(false);
     }
   });
-  it("cannot be deleted, renamed, or overwritten", () => {
+  it("cannot be deleted or overwritten", () => {
     expect(() => deletePreset("builtin-4-claude")).toThrow(/cannot be deleted/);
-    expect(() => renamePreset("builtin-4-claude", "nope")).toThrow(/cannot be renamed/);
     expect(() => savePreset({ id: "builtin-4-claude", name: "hijack", harnesses: ["bash"] })).toThrow(/read-only/);
   });
 });
@@ -93,46 +88,6 @@ describe("user preset CRUD", () => {
     expect(deletePreset(id)).toBe(true);
     expect(getPreset(id)).toBeNull();
     expect(deletePreset("preset-nonexistent")).toBe(false);
-  });
-  it("rename changes the name but never the id (id ≠ name)", () => {
-    const { id } = savePreset({ name: "Before", harnesses: ["claude"] });
-    const renamed = renamePreset(id, "After");
-    expect(renamed.id).toBe(id);
-    expect(renamed.name).toBe("After");
-    expect(getPreset(id).name).toBe("After");
-  });
-  it("duplicate forks (built-in or user) into a new editable id", () => {
-    const dup = duplicatePreset("builtin-claude-cursor");
-    expect(dup.id).toMatch(/^preset-/);
-    expect(dup.builtin).toBe(false);
-    expect(dup.harnesses).toEqual(["claude", "claude", "cursor", "cursor"]);
-    // editing the duplicate must not touch the built-in
-    expect(getPreset("builtin-claude-cursor").builtin).toBe(true);
-  });
-});
-
-describe("workspace <-> preset bridges", () => {
-  it("presetToCreateArgs emits harnesses[] + scalar harness (pane 0) + folder→repo", () => {
-    const args = presetToCreateArgs({ name: "P", harnesses: ["claude", "cursor"], folder: "/tmp/x" });
-    expect(args.harnesses).toEqual(["claude", "cursor"]);
-    expect(args.harness).toBe("claude");
-    expect(args.count).toBe(2);
-    expect(args.repo).toBe("/tmp/x");
-  });
-  it("presetToCreateArgs lets the wizard override the folder (ruling D: wizard wins)", () => {
-    const args = presetToCreateArgs({ name: "P", harnesses: ["claude"], folder: "/pinned" }, { repo: "/chosen" });
-    expect(args.repo).toBe("/chosen");
-  });
-  it("presetFromWorkspace prefers per-pane harnesses[]", () => {
-    const p = presetFromWorkspace({ name: "WS", harnesses: ["claude", "cursor"], repo: "/r" }, "Saved");
-    expect(p.name).toBe("Saved");
-    expect(p.harnesses).toEqual(["claude", "cursor"]);
-    expect(p.folder).toBe("/r");
-  });
-  it("presetFromWorkspace falls back to ws.harness × count when harnesses[] is absent", () => {
-    const p = presetFromWorkspace({ name: "Legacy WS", harness: "cursor", count: 3 });
-    expect(p.harnesses).toEqual(["cursor", "cursor", "cursor"]);
-    expect(p.count).toBe(3);
   });
 });
 

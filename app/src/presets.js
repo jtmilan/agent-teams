@@ -4,7 +4,7 @@
 // ("4 × Claude", "2 Claude + 2 Cursor") plus optional folder/seed-prompt. It is the
 // existing `workspaces[wsId]` shape minus runtime fields (paneIds/sessionIds/counter/
 // dormant). The wizard (Phase 1) reads/writes presets here and projects the chosen
-// one onto createWorkspace() via presetToCreateArgs().
+// one onto createWorkspace().
 //
 // Schema:
 //   { id, name, harnesses[], count(=harnesses.length, DERIVED), folder?, seedPrompt?,
@@ -49,7 +49,6 @@ export function expandHarnesses(selected, count) {
 // `external_spawn_role_allowed` (core/mcp). Bash panes ignore roles. The wizard
 // stores "none" for the no-role slot; createWorkspace maps "none" → undefined at spawn.
 export const KNOWN_ROLES = ["none", "coordinator", "builder", "scout", "reviewer", "tester", "performance", "security", "db-migration"];
-export function isKnownRole(id) { return KNOWN_ROLES.includes(id); }
 
 // Shipped presets. builtin:true => read-only (duplicate to edit), never persisted to
 // localStorage, never deletable. ids are stable + readable ("builtin-*").
@@ -184,67 +183,6 @@ export function deletePreset(id) {
   if (removed) saveUserPresets(next);
   if (getActivePresetId() === id) setActivePresetId(null);
   return removed;
-}
-
-// Fork any preset (built-in or user) into a new, editable USER preset with a fresh id.
-export function duplicatePreset(id, name) {
-  const src = getPreset(id);
-  if (!src) throw new Error("preset not found: " + id);
-  return savePreset({
-    name: name || (src.name + " copy"),
-    harnesses: src.harnesses.slice(),
-    folder: src.folder,
-    seedPrompt: src.seedPrompt,
-    color: src.color,
-  });
-}
-
-// Rename a USER preset in place — the id (the join key) never moves. Built-ins cannot
-// be renamed (throws).
-export function renamePreset(id, name) {
-  if (typeof id === "string" && id.startsWith("builtin-")) {
-    throw new Error("built-in presets cannot be renamed; duplicate to edit");
-  }
-  const users = loadUserPresets();
-  const u = users.find((x) => x.id === id);
-  if (!u) throw new Error("preset not found: " + id);
-  if (typeof name === "string" && name.trim()) u.name = name.trim();
-  saveUserPresets(users);
-  return normalizePreset(u);
-}
-
-// ---- workspace <-> preset bridges ------------------------------------------
-
-// Derive a preset DRAFT from a live workspace object ({ harnesses[], harness, count,
-// paneIds[], repo, color }). NOT persisted — name it, then hand to savePreset(). Falls
-// back to a single-harness list when the workspace predates per-pane harness tracking.
-export function presetFromWorkspace(ws, name) {
-  if (!ws || typeof ws !== "object") return null;
-  let harnesses = Array.isArray(ws.harnesses) ? ws.harnesses.filter((h) => typeof h === "string" && h) : [];
-  if (harnesses.length === 0) {
-    const n = Math.max(1, ws.count || (Array.isArray(ws.paneIds) ? ws.paneIds.length : 1));
-    harnesses = Array(n).fill(ws.harness || "claude");
-  }
-  return normalizePreset({ name: name || ws.name, harnesses, folder: ws.repo, color: ws.color });
-}
-
-// Project a preset onto createWorkspace()'s argument shape. The preset's pinned `folder`
-// maps to `repo`, but the wizard overrides it when the user picks a folder (ruling D:
-// wizard folder wins). Emits both `harnesses[]` (the per-pane seam) and a scalar
-// `harness` (pane 0) so the workspace default used by reopen/add-agent stays alive.
-export function presetToCreateArgs(p, overrides) {
-  const norm = normalizePreset(p);
-  if (!norm) return null;
-  const o = overrides || {};
-  return {
-    name: o.name || norm.name,
-    color: o.color || norm.color || null,
-    repo: o.repo || norm.folder || "",
-    harness: norm.harnesses[0],
-    harnesses: norm.harnesses.slice(),
-    count: norm.count,
-    prompt: o.prompt != null ? o.prompt : (norm.seedPrompt || ""),
-  };
 }
 
 // ---- active-preset pointer (which preset the wizard last applied) -----------

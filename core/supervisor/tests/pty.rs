@@ -24,7 +24,16 @@ fn worktree_add_then_remove() {
     git(&repo, &["add", "."]);
     git(
         &repo,
-        &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"],
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
     );
 
     let wt = add_worktree(&repo, "wsx").unwrap();
@@ -32,7 +41,10 @@ fn worktree_add_then_remove() {
     assert_eq!(wt.branch, "agent-teams/wsx");
     // repo-root target → cwd is the worktree root (no sparse subpath)
     assert_eq!(wt.cwd, wt.root);
-    assert_eq!(wt.git_root, std::fs::canonicalize(&repo).unwrap_or(repo.clone()));
+    assert_eq!(
+        wt.git_root,
+        std::fs::canonicalize(&repo).unwrap_or(repo.clone())
+    );
     // the repo-root worktree must MATERIALIZE the committed tree (a bare `git checkout`
     // repopulates the --no-checkout worktree) — guards against a future change shipping
     // empty repo-root panes, which the dir/path asserts above would not catch.
@@ -61,15 +73,40 @@ fn worktree_subfolder_is_sparse() {
         std::fs::write(repo.join(format!("other/big/f{i}.txt")), "filler").unwrap();
     }
     git(&repo, &["add", "."]);
-    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
 
     let wt = add_worktree(&repo.join("apps/proj"), "wssub").unwrap();
     // agent cwd is the subfolder inside the worktree
-    assert!(wt.cwd.ends_with("apps/proj"), "cwd is the subfolder: {:?}", wt.cwd);
-    assert!(wt.cwd.join("src/main.txt").exists(), "subfolder file materialized");
+    assert!(
+        wt.cwd.ends_with("apps/proj"),
+        "cwd is the subfolder: {:?}",
+        wt.cwd
+    );
+    assert!(
+        wt.cwd.join("src/main.txt").exists(),
+        "subfolder file materialized"
+    );
     // the unrelated big subtree must NOT be checked out
-    assert!(!wt.root.join("other/big").exists(), "other/big NOT materialized (sparse)");
-    assert!(wt.root.join("ROOT.md").exists(), "repo-root files present (cone mode)");
+    assert!(
+        !wt.root.join("other/big").exists(),
+        "other/big NOT materialized (sparse)"
+    );
+    assert!(
+        wt.root.join("ROOT.md").exists(),
+        "repo-root files present (cone mode)"
+    );
 
     remove_worktree(&wt.git_root, "wssub", &wt.root).unwrap();
     assert!(!wt.root.exists(), "worktree removed");
@@ -87,7 +124,19 @@ fn worktree_reused_when_dir_exists() {
     std::fs::write(repo.join("apps/proj/main.txt"), "a").unwrap();
     std::fs::write(repo.join("ROOT.md"), "root").unwrap();
     git(&repo, &["add", "."]);
-    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
 
     // first call creates a sparse worktree of the subfolder
     let first = add_worktree(&repo.join("apps/proj"), "wsreuse").unwrap();
@@ -96,10 +145,20 @@ fn worktree_reused_when_dir_exists() {
 
     // second call (reopen) must reuse the SAME worktree, not error
     let second = add_worktree(&repo.join("apps/proj"), "wsreuse").unwrap();
-    assert_eq!(second.root, first.root, "reuse keeps the same worktree root");
+    assert_eq!(
+        second.root, first.root,
+        "reuse keeps the same worktree root"
+    );
     assert_eq!(second.cwd, first.cwd, "reuse keeps the same agent cwd");
-    assert!(second.cwd.ends_with("apps/proj"), "cwd still the subfolder: {:?}", second.cwd);
-    assert!(second.cwd.join("scratch.txt").exists(), "uncommitted work preserved on reuse");
+    assert!(
+        second.cwd.ends_with("apps/proj"),
+        "cwd still the subfolder: {:?}",
+        second.cwd
+    );
+    assert!(
+        second.cwd.join("scratch.txt").exists(),
+        "uncommitted work preserved on reuse"
+    );
 
     remove_worktree(&second.git_root, "wsreuse", &second.root).unwrap();
     let _ = std::fs::remove_dir_all(&repo);
@@ -115,18 +174,39 @@ fn worktree_reused_at_repo_root_empty_subpath() {
     git(&repo, &["init", "-q"]);
     std::fs::write(repo.join("ROOT.md"), "root").unwrap();
     git(&repo, &["add", "."]);
-    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
 
     // first call → repo-root worktree (no sparse subpath, so cwd == root)
     let first = add_worktree(&repo, "wsrootreuse").unwrap();
-    assert_eq!(first.cwd, first.root, "repo-root target → cwd is the worktree root");
+    assert_eq!(
+        first.cwd, first.root,
+        "repo-root target → cwd is the worktree root"
+    );
     std::fs::write(first.cwd.join("scratch.txt"), "wip").unwrap();
 
     // second call (reopen) reuses the SAME worktree via the empty-subpath branch
     let second = add_worktree(&repo, "wsrootreuse").unwrap();
-    assert_eq!(second.root, first.root, "reuse keeps the same worktree root");
+    assert_eq!(
+        second.root, first.root,
+        "reuse keeps the same worktree root"
+    );
     assert_eq!(second.cwd, second.root, "empty-subpath reuse → cwd == root");
-    assert!(second.cwd.join("scratch.txt").exists(), "uncommitted work preserved on reuse");
+    assert!(
+        second.cwd.join("scratch.txt").exists(),
+        "uncommitted work preserved on reuse"
+    );
 
     remove_worktree(&second.git_root, "wsrootreuse", &second.root).unwrap();
     let _ = std::fs::remove_dir_all(&repo);
@@ -167,7 +247,11 @@ fn spawn_injects_dev_path() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(ok, "injected dev PATH must reach the child; got: {:?}", sup.snapshot());
+    assert!(
+        ok,
+        "injected dev PATH must reach the child; got: {:?}",
+        sup.snapshot()
+    );
 
     sup.kill();
     let _ = std::fs::remove_dir_all(&dir);
@@ -202,7 +286,10 @@ fn pty_io_roundtrip_and_lifecycle() {
     // — the value the daemon's registry writer captures AT SPAWN (it returns None once
     // the child is reaped, which is exactly why capture must precede any try_wait).
     let pid = sup.child_pid().expect("a live child has an OS pid");
-    assert!(pid > 1, "child pid must be a plausible live pid (> 1), got {pid}");
+    assert!(
+        pid > 1,
+        "child pid must be a plausible live pid (> 1), got {pid}"
+    );
 
     sup.write(b"echo hello-pty-42\n").unwrap();
 
@@ -215,7 +302,11 @@ fn pty_io_roundtrip_and_lifecycle() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(seen, "PTY should stream echo output; got: {:?}", sup.snapshot());
+    assert!(
+        seen,
+        "PTY should stream echo output; got: {:?}",
+        sup.snapshot()
+    );
 
     sup.kill();
     let _ = std::fs::remove_dir_all(&dir);
@@ -312,6 +403,47 @@ fn spawn_runs_child_in_the_given_worktree_dir() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// kill() must REAP the child (kill + wait), not just signal it — otherwise every closed
+// pane leaves a kernel ZOMBIE until the app process exits (nothing polls is_alive on a
+// pane that has left the registry).
+#[test]
+fn kill_reaps_the_child_no_zombie_left() {
+    let dir = std::env::temp_dir().join(format!("at-sup-reap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = WorkspaceSpec {
+        id: "wsreap".into(),
+        harness: Harness::Bash,
+        worktree: dir.clone(),
+        session_id: None,
+        resume: false,
+        role: None,
+        is_worker: false,
+        extra_dirs: vec![],
+        model: None,
+    };
+    let hooks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hooks");
+    let state = std::env::temp_dir().join("at-sup-state");
+    let sidecar = PathBuf::from("/unused/agent-teams-mcp");
+
+    let mut sup = Supervisor::spawn(&spec, &hooks, &state, &sidecar).unwrap();
+    let pid = sup.child_pid().expect("live child pid");
+    sup.kill();
+    // After kill() returns the child must be REAPED: ps shows NOTHING for the pid (fully
+    // gone) — a zombie would still be listed with stat "Z…".
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(
+        !stat.starts_with('Z'),
+        "child must not remain a zombie after kill(); ps stat = {stat:?}"
+    );
+    assert!(!sup.is_alive(), "killed child is not alive");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Sound-guard regression: a PLAIN (non-worktree) dir squatting the worktree path
 // must NOT be "reused". The old guard (root.exists() && is-inside-work-tree, which is
 // true for ANY dir under the main checkout) returned a Worktree rooted at the MAIN
@@ -324,7 +456,19 @@ fn add_worktree_rejects_a_plain_dir_squatting_the_path() {
     git(&repo, &["init", "-q"]);
     std::fs::write(repo.join("README.md"), "x").unwrap();
     git(&repo, &["add", "."]);
-    git(&repo, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
 
     // a plain dir (no .git, not a registered worktree) squatting the worktree path
     let squat = repo.join(".agent-teams-worktrees").join("wsx");

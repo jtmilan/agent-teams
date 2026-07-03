@@ -64,10 +64,10 @@ pub trait LaunchMechanism {
     /// Short stable name for logs / diagnostics (`"launchd"` | `"double-fork"`).
     fn name(&self) -> &'static str;
 
-    /// Obtain the daemon's listening socket. GATED: the concrete bodies are
-    /// `todo!()` until the launch checkpoint is resolved (see the module doc). The
-    /// `state_root` is taken so the double-fork impl can derive
-    /// [`agent_teams_core::socket_path`] when it lands.
+    /// Obtain the daemon's listening socket. Both concrete bodies are implemented:
+    /// [`LaunchdSocketActivation`] adopts the socket-activation fd via
+    /// `launch_activate_socket(3)`, and [`DoubleFork`] self-binds at
+    /// [`agent_teams_core::socket_path`] derived from `state_root`.
     fn acquire_listener(&self, state_root: &Path) -> std::io::Result<UnixListener>;
 }
 
@@ -124,11 +124,7 @@ impl LaunchMechanism for LaunchdSocketActivation {
             // - On any return (success or failure) the caller is responsible for
             //   `free(fds)` if `fds` is non-null — the branches below both do this.
             let rc = unsafe {
-                launch_activate_socket(
-                    name_cstr.as_ptr(),
-                    &mut fds as *mut _,
-                    &mut cnt as *mut _,
-                )
+                launch_activate_socket(name_cstr.as_ptr(), &mut fds as *mut _, &mut cnt as *mut _)
             };
 
             if rc != 0 {
@@ -330,7 +326,9 @@ mod tests {
         // In a cargo-test process (not launched by launchd), acquire_listener MUST
         // return an error with a message that helps the developer understand the
         // situation. It must NOT panic.
-        let err = LaunchdSocketActivation.acquire_listener(std::path::Path::new("/tmp/dummy-state")).unwrap_err();
+        let err = LaunchdSocketActivation
+            .acquire_listener(std::path::Path::new("/tmp/dummy-state"))
+            .unwrap_err();
 
         #[cfg(target_os = "macos")]
         {
@@ -366,18 +364,19 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
 
-        let base = std::env::temp_dir()
-            .join(format!("at-dfork-acquire-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("at-dfork-acquire-{}", std::process::id()));
         // Mirror the real state_root layout: state_root is nested one level under
         // a parent that holds the socket file (per agent_teams_core::socket_path).
         let state_root = base.join("state");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&state_root).unwrap();
 
-        let expected_socket = agent_teams_core::socket_path(&state_root)
-            .expect("state_root has a parent");
+        let expected_socket =
+            agent_teams_core::socket_path(&state_root).expect("state_root has a parent");
 
-        let listener = DoubleFork.acquire_listener(&state_root).expect("dev self-bind");
+        let listener = DoubleFork
+            .acquire_listener(&state_root)
+            .expect("dev self-bind");
         let s = expected_socket.clone();
         let h = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().expect("accept");
@@ -397,7 +396,9 @@ mod tests {
     #[test]
     fn double_fork_acquire_errs_on_rootless_state_root() {
         // state_root = "/" has no parent → socket_path returns None → Err.
-        let err = DoubleFork.acquire_listener(std::path::Path::new("/")).unwrap_err();
+        let err = DoubleFork
+            .acquire_listener(std::path::Path::new("/"))
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("no parent"), "got: {err}");
     }
@@ -409,8 +410,7 @@ mod tests {
         // PRODUCTION posture (dev=false) outside launchd: A1 acquire_listener FAILS, the
         // Err is returned (main exits — fail loud), and CRUCIALLY no self-bind happened —
         // the socket file at socket_path(state_root) must NOT exist (no A2 fallback).
-        let base = std::env::temp_dir()
-            .join(format!("at-posture-prod-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("at-posture-prod-{}", std::process::id()));
         let state_root = base.join("state");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&state_root).unwrap();
@@ -419,9 +419,15 @@ mod tests {
         let res = acquire_listener_with_posture(false, &state_root);
 
         #[cfg(target_os = "macos")]
-        assert!(res.is_err(), "A1 outside launchd must fail (no fallback to self-bind)");
+        assert!(
+            res.is_err(),
+            "A1 outside launchd must fail (no fallback to self-bind)"
+        );
         #[cfg(not(target_os = "macos"))]
-        assert!(res.is_err(), "A1 is Unsupported off-macOS — still an error, never a fallback");
+        assert!(
+            res.is_err(),
+            "A1 is Unsupported off-macOS — still an error, never a fallback"
+        );
 
         assert!(
             !socket.exists(),
@@ -437,8 +443,7 @@ mod tests {
         // reachable ONLY through the explicit flag.
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;
-        let base = std::env::temp_dir()
-            .join(format!("at-posture-dev-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("at-posture-dev-{}", std::process::id()));
         let state_root = base.join("state");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&state_root).unwrap();
@@ -456,7 +461,10 @@ mod tests {
             conn.read_exact(&mut buf).unwrap();
             buf
         });
-        UnixStream::connect(&s).expect("connect").write_all(b"ok").unwrap();
+        UnixStream::connect(&s)
+            .expect("connect")
+            .write_all(b"ok")
+            .unwrap();
         assert_eq!(&h.join().unwrap(), b"ok");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -476,7 +484,10 @@ mod tests {
             conn.read_exact(&mut buf).unwrap();
             buf
         });
-        UnixStream::connect(&s).expect("connect").write_all(b"ok").unwrap();
+        UnixStream::connect(&s)
+            .expect("connect")
+            .write_all(b"ok")
+            .unwrap();
         assert_eq!(&h.join().unwrap(), b"ok");
         // re-bind at the SAME path must succeed (stale socket file removed → no EADDRINUSE).
         let _again = bind_listener_at_path(&sock).expect("re-bind over stale file");
@@ -507,7 +518,10 @@ mod tests {
             conn.read_exact(&mut buf).unwrap();
             buf
         });
-        UnixStream::connect(&s).expect("connect").write_all(b"yo").unwrap();
+        UnixStream::connect(&s)
+            .expect("connect")
+            .write_all(b"yo")
+            .unwrap();
         assert_eq!(&h.join().unwrap(), b"yo");
         let _ = std::fs::remove_dir_all(&base);
     }

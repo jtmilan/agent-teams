@@ -71,7 +71,10 @@ impl<V> Default for DaemonSups<V> {
 impl<V> DaemonSups<V> {
     /// A new, empty live-pane map.
     pub fn new() -> Self {
-        Self { sups: Mutex::new(HashMap::new()), write_locks: Mutex::new(HashMap::new()) }
+        Self {
+            sups: Mutex::new(HashMap::new()),
+            write_locks: Mutex::new(HashMap::new()),
+        }
     }
 
     /// The per-pane write-serialization lock for `id` (08 Sub-build 3 / MF-A). Lazily
@@ -100,7 +103,10 @@ impl<V> DaemonSups<V> {
     /// Used by the handlers tests to assert an unknown id never leaves a permanent
     /// `write_locks` entry; also a cheap operational count of distinct panes ever written.
     pub fn write_lock_count(&self) -> usize {
-        self.write_locks.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.write_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Lock the inner map, recovering a poisoned lock rather than propagating the
@@ -210,7 +216,10 @@ mod tests {
     }
 
     fn pane(h: &'static str) -> FakePane {
-        FakePane { harness: h, alive: true }
+        FakePane {
+            harness: h,
+            alive: true,
+        }
     }
 
     #[test]
@@ -285,20 +294,43 @@ mod tests {
     #[test]
     fn with_map_and_map_mut_run_once_over_the_whole_map() {
         let s: DaemonSups<FakePane> = DaemonSups::new();
-        s.insert("ws-1", FakePane { harness: "claude", alive: true });
-        s.insert("ws-2", FakePane { harness: "cursor", alive: false });
-        s.insert("ws-3", FakePane { harness: "bash", alive: true });
+        s.insert(
+            "ws-1",
+            FakePane {
+                harness: "claude",
+                alive: true,
+            },
+        );
+        s.insert(
+            "ws-2",
+            FakePane {
+                harness: "cursor",
+                alive: false,
+            },
+        );
+        s.insert(
+            "ws-3",
+            FakePane {
+                harness: "bash",
+                alive: true,
+            },
+        );
 
         // read escape hatch: filter the whole map under one lock (live_pane_ctxs shape)
         let mut alive_ids: Vec<String> = s.with_map(|m| {
-            m.iter().filter(|(_, p)| p.alive).map(|(id, _)| id.clone()).collect()
+            m.iter()
+                .filter(|(_, p)| p.alive)
+                .map(|(id, _)| id.clone())
+                .collect()
         });
         alive_ids.sort();
         assert_eq!(alive_ids, vec!["ws-1".to_string(), "ws-3".to_string()]);
 
         // mut escape hatch: the dead_pane_ids shape — iter_mut + collect the dead ids
         let mut dead: Vec<String> = s.with_map_mut(|m| {
-            m.iter_mut().filter_map(|(id, p)| (!p.alive).then(|| id.clone())).collect()
+            m.iter_mut()
+                .filter_map(|(id, p)| (!p.alive).then(|| id.clone()))
+                .collect()
         });
         dead.sort();
         assert_eq!(dead, vec!["ws-2".to_string()]);
@@ -309,7 +341,11 @@ mod tests {
         s.with_map_mut(|m| {
             m.get_mut("ws-2").unwrap().alive = true;
         });
-        assert_eq!(s.with_snapshot("ws-2", |p| p.alive), Some(true), "field mutation persisted");
+        assert_eq!(
+            s.with_snapshot("ws-2", |p| p.alive),
+            Some(true),
+            "field mutation persisted"
+        );
 
         // retain only live panes (now all three are alive) → no removals
         s.with_map_mut(|m| m.retain(|_, p| p.alive));
@@ -321,7 +357,10 @@ mod tests {
         });
         s.with_map_mut(|m| m.retain(|_, p| p.alive));
         assert_eq!(s.count_live(), 2, "dead-pane retain removed ws-1");
-        assert!(!s.contains("ws-1"), "ws-1 removal persisted past the closure");
+        assert!(
+            !s.contains("ws-1"),
+            "ws-1 removal persisted past the closure"
+        );
     }
 
     #[test]

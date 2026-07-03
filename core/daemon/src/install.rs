@@ -101,8 +101,14 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(p.contains("<string>com.agent-teams.daemon</string>"), "label present");
-        assert!(p.contains("agent-teams-daemon</string>"), "program path present");
+        assert!(
+            p.contains("<string>com.agent-teams.daemon</string>"),
+            "label present"
+        );
+        assert!(
+            p.contains("agent-teams-daemon</string>"),
+            "program path present"
+        );
     }
 
     #[test]
@@ -123,12 +129,18 @@ mod tests {
         let p = generate_daemon_plist("/bin/d", &state_root(), None).unwrap();
         let run_idx = p.find("<key>RunAtLoad</key>").expect("RunAtLoad key");
         assert!(
-            p[run_idx..].trim_start_matches("<key>RunAtLoad</key>").trim_start().starts_with("<false/>"),
+            p[run_idx..]
+                .trim_start_matches("<key>RunAtLoad</key>")
+                .trim_start()
+                .starts_with("<false/>"),
             "RunAtLoad=false"
         );
         let ka_idx = p.find("<key>KeepAlive</key>").expect("KeepAlive key");
         assert!(
-            p[ka_idx..].trim_start_matches("<key>KeepAlive</key>").trim_start().starts_with("<false/>"),
+            p[ka_idx..]
+                .trim_start_matches("<key>KeepAlive</key>")
+                .trim_start()
+                .starts_with("<false/>"),
             "KeepAlive=false"
         );
     }
@@ -136,22 +148,35 @@ mod tests {
     #[test]
     fn xml_special_chars_in_the_binary_path_are_escaped() {
         let p = generate_daemon_plist("/opt/a&b/<d>/daemon", &state_root(), None).unwrap();
-        assert!(p.contains("/opt/a&amp;b/&lt;d&gt;/daemon"), "binary path is XML-escaped");
+        assert!(
+            p.contains("/opt/a&amp;b/&lt;d&gt;/daemon"),
+            "binary path is XML-escaped"
+        );
         assert!(!p.contains("a&b/<d>"), "raw special chars must not survive");
     }
 
     #[test]
     fn no_parent_state_root_is_an_error_not_a_bad_plist() {
         let err = generate_daemon_plist("/bin/d", Path::new("/"), None).unwrap_err();
-        assert!(err.contains("no parent"), "root state_root → Err, never a plist pointing nowhere");
+        assert!(
+            err.contains("no parent"),
+            "root state_root → Err, never a plist pointing nowhere"
+        );
     }
 
     #[test]
     fn stderr_log_path_appears_in_plist_and_is_xml_escaped() {
         // With log path: StandardErrorPath key is present + value is XML-escaped.
-        let p = generate_daemon_plist("/bin/d", &state_root(), Some("/path/to/daemon.log")).unwrap();
-        assert!(p.contains("<key>StandardErrorPath</key>"), "StandardErrorPath key present");
-        assert!(p.contains("<string>/path/to/daemon.log</string>"), "log path present");
+        let p =
+            generate_daemon_plist("/bin/d", &state_root(), Some("/path/to/daemon.log")).unwrap();
+        assert!(
+            p.contains("<key>StandardErrorPath</key>"),
+            "StandardErrorPath key present"
+        );
+        assert!(
+            p.contains("<string>/path/to/daemon.log</string>"),
+            "log path present"
+        );
 
         // Special chars in the log path are escaped.
         let p2 = generate_daemon_plist("/bin/d", &state_root(), Some("/logs/a&b.log")).unwrap();

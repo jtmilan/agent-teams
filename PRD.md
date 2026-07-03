@@ -11,6 +11,8 @@ source: "problem-first interview + 11-agent ideate→develop→multi-judge-panel
 
 # Agent Teams — Product Requirements (MVP)
 
+> ⚠️ **Historical planning doc — NOT shipped-state.** This is the original 2026-06-02 MVP PRD; the product has since shipped far beyond it (flywheel, delegate, daemon, six harnesses, MCP sidecars). For current, actually-shipped features see [`README.md`](README.md); for build/test state see `.github/workflows/ci.yml`. Kept for planning history.
+
 ## 0. One-liner
 
 A local macOS app that runs a **team of interactive coding agents** — each workspace pinned to a harness (Claude Code / Cursor / Codex) and model — and surfaces **one ranked queue of which agent needs you right now**, so you stop alt-tab hunting for the session that stalled on an approval.
@@ -249,6 +251,7 @@ Re-synthesis of two research panes (`ws20786x0-p0` BridgeMemory research + integ
 - **`create_task`: "unsupportable" (§12) → "NEEDS-MODEL"** — buildable via the durable store, but gated under Phase D. **`update_task.status` stays INCOMPATIBLE** (status is computed by `rank()`, never client-written — the AC7 invariant).
 - **NEW (not vetted by the original §12/§14 panel):** a BridgeMemory **4-tool headless note store** as a near-term ungated add, targeting pain #3 (context loss). **Proposed** 2026-06-04 (assembler call beyond both panels); pending operator ratification.
 - **Correction to research §8:** "out-of-tree is the *only* way to share across panes" is **false** — `bridge_new_run` (`app/src-tauri/src/lib.rs`) already shares an in-repo dir via an absolute path into the main checkout. The real constraint is "not inside a per-pane *sparse* worktree." An in-repo mirror is a legitimate option, not an impossibility.
+- **2026-07-02 delta — Phase 14 superseded the "gated, default-NO" kanban call above.** Phase 14 shipped the persisted task store (`core/task`), **UNGATED** MCP task tools (`task_create` / `task_get` / `task_list` / `task_transition` — local file I/O, no app required, no `allow_mutations` gate), and the in-app kanban board (Tier-B CRUD). The **AC7 `rank()` invariant survived intact** by construction rather than by gating: `Task` carries **no `status`/`state` field at all**. What agents move is a separate *workflow lifecycle* (`created → assigned → doing → review → done`), advanced only along a legal transition graph via an **append-only per-task transition log** (`append_transition` — no read-modify-write, so N concurrent appenders never clobber), and scope-gated to a pane's own tasks; the board *column* stays operator-owned (an explicit override wins over the lifecycle-derived default, `mcpEffectiveCol` in `app/src/kanban-core.js`). The machine agent-state (`Working` / `Idle` / `needs_human`) remains owned solely by `rank()` in `core/state-adapter` — no lifecycle value is derived from it and nothing client-writes it, so `update_task.status` as originally feared was never built.
 
 ### 15.4 Roadmap insert (sequences under §14, after milestone v1)
 

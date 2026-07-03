@@ -1,0 +1,29 @@
+# Follow-up (security-review-owed): daemon caller-role parity + gate_decision SSOT + worker-argv guard
+
+Found by the 2026-06-27 5-agent codebase review. These are NOT in the review-fixes PR because they touch load-bearing authz enforcement (or blind-untested worker spawns) and warrant their own scoped PR + adversarial review. Latent today (all default-off / daemon inert), but must land before the relevant switch is armed.
+
+## 1. Daemon coordinator-role gate parity  [HIGH — flagged by 3 of 5 agents]
+**Gap.** The app's `handle_socket_request` (app/src-tauri/src/lib.rs:~5930) refuses every `op_requires_mutations` op unless the caller pane resolves to `AgentRole::Coordinator` via kernel peer-pid → parent-pid ancestry → pane role. The daemon (`core/daemon/src/server.rs` `handle_request_line`/`route_request`) gates only euid + the fresh config flags — NO coordinator gate. App + daemon bind the SAME socket (`agent_teams_core::socket_path`), so when the daemon owns it (AGENT_TEAMS_DAEMON_LAUNCHAGENT=1, or `agent-teams-daemon --dev`), a same-user NON-coordinator process (a worker hand-rolling a raw client) can drive SendInput/Spawn/Close under the config flags — the exact bypass the app gate exists to stop. Layer-1 (capability-by-role sidecar) only withholds tool ADVERTISEMENT; it does not stop a hand-rolled client. Layer-2 (this gate) is the real control and it's app-only.
+**Preconditions to go live:** daemon owns the socket (opt-in gate flipped) AND a mutation flag armed. Default installs are safe (app owns socket; opt-in flagged "owed a security review" in install-app.sh:219-236).
+**Fix (design, all 3 agents converge):** in `handle_request_line`, before `route_request`/`one_shot`, read the peer pid off the accepted `UnixStream` (getsockopt `LOCAL_PEERPID`) and walk ppid ancestry against the daemon's OWN pane→role map — the daemon already stores `spec.role` per spawned pane in `DaemonSups` (core/daemon/src/spawn.rs:~723). Refuse `op_requires_mutations` ops from a non-Coordinator caller (fail-closed → None ⇒ FORBIDDEN), mirroring the app's `caller_pane_role`/`coordinator_gate`. Alternatively, bounce SendInput/Spawn/Close to the app (extend `op_served_by_app`) so the app gate is the single chokepoint. Add a test asserting the daemon refuses a non-coordinator mutating caller.
+**Interim mitigation (SHIPPED in review PR):** daemon `main.rs` module doc now carries a ⚠️ SECURITY note: the opt-in must not be flipped until this parity lands.
+
+## 2. gate_decision SSOT extraction  [MED — dedup, do WITH #1]
+The `if SendInput { send_input_enabled } else { allow_mutations }` carve-out is copy-pasted in app (lib.rs:~5907) AND daemon (server.rs:~565). `op_requires_mutations` is already a shared exhaustive SSOT, but this branch is not. Extract `fn gate_decision(req: &SocketRequest, cfg: &McpConfig) -> Result<(), (&'static str, &'static str)>` in `core/mcp`; both accept paths call it; unit-test over every `SocketRequest` variant. Fold in as part of #1 (same files). Keeps the coordinator axis app-only BY DESIGN (assert + document).
+
+## 3. Ancestry-walk pure fn + tests  [MED]
+`caller_pane_role` (app lib.rs:~5494) couples the 32-hop parent_pid walk + cycle guard + fail-closed None to AppState + /bin/ps + getsockopt → untestable. Extract `fn resolve_role_from_ancestry(peer_pid, pid_roles: &[(u32, Option<AgentRole>)], parent_of: impl Fn(u32)->Option<u32>) -> Option<AgentRole>`; test: direct match / N-hop descendant / unknown→None / cycle A→B→A→None / >32-hop→None. Reuse the same fn for the daemon gate in #1.
+
+## 4. Worker prompt argv flag-injection guard  [MED — needs CLIs installed to verify]
+A goal/task/prompt beginning with `-` is parsed as a FLAG by the non-claude workers (cursor/codex/opencode/cline positional; commandcode `-p <value>`), which run coarse auto-approve (--force/--yolo/-s workspace-write/--dangerously-skip-permissions). Goal is attacker-influenceable in Bridge→Flywheel. Bounded (push env-denied via apply_git_deny_env), so MED. Append site: core/flywheel/src/runctx.rs:171 (`cmd.arg(p)`); per-harness arms in core/harness/src/lib.rs worker_spawn.
+**Why deferred:** the fix is CLI-specific — insert `--` before the positional for cursor/codex/opencode/cline (standard end-of-options), but commandcode passes the prompt as `-p`'s VALUE (a `--` there misparses), and none of these CLIs are installed in the review env to verify `--`/hyphen-values behavior per harness. These invocations are heavily live-verified; a wrong `--` silently breaks a spawn at runtime. Do WITH the CLIs available: verify each accepts `--`, else a leading-`-` reject at the append site.
+
+## Tier-3 LOW deferrals (defense-in-depth, documented)
+- Supervisor::spawn skips validate_session_id/validate_model (not reachable today; wire Spawn is daemon-only + re-validates). Hardening: call the validators in Supervisor::spawn.
+- Socket 0600 non-atomic (app) / unset (daemon launch.rs bind_listener_at_path). Benign on macOS (euid gate). Fix: umask(0077) around bind + chmod 0600.
+- delta double-copy (supervisor PaneBuffer::delta → Vec then String). Micro-opt: hand back Cow/&[u8].
+- parse_orchestration serde unwrap (core/flywheel/src/orchestrate.rs:317) — guarded but not compiler-proven; bind obj_at from the match.
+- UI LOW: pollQueue silent catch → stale banner after N fails; confirm-button focus-move on arm; drop iframe allow-same-origin.
+- send_input off-main-thread: move the deferred `\r` + 250ms claude-prime off-thread (glued-paste path only; NOT latency-sensitive; write-reorder risk → left as-is).
+- Per-state glyph/shape on status dots (full WCAG 1.4.1 non-color cue) — CSS change; needs visual verify. (aria-label/title shipped in review PR.)
+- cline_home-not-inside-state_root assertion (inject.rs:302 invariant is documented; a test is cheap insurance).

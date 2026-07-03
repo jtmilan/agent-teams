@@ -1,10 +1,23 @@
 //! `agent-teams-daemon` binary — Phase 08 Sub-build 3 (slice 2).
 //!
-//! GATED OFF: this binary is built but NOT bundled or launched in production (it is
-//! not in `tauri.conf` `externalBin`). It exists so the daemon socket SERVER compiles
-//! + tests, and so the launch posture is real. PTY-ownership transfer (how live panes
-//! get INTO the daemon's [`DaemonSups`]) is design Q4, deferred — so this serves an
-//! EMPTY map today (every `ListLive` returns no ids until spawn-transfer lands).
+//! GATED OFF (bundled-but-inert): as of 08-T9 this binary IS bundled (it is in
+//! `tauri.conf` `externalBin`), but it is NEVER launched by a default install — its
+//! launchd LaunchAgent registration is gated behind an explicit opt-in
+//! (`AGENT_TEAMS_DAEMON_LAUNCHAGENT=1`, see `scripts/install-app.sh`); without it there
+//! is no plist, no bootstrap, no socket bind, so the app remains the sole socket owner.
+//! The binary exists so the daemon socket SERVER compiles + tests and the launch posture
+//! is real. PTY-ownership transfer (how live panes get INTO the daemon's [`DaemonSups`])
+//! is design Q4 — so this serves an EMPTY map today (every `ListLive` returns no ids
+//! until spawn-transfer lands).
+//!
+//! ⚠️ SECURITY: the coordinator-only peer-pid gate parity LANDED in `server.rs`
+//! (`handle_request_line` runs `roles::coordinator_gate` on the socket-peer → owning-pane
+//! role for every mutating op — the same `op_requires_mutations` SSOT + FORBIDDEN
+//! message/code as the app's `gate_socket_request`, fail-closed). Still OWED before
+//! flipping the `AGENT_TEAMS_DAEMON_LAUNCHAGENT` opt-in: the LaunchAgent opt-in itself +
+//! the live PTY-ownership-transfer (Q4) security review. Note the gate resolves against the
+//! daemon's LIVE role-tagged pane map, which is EMPTY until PTY transfer lands — so today
+//! every mutating op fails closed (no coordinator pane to resolve to), which is correct.
 //!
 //! ## Launch posture (MF-F)
 //!
@@ -56,11 +69,13 @@ fn main() {
     };
 
     // Q4 (feature `daemon-spawn` ONLY): the daemon OWNS the live registry once it is the
-    // PTY owner, so clear any stale `agent-teams-live.json` from a prior run on cold start
-    // (AC-4) before it begins spawning. No-op in the default build (the daemon owns no panes
-    // and the app still owns the registry).
+    // PTY owner. COLD-START ORPHAN SWEEP (AC-4 + crash recovery): kill any prior-run child
+    // that is still alive (per the prior live registry, only when its writer pid is dead),
+    // remove every worktree recorded in the durable `agent-teams-daemon-worktrees.json`
+    // trail, then clear BOTH files before the daemon begins spawning. No-op in the default
+    // build (the daemon owns no panes and the app still owns the registry).
     #[cfg(feature = "daemon-spawn")]
-    agent_teams_daemon::registry_writer::clear_live_registry(&state_root);
+    agent_teams_daemon::spawn::cold_start_sweep(&state_root);
 
     // Empty map until a gated `Spawn` populates it (default build serves it empty exactly
     // as before). The production stored value is the real `Supervisor` (the PTY-owning pane).

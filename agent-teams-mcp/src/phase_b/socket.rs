@@ -74,9 +74,9 @@ pub fn dial_with_timeout(
     let mut line = serde_json::to_string(req)
         .map_err(|_| PhaseBError::Incomplete("socket::dial: request serialize failed"))?;
     line.push('\n');
-    stream
-        .write_all(line.as_bytes())
-        .map_err(|_| PhaseBError::Incomplete("socket::dial: write failed (app gone mid-request)"))?;
+    stream.write_all(line.as_bytes()).map_err(|_| {
+        PhaseBError::Incomplete("socket::dial: write failed (app gone mid-request)")
+    })?;
     let _ = stream.flush();
 
     // Read exactly one reply line.
@@ -170,7 +170,8 @@ mod tests {
 
         // (b) valid err reply → Ok(ok:false): an app-level rejection still transports,
         // so the caller maps it to Rejected, not APP_NOT_RUNNING.
-        let mut err_line = serde_json::to_string(&SocketResponse::err("DEAD_PANE", "dead")).unwrap();
+        let mut err_line =
+            serde_json::to_string(&SocketResponse::err("DEAD_PANE", "dead")).unwrap();
         err_line.push('\n');
         let p = serve_once("err", Some(err_line.into_bytes()));
         let resp = dial_with_timeout(&p, &req, t).expect("err reply still transports");

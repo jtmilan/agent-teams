@@ -1,17 +1,22 @@
 //! Loopback-HTTP auth SKELETON — macOS-Keychain Bearer + `Origin`/`Host`
 //! validation (analysis §4; AC-4).
 //!
-//! This is the **LAST + largest attack surface** in Phase B, so it ships only
-//! after the Unix-socket + euid path is verified. The opt-in loopback HTTP
-//! transport binds `127.0.0.1` ONLY, validates `Origin`/`Host` against
-//! DNS-rebinding, and requires a 256-bit Bearer sourced from the macOS Keychain
-//! (NOT a file, NOT `mcp-config.json`, NEVER logged).
+//! ⚠️ STALE / SUPERSEDED SCAFFOLD (do not treat as the shipped design). The design
+//! sketched below (a Keychain-sourced Bearer, "NOT a file") was NOT what shipped: the
+//! live loopback-HTTP transport authenticates with a 256-bit Bearer held in a `0600`
+//! file (`agent-teams-mcp-http.token`, a sibling of `state_root`), compared in constant
+//! time, never logged. This module is inert (`#![allow(dead_code)]`, every entry point
+//! returns [`PhaseBError::Incomplete`]) and is kept only as a record of the original
+//! plan; the `KEYCHAIN_*` consts are not read by anything. See the app's HTTP auth path
+//! for the real mechanism.
 //!
-//! **No Keychain / `security` dependency is added here.** Every Keychain / verify
-//! entry point returns [`PhaseBError::Incomplete`]. [`validate_origin`] is the one
+//! (Historical design note follows.) This is the **LAST + largest attack surface** in
+//! Phase B, so it ships only after the Unix-socket + euid path is verified. The opt-in
+//! loopback HTTP transport binds `127.0.0.1` ONLY, validates `Origin`/`Host` against
+//! DNS-rebinding, and requires a 256-bit Bearer. [`validate_origin`] is the one
 //! validator that fails *safe* (deny-by-default) instead of `Incomplete`.
 
-#![allow(dead_code)] // Scaffold: no Keychain, no HTTP, nothing consumed.
+#![allow(dead_code)] // Stale scaffold: no Keychain, no HTTP, nothing consumed (see module doc).
 
 use serde::Serialize;
 

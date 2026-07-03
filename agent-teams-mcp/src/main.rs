@@ -15,11 +15,18 @@
 //! `list_workspaces` stays pure discovery (everything on disk), so it can disagree
 //! with the live queue by design — it is the app-down introspection tool.
 //!
-//! **Phase B is scaffolded, not active.** Mutation tools + a loopback-socket/auth
-//! skeleton live in [`phase_b`] behind `--features phase-b-mutations`, are **not
-//! wired** into the tool router, and perform no real I/O (no socket bind, no
-//! Keychain). Default builds are read-only. The Unix-domain socket to the running
-//! app, loopback HTTP, and auth are all Phase-B-incomplete.
+//! **Phase B mutation posture (capability-by-role).** The mutation tools in
+//! [`phase_b`] compile under `--features phase-b-mutations` and ARE wired: the
+//! separate `mutation_tool_router` is MERGED into the main router in
+//! `TeamServer::new` when the feature is on, and the tools dial the app's Unix
+//! socket for real. The DEFAULT `agent-teams-mcp` build stays read-only (feature
+//! off — this binary is what every ordinary pane gets); the SHIPPED
+//! `agent-teams-mcp-coordinator` sidecar is built WITH the feature and is handed
+//! ONLY to Coordinator-role panes (the app/daemon select it by role) — so
+//! broadcast/orchestrate capability is role-scoped by ABSENCE, not merely refused.
+//! Every mutating call is still double-gated at the app boundary
+//! (`allow_mutations`, or `send_input_enabled` for team_send_input, plus the
+//! coordinator peer-pid gate).
 //!
 //! State dir resolution mirrors the `adapter` binary: `$AGENT_TEAMS_STATE_DIR`,
 //! else `~/Library/Application Support/agent-teams`.
@@ -31,22 +38,25 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
     AnnotateAble, GetPromptRequestParams, GetPromptResult, ListPromptsResult, ListResourcesResult,
-    PaginatedRequestParams, PromptMessage, PromptMessageRole, RawResource, ReadResourceRequestParams,
-    ReadResourceResult, ResourceContents, ServerCapabilities, ServerInfo,
+    PaginatedRequestParams, PromptMessage, PromptMessageRole, RawResource,
+    ReadResourceRequestParams, ReadResourceResult, ResourceContents, ServerCapabilities,
+    ServerInfo,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::stdio;
 use rmcp::{
-    prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router, ErrorData, ServerHandler,
-    ServiceExt,
+    prompt, prompt_handler, prompt_router, tool, tool_handler, tool_router, ErrorData,
+    ServerHandler, ServiceExt,
 };
 use serde::{Deserialize, Serialize};
 
 use agent_teams_core::{compute_queue_identified, list_workspaces, read_registry, QueueRow};
 
-/// PHASE B — INCOMPLETE scaffold (mutation tool surface + loopback-socket/auth
-/// skeleton). Compiled only under `--features phase-b-mutations`, and even then
-/// **not wired** into the live tool router. See the module + p2.md.
+/// PHASE B — the LIVE mutation tool surface (Unix-socket dial + wire protocol).
+/// Compiled only under `--features phase-b-mutations` and WIRED: the separate
+/// `mutation_tool_router` is merged into the live router in `new()`. The shipped
+/// `agent-teams-mcp-coordinator` binary carries this feature (capability-by-role:
+/// only Coordinator panes get it); the default read-only build does not.
 #[cfg(feature = "phase-b-mutations")]
 mod phase_b;
 
@@ -132,8 +142,8 @@ struct WorkspaceResult {
 /// cosmetic — the field stays an integer; only the unrecognized `format` tag goes.
 fn strip_numeric_formats(map: &mut serde_json::Map<String, serde_json::Value>) {
     const NUMERIC_FORMATS: &[&str] = &[
-        "uint", "uint8", "uint16", "uint32", "uint64", "uint128", "int", "int8",
-        "int16", "int32", "int64", "int128", "float", "double",
+        "uint", "uint8", "uint16", "uint32", "uint64", "uint128", "int", "int8", "int16", "int32",
+        "int64", "int128", "float", "double",
     ];
     if let Some(serde_json::Value::String(fmt)) = map.get("format") {
         if NUMERIC_FORMATS.contains(&fmt.as_str()) {
@@ -365,10 +375,19 @@ FAN-IN: team_synthesize consolidates many panes' outputs into ONE markdown doc. 
 {pane_ids:[...]}: verbatim merge (no LLM) of ANY <=16 panes' outputs resolved exactly like \
 team_read_output (app-closed works, disk-only then; no allow_mutations needed). Either way the \
 result is CLAIMED (assembled from pane reports), not verified — relay it as such.\n\n\
-MUTATIONS ARE GATED + MODEL A: the mutating / Context-Router tools (team_send_input, \
-team_focus_workspace, team_orchestrate, team_broadcast, team_handoff, team_synthesize{dir}) require \
-BOTH the app running AND allow_mutations=true in mcp-config.json (a sibling of the state dir); they \
-are absent by default. team_synthesize{pane_ids} is the one read-shaped exception (see FAN-IN). \
+MUTATIONS ARE GATED + MODEL A: the mutating / Context-Router tools (team_focus_workspace, \
+team_orchestrate, team_broadcast, team_handoff, team_synthesize{dir}) require BOTH the app running \
+AND allow_mutations=true in mcp-config.json (a sibling of the state dir); they are absent by \
+default. team_synthesize{pane_ids} is the one read-shaped exception (see FAN-IN). \
+team_send_input has its OWN NARROW gate: send_input_enabled=true (decoupled from allow_mutations; \
+armed via the app's Settings toggle). \
+COORDINATOR-ONLY: on TOP of those config gates, EVERY mutating op called from a PANE also requires \
+that the CALLING pane resolve to a Coordinator role — the app derives the caller from the connected \
+peer's pid via LOCAL_PEERPID ancestry (not agent-forgeable) and refuses any non-Coordinator pane \
+with FORBIDDEN. So a pane mutation needs the config gate AND a Coordinator caller; a plain worker \
+pane cannot broadcast, delegate, focus, or send-input even with allow_mutations on. (An operator- \
+armed EXTERNAL orchestrator — #262: allow_external_* + pid-pinned binary — is the one additive \
+non-pane path.) \
 Model A: this server NEVER auto-approves an agent's pending prompt — it only delivers the operator's \
 text, verbatim, one line.\n\n\
 NAMING: native names only. There are NO BridgeMCP-style compat aliases (e.g. no list_agents) — a \
@@ -398,23 +417,32 @@ impl TeamServer {
         name = "team_send_input",
         description = "Route the human's reply to a LIVE workspace's PTY (one line; \
             the app appends the single trailing newline). Requires the app running \
-            AND allow_mutations=true in mcp-config.json. Returns a structured error \
-            on a dead pane (DEAD_PANE), unknown id (UNKNOWN_WORKSPACE), gate-off \
-            (MUTATIONS_DISABLED), or app-down (APP_NOT_RUNNING). NEVER auto-approves \
-            an agent's pending prompt — it only delivers the operator's text."
+            AND send_input_enabled=true in mcp-config.json (its OWN narrow gate, \
+            DECOUPLED from allow_mutations; armed via the app's Settings toggle). \
+            The calling pane must ALSO be a Coordinator (the app resolves the caller \
+            role via peer-pid ancestry) — a non-Coordinator pane is refused FORBIDDEN. \
+            Returns a structured error on a dead pane (DEAD_PANE), unknown id \
+            (UNKNOWN_WORKSPACE), gate-off (SEND_INPUT_DISABLED), or app-down \
+            (APP_NOT_RUNNING). NEVER auto-approves an agent's pending prompt — it \
+            only delivers the operator's text."
     )]
     async fn team_send_input(
         &self,
         Parameters(args): Parameters<phase_b::mutations::SendInputArgs>,
     ) -> Result<Json<phase_b::mutations::MutationAck>, ErrorData> {
-        self.run_mutation(phase_b::socket::SocketRequest::SendInput { id: args.id, text: args.text })
-            .await
+        self.run_mutation(phase_b::socket::SocketRequest::SendInput {
+            id: args.id,
+            text: args.text,
+        })
+        .await
     }
 
     #[tool(
         name = "team_focus_workspace",
         description = "Raise the Agent Teams app and focus a workspace by id. \
-            Requires the app running AND allow_mutations=true in mcp-config.json. \
+            Requires the app running AND allow_mutations=true in mcp-config.json, \
+            and the calling pane must be a Coordinator (peer-pid ancestry gate) — a \
+            non-Coordinator pane is refused FORBIDDEN. \
             Returns UNKNOWN_WORKSPACE for an unknown id, APP_NOT_RUNNING if the app \
             is down."
     )]
@@ -449,9 +477,10 @@ impl TeamServer {
             <run_dir>/<id>.md ending '## BOUNDARIES'), returning {run_dir, sent, skipped}. \
             Pass that run_dir to team_synthesize to fan the reports into one final.md — \
             the full orchestrate->synthesize loop, no GUI. Requires the app running AND \
-            allow_mutations=true. Uses the same single in-app synthesizer as the Bridge \
-            (no second copy); a synthesis failure dispatches nothing. NEVER auto-approves \
-            a pane's pending prompt."
+            allow_mutations=true, and a PANE caller must be a Coordinator (peer-pid \
+            ancestry gate) — a non-Coordinator pane is refused FORBIDDEN. Uses the same \
+            single in-app synthesizer as the Bridge (no second copy); a synthesis failure \
+            dispatches nothing. NEVER auto-approves a pane's pending prompt."
     )]
     async fn team_orchestrate(
         &self,
@@ -470,7 +499,9 @@ impl TeamServer {
         description = "Context Router: send one line of text to EVERY live pane \
             through the same gate as team_send_input (is_alive, one line + newline). \
             Returns {sent:[ids], skipped:[dead ids]} — dead panes are reported, never \
-            silently dropped. Requires the app running AND allow_mutations=true. \
+            silently dropped. Requires the app running AND allow_mutations=true, and \
+            the calling pane must be a Coordinator (peer-pid ancestry gate) — a \
+            non-Coordinator pane is refused FORBIDDEN. \
             Model A: delivers the operator's text verbatim — NEVER auto-answers a \
             pending approval."
     )]
@@ -487,7 +518,9 @@ impl TeamServer {
         description = "Context Router: relay ONE single-line handoff message \
             (provenance 'from' + your instruction) to pane 'to' through the gate — \
             one hop, no multi-turn loop. Requires the app running AND \
-            allow_mutations=true. Returns DEAD_PANE / UNKNOWN_WORKSPACE / \
+            allow_mutations=true, and the calling pane must be a Coordinator (peer-pid \
+            ancestry gate) — a non-Coordinator pane is refused FORBIDDEN. Returns \
+            DEAD_PANE / UNKNOWN_WORKSPACE / \
             APP_NOT_RUNNING on failure."
     )]
     async fn team_handoff(
@@ -513,7 +546,9 @@ impl TeamServer {
             team_orchestrate returned). The SAME in-app synthesizer as the Bridge (no \
             second copy, an LLM pass) consolidates them into <dir>/final.md and returns \
             its path + per-pane verdicts (ok/empty/incomplete/missing). Requires the app \
-            running AND allow_mutations=true; BAD_REQUEST if the dir has no manifest or \
+            running AND allow_mutations=true, and a PANE caller must be a Coordinator \
+            (peer-pid ancestry gate) — a non-Coordinator pane is refused FORBIDDEN; \
+            BAD_REQUEST if the dir has no manifest or \
             no reports yet, APP_NOT_RUNNING if the app is down. \
             PANE_IDS MODE (sidecar-driven): `pane_ids` = FULL pane ids (e.g. \
             \"ws50144x0-p4\", max 16) from ANY team — hand-spawned included, no \
@@ -577,7 +612,9 @@ impl TeamServer {
             (default 3) is clamped to the fairness budget (cap-1, a human slot is \
             always reserved). `depth` (default 1) >1 is rejected — no recursion in the \
             MVP. Requires the app running AND allow_mutations=true AND \
-            autonomy_ceiling>=1 in mcp-config.json. Returns {run_id,workers} on accept; \
+            autonomy_ceiling>=1 in mcp-config.json, and the calling pane must be a \
+            Coordinator (peer-pid ancestry gate) — a non-Coordinator pane is refused \
+            FORBIDDEN. Returns {run_id,workers} on accept; \
             AUTONOMY_DISABLED / DEPTH_EXCEEDED / UNKNOWN_WORKSPACE / MUTATIONS_DISABLED \
             / APP_NOT_RUNNING on refusal. The work result arrives in your pane, not \
             this reply."
@@ -604,7 +641,9 @@ impl TeamServer {
         self.run_router_op(phase_b::socket::SocketRequest::Delegate {
             parent_id,
             goal: args.goal,
-            max_workers: args.max_workers.unwrap_or(agent_teams_core::DELEGATE_MAX_WORKERS),
+            max_workers: args
+                .max_workers
+                .unwrap_or(agent_teams_core::DELEGATE_MAX_WORKERS),
             depth: args.depth.unwrap_or(1),
         })
         .await
@@ -860,8 +899,9 @@ impl ServerHandler for TeamServer {
         instructions.push_str(
             " Mutation tools (Phase B, gated by allow_mutations in mcp-config.json, \
              require the app running): team_send_input (route the human's reply to a \
-             live PTY — NEVER auto-approves), team_focus_workspace (focus a workspace \
-             by id). Context Router tools (06-03, same gate): team_orchestrate \
+             live PTY — NEVER auto-approves; gated by its OWN send_input_enabled flag, \
+             decoupled from allow_mutations), team_focus_workspace (focus a workspace \
+             by id). Context Router tools (06-03, allow_mutations gate): team_orchestrate \
              (synthesize the goal into per-pane tasks; dispatch=false PREVIEWS the \
              mapping, dispatch=true fans it out), team_broadcast (one line to every \
              live pane → {sent,skipped}), team_handoff (relay one line from→to, one \
@@ -1027,11 +1067,22 @@ mod gate_tests {
         // no mcp-config.json → allow_mutations defaults FALSE → refuse at the gate,
         // never dialing (so the message is MUTATIONS_DISABLED, NOT APP_NOT_RUNNING).
         let srv = TeamServer::new(scratch("off"));
-        let Err(err) = srv.run_mutation(SocketRequest::Focus { id: "w".into() }).await else {
+        let Err(err) = srv
+            .run_mutation(SocketRequest::Focus { id: "w".into() })
+            .await
+        else {
             panic!("disabled mutations must be refused");
         };
-        assert!(err.message.contains("MUTATIONS_DISABLED"), "got: {}", err.message);
-        assert!(!err.message.contains("APP_NOT_RUNNING"), "must not have dialed: {}", err.message);
+        assert!(
+            err.message.contains("MUTATIONS_DISABLED"),
+            "got: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("APP_NOT_RUNNING"),
+            "must not have dialed: {}",
+            err.message
+        );
     }
 
     #[tokio::test]
@@ -1042,21 +1093,39 @@ mod gate_tests {
         let cfg = agent_teams_core::mcp_config_path(&state).expect("config path");
         std::fs::write(&cfg, r#"{"allow_mutations":true}"#).unwrap();
         let srv = TeamServer::new(state);
-        let Err(err) = srv.run_mutation(SocketRequest::Focus { id: "w".into() }).await else {
+        let Err(err) = srv
+            .run_mutation(SocketRequest::Focus { id: "w".into() })
+            .await
+        else {
             panic!("no live app → app-not-running");
         };
-        assert!(!err.message.contains("MUTATIONS_DISABLED"), "gate must let it through: {}", err.message);
-        assert!(err.message.contains("APP_NOT_RUNNING"), "got: {}", err.message);
+        assert!(
+            !err.message.contains("MUTATIONS_DISABLED"),
+            "gate must let it through: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("APP_NOT_RUNNING"),
+            "got: {}",
+            err.message
+        );
     }
 
     #[tokio::test]
     async fn run_router_op_refuses_before_dialing_when_disabled() {
         // the Context Router path (orchestrate/broadcast/handoff) shares the same gate.
         let srv = TeamServer::new(scratch("router-off"));
-        let Err(err) = srv.run_router_op(SocketRequest::Focus { id: "w".into() }).await else {
+        let Err(err) = srv
+            .run_router_op(SocketRequest::Focus { id: "w".into() })
+            .await
+        else {
             panic!("disabled mutations must be refused on the router path too");
         };
-        assert!(err.message.contains("MUTATIONS_DISABLED"), "got: {}", err.message);
+        assert!(
+            err.message.contains("MUTATIONS_DISABLED"),
+            "got: {}",
+            err.message
+        );
     }
 }
 
@@ -1087,11 +1156,16 @@ mod format_strip_tests {
         strip_numeric_formats_in_value(&mut v);
         // numeric formats gone at top level, inside $defs, and in array items
         assert!(v["properties"]["since"].get("format").is_none());
-        assert!(v["$defs"]["Row"]["properties"]["score"].get("format").is_none());
+        assert!(v["$defs"]["Row"]["properties"]["score"]
+            .get("format")
+            .is_none());
         assert!(v["$defs"]["Row"]["properties"]["items"]["items"]
             .get("format")
             .is_none());
         // standard string formats are preserved
-        assert_eq!(v["$defs"]["Row"]["properties"]["when"]["format"], "date-time");
+        assert_eq!(
+            v["$defs"]["Row"]["properties"]["when"]["format"],
+            "date-time"
+        );
     }
 }

@@ -74,7 +74,7 @@
   --font-ui:      "Space Grotesk", "DM Sans", system-ui, sans-serif;
   --font-mono:    "Space Mono", "JetBrains Mono", "SF Mono", Menlo, Monaco, monospace;
   --font-display: "Doto", "Space Mono", monospace;
-  --fw-regular: 400; --fw-medium: 500; --fw-semibold: 700;
+  --fw-regular: 400; --fw-medium: 500; --fw-semibold: 700; --fw-bold: 700;
 
   /* ---- Motion (subtle ease-out, no spring/bounce) ---- */
   --dur-fast: 120ms; --dur-base: 180ms; --dur-slow: 240ms;
@@ -85,6 +85,40 @@
   font-family: var(--font-ui);
   font-size: 13px;
   letter-spacing: 0.005em;
+}
+
+/* a11y: visually-hidden but exposed to assistive tech (SR-only live regions etc.). */
+.sr-only {
+  position: absolute !important;
+  width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0);
+  white-space: nowrap; border: 0;
+}
+
+/* a11y: skip-link — the FIRST tabbable element in <body>. Parked off the top edge for
+   pointer users; the moment a keyboard/SR user Tabs into the page it slides into view so
+   they can jump past the rail nav straight to <main id="main">. z above --z-modal (40) so
+   it is never hidden behind an open dialog. */
+.skip-link {
+  position: absolute;
+  left: var(--s-2);
+  top: -48px;
+  z-index: 100;
+  padding: var(--s-2) var(--s-3);
+  background: var(--panel);
+  color: var(--fg);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-2);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  text-decoration: none;
+  transition: top var(--dur-fast) var(--ease-standard);
+}
+.skip-link:focus {
+  top: var(--s-2);
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 /* ============================================================
@@ -155,7 +189,9 @@ html[data-skin="aurora"] #terminal > * { position: relative; z-index: 1; }
 html[data-skin="atelier"] {
   --bg:#f6f4ee; --panel:#ffffff; --elevated:#fbfaf6; --overlay:#f1eee5;
   --line:#e6e1d6; --line-strong:#d6d0c2; --hairline-hi:#efece3;
-  --fg:#1c1a16; --fg-secondary:#6b665c; --muted:#9a9488; --disabled:#b7b1a4;
+  /* --muted darkened #9a9488→#706a5f: the old taupe was ~2.7:1 on --bg (#f6f4ee) — fails
+     WCAG AA; #706a5f clears ~4.9:1 while staying in the warm-taupe hue family. */
+  --fg:#1c1a16; --fg-secondary:#6b665c; --muted:#706a5f; --disabled:#b7b1a4;
   --display:#000000;
 
   --accent:#c8551f; --accent-hover:#e0641f; --accent-strong:#a8430f; --on-accent:#ffffff;
@@ -195,7 +231,9 @@ html[data-skin="atelier"] body {
 html[data-skin="phosphor"] {
   --bg:#050705; --panel:#070b08; --elevated:#0b110d; --overlay:#101a13;
   --line:#143a23; --line-strong:#1d5232; --hairline-hi:#1a4a2c;
-  --fg:#8fdcb0; --fg-secondary:#6fb88c; --muted:#4f6b58; --disabled:#385041;
+  /* --muted lightened #4f6b58→#5f8b6d: the old green was ~3.4:1 on --bg (#050705) — fails
+     WCAG AA; #5f8b6d clears ~5.2:1 while staying in the CRT-green hue family. */
+  --fg:#8fdcb0; --fg-secondary:#6fb88c; --muted:#5f8b6d; --disabled:#385041;
   --display:#d6ffe9;
 
   --accent:#33ff99; --accent-hover:#5bffae; --accent-strong:#16e07d; --on-accent:#021008;
@@ -236,7 +274,9 @@ html[data-skin="phosphor"] body::after {
 html[data-skin="precision"] {
   --bg:#08090c; --panel:#0c0e13; --elevated:#13161d; --overlay:#191d26;
   --line:#1c2029; --line-strong:#2a2f3a; --hairline-hi:#2a2f3a;
-  --fg:#e6e8ec; --fg-secondary:#9aa0ab; --muted:#636a76; --disabled:#474d58;
+  /* --muted lightened #636a76→#7c8290: the old blue-grey was ~3.6:1 on --bg (#08090c) —
+     fails WCAG AA; #7c8290 clears ~5.2:1 while staying in the cool blue-grey hue family. */
+  --fg:#e6e8ec; --fg-secondary:#9aa0ab; --muted:#7c8290; --disabled:#474d58;
   --display:#ffffff;
 
   --accent:#7c6cff; --accent-hover:#9385ff; --accent-strong:#6a58f5; --on-accent:#ffffff;
@@ -273,6 +313,571 @@ html[data-skin="precision"] #terminal {
     linear-gradient(90deg, rgba(255,255,255,.022) 1px, transparent 1px);
   background-size: auto, 100% 32px, 32px 100%;
 }
+
+/* ===================== LIQUID GLASS SKIN (opt-in html[data-skin="liquid-glass"]) =====================
+   Additive skin. Glass on CHROME ONLY (terminal stays opaque). Blur radii are HARD-CODED literals
+   (WebKit ignores CSS vars inside -webkit-backdrop-filter). Assembled from 3 spec sections. */
+
+/* == LG:tokens == */
+html[data-skin="liquid-glass"] {
+  /* §A.1 base token restatement — palette bones from aurora, tuned darker for glass legibility.
+     --bg stays near-black (#080a12): computeTermTheme reads it → keeps the terminal opaque + readable.
+     Glass surfaces NEVER use --bg as their fill; they use the --glass-* tint tokens below. */
+  --bg:#080a12; --panel:#0e1120; --elevated:#151a2e; --overlay:#1b2138;
+  --line:#2a3150; --line-strong:#3d4778; --hairline-hi:#4a5691;
+  /* --muted / --disabled raised for AA: 12px muted text must clear ≥4.5:1 over the
+     worst-case bright content bleeding through --glass-modal (0.82α) / --glass-chrome
+     (0.72α). Hue family kept (indigo-grey); do NOT lower the glass alphas instead. */
+  --fg:#eef2fb; --fg-secondary:#b6c0dc; --muted:#aab2ce; --disabled:#7e88ab;
+  --display:#ffffff;
+
+  --accent:#5aa0ff; --accent-hover:#7db4ff; --accent-strong:#3d84f0; --on-accent:#04122b;
+  --accent-subtle:rgba(90,160,255,0.16);
+
+  --brand-1:#5aa0ff; --brand-2:#9d7bff; --brand-3:#57e0d0;
+  --grad-brand:linear-gradient(135deg,var(--brand-1) 0%,var(--brand-2) 100%);
+  --grad-brand-tri:linear-gradient(120deg,var(--brand-1) 0%,var(--brand-2) 52%,var(--brand-3) 100%);
+  --grad-brand-soft:linear-gradient(135deg,color-mix(in srgb,var(--brand-1) 22%,transparent),color-mix(in srgb,var(--brand-2) 18%,transparent));
+  --on-brand:#ffffff;
+  --glow-accent:0 0 0 1px color-mix(in srgb,var(--brand-1) 40%,transparent),0 8px 30px -8px color-mix(in srgb,var(--brand-2) 55%,transparent),inset 0 1px 0 rgba(255,255,255,.22);
+
+  --need:#f2b13d; --need-strong:#ffc766; --on-attention:#1a1205;
+  --success:#43d99b; --danger:#ff6b6b; --warning:#f2b13d; --info:#5aa0ff;
+
+  --bg-hover:rgba(70,86,140,.34); --selected:rgba(157,123,255,.16);
+  --attention-bg:rgba(242,177,61,.12); --attention-bg-hover:rgba(242,177,61,.18);
+
+  --scrim:rgba(6,8,16,.55);   /* lower alpha than nothing — the glass modal blur carries separation */
+  --focus:var(--display);
+
+  --font-ui:-apple-system,"SF Pro Text","Inter",system-ui,sans-serif;
+  --font-mono:"JetBrains Mono","SF Mono",Menlo,Monaco,monospace;
+  --font-display:"Sora",-apple-system,system-ui,sans-serif;
+  --fw-regular:400; --fw-medium:500; --fw-semibold:600;
+
+  /* §A.2 — the material.
+     TINT FILLS (tokenizable — used in `background`, NEVER inside a backdrop-filter).
+     alphas chosen so --fg / --fg-secondary / borders clear WCAG-AA even over worst-case
+     bright content behind a floating panel. Do NOT lower any alpha (see §A.3). */
+  --glass-chrome:  rgba(18,23,42,0.72);   /* rail, topbar, pane-head, dock — docked chrome, high tint */
+  --glass-elevated:rgba(24,30,54,0.76);   /* menus, toast, HUD, dock cards — small floaters */
+  --glass-modal:   rgba(20,26,48,0.82);   /* modal-card, wizard — highest tint (floats over ANY content) */
+  --glass-overlay: rgba(12,16,30,0.86);   /* board/graph/diff full-surface overlays — near-opaque, cover the terminal */
+  --glass-input:   rgba(9,12,24,0.66);    /* inset fields (inputs, bc-input) — darker well */
+
+  /* Edge / specular lighting (tokenizable) */
+  --glass-rim:        rgba(255,255,255,0.14);  /* base border color for glass edges */
+  --glass-rim-strong: rgba(255,255,255,0.22);  /* top/hover edge */
+  --glass-specular:   rgba(255,255,255,0.28);  /* inset top-highlight line */
+  --glass-specular-soft: rgba(255,255,255,0.10);
+  --glass-inner-shade: rgba(0,0,0,0.30);       /* inset bottom shade — gives thickness */
+
+  /* Depth shadow ladder (tokenizable) — each = rim light + specular inset + drop shadow */
+  --glass-shadow-chrome: inset 0 1px 0 var(--glass-specular-soft), 0 1px 0 rgba(0,0,0,.35);
+  --glass-shadow-float:  inset 0 1px 0 var(--glass-specular), inset 0 -1px 0 var(--glass-inner-shade),
+                         0 12px 34px -12px rgba(0,0,0,.66), 0 2px 8px -4px rgba(0,0,0,.5);
+  --glass-shadow-modal:  inset 0 1px 0 var(--glass-specular), inset 0 -1px 0 var(--glass-inner-shade),
+                         0 28px 70px -18px rgba(0,0,0,.72), 0 6px 20px -10px rgba(0,0,0,.55);
+
+  /* Base-sheet shadow overrides (so component base rules that read them get glass depth).
+     NOTE (§A.2 / §C constraint #3): the blur/saturate radii passed to backdrop-filter must be
+     HARD-CODED LITERALS — never var(). WebKit ignores custom properties inside a backdrop-filter,
+     so there is deliberately NO --glass-blur token. The three approved literal recipes are:
+       Chrome tier  (docked rail/topbar/pane-head/dock):  blur(20px) saturate(180%)
+       Float tier   (menus/toast/HUD/modal/wizard):       blur(28px) saturate(200%)
+       Overlay tier (board/graph/diff — cover terminal):  blur(16px) saturate(160%) */
+  --shadow-modal: var(--glass-shadow-modal);
+  --shadow-toast: var(--glass-shadow-float);
+}
+
+/* == LG:chrome (rail/topbar/pane-head/dock) == */
+/* §B.3 OPAQUE — NO GLASS EVER (constraint #2). Never put backdrop-filter,
+   -webkit-backdrop-filter, or a translucent background on any of these:
+     • #terminal                                  — the terminal viewport.
+     • .term-pane  +  #terminal.grid .term-pane   — the pane wrapper holding the xterm canvas;
+                                                     its background:var(--bg) near-black is load-bearing
+                                                     for text contrast.
+     • .pane-term                                 — the xterm mount.
+     • the xterm <canvas>/rows themselves         — rendered by xterm, not CSS-reachable; do not attempt.
+     • the diff CODE body  +  .graph-body render canvas — dark/opaque, no blur under render surfaces.
+   Also: DO NOT add an aurora-style radial-glow #terminal::before. Liquid Glass keeps the terminal a
+   clean opaque instrument; the glass drama lives entirely in chrome.
+   Glass is CHROME-ONLY; rows/chips/buttons inside a blurred parent get tint fills but NO own blur
+   (glass-in-glass banned). Chrome-tier blur literal = blur(20px) saturate(180%). */
+
+/* Left rail — B.1 */
+html[data-skin="liquid-glass"] #rail {
+  background: var(--glass-chrome);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+          backdrop-filter: blur(20px) saturate(180%);
+  border-right: 1px solid var(--glass-rim);
+  box-shadow: var(--glass-shadow-chrome);
+  isolation: isolate;
+}
+
+/* Rail sticky headers — sit ON the rail glass → transparent so the rail blur shows through;
+   strengthen the bottom edge to the rim light. No double-blur (glass-in-glass banned). */
+html[data-skin="liquid-glass"] #rail-head,
+html[data-skin="liquid-glass"] #ws-head,
+html[data-skin="liquid-glass"] #sched-head {
+  background: transparent;
+  border-bottom-color: var(--glass-rim);
+}
+
+/* Queue rows — inside rail blur → tint fill, NO own blur. Keep the accent left-tick
+   (.qrow.active::before, untouched) and the --need border on .qrow.needs. */
+html[data-skin="liquid-glass"] .qrow {
+  background: var(--glass-input);
+}
+html[data-skin="liquid-glass"] .qrow:hover {
+  border-color: var(--glass-rim-strong);
+}
+html[data-skin="liquid-glass"] .qrow.active {
+  background: color-mix(in srgb, var(--glass-elevated) 100%, transparent);
+  border-color: var(--glass-rim-strong);
+}
+html[data-skin="liquid-glass"] .qrow.needs {
+  border-color: var(--need);
+}
+
+/* Workspace rows — same treatment as .qrow: NO blur, tint fill, rim border.
+   .wsrow.active accent left-tick (.wsrow.active::before) stays untouched. */
+html[data-skin="liquid-glass"] .wsrow {
+  background: var(--glass-input);
+}
+html[data-skin="liquid-glass"] .wsrow:hover {
+  border-color: var(--glass-rim-strong);
+}
+html[data-skin="liquid-glass"] .wsrow.active {
+  background: color-mix(in srgb, var(--glass-elevated) 100%, transparent);
+  border-color: var(--glass-rim-strong);
+}
+
+/* Topbar — B.1 */
+html[data-skin="liquid-glass"] #topbar {
+  background: var(--glass-chrome);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+          backdrop-filter: blur(20px) saturate(180%);
+  border-bottom: 1px solid var(--glass-rim);
+  box-shadow: var(--glass-shadow-chrome);
+  isolation: isolate;
+}
+
+/* Topbar buttons — live ON topbar glass → NO own blur. Subtle inset well + rim border. */
+html[data-skin="liquid-glass"] .topbar-actions .tbtn,
+html[data-skin="liquid-glass"] #grid-btn,
+html[data-skin="liquid-glass"] .topbar-sel {
+  background: var(--glass-input);
+  border-color: var(--glass-rim);
+}
+html[data-skin="liquid-glass"] .topbar-actions .tbtn:hover,
+html[data-skin="liquid-glass"] #grid-btn:hover,
+html[data-skin="liquid-glass"] .topbar-sel:hover {
+  border-color: var(--glass-rim-strong);
+}
+/* .tbtn-primary keeps its solid --display CTA fill — the one opaque CTA, do NOT glass it. */
+html[data-skin="liquid-glass"] .topbar-actions .tbtn.tbtn-primary {
+  background: var(--display);
+  border-color: var(--display);
+}
+
+/* Pane head (grid/tile) — chrome, NOT terminal → glass allowed. Chrome-tier blur.
+   relayout() applies class "tile" (split-tree) as well as "grid" — cover both.
+   Do NOT blur #terminal.grid .term-pane (it wraps the canvas — see B.3). */
+html[data-skin="liquid-glass"] #terminal.grid .pane-head,
+html[data-skin="liquid-glass"] #terminal.tile .pane-head {
+  background: var(--glass-chrome);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+          backdrop-filter: blur(20px) saturate(180%);
+  border-bottom: 1px solid var(--glass-rim);
+}
+html[data-skin="liquid-glass"] .pane-head {
+  isolation: isolate;
+}
+
+/* Pane state tick glow lives in LG:polish (identical rule was duplicated here — removed). */
+
+/* Bridge dock — B.1 */
+html[data-skin="liquid-glass"] #bridge-dock {
+  background: var(--glass-chrome);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+          backdrop-filter: blur(20px) saturate(180%);
+  border-left: 1px solid var(--glass-rim);
+  box-shadow: var(--glass-shadow-chrome);
+  isolation: isolate;
+}
+/* Dock header + composer sit ON dock glass → transparent, rim edge. No double-blur. */
+html[data-skin="liquid-glass"] #bc-head,
+html[data-skin="liquid-glass"] #bc-composer {
+  background: transparent;
+  border-color: var(--glass-rim);
+}
+
+/* Dock bubbles/cards — inside dock glass → NO blur, tint fill + rim border.
+   .bc-turn.you keeps its solid --accent fill (base rule untouched). */
+html[data-skin="liquid-glass"] .bc-turn.bridge,
+html[data-skin="liquid-glass"] .bc-card {
+  background: var(--glass-input);
+  border: 1px solid var(--glass-rim);
+  border-radius: var(--r-3);
+}
+
+/* Dock input — inset well, NO blur; focus → accent border. */
+html[data-skin="liquid-glass"] #bc-input {
+  background: var(--glass-input);
+  border-color: var(--glass-rim);
+}
+html[data-skin="liquid-glass"] #bc-input:focus {
+  border-color: var(--accent);
+}
+
+/* == LG:overlays (modals/board/graph/diff/wizard/menus/toast/hud) == */
+/* Liquid Glass §B.2 — overlay/float glass surfaces. USES --glass-* tokens only
+   (declared by the LG:tokens fragment — this fragment declares NONE).
+   HARD RULES honored here:
+     - Every blurred surface writes BOTH -webkit-backdrop-filter AND backdrop-filter,
+       with LITERAL blur/saturate radii (never var()).
+     - Blur lives ONLY on the top-level overlay/card/menu/toast/hud surface.
+       Inner rows/chips/fields/render-bodies get tint but NO own blur (glass-in-glass banned).
+     - isolation:isolate on every top-level glass surface; contain:paint on the
+       non-overflowing floaters (ph-menu/toast/dl-hud) per §D.4.
+     - Diff code body + graph render canvas stay OPAQUE dark (readability). */
+
+/* ---- Modal scrims — full-viewport wrappers. Light single-layer blur-behind is OK
+   here (static content). Keep the lowered-alpha --scrim; add a soft 6px blur. ---- */
+html[data-skin="liquid-glass"] #modal,
+html[data-skin="liquid-glass"] #bridge,
+html[data-skin="liquid-glass"] #delegate,
+html[data-skin="liquid-glass"] #speak,
+html[data-skin="liquid-glass"] #flywheel,
+html[data-skin="liquid-glass"] #history,
+html[data-skin="liquid-glass"] #loops,
+html[data-skin="liquid-glass"] #delegations {
+  background: var(--scrim);
+  -webkit-backdrop-filter: blur(6px);
+          backdrop-filter: blur(6px);
+}
+
+/* ---- Modal card — THE hero glass (float tier). ---- */
+html[data-skin="liquid-glass"] .modal-card {
+  background: var(--glass-modal);
+  -webkit-backdrop-filter: blur(28px) saturate(200%);
+          backdrop-filter: blur(28px) saturate(200%);
+  border: 1px solid var(--glass-rim-strong);
+  border-top-color: var(--glass-specular);
+  box-shadow: var(--glass-shadow-modal);
+  isolation: isolate;
+}
+
+/* ---- Modal fields — inset glass wells inside the modal glass → NO own blur. ---- */
+html[data-skin="liquid-glass"] .modal-card input,
+html[data-skin="liquid-glass"] .modal-card select,
+html[data-skin="liquid-glass"] .modal-card textarea {
+  background: var(--glass-input);
+  border-color: var(--glass-rim);
+}
+html[data-skin="liquid-glass"] .modal-card input:focus,
+html[data-skin="liquid-glass"] .modal-card select:focus,
+html[data-skin="liquid-glass"] .modal-card textarea:focus,
+html[data-skin="liquid-glass"] #bc-input:focus {
+  /* a11y: a border-color-only focus washes out over translucent glass. Add a 2px accent
+     ring backed by a dark contrasting offset ring so focus reads regardless of the bright
+     blurred backdrop behind the field (never relies on the glass surface). */
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 4px rgba(0, 0, 0, 0.6);
+  outline: none;
+}
+
+/* ---- Board overlay — overlay tier (covers the terminal, near-opaque tint). ---- */
+html[data-skin="liquid-glass"] #board-overlay {
+  background: var(--glass-overlay);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+          backdrop-filter: blur(16px) saturate(160%);
+  isolation: isolate;
+}
+/* columns sit INSIDE the overlay glass → tint only, NO blur. */
+html[data-skin="liquid-glass"] .board-col {
+  background: var(--glass-input);
+  border: 1px solid var(--glass-rim);
+}
+html[data-skin="liquid-glass"] .board-head {
+  border-bottom-color: var(--glass-rim);
+}
+
+/* ---- Graph overlay — overlay tier. Render body stays a stable dark canvas
+   (NO blur under the SVG/graph). ---- */
+html[data-skin="liquid-glass"] #graph-overlay {
+  background: var(--glass-overlay);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+          backdrop-filter: blur(16px) saturate(160%);
+  isolation: isolate;
+}
+html[data-skin="liquid-glass"] .graph-body {
+  background: var(--glass-overlay);
+}
+
+/* ---- Diff overlay — overlay tier. The CODE body stays OPAQUE dark (readability —
+   treated like terminal content, no glass under the code pane). ---- */
+html[data-skin="liquid-glass"] #diff-overlay {
+  background: var(--glass-overlay);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+          backdrop-filter: blur(16px) saturate(160%);
+  isolation: isolate;
+}
+/* file toolbar sits inside the overlay glass → tint only, NO extra blur. */
+html[data-skin="liquid-glass"] .diff-files {
+  background: var(--glass-chrome);
+  border-bottom-color: var(--glass-rim);
+}
+html[data-skin="liquid-glass"] .diff-file-chip {
+  background: var(--glass-input);
+  border-color: var(--glass-rim);
+}
+/* code/scroll pane stays opaque near-black — no blur, no translucency under code. */
+html[data-skin="liquid-glass"] .diff-scroll {
+  background: var(--bg);
+}
+
+/* ---- Wizard — scrim gets the same light 6px scrim blur as the modal wrappers.
+   .wiz-card inherits ALL of .modal-card's float-tier glass automatically; its
+   width/height overrides live in the base rule → no glass rule needed here. ---- */
+html[data-skin="liquid-glass"] #wizard {
+  -webkit-backdrop-filter: blur(6px);
+          backdrop-filter: blur(6px);
+}
+
+/* ---- Pane menu — float-tier glass. #topbar-more-menu reuses .ph-menu → inherits
+   this automatically (no separate rule). ---- */
+html[data-skin="liquid-glass"] .ph-menu {
+  background: var(--glass-elevated);
+  -webkit-backdrop-filter: blur(28px) saturate(200%);
+          backdrop-filter: blur(28px) saturate(200%);
+  border: 1px solid var(--glass-rim-strong);
+  border-top-color: var(--glass-specular);
+  box-shadow: var(--glass-shadow-float);
+  isolation: isolate;
+  contain: paint;
+}
+
+/* ---- Toast — float-tier glass. ---- */
+html[data-skin="liquid-glass"] #toast {
+  background: var(--glass-elevated);
+  -webkit-backdrop-filter: blur(28px) saturate(200%);
+          backdrop-filter: blur(28px) saturate(200%);
+  border: 1px solid var(--glass-rim);
+  border-top-color: var(--glass-specular);
+  box-shadow: var(--glass-shadow-float);
+  isolation: isolate;
+  contain: paint;
+}
+
+/* ---- Delegate HUD — float-tier glass. .dl-hud-fill keeps its --accent bar. ---- */
+html[data-skin="liquid-glass"] .dl-hud {
+  background: var(--glass-elevated);
+  -webkit-backdrop-filter: blur(28px) saturate(200%);
+          backdrop-filter: blur(28px) saturate(200%);
+  border: 1px solid var(--glass-rim);
+  border-top-color: var(--glass-specular);
+  box-shadow: var(--glass-shadow-float);
+  isolation: isolate;
+  contain: paint;
+}
+
+/* == LG:polish (specular/depth/motion) == */
+/* Cross-cutting FINISH for the Liquid Glass skin. This section sets NO surface
+   background fills and NO backdrop-filter recipes — those are owned by
+   LG:chrome / LG:overlays. Here we add only the material's "light": a static
+   specular top-highlight on the hero floaters, a subtle hover-lift, focus-ring
+   tuning, and the optional soft glow on live pane-state ticks.
+
+   PERF (§D.4): the specular is a STATIC ::before (opacity/transform only — no
+   animated filters, never a blur-radius animation). Nothing here animates a
+   backdrop-filter. All floater ::before highlights are pointer-events:none so
+   they can never intercept a click.
+
+   COORDINATION NOTE: per §D.4 the `contain:paint` for the non-overflowing
+   floaters (#toast, .dl-hud, .ph-menu) is declared HERE (once) to avoid
+   duplicating it in the overlays fragment. It also cleanly clips the specular
+   ::before to each floater's rounded border box. If the overlays fragment also
+   sets contain:paint on these, the declarations are identical and idempotent. */
+
+/* --- static specular top-highlight (the "lit glass edge") -------------------
+   A thin white gradient that catches light on the top of each floating glass
+   surface. Rendered at z-index:-1 so it sits ABOVE the glass tint fill but
+   BELOW the card's content (text stays crisp for WCAG-AA). Each host already
+   gets isolation:isolate from the overlays fragment, so the negative-index
+   pseudo stays contained within the surface's own stacking context. */
+html[data-skin="liquid-glass"] .modal-card {
+  /* the only host that isn't already position:fixed — anchor its ::before.
+     Layout-only property; no background/blur touched here. */
+  position: relative;
+}
+html[data-skin="liquid-glass"] #toast,
+html[data-skin="liquid-glass"] .dl-hud,
+html[data-skin="liquid-glass"] .ph-menu {
+  /* clip painting (incl. the specular ::before) to the rounded box; the
+     surface's own outset drop-shadow is unaffected. §D.4 contain:paint owner. */
+  contain: paint;
+}
+html[data-skin="liquid-glass"] .modal-card::before,
+html[data-skin="liquid-glass"] .ph-menu::before,
+html[data-skin="liquid-glass"] #toast::before,
+html[data-skin="liquid-glass"] .dl-hud::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;      /* pin to the top edge, full width */
+  height: 44%;
+  z-index: -1;            /* above tint fill, below content */
+  pointer-events: none;   /* HARD: never block clicks */
+  border-top-left-radius: inherit;
+  border-top-right-radius: inherit;
+  background: linear-gradient(
+      180deg,
+      var(--glass-specular) 0%,
+      var(--glass-specular-soft) 34%,
+      transparent 100%);
+  opacity: 0.85;
+}
+
+/* --- subtle hover-lift on interactive glass floaters ------------------------
+   Transition is a user-initiated micro-interaction (transform/box-shadow),
+   not a keyframe animation, so it eases the lift without needing the
+   reduced-motion guard below (which targets sheen/lens keyframes). */
+html[data-skin="liquid-glass"] .ph-menu,
+html[data-skin="liquid-glass"] .dl-hud {
+  transition:
+      transform var(--dur-base) var(--ease-standard),
+      box-shadow var(--dur-base) var(--ease-standard),
+      opacity var(--dur-base) var(--ease-standard);
+}
+html[data-skin="liquid-glass"] .ph-menu:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--glass-shadow-modal);   /* deeper ladder rung = "lifted" */
+}
+html[data-skin="liquid-glass"] .dl-hud:hover {
+  /* the HUD may carry a JS-driven enter transform — lift with shadow only so
+     we never clobber its translate. */
+  box-shadow: var(--glass-shadow-modal);
+}
+
+/* --- focus-ring tuning ------------------------------------------------------
+   On glass, the base display-white ring can wash out over a bright blurred
+   backdrop. Tune focusable controls to the accent ring so focus reads clearly
+   against the tinted material. Outline-only — never overrides box-shadow, so a
+   focusable floater keeps its depth shadow. */
+html[data-skin="liquid-glass"] :where(button, select, input, textarea, [tabindex], [role="button"]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* a11y: back the accent outline with a dark ring in the offset gap so it never blends into
+   a bright blurred backdrop. Scoped to form controls (NOT [tabindex]) so focusable glass
+   floaters keep their own depth box-shadow. */
+html[data-skin="liquid-glass"] :where(button, select, input, textarea, [role="button"]):focus-visible {
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.6);
+}
+
+/* --- optional soft glow on live pane-state ticks ----------------------------
+   Adds ONLY a box-shadow halo of the tick's own color. Background color mapping
+   (§B.1 / base sheet) and the existing needs-input pulse + its reduced-motion
+   guard are left intact — we never re-declare `background` or `animation` here,
+   so the amber pulse continues to ride this glow. */
+html[data-skin="liquid-glass"] .pane-head[data-state="working"] .ph-id::before {
+  box-shadow: 0 0 6px var(--display);
+}
+html[data-skin="liquid-glass"] .pane-head[data-state="needs-input"] .ph-id::before {
+  box-shadow: 0 0 6px var(--need);
+}
+
+
+/* == LG:fallbacks (reduced-transparency/@supports/reduced-motion) == */
+/* All three required §D blocks. Every selector scoped html[data-skin="liquid-glass"].
+   No var() inside any backdrop-filter (we only set `none` here). This fragment is
+   the LAST merge — see §F acceptance. */
+
+/* --- §D.1 reduced transparency → near-opaque, blur off ---------------------- */
+@media (prefers-reduced-transparency: reduce) {
+  html[data-skin="liquid-glass"] #rail,
+  html[data-skin="liquid-glass"] #topbar,
+  html[data-skin="liquid-glass"] .pane-head,
+  html[data-skin="liquid-glass"] #bridge-dock,
+  html[data-skin="liquid-glass"] .modal-card,
+  html[data-skin="liquid-glass"] .ph-menu,
+  html[data-skin="liquid-glass"] #toast,
+  html[data-skin="liquid-glass"] .dl-hud,
+  html[data-skin="liquid-glass"] #board-overlay,
+  html[data-skin="liquid-glass"] #graph-overlay,
+  html[data-skin="liquid-glass"] #diff-overlay {
+    -webkit-backdrop-filter: none !important;
+            backdrop-filter: none !important;
+    background: #12172a !important;   /* near-opaque chrome */
+  }
+  html[data-skin="liquid-glass"] .modal-card { background: #171d33 !important; }
+  html[data-skin="liquid-glass"] #board-overlay,
+  html[data-skin="liquid-glass"] #graph-overlay,
+  html[data-skin="liquid-glass"] #diff-overlay { background: #0c1120 !important; }
+  /* modal scrims (incl. #delegations, #wizard) — blur off; the rgba scrim tint stays. */
+  html[data-skin="liquid-glass"] #modal,
+  html[data-skin="liquid-glass"] #bridge,
+  html[data-skin="liquid-glass"] #delegate,
+  html[data-skin="liquid-glass"] #speak,
+  html[data-skin="liquid-glass"] #flywheel,
+  html[data-skin="liquid-glass"] #history,
+  html[data-skin="liquid-glass"] #loops,
+  html[data-skin="liquid-glass"] #delegations,
+  html[data-skin="liquid-glass"] #wizard {
+    -webkit-backdrop-filter: none !important;
+            backdrop-filter: none !important;
+  }
+}
+
+/* --- §D.2 no backdrop-filter support → opaque surfaces ----------------------
+   Same selector list as D.1, reusing D.1's opaque values. Mainly guards
+   non-WebKit / `?skin=` testing in other browsers and older engines. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  html[data-skin="liquid-glass"] #rail,
+  html[data-skin="liquid-glass"] #topbar,
+  html[data-skin="liquid-glass"] .pane-head,
+  html[data-skin="liquid-glass"] #bridge-dock,
+  html[data-skin="liquid-glass"] .modal-card,
+  html[data-skin="liquid-glass"] .ph-menu,
+  html[data-skin="liquid-glass"] #toast,
+  html[data-skin="liquid-glass"] .dl-hud,
+  html[data-skin="liquid-glass"] #board-overlay,
+  html[data-skin="liquid-glass"] #graph-overlay,
+  html[data-skin="liquid-glass"] #diff-overlay {
+    -webkit-backdrop-filter: none !important;
+            backdrop-filter: none !important;
+    background: #12172a !important;   /* near-opaque chrome */
+  }
+  html[data-skin="liquid-glass"] .modal-card { background: #171d33 !important; }
+  html[data-skin="liquid-glass"] #board-overlay,
+  html[data-skin="liquid-glass"] #graph-overlay,
+  html[data-skin="liquid-glass"] #diff-overlay { background: #0c1120 !important; }
+  /* modal scrims (incl. #delegations, #wizard) — blur off; the rgba scrim tint stays. */
+  html[data-skin="liquid-glass"] #modal,
+  html[data-skin="liquid-glass"] #bridge,
+  html[data-skin="liquid-glass"] #delegate,
+  html[data-skin="liquid-glass"] #speak,
+  html[data-skin="liquid-glass"] #flywheel,
+  html[data-skin="liquid-glass"] #history,
+  html[data-skin="liquid-glass"] #loops,
+  html[data-skin="liquid-glass"] #delegations,
+  html[data-skin="liquid-glass"] #wizard {
+    -webkit-backdrop-filter: none !important;
+            backdrop-filter: none !important;
+  }
+}
+
+/* --- §D.3 reduced motion → kill any NEW LG:polish sheen/lens animation ------
+   Defensive net. The LG:polish specular above is intentionally STATIC (no
+   keyframes), so this currently disables nothing new; it exists so any future
+   LG:polish lensing/sheen animation is auto-guarded. Existing app pulses (incl.
+   the needs-input tick) are already guarded globally by the base sheet. We NEVER
+   animate a backdrop-filter radius (constraint #6). */
+@media (prefers-reduced-motion: reduce) {
+  html[data-skin="liquid-glass"] * { animation: none !important; }
+}
+
 
 /* ---- SKIN PICKER tile (default-scoped helper for buildSettings) ----
    A .count-tile variant carrying a color swatch chip so the picker
@@ -316,13 +921,13 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
   border-bottom: 1px solid var(--line);
 }
-#new-btn, #ws-new-btn {
+#ws-new-btn {
   background: var(--accent); color: var(--on-accent); border: 1px solid var(--accent); border-radius: var(--r-pill);
   padding: var(--s-1) var(--s-3); font-family: var(--font-mono); font-size: 11px; font-weight: var(--fw-bold);
   letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer;
   transition: filter var(--dur-fast) var(--ease-standard);
 }
-#new-btn:hover, #ws-new-btn:hover { filter: brightness(1.07); }
+#ws-new-btn:hover { filter: brightness(1.07); }
 /* queue gets height priority over workspaces — attention-first */
 /* position:relative (10-01) so a .qrow.closing exit (position:absolute) pins against
    the rail, not the viewport — the only structural add for the queue-motion upgrade. */
@@ -371,15 +976,13 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
   font-family: var(--font-mono); font-size: 11px; line-height: 1.45; color: var(--muted); background: transparent; border: 1px solid var(--line-strong);
   border-radius: var(--r-pill); padding: 2px var(--s-2); min-width: 20px; text-align: center;
 }
-.ws-add, .ws-close, .ws-rename-btn {
+.ws-close {
   background: transparent; border: 0; color: var(--muted); cursor: pointer;
   font-size: 13px; padding: 2px 6px; border-radius: var(--r-1);
   opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
-.wsrow:hover .ws-add, .wsrow:hover .ws-close, .wsrow:hover .ws-rename-btn { opacity: 1; }
-.ws-add:hover { color: var(--accent); }
+.wsrow:hover .ws-close { opacity: 1; }
 .ws-close:hover { color: var(--danger); }
-.ws-rename-btn:hover { color: var(--display); }
 .qrow {
   position: relative;
   display: grid; grid-template-columns: 16px 1fr; gap: var(--s-1) var(--s-2);
@@ -469,7 +1072,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 #active-label { font-family: var(--font-mono); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* toolbar buttons — secondary bordered pills, Space Mono ALL-CAPS; hover brightens
    border/text to white (signal red is reserved for active/destructive states). */
-#grid-btn, #close-btn {
+#grid-btn {
   background: transparent; color: var(--fg); border: 1px solid var(--line-strong);
   border-radius: var(--r-pill); padding: var(--s-2) var(--s-3); font-size: 11px;
   font-family: var(--font-mono); font-weight: var(--fw-regular); letter-spacing: .06em; text-transform: uppercase;
@@ -478,7 +1081,6 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 }
 #grid-btn:hover { border-color: var(--display); color: var(--display); }
 #grid-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-#close-btn:hover { border-color: var(--danger); color: var(--danger); }
 .topbar-actions { display: flex; gap: var(--s-2); align-items: center; flex-wrap: wrap; row-gap: var(--s-1); justify-content: flex-end; min-width: 0; }
 .topbar-sel {
   background: var(--bg); color: var(--fg); border: 1px solid var(--line-strong);
@@ -537,7 +1139,7 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 /* on-brand dot-grid motif behind the empty-terminal placeholder */
 #placeholder::before {
   content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none;
-  background-image: radial-gradient(circle, #2A2A2A 1px, transparent 1px);
+  background-image: radial-gradient(circle, var(--line-strong) 1px, transparent 1px);
   background-size: 16px 16px; opacity: .5;
   -webkit-mask-image: radial-gradient(120% 80% at 50% 50%, #000 0%, transparent 70%);
   mask-image: radial-gradient(120% 80% at 50% 50%, #000 0%, transparent 70%);
@@ -651,15 +1253,14 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .fw-model-text:focus { outline: none; border-color: var(--display); }
 .f-chip-hint { font-weight: var(--fw-regular); }
 #f-harness-preview { margin: calc(-1 * var(--s-2)) 0 var(--s-3); font-size: 12px; min-height: 1em; }
-#browser-btn, #broadcast-btn, #bridge-btn, #delegate-btn, #speak-btn {
+#broadcast-btn, #bridge-btn, #delegate-btn {
   background: transparent; color: var(--fg); border: 1px solid var(--line-strong);
   border-radius: var(--r-pill); padding: var(--s-2) var(--s-3);
   font-family: var(--font-mono); font-size: 11px; font-weight: 400; letter-spacing: .06em; text-transform: uppercase;
   cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
   transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
 }
-#browser-btn:hover, #broadcast-btn:hover, #bridge-btn:hover, #speak-btn:hover { border-color: var(--display); color: var(--display); }
-#browser-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+#broadcast-btn:hover, #bridge-btn:hover { border-color: var(--display); color: var(--display); }
 #broadcast-btn.active { background: var(--need); border-color: var(--need); color: var(--on-attention); }
 
 /* Delegate (P1.5): spawns THROWAWAY workers — visually distinct from Bridge (which edits your panes).
@@ -862,7 +1463,6 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .hist-ws-row { display: flex; align-items: center; gap: var(--s-2); margin: 0 0 var(--s-3); font-size: 12px; color: var(--muted); }
 .hist-ws-row select { flex: 1 1 auto; }
 #hist-empty { margin-top: var(--s-2); }
-#dg-list { display: flex; flex-direction: column; gap: var(--s-3); max-height: 60vh; overflow-y: auto; margin-bottom: var(--s-3); }
 .dg-worker { background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-3); padding: var(--s-3); }
 .dg-worker-head { display: flex; align-items: center; gap: var(--s-2); margin-bottom: var(--s-2); }
 .dg-worker-id { font-family: var(--font-mono); font-size: 11px; line-height: 1.3; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -951,8 +1551,10 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .dg-verdict.advisory { background: transparent; border-color: var(--line-strong); color: var(--info); }
 .dg-verdict.hold { background: transparent; border-color: var(--need); color: var(--need); }
 .dg-verdict.reject { background: transparent; border-color: var(--danger); color: var(--danger); }
+/* pr-failed (push ok, PR create failed): warn tier — the work shipped to the remote but the
+   PR needs a human, so it must read as attention-needed, not danger-red or muted-unknown. */
+.dg-verdict.pr-failed { background: transparent; border-color: var(--warning); color: var(--warning); }
 .dg-verdict.unknown { background: transparent; color: var(--muted); border: 1px solid var(--line-strong); }
-.dg-result-run { font-family: var(--font-mono); font-size: 10px; line-height: 1.3; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dg-result-digest { font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: var(--fg); white-space: pre-wrap; word-break: break-word; margin-bottom: var(--s-2); }
 /* plain-language completion copy — the verdict MEANING + the report-only note */
 .dg-result-mean { font-size: 12px; line-height: 1.5; color: var(--fg); margin-bottom: var(--s-2); }
@@ -968,12 +1570,6 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
   border-bottom: 1px solid var(--line);
 }
 .dg-section:first-child { margin-top: 0; }
-/* the run-history section header is a TOGGLE (a button) — same look as .dg-section, but clickable
-   to collapse/expand the whole history list. */
-.dg-section-toggle { display: block; width: 100%; text-align: left; background: none; cursor: pointer; }
-.dg-section-toggle:hover { color: var(--fg); }
-/* audit line — when the run happened (the history trail). */
-.dg-result-when { font-size: 10px; line-height: 1.4; color: var(--muted); margin-bottom: var(--s-2); }
 /* the FULL prompt sent to the flywheel — verbatim, selectable/copyable, scrolls if long so a big
    prompt can't blow up the card. The audit value: "what did I ask, and what did it cost". */
 .dg-result-goal {
@@ -1006,7 +1602,6 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 .dg-line.tool { color: var(--accent); }
 .dg-line.raw { color: var(--muted); }
 .dg-line.error { color: var(--danger); }
-.dg-final { font-family: var(--font-mono); font-size: 10px; line-height: 1.4; color: var(--muted); margin-top: var(--s-2); white-space: pre-wrap; word-break: break-all; }
 /* unread-count badge — urgency reads in amber, the "who needs you" signal. Bordered, not flooded. */
 .dg-badge {
   display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px;
@@ -1014,16 +1609,6 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
   background: transparent; border: 1px solid var(--need); color: var(--need);
   font-family: var(--font-mono); font-size: 10px; font-weight: var(--fw-semibold); line-height: 16px;
 }
-/* toolbar trigger — Nothing secondary/ghost; .active is the signal-red accent moment. */
-#delegations-btn {
-  background: transparent; color: var(--fg); border: 1px solid var(--line-strong);
-  border-radius: var(--r-pill); padding: var(--s-2) var(--s-3); font-family: var(--font-mono);
-  font-size: 12px; font-weight: var(--fw-medium); letter-spacing: .06em; text-transform: uppercase;
-  cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
-  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
-}
-#delegations-btn:hover { border-color: var(--display); color: var(--display); }
-#delegations-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 
 /* ---- Speak & Send overlay (Plan 05-03): human-authored reply to the top
    who-needs-you agent. Model-A: nothing auto-generated, nothing auto-sent. ---- */
@@ -1049,7 +1634,7 @@ body.at-resizing.row-resize { cursor: row-resize !important; }
 @keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes card-in { from { opacity: 0; transform: translateY(8px) scale(0.985); } to { opacity: 1; transform: none; } }
 @keyframes pane-in { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
-#modal, #bridge, #delegate, #speak { animation: overlay-in var(--dur-base) var(--ease-standard); }
+#modal, #bridge, #delegate, #speak, #flywheel, #history, #loops, #delegations { animation: overlay-in var(--dur-base) var(--ease-standard); }
 .modal-card { animation: card-in var(--dur-slow) var(--ease-emphasis); }
 #browser { animation: pane-in var(--dur-slow) var(--ease-emphasis); }
 
@@ -1314,17 +1899,8 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
 .diff-meta { color: var(--fg-secondary); }
 .diff-empty { padding: var(--s-6) var(--s-4); color: var(--muted); font-size: 13px; }
 
-/* Diff button in the topbar — match the other action buttons. */
-#diff-btn {
-  background: var(--panel); color: var(--fg); border: 1px solid var(--line);
-  border-radius: var(--r-2); padding: var(--s-2) var(--s-3); font-size: 12px; font-weight: var(--fw-medium);
-  cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
-  transition: background var(--dur-fast) var(--ease-standard), border-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
-}
-#diff-btn:hover { border-color: var(--accent); }
-
 @media (prefers-reduced-motion: reduce) {
-  .view-seg, .board-card, .board-close, .diff-close, #diff-btn, .diff-file-chip { transition: none; }
+  .view-seg, .board-card, .board-close, .diff-close, .diff-file-chip { transition: none; }
 }
 
 /* ============================================================================
@@ -1424,7 +2000,7 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
   width: max-content; margin: 0 0 var(--s-5);
   padding: var(--s-3); border: 1px solid var(--line-strong);
   border-radius: var(--r-3); background: var(--bg);
-  background-image: radial-gradient(circle, #2A2A2A 1px, transparent 1px);
+  background-image: radial-gradient(circle, var(--line-strong) 1px, transparent 1px);
   background-size: 16px 16px;
 }
 #wiz-grid-preview > *, .wiz-grid-dot {
@@ -1771,8 +2347,7 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
   box-shadow: none;
   border-bottom: 1px solid var(--line);
 }
-#grid-btn, #close-btn, #browser-btn, #broadcast-btn, #bridge-btn, #delegate-btn, #speak-btn,
-#delegations-btn, #history-btn, #flywheel-btn, #diff-btn {
+#grid-btn, #broadcast-btn, #bridge-btn, #delegate-btn, #flywheel-btn {
   --tb-tint: var(--accent);
   min-height: 30px; border-radius: var(--r-pill);
   background: transparent;
@@ -1783,16 +2358,13 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
 #delegate-btn { --tb-tint: var(--info); }
 #broadcast-btn { --tb-tint: var(--need); }
 #flywheel-btn { --tb-tint: var(--success); }
-#close-btn { --tb-tint: var(--danger); }
-#grid-btn:hover, #close-btn:hover, #browser-btn:hover, #broadcast-btn:hover, #bridge-btn:hover, #delegate-btn:hover, #speak-btn:hover,
-#delegations-btn:hover, #history-btn:hover, #flywheel-btn:hover, #diff-btn:hover {
+#grid-btn:hover, #broadcast-btn:hover, #bridge-btn:hover, #delegate-btn:hover, #flywheel-btn:hover {
   border-color: var(--display);
   color: var(--display);
   box-shadow: none;
 }
 #grid-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); box-shadow: none; }
 #grid-btn.active:hover { color: var(--on-accent); filter: none; }
-#browser-btn.active, #delegations-btn.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); box-shadow: none; }
 #broadcast-btn.active { background: transparent; border-color: var(--need); color: var(--need); box-shadow: none; }
 #delegate-btn.active { background: transparent; border-color: var(--info); color: var(--display); box-shadow: none; }
 #flywheel-btn.active { background: transparent; border-color: var(--success); color: var(--success); box-shadow: none; }
@@ -1827,6 +2399,17 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
   max-width: 38%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   display: inline-flex; align-items: center; gap: 4px;
 }
+/* state-blind badge (#D5): a muted amber pill warning that this pane's harness reports no
+   state — the "Working" tick is unreported, not live. Amber (--need) reads as "attention /
+   unknown", distinct from the accent-red error tint. */
+.ph-blind {
+  font-family: var(--font-mono); font-size: 10px; color: var(--need);
+  background: transparent;
+  border: 1px solid var(--need); border-radius: var(--r-pill);
+  padding: 1px var(--s-2); flex: 0 0 auto;
+  max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  opacity: 0.85;
+}
 .ph-btn { display: inline-flex; align-items: center; justify-content: center; transition: color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard); }
 .ph-btn:hover { color: var(--display); background: transparent; }
 .pane-head.renaming { cursor: text; }
@@ -1857,7 +2440,7 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
   box-shadow: none;
 }
 .wiz-step-dot.active::before { background: var(--accent); border-color: var(--accent); color: var(--on-accent); box-shadow: none; }
-#wiz-grid-preview { background-image: radial-gradient(circle, #2A2A2A 1px, transparent 1px); background-size: 16px 16px; background-color: var(--bg); box-shadow: none; }
+#wiz-grid-preview { background-image: radial-gradient(circle, var(--line-strong) 1px, transparent 1px); background-size: 16px 16px; background-color: var(--bg); box-shadow: none; }
 #wiz-grid-preview > *, .wiz-grid-dot { background: transparent; border: 1px solid var(--line-strong); }
 .wiz-preset {
   background: transparent; border: 1px solid var(--line-strong); box-shadow: none;
@@ -1905,7 +2488,7 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
 :where(button, select, input, textarea, [tabindex], [role="button"]):focus-visible {
   box-shadow: 0 0 0 1px var(--display);
 }
-#new-btn:focus-visible, #ws-new-btn:focus-visible, .modal-actions .primary:focus-visible { box-shadow: none; outline: 1px solid var(--accent); outline-offset: 3px; }
+#ws-new-btn:focus-visible, .modal-actions .primary:focus-visible { box-shadow: none; outline: 1px solid var(--accent); outline-offset: 3px; }
 @media (prefers-reduced-motion: reduce) { .board-card:hover { transform: none; } }
 
 /* ──────── refinement pass (5-agent critique: dial back saturation, fix lane bleed,
@@ -1944,12 +2527,13 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
 
 /* button-grammar cohesion: brand toggles → inverted display-white active (no fill gradient);
    +New / modal actions match the 30px / --r-3 topbar geometry; segmented + chip hovers unified. */
-#new-btn, #ws-new-btn { min-height: 30px; border-radius: var(--r-3); display: inline-flex; align-items: center; gap: 6px; }
-#grid-btn.active, #browser-btn.active, #delegations-btn.active {
+#ws-new-btn { min-height: 30px; border-radius: var(--r-3); display: inline-flex; align-items: center; gap: 6px; }
+#grid-btn.active {
   background: var(--display); border-color: var(--display); color: var(--on-brand);
   box-shadow: none;
 }
-#grid-btn.active:hover { color: var(--on-brand); background: #FFFFFF; border-color: #FFFFFF; }
+/* token-derived (was hardcoded #FFFFFF — white-on-white ink on atelier, same bug class as .tbtn-primary:hover) */
+#grid-btn.active:hover { color: var(--on-brand); background: color-mix(in srgb, var(--display) 90%, var(--bg)); border-color: var(--display); }
 .modal-actions button { border-radius: var(--r-3); min-height: 32px; }
 .view-seg.active { background: var(--display); color: var(--on-brand); box-shadow: none; }
 .board-col-count { background: transparent; border: 1px solid var(--line-strong); color: var(--fg-secondary); }
@@ -1966,7 +2550,7 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
 :where(button, select, input, textarea, [tabindex], [role="button"]):focus-visible {
   box-shadow: 0 0 0 1px var(--display);
 }
-#new-btn:focus-visible, #ws-new-btn:focus-visible, .modal-actions .primary:focus-visible { box-shadow: 0 0 0 1px var(--accent); outline-offset: 3px; }
+#ws-new-btn:focus-visible, .modal-actions .primary:focus-visible { box-shadow: 0 0 0 1px var(--accent); outline-offset: 3px; }
 
 /* ──────── global touches: scrollbars · selection · empty state ──────── */
 /* thin flat scrollbars (WKWebView) — track transparent, thumb a hairline pill that
@@ -1985,13 +2569,17 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
 /* empty terminal state: a subtle dot-grid wash + muted prompt (no brand bloom) */
 #placeholder {
   color: var(--fg-secondary);
-  background-image: radial-gradient(circle, #2A2A2A 1px, transparent 1px);
+  background-image: radial-gradient(circle, var(--line-strong) 1px, transparent 1px);
   background-size: 16px 16px;
 }
 #placeholder::before {
   content: "✦"; display: block; font-size: 26px; line-height: 1; margin: 0 auto var(--s-3);
   background: none;
   -webkit-text-fill-color: var(--display); color: var(--display);
+  /* reset the earlier dot-grid-backdrop rule's layout/paint props (base :~1069) so the
+     glyph renders IN FLOW above the caption instead of a half-faded absolute backdrop. */
+  position: static; inset: auto; z-index: auto; opacity: 1;
+  -webkit-mask-image: none; mask-image: none;
 }
 /* end retheme override layer */
 #br-spawn-go:disabled, #bc-action:disabled, #bc-send:disabled { opacity: .55; cursor: default; filter: none; }
@@ -2033,7 +2621,7 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
 #launcher {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   padding: var(--s-6); overflow: auto;
-  background-image: radial-gradient(circle, #2A2A2A 1px, transparent 1px);
+  background-image: radial-gradient(circle, var(--line-strong) 1px, transparent 1px);
   background-size: 16px 16px;
 }
 .lc-card {
@@ -2176,7 +2764,10 @@ input.task-edit-cat { flex: 0 0 84px; }
   box-shadow: none;
 }
 .tbtn-primary { font-weight: var(--fw-bold); background: var(--display); border-color: var(--display); color: var(--bg); }
-.tbtn-primary:hover { background: #FFFFFF; border-color: #FFFFFF; color: var(--bg); }
+/* token-derived hover (was hardcoded #FFFFFF — invisible ink on the light atelier skin,
+   whose --display is BLACK): relax the fill 10% toward --bg so hover reads on every skin
+   while the ink stays --bg against a still-90%-display fill. */
+.tbtn-primary:hover { background: color-mix(in srgb, var(--display) 90%, var(--bg)); border-color: var(--display); color: var(--bg); }
 /* per-feature lane tints (semantic lanes preserved) */
 #bridge-btn { --tb-tint: var(--accent); }
 #delegate-btn { --tb-tint: var(--info); }
@@ -2477,7 +3068,6 @@ body.pane-dragging { user-select: none; -webkit-user-select: none; }
   color: var(--fg-secondary);
 }
 .qrow.needs .qmeta { color: var(--need); }
-.q-dot { box-shadow: 0 0 0 2px var(--panel); }
 
 /* ---- Workspaces: clean list, red signal-bar active, Doto pane-count ------- */
 .wsrow {
@@ -2547,13 +3137,13 @@ body.pane-dragging { user-select: none; -webkit-user-select: none; }
 .sched-run:hover { border-color: var(--accent); color: var(--accent); }
 
 /* ---- Rail buttons: the ONE primary red lives on +New ---------------------- */
-#new-btn, #ws-new-btn {
+#ws-new-btn {
   border-radius: var(--r-2);
   font-weight: var(--fw-bold);
   letter-spacing: 0.08em;
   min-height: 28px;
 }
-#new-btn:hover, #ws-new-btn:hover { filter: none; background: var(--accent-hover); border-color: var(--accent-hover); }
+#ws-new-btn:hover { filter: none; background: var(--accent-hover); border-color: var(--accent-hover); }
 /* quick + collapse stay monochrome — secondary, never a second red */
 #ws-quick-btn, #ws-collapse {
   border-radius: var(--r-1);
@@ -2680,11 +3270,13 @@ body.pane-dragging { user-select: none; -webkit-user-select: none; }
   border: 1px solid var(--display);
   box-shadow: none;
 }
+/* token-derived hover (see .tbtn-primary:hover note): #FFFFFF hardcode made the label
+   invisible on atelier (light --bg text over a forced-white fill). */
 .topbar-actions .tbtn.tbtn-primary:hover,
 #bridge-btn.tbtn-primary:hover {
   color: var(--bg);
-  background: #FFFFFF;
-  border-color: #FFFFFF;
+  background: color-mix(in srgb, var(--display) 90%, var(--bg));
+  border-color: var(--display);
 }
 .topbar-actions .tbtn.tbtn-primary .icon { color: var(--bg); }
 /* keep the active (modal-open) state on the same white-fill so it never flickers
@@ -2772,18 +3364,23 @@ body.pane-dragging { user-select: none; -webkit-user-select: none; }
 /* ─────────────────────────────────────────────────────────────────────────────
    4 · LAUNCHER HERO — Doto headline, masked dot-grid behind, command presence
    ───────────────────────────────────────────────────────────────────────────── */
-/* dot-grid background fades toward the edges via a radial mask so the hero card
-   floats in a vignette of dots instead of an even field. */
+/* dot-grid vignette moved to a ::before layer BEHIND the card: a mask on the
+   container clipped the whole subtree (the hero card included) and a child's
+   mask-image:none can never opt out of an ancestor mask. */
 #launcher {
   padding: var(--s-8) var(--s-6);
-  background-image: radial-gradient(circle, #2A2A2A 1px, transparent 1px);
+  background-image: none;
+}
+#launcher::before {
+  content: ""; position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  background-image: radial-gradient(circle, var(--line-strong) 1px, transparent 1px);
   background-size: 16px 16px;
   -webkit-mask-image: radial-gradient(130% 90% at 50% 42%, #000 0%, #000 38%, transparent 78%);
   mask-image: radial-gradient(130% 90% at 50% 42%, #000 0%, #000 38%, transparent 78%);
 }
-/* the card itself must NOT inherit the mask (it sits above) — keep it solid panel */
+/* content sits above the dot layer */
+#launcher > * { position: relative; z-index: 1; }
 .lc-card {
-  -webkit-mask-image: none; mask-image: none;
   max-width: 460px;
   gap: var(--s-3);
   border: 1px solid var(--line-strong); border-radius: var(--r-4);
@@ -3082,7 +3679,10 @@ label.modal-sub input[type="checkbox"]:focus-visible {
               color var(--dur-fast) var(--ease-standard);
 }
 .count-tile:hover { background: transparent; border-color: var(--display); color: var(--display); }
-.count-tile.active { background: transparent; border-color: var(--display); color: var(--display); box-shadow: none; }
+/* .active must be visually distinct from :hover (they were identical): selection is the
+   inverted display-fill moment (same grammar as the arrange-seg active), hover stays a
+   bordered ghost. Declared after :hover so an active tile keeps its fill under the cursor. */
+.count-tile.active { background: var(--display); border-color: var(--display); color: var(--bg); box-shadow: none; }
 .count-tile:focus-visible { outline: 2px solid var(--display); outline-offset: 2px; }
 
 .chip-row { display: flex; flex-wrap: wrap; gap: var(--s-2); margin: 0 0 var(--s-4); }
@@ -3278,7 +3878,6 @@ label.modal-sub input[type="checkbox"]:focus-visible {
   color: var(--fg);
 }
 /* keep the run-id audit line as quiet mono data */
-.dg-result-run, .dg-result-when { letter-spacing: 0.04em; }
 
 /* the full-prompt audit block — calmer surface, hairline frame */
 .dg-result-goal { border-color: var(--line); }
@@ -3707,9 +4306,7 @@ label.modal-sub input[type="checkbox"]:focus-visible {
   border-radius: var(--r-2);
 }
 .modal-actions .primary:focus-visible,
-#new-btn:focus-visible,
 #ws-new-btn:focus-visible,
-#close-btn:focus-visible,
 .ws-close:focus-visible,
 .dg-stop-btn:focus-visible,
 .b-tab-close:focus-visible {
@@ -3718,8 +4315,7 @@ label.modal-sub input[type="checkbox"]:focus-visible {
 
 /* --- Reusable Doto numeric helper. Instrument-panel glow for hero NUMBERS (counts,
    durations, sizes — 28px+). Other polish layers can add `.metric` to any numeric
-   readout; `.metric--accent` flips it to the one signal red for over-limit / urgent;
-   `.metric--unit` is the small Space-Mono unit set adjacent to a metric. --- */
+   readout; `.metric--accent` flips it to the one signal red for over-limit / urgent. --- */
 .metric {
   font-family: var(--font-display);
   font-weight: 500;
@@ -3730,17 +4326,6 @@ label.modal-sub input[type="checkbox"]:focus-visible {
   line-height: 1;
 }
 .metric--accent { color: var(--accent); }
-.metric--muted  { color: var(--fg-secondary); }
-.metric--unit {
-  font-family: var(--font-mono);
-  font-weight: 400;
-  font-size: 0.42em;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--muted);
-  vertical-align: 0.35em;
-  margin-left: 0.25em;
-}
 
 /* --- Type rhythm: comfortable body line-height for long sessions, and consistent
    tracking on ALL-CAPS Space-Mono instrument labels. The base sets per-selector
@@ -4119,4 +4704,25 @@ label.modal-sub input[type="checkbox"]:focus-visible {
   font-display: swap;
   src: url(/vendor/fonts/vt323-400-latin.woff2) format('woff2');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* ===================== LIQUID GLASS — active-state contrast fix =====================
+   The global "inverted display-white active" retheme rules (styles.css ~2461-2475 +
+   #bridge-btn.active ~2715) paint a --display fill with --on-brand text. That works on
+   skins where --on-brand contrasts --display, but Liquid Glass sets BOTH to #ffffff, so
+   the active view toggle (Queue), the Focus/Orchestrate active buttons, and the dock
+   "you" bubble render white text on a white pill — the label vanishes. Force dark ink
+   (--bg #080a12) on the white active fill for this skin only; higher specificity than the
+   bare global rules, so no other skin is affected. */
+html[data-skin="liquid-glass"] .view-seg.active,
+html[data-skin="liquid-glass"] #grid-btn.active,
+html[data-skin="liquid-glass"] #grid-btn.active:hover,
+html[data-skin="liquid-glass"] #bridge-btn.active,
+html[data-skin="liquid-glass"] .bc-turn.you {
+  color: var(--bg);
+}
+html[data-skin="liquid-glass"] #grid-btn.active .icon,
+html[data-skin="liquid-glass"] #bridge-btn.active .icon,
+html[data-skin="liquid-glass"] .view-seg.active .icon {
+  color: var(--bg);
 }

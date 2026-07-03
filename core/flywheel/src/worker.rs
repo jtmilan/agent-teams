@@ -97,7 +97,13 @@ fn claude_worker_args(write_mode: bool) -> Vec<String> {
 /// Bedrock repo doesn't 400 on a 1P alias. `cwd`/PATH/process-group/stdin are set by `spawn_worker`.
 pub fn claude_worker_command(repo: &Path, model: Option<&str>, write_mode: bool) -> Command {
     let mut cmd = Command::new("claude");
-    cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]);
+    cmd.args([
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+    ]);
     if let Some(m) = model {
         let resolved = crate::model::resolve_headless_model(repo, m);
         cmd.args(["--model", &resolved]);
@@ -118,6 +124,13 @@ pub struct WorkerSpec {
     pub cmd: std::process::Command,
     /// claude=true (prompt fed on stdin); cursor/codex/opencode=false (prompt appended positional).
     pub prompt_via_stdin: bool,
+    /// TRUE only when the harness CLI is LIVE-VERIFIED to honor the POSIX `--` end-of-options
+    /// marker (`harness::supports_end_of_options`). When FALSE (the default for EVERY harness
+    /// today), `RunContext::spawn_worker` REJECTS a prompt that begins with `-`/`--` for a
+    /// positional-delivery harness (`!prompt_via_stdin`) rather than risk a silent flag mis-parse
+    /// that would drop the task. When TRUE it inserts `--` before the trailing positional prompt.
+    /// claude (`prompt_via_stdin`) is unaffected either way.
+    pub end_of_options_supported: bool,
 }
 
 /// Map a CLI harness string to the shared `harness::Harness`. `None` for claude/bash/unknown — those
@@ -153,13 +166,23 @@ pub fn worker_command(
     worktree: &Path,
 ) -> WorkerSpec {
     let Some(h) = non_claude_harness(harness_name) else {
-        return WorkerSpec { cmd: claude_worker_command(repo, model, write_mode), prompt_via_stdin: true };
+        return WorkerSpec {
+            cmd: claude_worker_command(repo, model, write_mode),
+            prompt_via_stdin: true,
+            // claude delivers on stdin → `--` gating never applies; false is the honest default.
+            end_of_options_supported: harness::supports_end_of_options(harness::Harness::Claude),
+        };
     };
     let spawn = harness::worker_spawn(h, model, write_mode, &[], worktree);
     let mut cmd = Command::new(&spawn.program);
     cmd.args(&spawn.args);
     apply_git_deny_env(&mut cmd); // CLI deny env (ssh + GITHUB_TOKEN/GH_TOKEN scrub) — the sole barrier.
-    WorkerSpec { cmd, prompt_via_stdin: spawn.prompt_via_stdin }
+    WorkerSpec {
+        cmd,
+        prompt_via_stdin: spawn.prompt_via_stdin,
+        // SSOT: the shared harness crate owns whether `--` is safe for this harness (false today).
+        end_of_options_supported: harness::supports_end_of_options(h),
+    }
 }
 
 #[cfg(test)]
@@ -170,11 +193,17 @@ mod tests {
     fn git_deny_env_blocks_push_keeps_commit() {
         let env = worker_git_deny_env();
         // push blocked: ssh transport + askpass both forced to false.
-        assert!(env.iter().any(|(k, v)| *k == "GIT_SSH_COMMAND" && v == "/usr/bin/false"));
-        assert!(env.iter().any(|(k, v)| *k == "GIT_ASKPASS" && v == "/usr/bin/false"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| *k == "GIT_SSH_COMMAND" && v == "/usr/bin/false"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| *k == "GIT_ASKPASS" && v == "/usr/bin/false"));
         // commit preserved: synthetic identity present (GIT_CONFIG_GLOBAL=/dev/null drops user.name).
         assert!(env.iter().any(|(k, _)| *k == "GIT_AUTHOR_NAME"));
-        assert!(env.iter().any(|(k, v)| *k == "GIT_CONFIG_GLOBAL" && v == "/dev/null"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| *k == "GIT_CONFIG_GLOBAL" && v == "/dev/null"));
     }
 
     #[test]
@@ -196,11 +225,15 @@ mod tests {
 
     /// Collect a Command's args as owned Strings (lossy) for ordering/pair assertions.
     fn argv(cmd: &Command) -> Vec<String> {
-        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
     }
     /// Find the value that immediately follows `flag` in the argv (the paired positional).
     fn after<'a>(args: &'a [String], flag: &str) -> Option<&'a String> {
-        args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1))
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
     }
     // NOTE: per-harness argv shape (cursor/codex/opencode/commandcode) is asserted in the
     // shared `harness` crate now (its own 8 unit tests) — the single source of truth. The CLI
@@ -217,10 +250,11 @@ mod tests {
         // Build each non-claude worker via the REAL dispatch path (worker_command → harness::worker_spawn
         // + the CLI's apply_git_deny_env). The deny env is the CLI's responsibility (harness returns
         // program+args only), so this guards that the adapter still applies it on every harness.
-        let builders: Vec<(&str, Command)> = ["cursor", "codex", "opencode", "commandcode", "cline"]
-            .into_iter()
-            .map(|h| (h, worker_command(h, repo, Some("m"), true, wt).cmd))
-            .collect();
+        let builders: Vec<(&str, Command)> =
+            ["cursor", "codex", "opencode", "commandcode", "cline"]
+                .into_iter()
+                .map(|h| (h, worker_command(h, repo, Some("m"), true, wt).cmd))
+                .collect();
         let expected: Vec<(String, Option<String>)> = worker_git_deny_env()
             .into_iter()
             .map(|(k, v)| (k.to_string(), Some(v)))
@@ -233,7 +267,12 @@ mod tests {
         for (name, cmd) in &builders {
             let envs: std::collections::HashMap<String, Option<String>> = cmd
                 .get_envs()
-                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|x| x.to_string_lossy().into_owned())))
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|x| x.to_string_lossy().into_owned()),
+                    )
+                })
                 .collect();
             for (k, want) in &expected {
                 assert_eq!(
@@ -266,14 +305,37 @@ mod tests {
         for write in [false, true] {
             let direct = claude_worker_command(repo, None, write);
             let spec = worker_command("claude", repo, None, write, wt);
-            assert_eq!(spec.cmd.get_program(), direct.get_program(), "claude program unchanged");
-            assert_eq!(argv(&spec.cmd), argv(&direct), "claude argv unchanged (write={write})");
+            assert_eq!(
+                spec.cmd.get_program(),
+                direct.get_program(),
+                "claude program unchanged"
+            );
+            assert_eq!(
+                argv(&spec.cmd),
+                argv(&direct),
+                "claude argv unchanged (write={write})"
+            );
             // pin the load-bearing claude tokens
             let a = argv(&direct);
-            assert_eq!(&a[0..5], &["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]);
-            assert_eq!(after(&a, "--disallowedTools").map(|s| s.as_str()), Some("Bash(git push:*)"));
+            assert_eq!(
+                &a[0..5],
+                &[
+                    "-p",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--no-session-persistence"
+                ]
+            );
+            assert_eq!(
+                after(&a, "--disallowedTools").map(|s| s.as_str()),
+                Some("Bash(git push:*)")
+            );
             // --allowedTools is the last FLAG (variadic, tools follow it to the end)
-            let allowed_idx = a.iter().position(|x| x == "--allowedTools").expect("--allowedTools present");
+            let allowed_idx = a
+                .iter()
+                .position(|x| x == "--allowedTools")
+                .expect("--allowedTools present");
             assert!(allowed_idx < a.len() - 1, "tools follow --allowedTools");
             if write {
                 assert!(a.iter().any(|x| x == "Bash(git commit:*)"));

@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Playwright visual-regression (transient run output; baselines under tests-visual/__screenshots__ ARE committed)
+test-results
+playwright-report

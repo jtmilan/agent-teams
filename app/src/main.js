@@ -6,6 +6,7 @@ import { FitAddon } from "/vendor/addon-fit.mjs";
 // WebglAddon is LAZY-loaded (see attachWebgl): its ~124KB module is parsed only on the first
 // terminal that attaches WebGL, not at launcher boot (the launcher opens zero terminals).
 import { openWizard } from "./wizard.js";
+import { trapModalFocus, releaseModalFocus } from "./focus-trap-core.js";
 import * as ltree from "./layout-tree.js";
 import { reconcilePlan, railMeta } from "./rail-core.js";
 import { paneIdx, survivorIdxList } from "./pane-reopen.js";
@@ -16,6 +17,16 @@ import { initialChat, chatReduce, classifyInput, formatRoleBadge } from "./bridg
 import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
 import { isPaneSettled } from "./bridge-settle.js";
 import { layoutGraph, isEmptyGraph } from "./graph-core.js";
+import { svgIcon } from "./svg-icon-core.js";
+import { diffLineClass, renderUnifiedDiff } from "./diff-view-core.js";
+import { mcpEffectiveCol, displayColToWire, buildCreatePayload, buildUpdatePayload } from "./kanban-core.js";
+import { BOARD_COLS, columnFor, boardRows, bucketByColumn, applyOrder, boardReorder } from "./board-core.js";
+import { SKIN_KEY, isValidSkin, normalizeSkin, resolveBootSkin, skinAttrFor, skinStorageOp } from "./skin-core.js";
+import { flywheelPhaseCopy, fwGateChips } from "./flywheel-gate-core.js";
+import { trustedAddDecision, renderTrustedReposList } from "./settings-core.js";
+import { stateBlindBadge } from "./state-blind-core.js";
+import { dgRunTs, dgRelTime, dgDurationMs, dgFmtDur, dgVerdictUx, dgReviewData, dgIngestLine } from "./delegation-log-core.js";
+import { TILE_GAP, MIN_V, MIN_H, layoutRects, collectSplits, seamOf } from "./layout-geometry.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -37,18 +48,8 @@ function persistActiveWs() {
   try { invoke("set_active_workspace", { id: activeWs || null }).catch(() => {}); } catch (_) {}
 }
 
-// Build an inline Lucide icon (<svg class="icon"><use href="#id"/></svg>) via DOM —
-// SVG needs its namespace + xlink for <use>, and this keeps icon markup off innerHTML.
-function svgIcon(symbolId) {
-  const NS = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(NS, "svg");
-  svg.setAttribute("class", "icon");
-  svg.setAttribute("aria-hidden", "true");
-  const use = document.createElementNS(NS, "use");
-  use.setAttribute("href", "#" + symbolId);
-  svg.appendChild(use);
-  return svg;
-}
+// svgIcon (inline Lucide <svg class="icon"><use href="#id"/></svg> builder) lives in
+// ./svg-icon-core.js (imported above) so it can be DOM-tested in isolation.
 
 const host = document.getElementById("terminal");
 const sessions = {}; // paneId -> { term, fit, el, consumed, pendingWrites, polling, webgl, webglBlocked, lastRows, lastCols }
@@ -77,6 +78,32 @@ const pending = {};
 // dispatch so the three callers can't drift.
 const deadPanes = new Set();
 const DEAD_RE = /no longer alive|no such workspace|not alive/i;
+// Dead-pane typing hint: term.onData short-circuits input to a known-dead pane (typing
+// into a corpse just errors backend-side), and this one-shot set makes sure the operator
+// is TOLD once per pane instead of typing into a silent black hole. Cleared wherever the
+// death flag itself clears (reopen reuses the id / close).
+const _deadHintShown = new Set();
+function hintDeadPane(id) {
+  if (_deadHintShown.has(id)) return;
+  _deadHintShown.add(id);
+  try { showToast(`${id} is dead — typing is ignored (close or reopen the pane)`); } catch (_) {}
+}
+// Single source of truth for every localStorage key used ≥3 times (the 1-2-use keys
+// stay inline next to their feature). Prevents a typo'd literal silently forking state.
+const LS_KEYS = {
+  bridgeRun: "at_bridge_run",
+  bridgePrd: "at_bridge_prd",
+  bridgeGoalDraft: "at_bridge_goal_draft",
+  bridgeUnify: "at_bridge_unify",
+  bridgeDockOpen: "at_bridge_dock_open",
+  orchRunner: "at_orch_runner",
+  orchLoop: "at_orch_loop",
+  lastCount: "at_last_count",
+  lastFolder: "at_last_folder",
+  lastHarness: "at_last_harness",
+  fwHarness: "at_fw_harness",
+  maxConcurrent: "at_max_concurrent2",
+};
 // last list_queue poll, cached so we can re-render the rail synchronously (e.g. to
 // repaint a dot the instant a send fails, without waiting for the next 1s tick).
 let _lastQueue = [];
@@ -113,34 +140,23 @@ function computeTermTheme() {
 // The whole look is driven by :root CSS custom properties; styles.css ships per-skin
 // overrides under html[data-skin="…"]. Switching skins = swapping that attribute. Nothing
 // is the default and is expressed as the BARE :root (no data-skin attribute at all).
-const SKINS = ["nothing", "aurora", "atelier", "phosphor", "precision"];
-const SKIN_KEY = "at_skin";
-function isValidSkin(name) { return SKINS.includes(name); }
-// Active skin resolution order: (a) ?skin= URL param, (b) localStorage, (c) default nothing.
-function resolveBootSkin() {
-  try {
-    const q = new URLSearchParams(location.search).get("skin");
-    if (q && isValidSkin(q)) return q;
-  } catch (_) {}
-  try {
-    const ls = localStorage.getItem(SKIN_KEY);
-    if (ls && isValidSkin(ls)) return ls;
-  } catch (_) {}
-  return "nothing";
-}
+// The pure decisions (allowlist, boot precedence, delete-vs-set, persist-vs-remove) live
+// in ./skin-core.js (imported above); only the DOM/localStorage/xterm side effects stay here.
 function currentSkin() {
   const d = document.documentElement.dataset.skin;
   return (d && isValidSkin(d)) ? d : "nothing";
 }
 // Apply WITHOUT persisting — used at boot. nothing → remove the attribute (bare :root).
 function applySkinAttr(name) {
-  const skin = isValidSkin(name) ? name : "nothing";
-  if (skin === "nothing") delete document.documentElement.dataset.skin;
-  else document.documentElement.dataset.skin = skin;
+  const attr = skinAttrFor(name);
+  if (attr === null) delete document.documentElement.dataset.skin;
+  else document.documentElement.dataset.skin = attr;
 }
 // Boot apply: resolve + set the attribute BEFORE the first render so the initial paint
 // (and the first terminal's theme) already reflects the active skin.
-applySkinAttr(resolveBootSkin());
+applySkinAttr(resolveBootSkin(location.search, (() => {
+  try { return localStorage.getItem(SKIN_KEY); } catch (_) { return null; }
+})()));
 
 const TERM_THEME = computeTermTheme();
 // Terminal scrollback uses a SYSTEM monospace (not the Space Mono webfont): a font-display:swap
@@ -155,11 +171,12 @@ const TERM_FONT = _cssVar("--font-term", 'ui-monospace, "SF Mono", Menlo, Monaco
 // repaint (DOM renderer via term.refresh; WebGL renderer via its own forced repaint), then
 // refit so nothing clips against the new metrics.
 function setSkin(name) {
-  const skin = isValidSkin(name) ? name : "nothing";
+  const skin = normalizeSkin(name);
   applySkinAttr(skin);
   try {
-    if (skin === "nothing") localStorage.removeItem(SKIN_KEY);
-    else localStorage.setItem(SKIN_KEY, skin);
+    const op = skinStorageOp(skin);
+    if (op.action === "remove") localStorage.removeItem(SKIN_KEY);
+    else localStorage.setItem(SKIN_KEY, op.value);
   } catch (_) {}
   // The :root tokens have changed — recompute ONCE and apply to every session's terminal.
   const theme = computeTermTheme();
@@ -241,6 +258,27 @@ function beginPaneRename(id, phId, head) {
 // Pane-head kebab menu (display-only popover; every action routes to an EXISTING handler so
 // it can never wedge a pane; the ⤢/✕ buttons remain the source of truth). Mounted on
 // document.body (fixed layer) so grid overflow can't clip it; rebuilt each open.
+// a11y: shared roving focus for the role="menu" popovers (pane kebab + workspace
+// context menu) — focus the first menuitem on open; ArrowDown/ArrowUp cycle (wrapping),
+// Home/End jump. Escape stays with each menu's own capture handler.
+function menuFocusFirst(menu) {
+  const it = menu.querySelector('[role="menuitem"]:not([disabled])');
+  if (it) { try { it.focus(); } catch (_) {} }
+}
+function menuArrowNav(e, menu) {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
+  const items = [...menu.querySelectorAll('[role="menuitem"]:not([disabled])')];
+  if (!items.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+  let i = items.indexOf(document.activeElement);
+  if (e.key === "Home") i = 0;
+  else if (e.key === "End") i = items.length - 1;
+  else if (e.key === "ArrowDown") i = (i + 1 + items.length) % items.length; // unfocused (-1) → first
+  else i = i <= 0 ? items.length - 1 : i - 1;                                // unfocused (-1) → last
+  try { items[i].focus(); } catch (_) {}
+}
+
 let paneMenuEl = null;
 function closePaneMenu() {
   if (!paneMenuEl) return;
@@ -252,7 +290,10 @@ function closePaneMenu() {
   window.removeEventListener("resize", closePaneMenu, true);
 }
 function onPaneMenuOutside(e) { if (paneMenuEl && !paneMenuEl.contains(e.target)) closePaneMenu(); }
-function onPaneMenuKey(e) { if (e.key === "Escape") { e.stopPropagation(); closePaneMenu(); } }
+function onPaneMenuKey(e) {
+  if (e.key === "Escape") { e.stopPropagation(); closePaneMenu(); }
+  else if (paneMenuEl) menuArrowNav(e, paneMenuEl);
+}
 function openPaneMenu(id, anchorEl, phId, head) {
   if (paneMenuEl) { closePaneMenu(); return; }
   const menu = document.createElement("div");
@@ -318,6 +359,7 @@ function openPaneMenu(id, anchorEl, phId, head) {
   document.addEventListener("keydown", onPaneMenuKey, true);
   window.addEventListener("scroll", closePaneMenu, true);
   window.addEventListener("resize", closePaneMenu, true);
+  menuFocusFirst(menu); // a11y: keyboard users land on the first item (Arrows cycle)
 }
 
 // ── pane drag-to-reorder (#6) ──────────────────────────────────────────────
@@ -467,10 +509,22 @@ function ensureSession(id) {
   // operator had no way to see a pane's model anywhere. idx-keyed like spawnPane.
   const phMeta = document.createElement("span");
   phMeta.className = "ph-meta";
+  // state-blind badge (#D5): codex/commandcode/opencode/cline emit no state signal, so this
+  // pane's "Working" tick is unreported — not live. Flag it so the operator isn't misled.
+  const phBlind = document.createElement("span");
+  phBlind.className = "ph-blind";
+  phBlind.style.display = "none";
   {
     const { harness, model } = paneInfo(id); // id-keyed (survives a workspace migrate)
     phMeta.textContent = harness ? (model ? `${harness} · ${model}` : harness) : "";
     phMeta.title = model ? `${harness} running ${model}` : (harness ? `${harness} on its account-default model` : "");
+    const blind = stateBlindBadge(harness);
+    if (blind) {
+      phBlind.textContent = blind.label;
+      phBlind.title = blind.title;
+      phBlind.setAttribute("aria-label", blind.title); // a11y: the short chip text alone is cryptic
+      phBlind.style.display = "";
+    }
   }
   // git branch chip (#3): read-only `pane_branch` (git rev-parse --abbrev-ref HEAD on the
   // pane's worktree). Display-only — NEVER the machine ws…-pN id. Hidden when the pane has
@@ -501,19 +555,22 @@ function ensureSession(id) {
   phMax.className = "ph-btn ph-max";
   phMax.textContent = "⤢";
   phMax.title = "Maximize / restore";
+  phMax.setAttribute("aria-label", "Maximize or restore pane"); // a11y: glyph-only button
   phMax.onclick = (e) => { e.stopPropagation(); maximizePane(id); };
   const phClose = document.createElement("button");
   phClose.className = "ph-btn ph-close";
   phClose.textContent = "✕";
   phClose.title = "Close";
+  phClose.setAttribute("aria-label", "Close pane"); // a11y: glyph-only button
   phClose.onclick = (e) => { e.stopPropagation(); closeWorkspace(id); };
   const phMenu = document.createElement("button");
   phMenu.className = "ph-btn ph-kebab";
   phMenu.textContent = "⋯";
   phMenu.title = "More…";
+  phMenu.setAttribute("aria-label", "More pane actions"); // a11y: glyph-only button
   phMenu.setAttribute("aria-haspopup", "true");
   phMenu.onclick = (e) => { e.stopPropagation(); openPaneMenu(id, phMenu, phId, head); };
-  head.append(phId, phMeta, phBranch, phMenu, phMax, phClose);
+  head.append(phId, phMeta, phBlind, phBranch, phMenu, phMax, phClose);
   const mount = document.createElement("div");
   mount.className = "pane-term";
   // click anywhere in the tile body → select it as the active pane (the active
@@ -552,7 +609,7 @@ function ensureSession(id) {
           // bug behind "Shift+Enter still doesn't work"). ESC+CR for agents, \\+CR for claude/shells.
           if (e.type === "keydown" && hasTauri()) {
             if (broadcast) { for (const pid of broadcastTargets()) invoke("send_input", { id: pid, data: newlineSeqFor(pid) }).catch(() => {}); }
-            else invoke("send_input", { id, data: newlineSeqFor(id) });
+            else invoke("send_input", { id, data: newlineSeqFor(id) }).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([id]); });
           }
           return false;
         }
@@ -562,6 +619,10 @@ function ensureSession(id) {
   } catch (_) { /* Shift+Enter newline degrades gracefully; the pane still registers */ }
   term.onData((d) => {
     if (!hasTauri()) return;
+    // KNOWN-dead pane: don't type into the void — send_input would just reject backend-side
+    // and the keystrokes vanish silently. Skip the send and hint ONCE per pane (D30's red
+    // dot already marks the corpse; this covers the operator who types before looking).
+    if (deadPanes.has(id)) { hintDeadPane(id); return; }
     // broadcast mode: one keystroke → every pane in the active workspace
     // (tmux synchronize-panes / iTerm2 broadcast). Otherwise just this pane.
     // Fan out KEYBOARD input only: xterm emits terminal REPLY traffic through this same
@@ -571,7 +632,10 @@ function ensureSession(id) {
     // pane: "[<35;28;24M…]11;rgb:0a0a/…"). Replies belong ONLY to the pane whose app
     // asked. Arrow/function keys (\x1b[A, \x1bOP, …) don't match and still fan out.
     if (broadcast && /^(?:\x1b\[<|\x1b\[[IO]$|\x1b\])/.test(d)) {
-      invoke("send_input", { id, data: d }); // reply traffic → the focused pane only
+      // reply traffic → the focused pane only. Catch a dead-pane reject so a keystroke to a
+      // just-died PTY marks it dead (D30) now instead of surfacing as an unhandled rejection
+      // and lagging until the next poll (mirrors the broadcast branch below).
+      invoke("send_input", { id, data: d }).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([id]); });
       return;
     }
     if (broadcast) {
@@ -581,7 +645,9 @@ function ensureSession(id) {
         invoke("send_input", { id: pid, data: d }).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([pid]); });
       }
     } else {
-      invoke("send_input", { id, data: d });
+      // Single-pane keystroke. Catch a dead-pane reject → mark dead (D30) immediately rather
+      // than lose the keystroke to an unhandled rejection and lag the red dot until the poll.
+      invoke("send_input", { id, data: d }).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([id]); });
     }
   });
   // consumed = absolute BYTE cursor for read_output_delta (CONTRACT seam 1) — seeded 0
@@ -602,7 +668,7 @@ function fitSession(s, id) {
   if (hasTauri() && (s.term.rows !== s.lastRows || s.term.cols !== s.lastCols)) {
     s.lastRows = s.term.rows;
     s.lastCols = s.term.cols;
-    invoke("resize_pty", { id, rows: s.term.rows, cols: s.term.cols });
+    invoke("resize_pty", { id, rows: s.term.rows, cols: s.term.cols }).catch(() => {});
   }
 }
 
@@ -700,35 +766,13 @@ function syncRenderers(visibleIds) {
 }
 
 let gridMode = false;
-let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
-// drag-to-resize: per-workspace column fraction arrays, kept OFF the workspace
-// object so they're excluded from persistWorkspaces (in-memory only — MVP). One
-// fr per column; the user perturbs them by dragging the seam handles.
-const gridFr = {};
-const gridRowFr = {}; // parallel to gridFr: one fr per ROW (horizontal seam resize)
-// Persist the drag fractions per-workspace (col + row) so sizing survives a restart.
-// SAFE against stale data: relayout() resets any fr array whose length ≠ the live
-// col/row count (the !==cols / !==rowCount guards), so a restored array for a
-// workspace that later changes pane count is discarded, never resurrected.
-const GRIDFR_KEY = "at_gridfr";
-function persistGridFr() {
-  try { localStorage.setItem(GRIDFR_KEY, JSON.stringify({ cols: gridFr, rows: gridRowFr })); } catch (_) {}
-}
-function loadGridFr() {
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem(GRIDFR_KEY) || "null"); } catch (_) { saved = null; }
-  if (!saved || typeof saved !== "object") return;
-  const ok = (v) => Array.isArray(v) && v.length >= 1 && v.every((n) => typeof n === "number" && n > 0 && Number.isFinite(n));
-  for (const [ws, fr] of Object.entries(saved.cols || {})) if (ok(fr)) gridFr[ws] = fr.slice();
-  for (const [ws, fr] of Object.entries(saved.rows || {})) if (ok(fr)) gridRowFr[ws] = fr.slice();
-}
 let dragState = null;
 let broadcast = false; // type once → every pane in the active workspace
 
 // ── split-tree layout (#6 flexible panes) ───────────────────────────────────
 // Each workspace gets ws.layout = a binary split tree (layout-tree.js) — a VIEW over the
 // authoritative ws.paneIds. ws.zoom = a paneId maximized full-area (null = tile all). Both
-// live OFF persistWorkspaces' emitted def (mirroring gridFr) — the tree persists to its own
+// live OFF persistWorkspaces' emitted def — the tree persists to its own
 // "at_layouts" key, keyed by pane INDEX so it survives the reopen id-rebuild (idxList).
 const LAYOUTS_KEY = "at_layouts";
 let layoutsCache = null;
@@ -772,6 +816,16 @@ function broadcastTargets() {
   return ws ? ws.paneIds.filter((id) => sessions[id] && !deadPanes.has(id)) : [];
 }
 
+// ONE writer for the topbar active-session label AND #main's `.no-session` class —
+// styles.css keys the label's live tick on `#main:not(.no-session) #active-label::before`,
+// so the class must flip in lockstep with the text (a stale class = a dot pulsing over
+// "no session", or a frozen dot over a live pane).
+function setActiveLabel(id) {
+  const lab = document.getElementById("active-label");
+  if (lab) lab.textContent = id ? `▸ ${id}` : "no session";
+  document.getElementById("main")?.classList.toggle("no-session", !id);
+}
+
 // Select a tile as the active pane WITHOUT leaving grid — the active outline
 // follows the click. Use setActive (or ⤢) to maximize/focus the active pane.
 function setActivePane(id) {
@@ -779,7 +833,7 @@ function setActivePane(id) {
   const owner = paneOwner(id);
   if (owner && owner !== activeWs) { activeWs = owner; relayout(); renderWorkspaces(); }
   activeId = id;
-  document.getElementById("active-label").textContent = `▸ ${id}`;
+  setActiveLabel(id);
   for (const pid of Object.keys(sessions)) {
     sessions[pid].el.classList.toggle("active", pid === activeId);
   }
@@ -800,7 +854,7 @@ function setActive(id) {
   const aws = activeWs ? workspaces[activeWs] : null;
   if (aws) aws.zoom = null; // a plain "go to this pane" shows the tiled view (maximize = maximizePane)
   updateGridBtn();
-  document.getElementById("active-label").textContent = id ? `▸ ${id}` : "no session";
+  setActiveLabel(id);
   if (id) ensureSession(id);
   relayout();
   renderWorkspaces();
@@ -893,53 +947,9 @@ function relayout() {
 // Rects are computed by recursively slicing the host box per the split tree (absolute-rects
 // design). Panes get inline left/top/w/h; one .grid-handle divider per internal split node
 // (reuses the existing overlay CSS + the mutate-only-on-move / one-refit-on-up discipline).
-const TILE_GAP = 6; // gutter between tiles, == the old grid gap
+// TILE_GAP / MIN_V / MIN_H + splitAxis / layoutRects / collectSplits / seamOf → ./layout-geometry.js
+// (pure split-tree→rect math, unit-tested). hostBox() stays here — it reads the live host DOM box.
 function hostBox() { return { x: 0, y: 0, w: host.clientWidth, h: host.clientHeight }; }
-// split `total` px along an axis at `ratio`, flooring each side at `min` when there's room.
-function splitAxis(total, ratio, min) {
-  const avail = total - TILE_GAP;
-  if (avail <= 0) return [0, 0];
-  let a = Math.round(avail * ratio);
-  if (avail >= 2 * min) a = Math.max(min, Math.min(avail - min, a));
-  else a = Math.max(0, Math.min(avail, a));
-  return [a, avail - a];
-}
-const MIN_V = 160, MIN_H = 90; // min pane width / height floors
-function layoutRects(node, box) {
-  if (!node) return [];
-  if (node.t === "leaf") return [{ pane: node.pane, x: box.x, y: box.y, w: box.w, h: box.h }];
-  if (node.dir === "v") {
-    const [aw, bw] = splitAxis(box.w, node.ratio, MIN_V);
-    return [
-      ...layoutRects(node.a, { x: box.x, y: box.y, w: aw, h: box.h }),
-      ...layoutRects(node.b, { x: box.x + aw + TILE_GAP, y: box.y, w: bw, h: box.h }),
-    ];
-  }
-  const [ah, bh] = splitAxis(box.h, node.ratio, MIN_H);
-  return [
-    ...layoutRects(node.a, { x: box.x, y: box.y, w: box.w, h: ah }),
-    ...layoutRects(node.b, { x: box.x, y: box.y + ah + TILE_GAP, w: box.w, h: bh }),
-  ];
-}
-// collect every internal split node WITH its resolved box (for divider placement + resize).
-function collectSplits(node, box, out) {
-  if (!node || node.t !== "split") return;
-  out.push({ node, dir: node.dir, box: { ...box } });
-  if (node.dir === "v") {
-    const [aw, bw] = splitAxis(box.w, node.ratio, MIN_V);
-    collectSplits(node.a, { x: box.x, y: box.y, w: aw, h: box.h }, out);
-    collectSplits(node.b, { x: box.x + aw + TILE_GAP, y: box.y, w: bw, h: box.h }, out);
-  } else {
-    const [ah, bh] = splitAxis(box.h, node.ratio, MIN_H);
-    collectSplits(node.a, { x: box.x, y: box.y, w: box.w, h: ah }, out);
-    collectSplits(node.b, { x: box.x, y: box.y + ah + TILE_GAP, w: box.w, h: bh }, out);
-  }
-}
-function seamOf(rec) {
-  const { node, box } = rec;
-  if (node.dir === "v") { const [aw] = splitAxis(box.w, node.ratio, MIN_V); return { left: box.x + aw + TILE_GAP / 2, top: box.y, height: box.h }; }
-  const [ah] = splitAxis(box.h, node.ratio, MIN_H); return { top: box.y + ah + TILE_GAP / 2, left: box.x, width: box.w };
-}
 // re-place pane rects ONLY (no divider rebuild) — used during a resize drag (zero IPC).
 function applyPaneRects(ws) {
   if (!ws || !ws.layout) return;
@@ -961,8 +971,15 @@ function buildDividers(ws) {
     h._node = rec.node;
     h.setAttribute("role", "separator");
     h.setAttribute("aria-orientation", rec.dir === "v" ? "vertical" : "horizontal");
-    h.title = "Drag to resize · double-click to reset";
+    // a11y: keyboard-focusable slider — arrow keys nudge the split ratio (see onSplitResizeKey).
+    h.tabIndex = 0;
+    h.setAttribute("aria-label", rec.dir === "v" ? "Resize columns" : "Resize rows");
+    h.setAttribute("aria-valuemin", "0");
+    h.setAttribute("aria-valuemax", "100");
+    h.setAttribute("aria-valuenow", String(Math.round((rec.node.ratio ?? 0.5) * 100)));
+    h.title = "Drag or arrow keys to resize · double-click to reset";
     h.addEventListener("pointerdown", startSplitResize);
+    h.addEventListener("keydown", onSplitResizeKey);
     h.addEventListener("dblclick", resetSplit);
     host.appendChild(h);
   }
@@ -977,6 +994,7 @@ function positionDividers(ws) {
     const s = seamOf(rec);
     if (rec.dir === "v") { h.style.left = s.left + "px"; h.style.top = s.top + "px"; h.style.height = s.height + "px"; h.style.width = ""; }
     else { h.style.top = s.top + "px"; h.style.left = s.left + "px"; h.style.width = s.width + "px"; h.style.height = ""; }
+    h.setAttribute("aria-valuenow", String(Math.round((rec.node.ratio ?? 0.5) * 100))); // keep SR value in sync with drags
   }
 }
 function startSplitResize(e) {
@@ -1034,6 +1052,35 @@ function resetSplit(e) {
   node.ratio = 0.5;
   applyPaneRects(ws); positionDividers(ws); refitVisible(); persistLayout(ws);
 }
+// a11y: keyboard resize for a focused split divider. A col (vertical) divider responds to
+// ←/→, a row (horizontal) one to ↑/↓; Home/End jump to the min/max clamp. Reuses the exact
+// ratio-clamp + apply path the pointer drag uses (applyPaneRects → positionDividers → refit).
+const SPLIT_KEY_STEP = 0.03; // ~3% per key press
+function onSplitResizeKey(e) {
+  const key = e.key;
+  const node = e.currentTarget._node;
+  const ws = activeWs ? workspaces[activeWs] : null;
+  if (!node || !ws || !ws.layout) return;
+  const horiz = node.dir === "v"; // col divider slides horizontally
+  const along = horiz ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+  if (!along.includes(key) && key !== "Home" && key !== "End") return;
+  e.preventDefault();
+  const splits = []; collectSplits(ws.layout, hostBox(), splits);
+  const rec = splits.find((r) => r.node === node);
+  if (!rec) return;
+  const len = (horiz ? rec.box.w : rec.box.h) - TILE_GAP;
+  if (len <= 0) return;
+  const minR = (horiz ? MIN_V : MIN_H) / len;
+  let r = node.ratio;
+  if (key === "Home") r = minR;
+  else if (key === "End") r = 1 - minR;
+  else r += (key === "ArrowRight" || key === "ArrowDown" ? 1 : -1) * SPLIT_KEY_STEP;
+  r = Math.max(minR, Math.min(1 - minR, r));
+  if (!Number.isFinite(r)) return;
+  node.ratio = r;
+  applyPaneRects(ws); positionDividers(ws); refitVisible(); persistLayout(ws);
+  e.currentTarget.setAttribute("aria-valuenow", String(Math.round(r * 100)));
+}
 // Migrate a single pane to another workspace (live reorg). The pane keeps its id + running PTY;
 // only the owning ws.paneIds + split layout change. harness/model travel via paneMetaById (id-
 // keyed), so phMeta + the Shift+Enter newline stay correct after the move.
@@ -1050,7 +1097,7 @@ function movePaneToWorkspace(paneId, targetWsId) {
   tgt.layout = ltree.reconcileTree(tgt.layout, tgt.paneIds.filter((id) => sessions[id]), paneId).tree;
   try { persistWorkspaces(); persistLayout(srcWs); persistLayout(tgt); } catch (_) {}
   activeWs = targetWsId; activeId = paneId;
-  document.getElementById("active-label").textContent = `▸ ${paneId}`;
+  setActiveLabel(paneId);
   renderWorkspaces();
   relayout();
   try { showToast(`Moved ${paneLabel(paneId)} → ${tgt.name}`); } catch (_) {}
@@ -1110,12 +1157,11 @@ async function splitPane(dir) {
   relayout();
 }
 
-// ── drag-to-resize for the tiled grid (column track edges) ───────────────────
-// Handles are an ABSOLUTE overlay over #terminal (NOT grid items — those would
-// corrupt the ceil(sqrt(n)) auto-flow). Positioned from MEASURED pane geometry.
-// During a drag we mutate ONLY gridTemplateColumns (pure CSS, zero IPC) and fire
-// exactly ONE terminal refit on release, so the resize_pty→SIGWINCH→repaint→resize
-// loop that fitSession guards against never storms.
+// ── layout helpers shared by the split-tree divider system ────────────────────
+// (The legacy grid-track drag-resize subsystem — buildHandles/positionHandles/
+// startCol|RowResize + the gridFr/gridRowFr maps — was deleted 2026-07: the
+// split-tree dividers above own resize now. clearHandles stays: relayout and
+// buildDividers reuse the same .grid-handle overlay.)
 
 function gridActivePanes() {
   const ws = activeWs ? workspaces[activeWs] : null;
@@ -1124,210 +1170,6 @@ function gridActivePanes() {
 
 function clearHandles() {
   host.querySelectorAll(".grid-handle").forEach((h) => h.remove());
-}
-
-function buildHandles(activePanes) {
-  clearHandles();
-  if (!gridMode || activePanes.length < 2) return;
-  const colFr = gridFr[activeWs];
-  const rowFr = gridRowFr[activeWs];
-  // vertical handles: one per column seam (.col → col-resize)
-  if (colFr && colFr.length >= 2) {
-    for (let i = 0; i < colFr.length - 1; i++) {
-      const h = document.createElement("div");
-      h.className = "grid-handle col";
-      h.dataset.col = String(i);
-      h.setAttribute("role", "separator");
-      h.setAttribute("aria-orientation", "vertical");
-      h.tabIndex = 0;
-      h.title = "Drag to resize · double-click to reset";
-      h.addEventListener("pointerdown", startColResize);
-      h.addEventListener("dblclick", resetPair);
-      host.appendChild(h);
-    }
-  }
-  // horizontal handles: one per row seam (.row → row-resize)
-  if (rowFr && rowFr.length >= 2) {
-    for (let i = 0; i < rowFr.length - 1; i++) {
-      const h = document.createElement("div");
-      h.className = "grid-handle row";
-      h.dataset.row = String(i);
-      h.setAttribute("role", "separator");
-      h.setAttribute("aria-orientation", "horizontal");
-      h.tabIndex = 0;
-      h.title = "Drag to resize · double-click to reset";
-      h.addEventListener("pointerdown", startRowResize);
-      h.addEventListener("dblclick", resetRowPair);
-      host.appendChild(h);
-    }
-  }
-}
-
-// Place each handle on its column seam, from RENDERED geometry (offsetLeft/Width,
-// never fr math → sub-cell xterm slack never drifts it). Content coords + full
-// scrollHeight → handles scroll WITH the grid, no scroll listener needed.
-function positionHandles() {
-  const handles = host.querySelectorAll(".grid-handle");
-  if (!handles.length) return;
-  const colFr = gridFr[activeWs];
-  const cols = colFr ? colFr.length : 0;
-  const panes = gridActivePanes().map((id) => sessions[id] && sessions[id].el);
-  const firstRow = panes.slice(0, cols); // first-row panes → column seam x-coords
-  const fullH = host.scrollHeight;
-  const fullW = host.scrollWidth;
-  handles.forEach((h) => {
-    if (h.classList.contains("row")) {
-      // row seam i sits between the first pane of row i and the first pane of row i+1
-      const i = parseInt(h.dataset.row, 10);
-      const a = panes[i * cols];
-      const b = panes[(i + 1) * cols];
-      if (!a || !b) { h.style.display = "none"; return; }
-      h.style.display = "";
-      h.style.top = `${(a.offsetTop + a.offsetHeight + b.offsetTop) / 2}px`;
-      h.style.left = "0px";
-      h.style.width = `${fullW}px`;
-    } else {
-      const i = parseInt(h.dataset.col, 10);
-      const a = firstRow[i];
-      const b = firstRow[i + 1];
-      if (!a || !b) { h.style.display = "none"; return; } // empty trailing column
-      h.style.display = "";
-      h.style.left = `${(a.offsetLeft + a.offsetWidth + b.offsetLeft) / 2}px`;
-      h.style.top = "0px";
-      h.style.height = `${fullH}px`;
-    }
-  });
-}
-
-function startColResize(e) {
-  e.preventDefault();
-  e.stopPropagation(); // block bubble to mount.mousedown → setActivePane
-  const colFr = gridFr[activeWs];
-  if (!colFr) return;
-  const i = parseInt(e.currentTarget.dataset.col, 10);
-  const top = gridActivePanes().slice(0, colFr.length).map((id) => sessions[id] && sessions[id].el);
-  const a = top[i];
-  const b = top[i + 1];
-  if (!a || !b) return;
-  const pairFr = colFr[i] + colFr[i + 1];
-  const pairPx = a.offsetWidth + b.offsetWidth;
-  dragState = {
-    handle: e.currentTarget, i, colFr, pairFr, pairPx,
-    pxPerFr: pairPx / pairFr, aLeft: a.offsetLeft,
-    startX: e.clientX, startLeftPx: a.offsetWidth, min: 160,
-  };
-  e.currentTarget.classList.add("dragging");
-  e.currentTarget.setPointerCapture(e.pointerId); // route move/up here even over an xterm
-  e.currentTarget.addEventListener("pointermove", onColResizeMove);
-  e.currentTarget.addEventListener("pointerup", onColResizeUp);
-  e.currentTarget.addEventListener("lostpointercapture", onColResizeUp);
-  document.body.classList.add("at-resizing");
-}
-
-function onColResizeMove(e) {
-  const d = dragState;
-  if (!d) return;
-  let left = d.startLeftPx + (e.clientX - d.startX);
-  left = Math.max(d.min, Math.min(d.pairPx - d.min, left)); // column-width floor
-  d.colFr[d.i] = left / d.pxPerFr;
-  d.colFr[d.i + 1] = d.pairFr - d.colFr[d.i];
-  host.style.gridTemplateColumns = d.colFr.map((f) => `${f}fr`).join(" ");
-  d.handle.style.left = `${d.aLeft + left}px`; // only the dragged seam moves
-}
-
-function onColResizeUp(e) {
-  const d = dragState;
-  if (!d) return;
-  d.handle.removeEventListener("pointermove", onColResizeMove);
-  d.handle.removeEventListener("pointerup", onColResizeUp);
-  d.handle.removeEventListener("lostpointercapture", onColResizeUp);
-  try { d.handle.releasePointerCapture(e.pointerId); } catch (_) {}
-  d.handle.classList.remove("dragging");
-  document.body.classList.remove("at-resizing");
-  dragState = null;
-  refitVisible();    // exactly ONE refit → the lastRows/lastCols guard dedups
-  positionHandles();
-  persistGridFr();   // settled column fractions → survive restart
-}
-
-function resetPair(e) {
-  const colFr = gridFr[activeWs];
-  if (!colFr) return;
-  const i = parseInt(e.currentTarget.dataset.col, 10);
-  const sum = colFr[i] + colFr[i + 1];
-  colFr[i] = sum / 2;
-  colFr[i + 1] = sum / 2;
-  host.style.gridTemplateColumns = colFr.map((f) => `${f}fr`).join(" ");
-  refitVisible();
-  positionHandles();
-  persistGridFr();
-}
-
-// ── row (horizontal seam) resize — mirror of the column path on the Y axis ───
-function startRowResize(e) {
-  e.preventDefault();
-  e.stopPropagation(); // block bubble to mount.mousedown → setActivePane
-  const rowFr = gridRowFr[activeWs];
-  const colFr = gridFr[activeWs];
-  if (!rowFr || !colFr) return;
-  const cols = colFr.length;
-  const i = parseInt(e.currentTarget.dataset.row, 10);
-  const panes = gridActivePanes().map((id) => sessions[id] && sessions[id].el);
-  const a = panes[i * cols];
-  const b = panes[(i + 1) * cols];
-  if (!a || !b) return;
-  const pairFr = rowFr[i] + rowFr[i + 1];
-  const pairPx = a.offsetHeight + b.offsetHeight;
-  dragState = {
-    handle: e.currentTarget, i, rowFr, pairFr, pairPx,
-    pxPerFr: pairPx / pairFr, aTop: a.offsetTop,
-    startY: e.clientY, startTopPx: a.offsetHeight, min: 120,
-  };
-  e.currentTarget.classList.add("dragging");
-  e.currentTarget.setPointerCapture(e.pointerId); // route move/up here even over an xterm
-  e.currentTarget.addEventListener("pointermove", onRowResizeMove);
-  e.currentTarget.addEventListener("pointerup", onRowResizeUp);
-  e.currentTarget.addEventListener("lostpointercapture", onRowResizeUp);
-  document.body.classList.add("at-resizing", "row-resize");
-}
-
-function onRowResizeMove(e) {
-  const d = dragState;
-  if (!d) return;
-  let top = d.startTopPx + (e.clientY - d.startY);
-  top = Math.max(d.min, Math.min(d.pairPx - d.min, top)); // row-height floor
-  d.rowFr[d.i] = top / d.pxPerFr;
-  d.rowFr[d.i + 1] = d.pairFr - d.rowFr[d.i];
-  host.style.gridTemplateRows = d.rowFr.map((f) => `minmax(120px, ${f}fr)`).join(" ");
-  d.handle.style.top = `${d.aTop + top}px`; // only the dragged seam moves
-}
-
-function onRowResizeUp(e) {
-  const d = dragState;
-  if (!d) return;
-  d.handle.removeEventListener("pointermove", onRowResizeMove);
-  d.handle.removeEventListener("pointerup", onRowResizeUp);
-  d.handle.removeEventListener("lostpointercapture", onRowResizeUp);
-  try { d.handle.releasePointerCapture(e.pointerId); } catch (_) {}
-  d.handle.classList.remove("dragging");
-  document.body.classList.remove("at-resizing", "row-resize");
-  dragState = null;
-  refitVisible();    // exactly ONE refit → the lastRows/lastCols guard dedups
-  positionHandles();
-  persistGridFr();   // settled row fractions → survive restart
-}
-
-function resetRowPair(e) {
-  const rowFr = gridRowFr[activeWs];
-  if (!rowFr) return;
-  const i = parseInt(e.currentTarget.dataset.row, 10);
-  const sum = rowFr[i] + rowFr[i + 1];
-  rowFr[i] = sum / 2;
-  rowFr[i + 1] = sum / 2;
-  host.style.gridTemplateRows = rowFr.map((f) => `minmax(120px, ${f}fr)`).join(" ");
-  refitVisible();
-  positionHandles();
-  persistGridFr();
 }
 
 function refitVisible() {
@@ -1367,7 +1209,7 @@ function maximizePane(id) {
   if (owner !== activeWs) activeWs = owner;
   ws.zoom = ws.zoom === id ? null : id;
   activeId = id;
-  document.getElementById("active-label").textContent = `▸ ${id}`;
+  setActiveLabel(id);
   updateGridBtn();
   relayout();
   renderWorkspaces();
@@ -1391,30 +1233,6 @@ function toggleRail() {
   try { localStorage.setItem(RAIL_COLLAPSED_KEY, collapsed ? "1" : "0"); } catch (_) {}
   // #main (flex:1) just grew/shrank → refit the tiled panes to the new host width.
   requestAnimationFrame(() => relayout());
-}
-
-// #1 tile arrangement: explicit Columns | Rows over the EXISTING grid. 'cols' = one row of
-// side-by-side panes (vertical splits); 'rows' = one stacked column (horizontal splits). Drives
-// the SAME gridCols → relayout() path as #cols-sel; never touches PTY/session lifecycle.
-function setArrangement(kind) {
-  const ws = activeWs ? workspaces[activeWs] : null;
-  const n = ws ? ws.paneIds.filter((id) => sessions[id]).length : 0;
-  if (n < 1) return;
-  gridCols = kind === "rows" ? 1 : Math.min(4, Math.max(1, n));
-  if (!gridMode) { gridMode = true; updateGridBtn(); }
-  const sel = document.getElementById("cols-sel");
-  if (sel) sel.value = String(gridCols);
-  relayout();
-  updateArrangeSeg();
-}
-function updateArrangeSeg() {
-  const colsBtn = document.getElementById("arr-cols-btn");
-  const rowsBtn = document.getElementById("arr-rows-btn");
-  const ws = activeWs ? workspaces[activeWs] : null;
-  const n = ws ? ws.paneIds.filter((id) => sessions[id]).length : 0;
-  const colsTarget = Math.min(4, Math.max(1, n));
-  if (colsBtn) colsBtn.setAttribute("aria-pressed", String(gridMode && n > 1 && gridCols === colsTarget));
-  if (rowsBtn) rowsBtn.setAttribute("aria-pressed", String(gridMode && n > 1 && gridCols === 1));
 }
 
 // Broadcast mode: keystrokes in the focused pane fan out to every pane in the
@@ -1636,6 +1454,14 @@ function buildRailRow(r) {
   const qmeta = document.createElement("span"); qmeta.className = "qmeta";
   li.append(mark, qid, qmeta);
   li.onclick = () => setActive(r.id);
+  // Keyboard-operable: the "who needs you" rows carry onclick but were mouse-only. Make each an
+  // Enter/Space-activatable button so a keyboard user can select any queue entry (not just the
+  // top pick via Cmd+Shift+J).
+  li.tabIndex = 0;
+  li.setAttribute("role", "button");
+  li.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setActive(r.id); }
+  });
   updateRailRow(li, r);
   return li;
 }
@@ -1776,6 +1602,20 @@ function renderRail(queue, all) {
     li.classList.add("pulse");
     li.addEventListener("animationend", () => li.classList.remove("pulse"), { once: true });
   }
+
+  // a11y: the amber pulse is silent to screen readers. When ≥1 row NEWLY needs a human,
+  // announce the current total via the SR-only polite live region (not #queue itself — the
+  // FLIP re-render churn would make it read the whole list every tick).
+  if (pulses.length) announceQueueNeeds(rows);
+}
+
+// SR-only "N agents need you" announcement — fired only on a needs edge (see renderRail).
+function announceQueueNeeds(rows) {
+  const el = document.getElementById("queue-sr-status");
+  if (!el) return;
+  const n = rows.filter((r) => r.needs_human).length;
+  if (n <= 0) return;
+  el.textContent = `${n} agent${n === 1 ? "" : "s"} need${n === 1 ? "s" : ""} you.`;
 }
 
 async function focusTop() {
@@ -1796,82 +1636,9 @@ async function focusTop() {
 // ⌘⇧J is untouched. Cross-column drag is a NO-OP; only intra-column reorder (a
 // session-only priority nudge) is allowed (AC-3).
 //
-// === BOARD PURE (testable; no module globals — sliced + evaled by the JS test harness) START ===
-// Left→right by attention: blocked first, then live, scheduled, idle, terminal, unknown.
-// "Backlog" is the home for MCP task-model cards (lifecycle `created`) — workspace
-// state rows never map here (columnFor returns only the state cols), so it's a
-// tasks-only lane on the left. bucketByColumn's unknown-fallback stays the LAST col.
-const BOARD_COLS = ["Backlog", "Needs you", "Working", "Scheduled", "Idle", "Done", "Error", "Starting"];
-
-// Total mapping QueueRow → column. needs_human is checked BEFORE state; rate_limit is
-// "Scheduled" (scheduler-owned, NOT "Needs you" — D33); anything else (incl. the
-// synthetic "starting" extras and any unknown state) falls to "Starting". Never throws.
-function columnFor(row) {
-  if (row && row.needs_human === true) return "Needs you";
-  switch (row && row.state) {
-    case "working": return "Working";
-    case "idle": return "Idle";
-    case "done": return "Done";
-    case "error": return "Error";
-  }
-  if (row && row.reason === "rate_limit") return "Scheduled";
-  return "Starting";
-}
-
-// The FULL per-workspace row set, exactly like renderRail: ranked list_queue rows ∪
-// list_workspaces ids the queue didn't carry (idle/done/just-spawned), as synthetic
-// "starting" rows. PRESERVES list_queue order (the rows come first, in rank order), so
-// bucketing in array order yields in-column order == list_queue order for free.
-function boardRows(queue, all) {
-  const seen = new Set((queue || []).map((r) => r.id));
-  const extra = (all || [])
-    .filter((id) => !seen.has(id))
-    .map((id) => ({ id, harness: "", state: "starting", reason: "-", needs_human: false }));
-  // drop orphan rows (no owning workspace) — same phantom guard as renderRail.
-  return [...(queue || []), ...extra].filter((r) => workspaces[paneOwner(r.id)]);
-}
-
-// Bucket rows into columns, PRESERVING array order per bucket (⇒ in-column order ==
-// list_queue order). NO .sort() — single-source rank is already baked into the input
-// order. A column name columnFor() returns that isn't in `cols` falls to the last col.
-function bucketByColumn(rows, cols) {
-  const buckets = {};
-  for (const c of cols) buckets[c] = [];
-  for (const r of rows || []) {
-    const name = columnFor(r);
-    const c = buckets[name] ? name : cols[cols.length - 1];
-    buckets[c].push(r.id);
-  }
-  return buckets;
-}
-
-// Apply a session-local manual order on top of the rank-ordered bucket. Rebuilt via
-// filter/indexOf — NOT a comparator .sort() (the "no second ranking" invariant is
-// literal). Ids in `overrideIds` (still present in the bucket) lead in override order;
-// the rest follow in their original rank order. Empty/absent override ⇒ rank order.
-function applyOrder(bucketIds, overrideIds) {
-  if (!overrideIds || overrideIds.length === 0) return (bucketIds || []).slice();
-  const inBucket = new Set(bucketIds);
-  const ordered = overrideIds.filter((id) => inBucket.has(id));
-  const orderedSet = new Set(ordered);
-  const rest = (bucketIds || []).filter((id) => !orderedSet.has(id));
-  return [...ordered, ...rest];
-}
-
-// Compute a column's new id order after a drop. INTRA-column only: a cross-column drop
-// (sourceCol !== targetCol) returns null — a NO-OP, no reorder, no state change (Model
-// A; durable cross-column placement is the Task-model line, NOT crossed in Tier A).
-// Pure: returns the new array, never touches the backend.
-function boardReorder(colIds, sourceCol, targetCol, draggedId, beforeId) {
-  if (sourceCol !== targetCol) return null; // cross-column = no-op
-  const without = (colIds || []).filter((id) => id !== draggedId);
-  if (beforeId == null) { without.push(draggedId); return without; }
-  const idx = without.indexOf(beforeId);
-  if (idx < 0) { without.push(draggedId); return without; }
-  without.splice(idx, 0, draggedId);
-  return without;
-}
-// === BOARD PURE END ===
+// The board's pure logic (BOARD_COLS, columnFor, boardRows, bucketByColumn, applyOrder,
+// boardReorder) lives in ./board-core.js (imported above) so vitest exercises it in
+// isolation; boardRows takes `workspaces` + `paneOwner` as parameters at the call sites.
 
 // ---- BRIDGEBOARD user tasks (#2, 2026-06-18) — a USER-TASK layer ON TOP of the read-only
 // pane mirror. Plain {id,title,status,category} objects persisted per-workspace to
@@ -1913,31 +1680,11 @@ let _mcpSig = ""; // change-gate so an unchanged poll doesn't rebuild the board
 let _operatorTasks = [];
 let _operatorTasksById = {}; // id → TaskRow (from list_tasks_kanban)
 
-// lifecycle (created|assigned|doing|review|done) → default board column.
-// When a task has a durable operator-store column, that wins over this.
-function mcpTaskCol(lifecycle) {
-  switch (lifecycle) {
-    case "assigned":
-    case "doing": return "Working";
-    case "review": return "Needs you";
-    case "done": return "Done";
-    default: return "Backlog"; // created + any unknown stage
-  }
-}
-
-// Effective column for an MCP task: operator-store column wins; lifecycle column is the fallback.
-function mcpEffectiveCol(t) {
-  const override = _operatorTasksById[t.id];
-  if (override && override.column) {
-    // Map the wire form (backlog/doing/review/done) to the display column.
-    switch (override.column) {
-      case "backlog": return "Backlog";
-      case "doing": return "Working";
-      case "review": return "Needs you";
-      case "done": return "Done";
-    }
-  }
-  return mcpTaskCol(t.lifecycle);
+// Column mapping (lifecycle → column, operator-override resolution, wire↔display) lives
+// in ./kanban-core.js (imported above) so vitest exercises the pure logic in isolation.
+// Effective column for an MCP task: operator-store column wins; lifecycle is the fallback.
+function mcpTaskEffectiveCol(t) {
+  return mcpEffectiveCol(t.lifecycle, _operatorTasksById[t.id]);
 }
 
 async function refreshMcpTasks() {
@@ -1961,21 +1708,15 @@ async function refreshMcpTasks() {
 // poll confirms the persisted state. Never throws (fail-soft on IPC error).
 async function persistMcpTaskColumnMove(mcpTask, newColumn) {
   if (!hasTauri()) return;
-  // Map display column back to wire form.
-  const colWire = { "Backlog": "backlog", "Working": "doing", "Needs you": "review", "Done": "done" }[newColumn] || "backlog";
+  // Wire-form mapping + payload shapes live in kanban-core.js (displayColToWire /
+  // buildCreatePayload / buildUpdatePayload) — the same code the vitest suite exercises.
+  const colWire = displayColToWire(newColumn);
   const existing = _operatorTasksById[mcpTask.id];
   try {
     if (existing) {
-      await invoke("update_task_kanban", { payload: { id: mcpTask.id, column: colWire } });
+      await invoke("update_task_kanban", { payload: buildUpdatePayload(mcpTask.id, newColumn) });
     } else {
-      await invoke("create_task_kanban", {
-        payload: {
-          id: mcpTask.id,
-          title: mcpTask.title || "",
-          column: colWire,
-          order: null,
-        },
-      });
+      await invoke("create_task_kanban", { payload: buildCreatePayload(mcpTask, newColumn) });
     }
     // Update local cache immediately so the next renderBoard reflects the change
     // before the next full poll tick.
@@ -2118,7 +1859,7 @@ function ensureBoardShells(wrap) {
 function renderBoard(queue, all) {
   const overlay = document.getElementById("board-overlay");
   if (!overlay || !boardOpen) return;
-  const rows = boardRows(queue || _lastQueue, all || _lastAll);
+  const rows = boardRows(queue || _lastQueue, all || _lastAll, workspaces, paneOwner);
   reconcileBoardOverrides(rows);
   const buckets = bucketByColumn(rows, BOARD_COLS);
   const byId = {};
@@ -2137,7 +1878,7 @@ function renderBoard(queue, all) {
     for (const t of tasks) { if (t && t.status === colName) ordered.push({ id: t.id, type: "task", t }); }
     // MCP task-model cards (global): placed by effective column — operator-store override
     // wins over the lifecycle-derived default (Tier B durable kanban, Phase-14-T2).
-    for (const t of _mcpTasks) { if (t && mcpEffectiveCol(t) === colName) ordered.push({ id: t.id, type: "mcp", t }); }
+    for (const t of _mcpTasks) { if (t && mcpTaskEffectiveCol(t) === colName) ordered.push({ id: t.id, type: "mcp", t }); }
     for (const item of ordered) {
       want.add(item.id);
       let rec = boardCardNodes.get(item.id);
@@ -2184,6 +1925,15 @@ function renderBoardCard(row, colName) {
   meta.textContent = m;
   card.append(dot, id, meta);
   card.onclick = () => setActive(card.dataset.id);
+  // Keyboard-operable (a11y): the card was mouse-only. Enter/Space activates it,
+  // mirroring the wsrow pattern. No column-move keys: queue-row cards reflect machine
+  // state (Model A — cross-column is a no-op even for the mouse drag).
+  card.tabIndex = 0;
+  card.setAttribute("role", "button");
+  card.setAttribute("aria-label", `${row.id} — select pane`);
+  card.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setActive(card.dataset.id); }
+  });
   // drag handled by the delegated pointer listener (onBoardCardDown); id/col read LIVE
   // from the dataset at drag time so a reconciled column move never goes stale.
   return card;
@@ -2220,11 +1970,48 @@ function renderTaskCard(t) {
   if (t.category) { const chip = document.createElement("span"); chip.className = "task-cat"; chip.textContent = t.category; meta.appendChild(chip); }
   const del = document.createElement("button");
   del.className = "task-del"; del.type = "button"; del.title = "Delete task"; del.textContent = "×";
+  del.setAttribute("aria-label", "Delete task");
   del.onclick = (e) => { e.stopPropagation(); deleteBoardTask(t.id); renderBoard(_lastQueue, _lastAll); };
   card.append(dot, title, meta, del);
   title.addEventListener("dblclick", (e) => { e.stopPropagation(); beginTaskTitleEdit(t.id, card); });
+  // Keyboard-operable (a11y): Enter/Space edits (the dblclick affordance), Delete/Backspace
+  // removes, and [ / ] (or Alt+←/→) move the card a column — the same boardMove path the
+  // pointer drag uses, so cross-column persistence rules stay single-sourced.
+  card.tabIndex = 0;
+  card.setAttribute("role", "button");
+  card.setAttribute("aria-label",
+    `Task: ${t.title || "Untitled task"} — Enter to edit, Delete to remove, [ and ] to move column`);
+  card.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); beginTaskTitleEdit(card.dataset.id, card); }
+    else if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteBoardTask(card.dataset.id); renderBoard(_lastQueue, _lastAll); }
+    else boardCardMoveKey(e, card);
+  });
   // drag handled by the delegated pointer listener (onBoardCardDown).
   return card;
+}
+
+// Keyboard column-move for board task cards: [ / ] (or Alt+ArrowLeft / Alt+ArrowRight)
+// move the focused card one column left/right through the SAME boardMove path the
+// pointer drag lands in (user task → localStorage status; MCP task → durable
+// update_task_kanban; queue rows never call this — cross-column is a Model A no-op).
+// Re-focuses the moved card after the re-render so repeated presses walk the board.
+function boardCardMoveKey(e, card) {
+  let dir = 0;
+  if (e.key === "[" || (e.altKey && e.key === "ArrowLeft")) dir = -1;
+  else if (e.key === "]" || (e.altKey && e.key === "ArrowRight")) dir = 1;
+  if (!dir) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const id = card.dataset.id;
+  const sourceCol = card.dataset.col;
+  const i = BOARD_COLS.indexOf(sourceCol);
+  const targetCol = BOARD_COLS[i + dir];
+  if (i < 0 || !targetCol) return;
+  boardMove(id, sourceCol, targetCol, card.dataset.mcp === "1", null);
+  requestAnimationFrame(() => {
+    const el = document.querySelector(`.board-card[data-id="${id}"]`);
+    if (el) { try { el.focus(); } catch (_) {} }
+  });
 }
 
 // Mutate a user-task card IN PLACE (reconcile path). Title + category + column vary; never
@@ -2235,6 +2022,8 @@ function updateTaskCard(el, t) {
   el.dataset.col = t.status;
   const title = el.querySelector(".task-title");
   if (title) { const txt = t.title || "Untitled task"; if (title.textContent !== txt) title.textContent = txt; }
+  el.setAttribute("aria-label",
+    `Task: ${t.title || "Untitled task"} — Enter to edit, Delete to remove, [ and ] to move column`);
   const meta = el.querySelector(".board-card-meta");
   if (meta) {
     const want = t.category || "";
@@ -2257,7 +2046,7 @@ function renderMcpTaskCard(t) {
   card.dataset.id = t.id;
   card.dataset.task = "1";
   card.dataset.mcp = "1";
-  card.dataset.col = mcpEffectiveCol(t);
+  card.dataset.col = mcpTaskEffectiveCol(t);
   const dot = document.createElement("span");
   dot.className = "board-card-dot task-dot mcp-dot";
   const title = document.createElement("span");
@@ -2271,6 +2060,14 @@ function renderMcpTaskCard(t) {
   chip.textContent = t.lifecycle || "created";
   meta.appendChild(chip);
   card.append(dot, title, meta);
+  // Keyboard-operable (a11y): MCP cards have no click action (append-only log), but the
+  // operator CAN move them cross-column — [ / ] (or Alt+←/→) mirror the durable drag
+  // (persistMcpTaskColumnMove via boardMove).
+  card.tabIndex = 0;
+  card.setAttribute("role", "button");
+  card.setAttribute("aria-label",
+    `Task: ${t.title || "Untitled task"} (${t.lifecycle || "created"}) — [ and ] to move column`);
+  card.addEventListener("keydown", (e) => boardCardMoveKey(e, card));
   // Durable cross-column drag handled by the delegated pointer listener; isMcp read from
   // dataset.mcp, id/col read LIVE at drag time (node persists across reconcile ticks).
   return card;
@@ -2281,11 +2078,13 @@ function updateMcpTaskCard(el, t) {
   const dragging = el.classList.contains("dragging");
   el.className = "board-card task mcp" + (dragging ? " dragging" : "");
   // Keep dataset.col in sync so the next dragstart reads the current column.
-  el.dataset.col = mcpEffectiveCol(t);
+  el.dataset.col = mcpTaskEffectiveCol(t);
   const title = el.querySelector(".task-title");
   if (title) { const txt = t.title || "Untitled task"; if (title.textContent !== txt) { title.textContent = txt; title.title = t.title || ""; } }
   const chip = el.querySelector(".task-cat");
   if (chip) { const lc = t.lifecycle || "created"; if (chip.textContent !== lc) chip.textContent = lc; }
+  el.setAttribute("aria-label",
+    `Task: ${t.title || "Untitled task"} (${t.lifecycle || "created"}) — [ and ] to move column`);
 }
 
 // Inline edit of a task title + category. Enter/blur commits, Esc cancels.
@@ -2351,7 +2150,7 @@ function boardMove(draggedId, sourceCol, targetCol, isMcp, overCardEl) {
 
   // Queue-row card: intra-column reorder (session-only); cross-column = NO-OP (Model A).
   const beforeId = overCardEl && overCardEl.dataset.id !== draggedId ? overCardEl.dataset.id : null;
-  const current = applyOrder(bucketByColumn(boardRows(_lastQueue, _lastAll), BOARD_COLS)[targetCol], boardOrder[targetCol]);
+  const current = applyOrder(bucketByColumn(boardRows(_lastQueue, _lastAll, workspaces, paneOwner), BOARD_COLS)[targetCol], boardOrder[targetCol]);
   const next = boardReorder(current, sourceCol, targetCol, draggedId, beforeId);
   if (next == null) return; // cross-column drop: no-op (Model A)
   boardOrder[targetCol] = next;
@@ -2673,36 +2472,8 @@ window.addEventListener("resize", () => {
 // ACTIVE pane, via the three read-only Tauri commands (diff_changed_files /
 // diff_unified / diff_read_file). Display only — no editor, no save, no write path.
 
-// Classify one unified-diff line for token-based coloring (added/removed/context, plus
-// meta/hunk headers). `+++`/`---` are file headers (meta), not add/remove content.
-function diffLineClass(line) {
-  if (line.startsWith("+++") || line.startsWith("---")) return "diff-meta";
-  if (line.startsWith("@@")) return "diff-hunk";
-  if (line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("new file") || line.startsWith("deleted file") || line.startsWith("rename ") || line.startsWith("similarity ")) return "diff-meta";
-  const c = line.charAt(0);
-  if (c === "+") return "diff-added";
-  if (c === "-") return "diff-removed";
-  return "diff-context";
-}
-
-function renderUnifiedDiff(text) {
-  const body = document.createElement("div");
-  body.className = "diff-body";
-  if (!text || !text.trim()) {
-    const empty = document.createElement("div");
-    empty.className = "diff-empty";
-    empty.textContent = "No uncommitted changes in this worktree.";
-    body.appendChild(empty);
-    return body;
-  }
-  for (const line of text.split("\n")) {
-    const row = document.createElement("div");
-    row.className = "diff-line " + diffLineClass(line);
-    row.textContent = line === "" ? " " : line;
-    body.appendChild(row);
-  }
-  return body;
-}
+// diffLineClass + renderUnifiedDiff (unified-diff → DOM builders) live in
+// ./diff-view-core.js (imported at top) so they can be DOM-tested in isolation.
 
 function ensureDiffOverlay() {
   let overlay = document.getElementById("diff-overlay");
@@ -2741,10 +2512,17 @@ function ensureDiffOverlay() {
 // `git diff`, viewable in full).
 let _diffSession = { id: null, diffText: "" };
 
+// Generation token for openDiff: switching panes and re-opening while a slow
+// diff_changed_files/diff_unified pair is still in flight used to let the STALE
+// reply land last and paint pane A's diff under pane B's title. Each open bumps
+// the token; a reply whose token no longer matches is discarded.
+let _diffGen = 0;
+
 async function openDiff() {
   if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
   const id = activeId;
   if (!id) { showToast("No active session — select an agent first."); return; }
+  const gen = ++_diffGen;
   const overlay = ensureDiffOverlay();
   document.getElementById("diff-title").textContent = `Diff · ${id}`;
   const filesEl = document.getElementById("diff-files");
@@ -2757,6 +2535,7 @@ async function openDiff() {
       invoke("diff_changed_files", { id }),
       invoke("diff_unified", { id }),
     ]);
+    if (gen !== _diffGen) return; // a newer openDiff superseded this reply — discard it
     _diffSession = { id, diffText: diff };
     // "Diff" reset chip → the unified diff (default view); file chips → that file's
     // full contents. Untracked (`?`) files aren't in `git diff`, so viewing them is
@@ -2786,6 +2565,7 @@ async function openDiff() {
     }
     showUnifiedDiff();
   } catch (e) {
+    if (gen !== _diffGen) return; // stale failure — a newer open owns the overlay now
     const err = document.createElement("div");
     err.className = "diff-empty";
     err.textContent = "Diff unavailable: " + String(e);
@@ -2858,7 +2638,7 @@ function schedMax() {
   // at_max_concurrent2: v2 key — the legacy key persisted the old hardcoded 3 for
   // every user, indistinguishable from a deliberate choice; ignoring it re-defaults
   // everyone to the core-scaled cap, and only an explicit stepper change persists.
-  const v = parseInt(localStorage.getItem("at_max_concurrent2"), 10);
+  const v = parseInt(localStorage.getItem(LS_KEYS.maxConcurrent), 10);
   return Number.isFinite(v) && v >= 1 ? v : defaultCap();
 }
 
@@ -2870,9 +2650,18 @@ function schedMax() {
 // an IPC-layer error.
 function setSchedMax(n, surface = false) {
   const v = Math.max(1, n | 0);
-  localStorage.setItem("at_max_concurrent2", String(v));
+  const prev = localStorage.getItem(LS_KEYS.maxConcurrent); // for rollback on backend reject
+  localStorage.setItem(LS_KEYS.maxConcurrent, String(v));
   if (hasTauri()) {
     invoke("set_max_concurrent", { n: v }).catch((e) => {
+      // ROLL BACK the optimistic persist: a rejected push must not leave the stored cap
+      // (and the Scheduler label derived from it) disagreeing with the backend's actual
+      // admission gate across this session AND every future launch.
+      try {
+        if (prev == null) localStorage.removeItem(LS_KEYS.maxConcurrent);
+        else localStorage.setItem(LS_KEYS.maxConcurrent, prev);
+      } catch (_) {}
+      renderScheduler();
       if (surface) showToast("Couldn't set concurrency cap: " + String(e));
     });
   }
@@ -2894,6 +2683,37 @@ function runNow(id) {
   invoke("run_now", { id }).catch((e) => showToast("run now failed: " + String(e)));
 }
 
+// Deferred initial-prompt injection: give the freshly-spawned harness TUI a beat to
+// boot before typing the prompt, then submit via sendTaskSubmit (paste-mode-safe: text,
+// a 350ms settle, then a separate Enter — a raw trailing "\n" can ride inside a paste
+// and sit unsubmitted). A pane that died before the timer fires is marked dead (D30).
+const PROMPT_INJECT_DELAY_MS = 900;
+function sendDeferredPrompt(id, prompt) {
+  setTimeout(() => {
+    sendTaskSubmit(id, prompt).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([id]); });
+  }, PROMPT_INJECT_DELAY_MS);
+}
+
+// Adopt an ownerless-but-live pane into a visible "Recovered" workspace (create-or-reuse).
+// A pane in NO workspace is an invisible zombie: renderRail drops orphan rows (paneOwner
+// null) and relayout never shows a pane outside ws.paneIds — so a bare ensureSession kept
+// the PTY alive but gave the operator NO surface that showed it.
+function adoptOrphanPane(id) {
+  let wsId = Object.keys(workspaces).find((w) => workspaces[w].name === "Recovered" && !workspaces[w].dormant);
+  if (!wsId) {
+    wsId = newWsId();
+    workspaces[wsId] = { name: "Recovered", color: WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length], repo: "", harness: "claude", paneIds: [], sessionIds: [], harnesses: [], roles: [], models: [], counter: 0, count: 0, dormant: false };
+  }
+  ensureSession(id);
+  const ws = workspaces[wsId];
+  if (!ws.paneIds.includes(id)) ws.paneIds.push(id);
+  ws.count = ws.paneIds.length;
+  persistWorkspaces();
+  renderWorkspaces();
+  if (activeWs === wsId) relayout();
+  return wsId;
+}
+
 // `workspace-admitted` (D33): the backend created the PTY for a previously queued
 // spawn (a working slot freed, or "run now"). Transition queued → live: attach the
 // terminal, fold the pane into its workspace, and send any deferred initial prompt.
@@ -2904,9 +2724,10 @@ function admitPending(id, harness) {
   if (!rec) {
     // reload-desync (D33 risk): the backend admitted a queued spawn but our
     // transient `pending` map was wiped by a webview reload, so we have no
-    // record. Don't silently drop the now-live PTY — attach it best-effort so
-    // it isn't orphaned (its wsId/deferred-prompt are unrecoverable here).
-    ensureSession(id);
+    // record (its wsId/deferred-prompt are unrecoverable here). Adopt the now-live
+    // PTY into the visible "Recovered" workspace — a bare ensureSession would leave
+    // it an invisible zombie (renderRail filters orphan panes).
+    adoptOrphanPane(id);
     renderScheduler();
     return;
   }
@@ -2916,7 +2737,7 @@ function admitPending(id, harness) {
     if (!ws.paneIds.includes(id)) ws.paneIds.push(id);
     ws.count = ws.paneIds.length;
     ws.dormant = false;
-    if (rec.prompt) setTimeout(() => invoke("send_input", { id, data: rec.prompt + "\n" }), 900);
+    if (rec.prompt) sendDeferredPrompt(id, rec.prompt);
     // honor a queued split's intended placement (splitPane stashed it): place this pane
     // beside its anchor BEFORE relayout's reconcile runs, so reconcile keeps it there.
     if (rec.splitHint && ws.layout && ltree.hasPane(ws.layout, rec.splitHint.anchor)) {
@@ -2927,9 +2748,11 @@ function admitPending(id, harness) {
     persistWorkspaces();
     renderWorkspaces();
     // if its workspace is active, fold the freshly-live pane into the layout
-    if (activeWs === rec.wsId) { if (!activeId) { activeId = id; document.getElementById("active-label").textContent = `▸ ${id}`; } relayout(); }
+    if (activeWs === rec.wsId) { if (!activeId) { activeId = id; setActiveLabel(id); } relayout(); }
   } else {
-    ensureSession(id); // workspace closed while queued — best-effort: keep the PTY readable
+    // workspace closed while queued — adopt into "Recovered" so the live PTY is actually
+    // VISIBLE (an ownerless pane is filtered out of the rail and never laid out).
+    adoptOrphanPane(id);
   }
   renderScheduler();
 }
@@ -3069,6 +2892,11 @@ let freshFromMainEnabled = (localStorage.getItem("at_fresh_from_main") === "1");
 // destructive reset would discard real work. Surface a confirm dialog; if the operator
 // confirms, re-invoke once with forceFresh=true. The guard only ever fires when
 // freshFromMain=true, so normal spawns are completely unaffected.
+// Two-click arm state for the fresh-from-main UNCOMMITTED_WORK force path (spawnPane):
+// first refused spawn arms the pane id for 6s; a retry within the window force-resets.
+let _forceFreshArmedId = null;
+let _forceFreshArmTimer = null;
+
 async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOverride, idxOverride, modelOverride, freshFromMain) {
   const ws = workspaces[wsId];
   if (!ws) return null;
@@ -3079,6 +2907,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
   if (idxOverride != null && idx >= ws.counter) ws.counter = idx + 1;
   const id = `${wsId}-p${idx}`;
   deadPanes.delete(id); // a reopen reuses this id — clear any stale death flag
+  _deadHintShown.delete(id); // the dead-typing hint re-arms with the fresh pane
   const harness = harnessOverride || ws.harness; // per-agent harness; ws.harness stays the default
   ws.sessionIds = ws.sessionIds || [];
   // Persist the harness PER PANE (not just the workspace default): a mixed
@@ -3125,14 +2954,15 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
       const errStr = String(e);
       // L4b: uncommitted-work guard — the backend refuses the destructive reset when
       // the worktree has uncommitted changes and force_fresh was not set. The sentinel
-      // format is "UNCOMMITTED_WORK:<id>:<details>". Surface a confirm dialog; if the
-      // operator confirms, re-invoke once with forceFresh=true (bypass the guard).
+      // format is "UNCOMMITTED_WORK:<id>:<details>". NO window.confirm (wry/WKWebView can
+      // no-op it — same reason onStopClick/bridgeOpenPr use two-click arm): the FIRST
+      // attempt warns + arms this pane id; re-running the same spawn within 6s confirms
+      // the destructive reset (re-invoke once with forceFresh=true).
       if (errStr.startsWith("UNCOMMITTED_WORK:")) {
         const detail = errStr.replace(/^UNCOMMITTED_WORK:[^:]*:/, "").trim();
-        const confirmed = window.confirm(
-          `Fresh-from-main reset: this worktree has uncommitted changes.\n\n${detail}\n\nReset to main and discard these changes?`
-        );
-        if (confirmed) {
+        if (_forceFreshArmedId === id) {
+          clearTimeout(_forceFreshArmTimer);
+          _forceFreshArmedId = null;
           try {
             const forceArgs = { ...spawnArgs, forceFresh: true };
             res = await invoke("spawn_workspace", forceArgs);
@@ -3143,7 +2973,12 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
             return null;
           }
         } else {
-          showToast("Spawn cancelled — worktree kept as-is.");
+          _forceFreshArmedId = id;
+          clearTimeout(_forceFreshArmTimer);
+          _forceFreshArmTimer = setTimeout(() => { _forceFreshArmedId = null; }, 6000);
+          const err = document.getElementById("f-error");
+          if (err) err.textContent = `Fresh-from-main: ${id} has uncommitted changes — ${detail}. Retry within 6s to discard them.`;
+          showToast(`⚠ ${id} has uncommitted work — retry the spawn within 6s to force-reset & DISCARD it`);
           return null;
         }
       } else {
@@ -3167,7 +3002,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
   }
   ensureSession(id);
   ws.paneIds.push(id);
-  if (prompt) setTimeout(() => invoke("send_input", { id, data: prompt + "\n" }), 900);
+  if (prompt) sendDeferredPrompt(id, prompt);
   return id;
 }
 
@@ -3249,11 +3084,10 @@ async function closeWorkspaceGroup(wsId) {
   persistPending();
   renderScheduler();
   delete workspaces[wsId];
-  delete gridFr[wsId]; delete gridRowFr[wsId]; persistGridFr(); // don't leak fr entries for a closed ws
   if (activeWs === wsId) {
     const next = Object.keys(workspaces).find((w) => !workspaces[w].dormant) || null;
     if (next) setActiveWs(next);
-    else { activeWs = null; activeId = null; document.getElementById("active-label").textContent = "no session"; relayout(); }
+    else { activeWs = null; activeId = null; setActiveLabel(null); relayout(); }
   }
   persistWorkspaces();
   renderWorkspaces();
@@ -3266,7 +3100,7 @@ function setActiveWs(wsId) {
   if (ws.dormant) return reopenWorkspace(wsId);
   activeWs = wsId;
   activeId = ws.paneIds[0] || null;
-  document.getElementById("active-label").textContent = activeId ? `▸ ${activeId}` : "no session";
+  setActiveLabel(activeId);
   updateGridBtn();
   relayout();
   renderWorkspaces();
@@ -3332,7 +3166,10 @@ function closeWorkspaceMenu() {
   document.removeEventListener("keydown", onWsMenuKey, true);
 }
 function onWsMenuOutside(e) { if (wsMenuEl && !wsMenuEl.contains(e.target)) closeWorkspaceMenu(); }
-function onWsMenuKey(e) { if (e.key === "Escape") { e.preventDefault(); closeWorkspaceMenu(); } }
+function onWsMenuKey(e) {
+  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeWorkspaceMenu(); }
+  else if (wsMenuEl) menuArrowNav(e, wsMenuEl);
+}
 function beginWorkspaceRenameById(wsId) {
   const row = document.querySelector(`.wsrow[data-ws="${wsId}"]`);
   const nameEl = row && row.querySelector(".ws-name");
@@ -3395,6 +3232,7 @@ function openWorkspaceMenu(wsId, x, y) {
   menu.style.left = left + "px"; menu.style.top = top + "px";
   document.addEventListener("mousedown", onWsMenuOutside, true);
   document.addEventListener("keydown", onWsMenuKey, true);
+  menuFocusFirst(menu); // a11y: keyboard users land on the first item (Arrows cycle)
 }
 
 // The WORKSPACES list is the always-visible sidebar; pollQueue re-renders it on every
@@ -3420,12 +3258,28 @@ function buildWsRow(wsId) {
   const close = document.createElement("button");
   close.className = "ws-close";
   close.textContent = "✕";
+  close.setAttribute("aria-label", "Close workspace"); // a11y: glyph-only; kept live in updateWsRow
   close.onclick = (e) => { e.stopPropagation(); closeWorkspaceGroup(wsId); };
   li.append(dot, name, badge, close);
   // read dormant LIVE — the persistent node would otherwise capture a stale ws (the old
   // per-tick rebuild made the closure fresh for free; reconcile must read at click time).
   li.onclick = () => { const w = workspaces[wsId]; if (w) (w.dormant ? reopenWorkspace(wsId) : setActiveWs(wsId)); };
   li.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openWorkspaceMenu(wsId, e.clientX, e.clientY); });
+  // Keyboard-operable: the row was mouse-only (onclick + dblclick-rename + right-click menu).
+  // Enter/Space activates it (open dormant / select); F2 renames (matches the title hint).
+  li.tabIndex = 0;
+  li.setAttribute("role", "button");
+  li.setAttribute("aria-haspopup", "menu");
+  li.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); li.onclick(); }
+    else if (e.key === "F2") { e.preventDefault(); beginWorkspaceRename(wsId, name, li); }
+    else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+      // a11y: the context menu was right-click-only. Open it at the row's own corner.
+      e.preventDefault();
+      const r = li.getBoundingClientRect();
+      openWorkspaceMenu(wsId, r.left + 8, r.bottom);
+    }
+  });
   const rec = { li, dot, name, badge, close };
   wsNodes.set(wsId, rec);
   return rec;
@@ -3443,11 +3297,19 @@ function updateWsRow(rec, wsId, needIds, errIds) {
   rec.li.className = "wsrow" + (wsId === activeWs ? " active" : "") + (ws.dormant ? " dormant" : "");
   // dot precedence: dormant → muted, dead/errored → red, needs-you → amber, else identity color
   rec.dot.style.background = ws.dormant ? "var(--muted)" : dead ? "var(--danger)" : needs ? "var(--need)" : errored ? "var(--danger)" : ws.color;
+  // WCAG 1.4.1: the dot's meaning is otherwise color-only (dead/needs/error all differ by hue).
+  // Expose a redundant text cue (screen-reader announced + hover tooltip) so the state isn't
+  // conveyed by color alone. (A per-state glyph/shape is a follow-up CSS change.)
+  const dotState = ws.dormant ? "dormant" : dead ? "dead" : needs ? "needs you" : errored ? "error" : "active";
+  rec.dot.setAttribute("role", "img");
+  rec.dot.setAttribute("aria-label", `status: ${dotState}`);
+  rec.dot.title = dotState;
   if (rec.name.textContent !== ws.name) rec.name.textContent = ws.name;
   rec.name.title = (ws.dormant ? `${ws.name} — click to reopen (${ws.repo})` : ws.repo) + "  ·  right-click for actions · F2 to rename";
   const badgeText = String(ws.dormant ? ws.count : ws.paneIds.length);
   if (rec.badge.textContent !== badgeText) rec.badge.textContent = badgeText;
   rec.close.title = ws.dormant ? "Forget workspace" : "Close workspace (kills agents)";
+  rec.close.setAttribute("aria-label", ws.dormant ? "Forget workspace" : "Close workspace (kills agents)");
 }
 
 // Pane-head status tick (Nothing-OS instrument readout): drive a `data-state` attribute
@@ -3472,7 +3334,21 @@ function paintPaneHeadTicks(queue) {
     const head = s.el.querySelector(".pane-head");
     if (!head) continue;
     const st = paneStateFor(id, byId.get(id));
-    if (head.dataset.state !== st) head.dataset.state = st;
+    if (head.dataset.state !== st) {
+      head.dataset.state = st;
+      // WCAG 1.4.1: the tick (.ph-id::before) is otherwise color-only. Mirror the ws-dot
+      // fix: expose a redundant text cue on the .ph-id span — screen-reader announced via
+      // aria-label, hover tooltip via title (rename hint preserved). "dead" is a frontend
+      // tier (paneStateFor folds it into "error" for the CSS color; the word stays honest).
+      const word = deadPanes.has(id) ? "dead"
+        : st === "needs-input" ? "needs input"
+        : st; // working / idle / error
+      const phId = head.querySelector(".ph-id");
+      if (phId) {
+        phId.setAttribute("aria-label", `${id}: ${word}`);
+        phId.title = `${word} · Double-click to rename · ${id}`;
+      }
+    }
   }
 }
 
@@ -3601,16 +3477,30 @@ async function reopenWorkspace(wsId) {
   renderWorkspaces();
 }
 
+// ---- shared modal focus management (a11y: WCAG 2.1.2 / 2.4.3) --------------------------
+// One helper serves EVERY dialog: on open, remember the invoking trigger
+// (document.activeElement at open time), give the card initial focus (unless the dialog's
+// own deferred .focus() will land — ours runs synchronously, so a rAF field-focus still
+// wins), and keep Tab/Shift+Tab cycling INSIDE the card. On close, restore focus to the
+// trigger. Re-entrant (a stack): opening dialog B over dialog A pushes a frame; closing B
+// restores focus into A. Escape stays with the existing global chain — this helper only
+// owns Tab and focus restore.
 // ---- new-workspace / add-agent modal ----
 const modal = document.getElementById("modal");
 let selectedCount = 1;
-let modalMode = "create"; // "create" (new workspace) | "add" (agents into modalWsId)
-let modalWsId = null;
+let modalWsId = null; // the workspace agents are added into (#modal is add-mode-only now)
+
+// a11y: every toggle chip mirrors its .active class into aria-pressed (the wizard.js
+// segmented-control pattern) — one helper so the two can never drift at a call site.
+function setChipActive(el, on) {
+  el.classList.toggle("active", !!on);
+  el.setAttribute("aria-pressed", on ? "true" : "false");
+}
 
 function setCount(n) {
   selectedCount = n || 1;
   document.querySelectorAll("#f-count .count-tile").forEach((b) =>
-    b.classList.toggle("active", parseInt(b.dataset.n, 10) === selectedCount));
+    setChipActive(b, parseInt(b.dataset.n, 10) === selectedCount));
   updateHarnessPreview();
 }
 
@@ -3633,10 +3523,10 @@ function selectedRole() {
 function setHarnessChips(ids) {
   const want = (Array.isArray(ids) && ids.length ? ids[0] : "claude");
   document.querySelectorAll("#f-harness .count-tile").forEach((b) =>
-    b.classList.toggle("active", b.dataset.h === want));
+    setChipActive(b, b.dataset.h === want));
   if (!document.querySelector("#f-harness .count-tile.active")) {
     const first = document.querySelector('#f-harness .count-tile[data-h="claude"]') || document.querySelector("#f-harness .count-tile");
-    if (first) first.classList.add("active");
+    if (first) setChipActive(first, true);
   }
   // model-at-spawn: retarget the model input's autocomplete at the chosen harness
   // (model ids are harness-specific → a switch clears any typed id) + load its list.
@@ -3652,10 +3542,10 @@ function setHarnessChips(ids) {
 function setRoleChip(id) {
   const r = id || "";
   document.querySelectorAll("#f-role .count-tile").forEach((b) =>
-    b.classList.toggle("active", (b.dataset.r || "") === r));
+    setChipActive(b, (b.dataset.r || "") === r));
   if (!document.querySelector("#f-role .count-tile.active")) {
     const none = document.querySelector('#f-role .count-tile[data-r=""]');
-    if (none) none.classList.add("active");
+    if (none) setChipActive(none, true);
   }
 }
 // Preview: single-select → every added terminal uses the one chosen harness.
@@ -3678,61 +3568,20 @@ function getRecents() {
   try { return JSON.parse(localStorage.getItem("at_recent_folders") || "[]"); } catch (_) { return []; }
 }
 function rememberFolder(f) {
-  localStorage.setItem("at_last_folder", f);
+  localStorage.setItem(LS_KEYS.lastFolder, f);
   const rec = getRecents().filter((x) => x !== f);
   rec.unshift(f);
   localStorage.setItem("at_recent_folders", JSON.stringify(rec.slice(0, 6)));
 }
-function renderRecents() {
-  const box = document.getElementById("f-recents");
-  box.replaceChildren();
-  for (const f of getRecents()) {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "recent-chip";
-    chip.textContent = f;
-    chip.title = f;
-    chip.onclick = () => { document.getElementById("f-repo").value = f; };
-    box.appendChild(chip);
-  }
-}
+// (openModal — the modal's old "create" mode — was deleted 2026-07: the create flow moved
+// wholly to the layout wizard (launchWizard) and openModal had zero call sites left. #modal
+// now opens ONLY via openAddAgent below, so submitModal is add-mode-only.)
 
-async function openModal() {
-  modalMode = "create";
-  modalWsId = null;
-  document.getElementById("f-error").textContent = "";
-  document.getElementById("modal-title").textContent = "Set up your workspace";
-  document.getElementById("modal-sub").textContent = "Name it, pick a folder, and how many agents to spawn.";
-  document.getElementById("row-name").style.display = "";
-  document.getElementById("row-folder").style.display = "";
-  document.getElementById("f-recents").style.display = "";
-  document.getElementById("f-create").textContent = "Create";
-  // ALWAYS default to claude (no sticky last-used harness — a previously-used codex/cursor
-  // must not silently pre-select and spawn the wrong harness). The operator taps to choose.
-  setHarnessChips(["claude"]);
-  const fmEl = document.getElementById("f-model");
-  if (fmEl) fmEl.value = ""; // a model pick is per-create, never sticky
-  // 17-01: default the role picker to last-used (none if never set) — homogeneous by default.
-  setRoleChip(localStorage.getItem("at_last_role") || "");
-  setCount(parseInt(localStorage.getItem("at_last_count"), 10) || 1);
-  const repoEl = document.getElementById("f-repo");
-  if (!repoEl.value) {
-    repoEl.value = localStorage.getItem("at_last_folder") || "";
-    if (!repoEl.value && hasTauri()) {
-      try { repoEl.value = await invoke("default_folder"); } catch (_) {}
-    }
-  }
-  renderRecents();
-  modal.classList.remove("hidden");
-  repoEl.focus();
-}
-
-// Add-agent variant: same modal, but folder/name are locked to the workspace —
+// Add-agent variant: folder/name are locked to the workspace —
 // you only choose the harness (and how many) for the new agent(s).
 function openAddAgent(wsId) {
   const ws = workspaces[wsId];
   if (!ws) return;
-  modalMode = "add";
   modalWsId = wsId;
   document.getElementById("f-error").textContent = "";
   document.getElementById("modal-title").textContent = `Add an agent to ${ws.name}`;
@@ -3749,16 +3598,17 @@ function openAddAgent(wsId) {
   document.getElementById("f-create").textContent = "Add";
   setCount(1);
   modal.classList.remove("hidden");
+  trapModalFocus(modal);
   const firstChip = document.querySelector("#f-harness .count-tile");
   if (firstChip) firstChip.focus();
 }
-function closeModal() { modal.classList.add("hidden"); }
+function closeModal() { modal.classList.add("hidden"); releaseModalFocus(modal); }
 
 // Create flow → the 3-step layout wizard (Phase 1). onCreate adds color + remembers
 // last-used + spawns; the wizard owns folder/count/per-pane harness. Add-agent stays
 // on #modal (openAddAgent), so the old modal path is untouched.
 async function launchWizard() {
-  let defaultFolder = localStorage.getItem("at_last_folder") || "";
+  let defaultFolder = localStorage.getItem(LS_KEYS.lastFolder) || "";
   if (!defaultFolder && hasTauri()) { try { defaultFolder = await invoke("default_folder"); } catch (_) {} }
   // model-at-spawn: load every harness's LIVE model list (curated floor paints sync
   // inside ensureModelsLoaded; the live enumeration replaces it when it lands — fetched
@@ -3776,14 +3626,14 @@ async function launchWizard() {
         if (!ok) throw new Error("Folder not found: " + args.repo);
       }
       rememberFolder(args.repo);
-      localStorage.setItem("at_last_harness", args.harnesses[0]);
-      localStorage.setItem("at_last_count", String(args.count));
+      localStorage.setItem(LS_KEYS.lastHarness, args.harnesses[0]);
+      localStorage.setItem(LS_KEYS.lastCount, String(args.count));
       const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
       await createWorkspace({ ...args, color });
     },
     defaultFolder,
     defaultHarness: "claude", // always claude (no sticky last-used → no silently-wrong default)
-    count: parseInt(localStorage.getItem("at_last_count"), 10) || 1,
+    count: parseInt(localStorage.getItem(LS_KEYS.lastCount), 10) || 1,
     // Scheduler (D33) snapshot for the wizard's overflow hint: schedMax() is the cap,
     // _schedWorking the live `working` count from the last list_queue poll. The wizard
     // never bypasses the cap; it only warns that the overflow will queue.
@@ -3792,9 +3642,8 @@ async function launchWizard() {
     recents: getRecents(),
   });
 }
-// #new-btn (the "WHO NEEDS YOU" header +New) was removed — the sole "+ New" now lives in the
-// WORKSPACES header (#ws-new-btn, wired below). Guarded so a future markup change can't crash init.
-document.getElementById("new-btn")?.addEventListener("click", launchWizard);
+// (#new-btn — the old "WHO NEEDS YOU" header +New — was removed from the markup; the sole
+// "+ New" is the WORKSPACES header #ws-new-btn, wired below.)
 document.getElementById("f-cancel").onclick = closeModal;
 
 document.querySelectorAll("#f-count .count-tile").forEach((btn) => {
@@ -3813,34 +3662,11 @@ async function submitModal() {
   const model = (document.getElementById("f-model")?.value || "").trim() || undefined;
   const err = document.getElementById("f-error");
   if (!hasTauri()) { err.textContent = "Tauri API unavailable"; return; }
-
-  if (modalMode === "add") {
-    const wsId = modalWsId;
-    closeModal();
-    document.getElementById("f-prompt").value = "";
-    await addAgentsToWorkspace(wsId, { harnesses, count: selectedCount, prompt, role, modelByHarness: model ? { [harness]: model } : undefined });
-    return;
-  }
-
-  const folder = document.getElementById("f-repo").value.trim();
-  const nameRaw = document.getElementById("f-name").value.trim();
-  if (!folder) { err.textContent = "working folder is required"; return; }
-  rememberFolder(folder);
-  // remember last harness + count so the next create (and Quick Create) repeats them
-  localStorage.setItem("at_last_harness", harness);
-  localStorage.setItem("at_last_count", String(selectedCount));
-  // 17-01: remember the last role too (Quick Create stays homogeneous — no role).
-  localStorage.setItem("at_last_role", role || "");
-  // display name only — never feeds the machine-safe pane/branch id
-  const name = nameRaw || folder.split("/").filter(Boolean).pop() || "workspace";
-  const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
-  gridMode = selectedCount > 1;
+  // #modal opens ONLY via openAddAgent now (create moved to the wizard) — add-mode only.
+  const wsId = modalWsId;
   closeModal();
   document.getElementById("f-prompt").value = "";
-  document.getElementById("f-name").value = "";
-  // round-robin the selected harness chips across the panes (createWorkspace uses the
-  // per-pane `harnesses[]` when its length === count, else falls back to `harness`).
-  await createWorkspace({ name, color, repo: folder, harness, harnesses: expandHarnesses(harnesses, selectedCount), count: selectedCount, prompt, role, models: model ? Array(selectedCount).fill(model) : undefined });
+  await addAgentsToWorkspace(wsId, { harnesses, count: selectedCount, prompt, role, modelByHarness: model ? { [harness]: model } : undefined });
 }
 document.getElementById("f-create").onclick = submitModal;
 // Enter in the Name or Working-folder field submits (textarea prompt keeps its newline)
@@ -3853,10 +3679,10 @@ document.getElementById("f-create").onclick = submitModal;
 // modal. Falls back to opening the modal if there's no remembered folder yet.
 async function quickCreate() {
   if (!hasTauri()) { showToast("Tauri API unavailable"); return; }
-  const folder = localStorage.getItem("at_last_folder");
+  const folder = localStorage.getItem(LS_KEYS.lastFolder);
   if (!folder) { launchWizard(); return; }
-  const harness = localStorage.getItem("at_last_harness") || "claude";
-  const count = parseInt(localStorage.getItem("at_last_count"), 10) || 1;
+  const harness = localStorage.getItem(LS_KEYS.lastHarness) || "claude";
+  const count = parseInt(localStorage.getItem(LS_KEYS.lastCount), 10) || 1;
   const name = folder.split("/").filter(Boolean).pop() || "workspace";
   const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
   gridMode = count > 1;
@@ -3868,6 +3694,7 @@ async function quickCreate() {
 async function closeWorkspace(id) {
   if (!id) return;
   deadPanes.delete(id); // closing clears the death flag (the id may be reused on reopen)
+  _deadHintShown.delete(id); // and re-arms the dead-typing hint for a reused id
   const wsId = paneOwner(id);
   if (hasTauri()) { try { await invoke("close_workspace", { id }); } catch (_) {} }
   const s = sessions[id];
@@ -3887,13 +3714,11 @@ async function closeWorkspace(id) {
     const ws = activeWs ? workspaces[activeWs] : null;
     activeId = ws && ws.paneIds.length ? ws.paneIds[0] : null;
   }
-  document.getElementById("active-label").textContent = activeId ? `▸ ${activeId}` : "no session";
+  setActiveLabel(activeId);
   persistWorkspaces();
   renderWorkspaces();
   relayout();
 }
-const closeBtnEl = document.getElementById("close-btn");
-if (closeBtnEl) closeBtnEl.onclick = () => { if (activeId) closeWorkspace(activeId); };
 
 // ---- browser pane (iframe preview + capture) ----
 let tabs = []; // {id, title, url}
@@ -3948,18 +3773,34 @@ function renderBrowserRecents() {
 function renderTabs() {
   const strip = document.getElementById("browser-tabs");
   if (!strip) return;
+  strip.setAttribute("role", "tablist"); // idempotent — the strip is static markup
+  strip.setAttribute("aria-label", "Browser tabs");
   strip.querySelectorAll(".b-tab").forEach((el) => el.remove());
   const newBtn = document.getElementById("b-newtab");
   for (const t of tabs) {
-    const el = document.createElement("span");
+    // a11y: the tab was a click-only <span>. Real <button role="tab"> + aria-selected;
+    // the close glyph is its own labeled focusable control (.b-tab-close:focus-visible
+    // already styled). Visual classes unchanged.
+    const el = document.createElement("button");
+    el.type = "button";
     el.className = "b-tab" + (t.id === activeTab ? " active" : "");
+    el.setAttribute("role", "tab");
+    el.setAttribute("aria-selected", t.id === activeTab ? "true" : "false");
     const title = document.createElement("span");
     title.className = "b-tab-title";
     title.textContent = t.title || "new tab";
+    // Not a nested <button> (invalid inside a button): a span with role=button +
+    // tabindex + key handling is the labeled, focusable close control.
     const close = document.createElement("span");
     close.className = "b-tab-close";
     close.textContent = "✕";
+    close.setAttribute("role", "button");
+    close.setAttribute("aria-label", "Close tab");
+    close.tabIndex = 0;
     close.onclick = (e) => { e.stopPropagation(); closeTab(t.id); };
+    close.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); closeTab(t.id); }
+    });
     el.append(title, close);
     el.onclick = () => setActiveTab(t.id);
     strip.insertBefore(el, newBtn);
@@ -4019,8 +3860,6 @@ function currentUrl() {
 function toggleBrowser() {
   const b = document.getElementById("browser");
   const hidden = b.classList.toggle("hidden");
-  const btn = document.getElementById("browser-btn");
-  if (btn) btn.classList.toggle("active", !hidden);
   if (!hidden && tabs.length === 0) newTab(""); // open with one empty tab
   relayout(); // terminals refit to the narrower/wider #main
   if (!hidden) requestAnimationFrame(() => bUrlInput().focus());
@@ -4030,7 +3869,9 @@ function toggleBrowser() {
 let toastTimer;
 function showToast(msg) {
   let t = document.getElementById("toast");
-  if (!t) { t = document.createElement("div"); t.id = "toast"; document.body.appendChild(t); }
+  // role="status" (polite live region) so screen readers announce the transient toast —
+  // the element is created dynamically here, so the attribute must ride along.
+  if (!t) { t = document.createElement("div"); t.id = "toast"; t.setAttribute("role", "status"); document.body.appendChild(t); }
   t.textContent = msg;
   t.classList.add("show");
   clearTimeout(toastTimer);
@@ -4052,9 +3893,8 @@ async function openExternal() {
   try { await invoke("open_external", { url }); } catch (e) { showToast(String(e)); }
 }
 
-// wire browser controls
-const browserBtnEl = document.getElementById("browser-btn");
-if (browserBtnEl) browserBtnEl.onclick = () => toggleBrowser();
+// wire browser controls (the topbar #browser-btn is gone — the More menu's
+// data-more="browser" entry is the sole opener now)
 const bCloseEl = document.getElementById("b-close");
 if (bCloseEl) bCloseEl.onclick = () => toggleBrowser();
 const bGoEl = document.getElementById("b-go");
@@ -4091,7 +3931,7 @@ let bridgeAuto = (localStorage.getItem("at_bridge_auto") !== "0"); // default ON
 // Bridge→Flywheel UNIFY seam (default OFF — shipped Bridge stays byte-identical when off).
 // When ON, a finished synthesis reveals a "Run Flywheel" button that loads the synthesized
 // PRD into the (triple-gated) Flywheel goal so the human can ship it as a coordinated PR.
-let bridgeUnify = (localStorage.getItem("at_bridge_unify") === "1");
+let bridgeUnify = (localStorage.getItem(LS_KEYS.bridgeUnify) === "1");
 // Feature toggle (default OFF → orchestration stays byte-identical when off): the eve Team
 // Planner auto-assigns per-pane roles ONLY when this is on. Persisted; wired to #br-autoplan.
 let bridgeAutoPlan = (localStorage.getItem("at_bridge_autoplan") === "1");
@@ -4106,8 +3946,8 @@ let bridgeSpawnCount = 3;              // auto-spawn team size
 // runner: 'panes' (default = today's Orchestrate, byte-identical) | 'headless' (delegate/flywheel).
 // loop:   off (default) | on (STUB this phase — routes to "coming soon (P3)", no execution).
 // Both persisted file-local; defaults keep the modal behaviorally identical to today's Orchestrate.
-let bridgeRunner = (localStorage.getItem("at_orch_runner") === "headless") ? "headless" : "panes";
-let bridgeLoop   = (localStorage.getItem("at_orch_loop") === "1");
+let bridgeRunner = (localStorage.getItem(LS_KEYS.orchRunner) === "headless") ? "headless" : "panes";
+let bridgeLoop   = (localStorage.getItem(LS_KEYS.orchLoop) === "1");
 // Headless sub-block state (mirrors the #fw-* / #dl-* widgets the old Delegate/Flywheel modals used).
 let brHlWorkers = 3;          // worker count (== old dlWorkers / fwWorkers default)
 let brHlHarness = "claude";   // worker harness (validated against FW_HARNESSES, == old fwHarness)
@@ -4413,7 +4253,7 @@ function restoreBridgePlan(panes) {
 function restoreBridgeRun() {
   const note = document.getElementById("br-note");
   let saved = null;
-  try { saved = JSON.parse(localStorage.getItem("at_bridge_run") || "null"); } catch (_) { saved = null; }
+  try { saved = JSON.parse(localStorage.getItem(LS_KEYS.bridgeRun) || "null"); } catch (_) { saved = null; }
   // GHOST-RUN GUARD: a saved run whose panes are ALL gone (workspace closed / app restarted /
   // every pane dead) can never finish — restoring it traps the modal in a permanent
   // "0/n stuck" state (operator hit exactly this). Drop it. Exception: if reports were
@@ -4424,7 +4264,7 @@ function restoreBridgeRun() {
   if (saved && saved.dir && !anyAlive) {
     const dir = saved.dir;
     const savedGoal = saved.goal || "";
-    try { localStorage.removeItem("at_bridge_run"); } catch (_) {}
+    try { localStorage.removeItem(LS_KEYS.bridgeRun); } catch (_) {}
     saved = null;
     // async rescue: if reports exist on disk, re-arm the run in "ready" so the human can
     // still fan in what was written before the panes died.
@@ -4594,6 +4434,8 @@ function bcSyncAction() {
 function bcRender() {
   const thread = document.getElementById("bc-thread");
   if (!thread) return;
+  // a11y: announce new turns to screen readers (the dock is a live conversation surface).
+  if (!thread.hasAttribute("aria-live")) thread.setAttribute("aria-live", "polite");
   const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 40;
   thread.replaceChildren();
   for (const t of bcState.turns) {
@@ -4663,11 +4505,20 @@ function bcRender() {
       const title = document.createElement("div");
       title.className = "bc-card-title";
       title.textContent = "PRD ready";
+      // a11y: the clickable path was a mouse-only div. role=button + tabindex + Enter/Space
+      // keep the existing .bc-prd-path block styling (a real <button> would need a UA reset).
       const path = document.createElement("div");
       path.className = "bc-prd-path";
       path.textContent = t.path;
       path.title = "Open the PRD";
-      path.onclick = () => { if (hasTauri()) invoke("open_external", { url: t.path }).catch(() => {}); };
+      path.setAttribute("role", "button");
+      path.setAttribute("aria-label", "Open the PRD: " + t.path);
+      path.tabIndex = 0;
+      const openPrd = () => { if (hasTauri()) invoke("open_external", { url: t.path }).catch(() => {}); };
+      path.onclick = openPrd;
+      path.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openPrd(); }
+      });
       el.append(title, path);
     } else if (t.kind === "dispatched") {
       el = document.createElement("div");
@@ -4703,7 +4554,7 @@ async function bcSubmit() {
   bcEmit({ type: "goal", text });
   const g = document.getElementById("br-goal");
   if (g) g.value = text;
-  try { localStorage.setItem("at_bridge_goal_draft", text); } catch (_) {} // programmatic set skips the input listener
+  try { localStorage.setItem(LS_KEYS.bridgeGoalDraft, text); } catch (_) {} // programmatic set skips the input listener
   if (bridgePhase === "preview") { resetBridgePreview(); setBridgePhase("idle"); }
   else if (bridgePhase === "prd" || bridgePhase === "ready") {
     bcEmit({ type: "info", text: "New goal — re-planning (the previous PRD stays in History)." });
@@ -4722,7 +4573,7 @@ function openBridgeDock() {
   dock.classList.remove("hidden");
   bcRender(); // explicit: paint the backlog that accumulated while hidden (bcScheduleRender no-ops on a hidden dock)
   document.getElementById("bridge-btn")?.classList.add("active");
-  try { localStorage.setItem("at_bridge_dock_open", "1"); } catch (_) {}
+  try { localStorage.setItem(LS_KEYS.bridgeDockOpen, "1"); } catch (_) {}
   const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
   renderBridgePaneRows(panes); // SSOT source for synthesizeBridge, dock or modal
   bcEmit({
@@ -4739,7 +4590,7 @@ function openBridgeDock() {
 function closeBridgeDock() {
   document.getElementById("bridge-dock")?.classList.add("hidden");
   document.getElementById("bridge-btn")?.classList.remove("active");
-  try { localStorage.setItem("at_bridge_dock_open", "0"); } catch (_) {}
+  try { localStorage.setItem(LS_KEYS.bridgeDockOpen, "0"); } catch (_) {}
   relayout();
 }
 
@@ -4756,12 +4607,12 @@ function openBridge() {
   // P2: restore the runner/loop axes from disk + sync their widgets. setBridgeRunner swaps the
   // panes/headless sub-blocks; for the DEFAULT (panes) it just re-asserts today's view and hands
   // the label back to the phase machine — the rest of openBridge below is the UNCHANGED panes path.
-  bridgeRunner = (localStorage.getItem("at_orch_runner") === "headless") ? "headless" : "panes";
-  bridgeLoop = (localStorage.getItem("at_orch_loop") === "1");
+  bridgeRunner = (localStorage.getItem(LS_KEYS.orchRunner) === "headless") ? "headless" : "panes";
+  bridgeLoop = (localStorage.getItem(LS_KEYS.orchLoop) === "1");
   const brLoopChk = document.getElementById("br-loop");
   if (brLoopChk) brLoopChk.checked = bridgeLoop;
   document.getElementById("br-loop-config")?.classList.toggle("hidden", !bridgeLoop);
-  for (const t of document.querySelectorAll("#br-runner .count-tile")) t.classList.toggle("active", t.dataset.runner === bridgeRunner);
+  for (const t of document.querySelectorAll("#br-runner .count-tile")) setChipActive(t, t.dataset.runner === bridgeRunner);
   document.getElementById("br-panes-wrap")?.classList.toggle("hidden", bridgeRunner === "headless");
   document.getElementById("br-headless")?.classList.toggle("hidden", bridgeRunner !== "headless");
   if (bridgeRunner === "headless") {
@@ -4773,7 +4624,7 @@ function openBridge() {
     document.getElementById("br-panes")?.replaceChildren();
     {
       let draft = "";
-      try { draft = localStorage.getItem("at_bridge_goal_draft") || ""; } catch (_) {}
+      try { draft = localStorage.getItem(LS_KEYS.bridgeGoalDraft) || ""; } catch (_) {}
       const g = document.getElementById("br-goal"); if (g) g.value = draft;
     }
     initBrHeadless();
@@ -4786,11 +4637,13 @@ function openBridge() {
     paintBridgePrimaryLabel();
     refreshBridgeHeadlessGate();
     bridgeEl.classList.remove("hidden");
+    trapModalFocus(bridgeEl);
     requestAnimationFrame(() => document.getElementById("br-goal").focus());
     return;
   }
   // ── runner = 'panes' (DEFAULT): the UNCHANGED pre-P2 Orchestrate open path ──
   document.getElementById("br-hl-gate")?.classList.add("hidden");
+  paintShipGateWarning(); // ship checked + flywheel flags gated off (last-known payload) → inline warn
   // UNIFY: distribute across every connected harness (all live workspaces on the active repo);
   // default Bridge stays scoped to the active workspace.
   const panes = bridgeUnify ? bridgeAllLivePanes() : bridgeLivePanes();
@@ -4813,7 +4666,7 @@ function openBridge() {
   // caught twice). Restore the draft; it clears only when a PRD completes.
   {
     let draft = "";
-    try { draft = localStorage.getItem("at_bridge_goal_draft") || ""; } catch (_) {}
+    try { draft = localStorage.getItem(LS_KEYS.bridgeGoalDraft) || ""; } catch (_) {}
     document.getElementById("br-goal").value = draft;
   }
   bridgePrdPath = null;
@@ -4829,8 +4682,8 @@ function openBridge() {
   // unfixed", which is exactly what the fix cycle is for).
   if (bridgeUnify && !bridgeRunDir && bridgePhase === "idle") {
     let prd = null;
-    try { prd = JSON.parse(localStorage.getItem("at_bridge_prd") || "null"); } catch (_) { prd = null; }
-    if (prd && prd.path && Date.now() - (prd.at || 0) < 86400000) {
+    try { prd = JSON.parse(localStorage.getItem(LS_KEYS.bridgePrd) || "null"); } catch (_) { prd = null; }
+    if (prd && prd.path && Date.now() - (prd.at || 0) < BRIDGE_PLAN_TTL) {
       bridgePrdPath = prd.path;
       bridgeShipDir = prd.shipDir || null; // PASS+folded runs re-offer "Open PR →"
       bcEmit({ type: "prd", path: prd.path });
@@ -4846,10 +4699,11 @@ function openBridge() {
     }
   }
   bridgeEl.classList.remove("hidden");
+  trapModalFocus(bridgeEl);
   requestAnimationFrame(() => document.getElementById("br-goal").focus());
 }
 
-function closeBridge() { bridgeEl.classList.add("hidden"); }
+function closeBridge() { bridgeEl.classList.add("hidden"); releaseModalFocus(bridgeEl); }
 
 // UNIFY auto-spawn: when the Bridge opens with no live panes (ideate-from-nothing), show a
 // repo + harness-team picker instead of bailing. Mirrors the Flywheel P3 bootstrap but spawns
@@ -4864,13 +4718,14 @@ async function showBridgeSpawn() {
   if (repoEl && !repoEl.value && hasTauri()) { try { repoEl.value = await invoke("default_folder"); } catch (_) {} }
   bridgeSpawnHarnesses = ["claude"];
   bridgeSpawnCount = 3;
-  for (const t of spawn.querySelectorAll("#br-count .count-tile")) t.classList.toggle("active", t.dataset.n === String(bridgeSpawnCount));
+  for (const t of spawn.querySelectorAll("#br-count .count-tile")) setChipActive(t, t.dataset.n === String(bridgeSpawnCount));
   // L4b: sync the "Fresh from main" checkbox to the current toggle state on every open.
   const freshEl = document.getElementById("br-fresh-toggle");
   if (freshEl) freshEl.checked = freshFromMainEnabled;
   renderBridgeHarness();
   spawn.classList.remove("hidden");
   bridgeEl.classList.remove("hidden");
+  trapModalFocus(bridgeEl); // idempotent — one trap per dialog even when openBridge also ran
   requestAnimationFrame(() => document.getElementById("br-repo")?.focus());
 }
 
@@ -4883,6 +4738,7 @@ function renderBridgeHarness() {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "count-tile" + (bridgeSpawnHarnesses.includes(h) ? " active" : "");
+    b.setAttribute("aria-pressed", bridgeSpawnHarnesses.includes(h) ? "true" : "false");
     b.textContent = FW_HARNESS_LABEL[h] || h;
     b.onclick = () => {
       const i = bridgeSpawnHarnesses.indexOf(h);
@@ -5002,9 +4858,10 @@ async function openDelegate() {
   if (goalEl) goalEl.value = "";
   dlWorkers = 3;
   for (const t of delegateEl.querySelectorAll("#dl-count .count-tile")) {
-    t.classList.toggle("active", t.dataset.n === String(dlWorkers));
+    setChipActive(t, t.dataset.n === String(dlWorkers));
   }
   delegateEl.classList.remove("hidden");
+  trapModalFocus(delegateEl);
   document.getElementById("delegate-btn")?.classList.add("active");
   await refreshDelegateGate(); // paints #dl-gate + enables/disables #dl-fire from real gate state
   requestAnimationFrame(() => document.getElementById("dl-goal")?.focus());
@@ -5013,6 +4870,7 @@ async function openDelegate() {
 function closeDelegate() {
   if (!delegateEl) return;
   delegateEl.classList.add("hidden");
+  releaseModalFocus(delegateEl);
   document.getElementById("delegate-btn")?.classList.remove("active");
 }
 
@@ -5084,7 +4942,7 @@ if (dlCountEl) dlCountEl.addEventListener("click", (e) => {
   const tile = e.target.closest(".count-tile");
   if (!tile) return;
   dlWorkers = parseInt(tile.dataset.n, 10) || 3;
-  for (const t of dlCountEl.querySelectorAll(".count-tile")) t.classList.toggle("active", t === tile);
+  for (const t of dlCountEl.querySelectorAll(".count-tile")) setChipActive(t, t === tile);
 });
 const delegateBtnEl = document.getElementById("delegate-btn");
 if (delegateBtnEl) delegateBtnEl.onclick = () => openDelegate();
@@ -5179,78 +5037,101 @@ function fillHarnessDatalist(h) {
   for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
 }
 
-function renderFlywheelModels() {
-  const row = document.getElementById("fw-model");
-  if (!row) return;
-  const txt = fwModelTextEl();
-  const cur = txt ? txt.value.trim() : "";
-  row.replaceChildren();
-  const mk = (id, label) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "count-tile" + ((id === "" ? cur === "" : cur === id) ? " active" : "");
-    b.textContent = label;
-    b.onclick = () => { if (txt) txt.value = id; renderFlywheelModels(); };
-    return b;
-  };
-  row.appendChild(mk("", "default")); // clears the override → harness account default
-  for (const m of (FW_MODELS[fwHarness] || [])) row.appendChild(mk(m, m));
-  // Back the free-text field with a <datalist> of the FULL live list (autocomplete over all real
-  // ids without exploding the tile row). Falls back to the curated set when there's no live list.
-  const entry = fwModelCache[fwHarness];
-  const dl = document.getElementById("fw-model-list");
-  if (dl) {
-    dl.replaceChildren();
-    const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[fwHarness] || []);
-    for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
-  }
-  // Honest source badge: live (dynamic enumeration) vs curated (this harness can't list).
-  const src = document.getElementById("fw-model-src");
-  if (src) {
-    if (entry && entry.source === "dynamic" && entry.models.length) {
-      src.textContent = `· ${entry.models.length} live models — type to search`;
-    } else if (entry && entry.source === "fallback") {
-      src.textContent = "· curated (this harness can't list models) — type any id";
-    } else {
-      src.textContent = "";
+// ── Shared harness/model picker factory (#E4) ─────────────────────────────────────────────
+// The SAME harness-tiles + model-tiles + harness-note picker is rendered in TWO places: the
+// Flywheel modal's #fw-* widgets and the unified Orchestrate modal's headless #br-hl-* widgets.
+// They were byte-near twins (only the id-prefix + the module-level harness `let` differed), so
+// this one factory builds both, keyed by `prefix` (fw- vs br-hl-) plus get/set closures over the
+// shared harness state and the harness-specific model-text input getter. DOM + behavior are
+// preserved exactly; the fw*/brHl* names below stay as thin aliases so every call site is
+// unchanged. Shared FW_HARNESSES / FW_MODELS / FW_HARNESS_LABEL / fwModelCache / ensureModelsLoaded.
+function makeHarnessPicker({ prefix, getHarness, setHarness, modelTextEl }) {
+  const $ = (suffix) => document.getElementById(prefix + suffix);
+  function renderModels() {
+    const row = $("model");
+    if (!row) return;
+    const txt = modelTextEl();
+    const cur = txt ? txt.value.trim() : "";
+    row.replaceChildren();
+    const mk = (id, label) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "count-tile" + ((id === "" ? cur === "" : cur === id) ? " active" : "");
+      b.setAttribute("aria-pressed", (id === "" ? cur === "" : cur === id) ? "true" : "false");
+      b.textContent = label;
+      b.onclick = () => { if (txt) txt.value = id; renderModels(); };
+      return b;
+    };
+    row.appendChild(mk("", "default")); // clears the override → harness account default
+    for (const m of (FW_MODELS[getHarness()] || [])) row.appendChild(mk(m, m));
+    // Back the free-text field with a <datalist> of the FULL live list (autocomplete over all real
+    // ids without exploding the tile row). Falls back to the curated set when there's no live list.
+    const entry = fwModelCache[getHarness()];
+    const dl = $("model-list");
+    if (dl) {
+      dl.replaceChildren();
+      const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[getHarness()] || []);
+      for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
+    }
+    // Honest source badge: live (dynamic enumeration) vs curated (this harness can't list).
+    const src = $("model-src");
+    if (src) {
+      if (entry && entry.source === "dynamic" && entry.models.length) {
+        src.textContent = `· ${entry.models.length} live models — type to search`;
+      } else if (entry && entry.source === "fallback") {
+        src.textContent = "· curated (this harness can't list models) — type any id";
+      } else {
+        src.textContent = "";
+      }
     }
   }
+  function paintNote() {
+    const note = $("harness-note");
+    if (!note) return;
+    if (getHarness() === "claude") {
+      note.textContent = "— token/cost meter on · commit ✓ / push ✗";
+      note.className = "fw-note";
+    } else {
+      note.textContent = `— experimental · runs on your ${FW_HARNESS_LABEL[getHarness()]} subscription (no per-token meter) · broader commit grant`;
+      note.className = "fw-note fw-note-warn";
+    }
+  }
+  function renderHarness() {
+    const row = $("harness");
+    if (!row) return;
+    row.replaceChildren();
+    for (const h of FW_HARNESSES) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "count-tile" + (h === getHarness() ? " active" : "");
+      b.setAttribute("aria-pressed", h === getHarness() ? "true" : "false");
+      b.textContent = FW_HARNESS_LABEL[h] || h;
+      b.onclick = () => {
+        if (getHarness() === h) return;
+        setHarness(h);
+        try { localStorage.setItem(LS_KEYS.fwHarness, h); } catch (_) {} // shared key — last pick sticks
+        const txt = modelTextEl(); if (txt) txt.value = ""; // a model id is harness-specific
+        renderHarness();
+        renderModels();
+        paintNote();
+        ensureModelsLoaded(h); // fetch this harness's live models (fills tiles' datalist when it lands)
+      };
+      row.appendChild(b);
+    }
+  }
+  return { renderHarness, renderModels, paintNote };
 }
 
-function paintFlywheelHarnessNote() {
-  const note = document.getElementById("fw-harness-note");
-  if (!note) return;
-  if (fwHarness === "claude") {
-    note.textContent = "— token/cost meter on · commit ✓ / push ✗";
-    note.className = "fw-note";
-  } else {
-    note.textContent = `— experimental · runs on your ${FW_HARNESS_LABEL[fwHarness]} subscription (no per-token meter) · broader commit grant`;
-    note.className = "fw-note fw-note-warn";
-  }
-}
-
-function renderFlywheelHarness() {
-  const row = document.getElementById("fw-harness");
-  if (!row) return;
-  row.replaceChildren();
-  for (const h of FW_HARNESSES) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "count-tile" + (h === fwHarness ? " active" : "");
-    b.textContent = FW_HARNESS_LABEL[h] || h;
-    b.onclick = () => {
-      if (fwHarness === h) return;
-      fwHarness = h;
-      try { localStorage.setItem("at_fw_harness", h); } catch (_) {}
-      const txt = fwModelTextEl(); if (txt) txt.value = ""; // a model id is harness-specific
-      renderFlywheelHarness();
-      renderFlywheelModels();
-      paintFlywheelHarnessNote();
-      ensureModelsLoaded(h); // fetch this harness's live models (fills tiles' datalist when it lands)
-    };
-    row.appendChild(b);
-  }
-}
+// Flywheel-modal instance + thin aliases (call sites unchanged).
+const fwPicker = makeHarnessPicker({
+  prefix: "fw-",
+  getHarness: () => fwHarness,
+  setHarness: (h) => { fwHarness = h; },
+  modelTextEl: fwModelTextEl,
+});
+function renderFlywheelModels() { fwPicker.renderModels(); }
+function paintFlywheelHarnessNote() { fwPicker.paintNote(); }
+function renderFlywheelHarness() { fwPicker.renderHarness(); }
 
 async function openFlywheel() {
   if (!flywheelEl) return;
@@ -5270,10 +5151,10 @@ async function openFlywheel() {
   // keep any prior goal so re-pressing (the per-press loop) can iterate on it.
   fwWorkers = 3;
   for (const t of flywheelEl.querySelectorAll("#fw-count .count-tile")) {
-    t.classList.toggle("active", t.dataset.n === String(fwWorkers));
+    setChipActive(t, t.dataset.n === String(fwWorkers));
   }
   // restore the last-picked harness (model is a fresh choice each press — ids are harness-specific).
-  try { fwHarness = localStorage.getItem("at_fw_harness") || "claude"; } catch (_) { fwHarness = "claude"; }
+  try { fwHarness = localStorage.getItem(LS_KEYS.fwHarness) || "claude"; } catch (_) { fwHarness = "claude"; }
   if (!FW_HARNESSES.includes(fwHarness)) fwHarness = "claude";
   const mt = fwModelTextEl(); if (mt) mt.value = "";
   renderFlywheelHarness();
@@ -5281,6 +5162,7 @@ async function openFlywheel() {
   paintFlywheelHarnessNote();
   ensureModelsLoaded(fwHarness); // fire-and-forget: dialog opens instantly, live models fill in
   flywheelEl.classList.remove("hidden");
+  trapModalFocus(flywheelEl);
   document.getElementById("flywheel-btn")?.classList.add("active");
   await refreshFlywheelGate(); // paints #fw-gate + enables/disables #fw-fire from real gate state
   requestAnimationFrame(() => document.getElementById("fw-goal")?.focus());
@@ -5289,6 +5171,7 @@ async function openFlywheel() {
 function closeFlywheel() {
   if (!flywheelEl) return;
   flywheelEl.classList.add("hidden");
+  releaseModalFocus(flywheelEl);
   document.getElementById("flywheel-btn")?.classList.remove("active");
 }
 
@@ -5348,12 +5231,41 @@ async function submitFlywheel() {
   }
 }
 
+// ── Ship-mode gate visibility (flywheel_apply / flywheel_ship / loop_autonomy) ──
+// These fields are OPTIONAL in delegate_gate_status — an older backend omits them entirely.
+// Presence-gated rendering: undefined → render nothing (backward-compat), boolean → chip/line.
+let lastDelegateGate = null; // last delegate_gate_status payload, for the ship-checkbox warning
+// fwGateChips + flywheelPhaseCopy now live in ./flywheel-gate-core.js (pure, unit-tested).
+// Inline warning next to the Ship checkbox (#br-unify): checked + either flywheel flag
+// EXPLICITLY false → the run silently degrades to report-only; say so where the user armed it.
+// Fields absent (older backend) → no warning (we can't know), element stays hidden.
+function paintShipGateWarning() {
+  const box = document.getElementById("br-unify");
+  const label = box ? box.closest("label") : null;
+  if (!label) return;
+  const g = lastDelegateGate;
+  const gatedOff = !!(g && (g.flywheel_apply === false || g.flywheel_ship === false));
+  let warn = document.getElementById("br-ship-gate-warn");
+  if (!(box.checked && gatedOff)) { if (warn) warn.classList.add("hidden"); return; }
+  if (!warn) {
+    warn = document.createElement("p");
+    warn.id = "br-ship-gate-warn";
+    warn.className = "modal-sub fw-note fw-note-warn";
+    label.insertAdjacentElement("afterend", warn);
+  }
+  warn.textContent = "Ship mode is gated off (flywheel_apply/flywheel_ship in mcp-config.json) — run will be report-only";
+  warn.classList.remove("hidden");
+}
+
 // Paint #fw-gate + gate #fw-fire from the SAME delegate triple-gate (mutations + autonomy + delegate-live).
 async function refreshFlywheelGate() {
   if (!hasTauri()) return;
   let g;
   try { g = await invoke("delegate_gate_status"); }
   catch (_) { return; } // older backend → leave UI as-is
+  lastDelegateGate = g;
+  paintShipGateWarning();
+  const ph = document.getElementById("fw-phase"); if (ph) ph.textContent = flywheelPhaseCopy(g);
   const mut = !!(g && g.allow_mutations);
   const live = !!(g && g.delegate_live);
   const armed = !!(g && Number(g.autonomy_ceiling) >= 1);
@@ -5367,7 +5279,7 @@ async function refreshFlywheelGate() {
     else if (!live) msg = "This build can't run the live cycle yet (it needs the delegate-live build).";
     else if (!mut) msg = "Agent actions are off — set \"allow_mutations\": true in mcp-config.json, then reopen.";
     else msg = "Not armed yet — turn on “Autonomous delegation” in Settings to enable this.";
-    strip.textContent = msg;
+    strip.textContent = msg + fwGateChips(g); // flywheel apply/ship flags, only when the backend sends them
     strip.classList.toggle("ready", ready);
   }
   const fire = document.getElementById("fw-fire");
@@ -5392,7 +5304,7 @@ if (fwCountEl) fwCountEl.addEventListener("click", (e) => {
   const tile = e.target.closest(".count-tile");
   if (!tile) return;
   fwWorkers = parseInt(tile.dataset.n, 10) || 3;
-  for (const t of fwCountEl.querySelectorAll(".count-tile")) t.classList.toggle("active", t === tile);
+  for (const t of fwCountEl.querySelectorAll(".count-tile")) setChipActive(t, t === tile);
 });
 if (flywheelEl) flywheelEl.addEventListener("mousedown", (e) => { if (e.target === flywheelEl) closeFlywheel(); });
 
@@ -5401,76 +5313,24 @@ if (flywheelEl) flywheelEl.addEventListener("mousedown", (e) => { if (e.target =
 // into the #br-hl-* ids inside the unified Orchestrate modal. Reuses FW_HARNESSES / FW_MODELS /
 // FW_HARNESS_LABEL / ensureModelsLoaded (the model cache is keyed by harness → shared). No new
 // backend; these only collect the {workers, harness, model} the unified submit forwards.
-function renderBrHlHarness() {
-  const row = document.getElementById("br-hl-harness");
-  if (!row) return;
-  row.replaceChildren();
-  for (const h of FW_HARNESSES) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "count-tile" + (h === brHlHarness ? " active" : "");
-    b.textContent = FW_HARNESS_LABEL[h] || h;
-    b.onclick = () => {
-      if (brHlHarness === h) return;
-      brHlHarness = h;
-      try { localStorage.setItem("at_fw_harness", h); } catch (_) {} // shared key with Flywheel — last pick sticks
-      const txt = brHlModelTextEl(); if (txt) txt.value = ""; // a model id is harness-specific
-      renderBrHlHarness();
-      renderBrHlModels();
-      paintBrHlHarnessNote();
-      ensureModelsLoaded(h);
-    };
-    row.appendChild(b);
-  }
-}
-function renderBrHlModels() {
-  const row = document.getElementById("br-hl-model");
-  if (!row) return;
-  const txt = brHlModelTextEl();
-  const cur = txt ? txt.value.trim() : "";
-  row.replaceChildren();
-  const mk = (id, label) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "count-tile" + ((id === "" ? cur === "" : cur === id) ? " active" : "");
-    b.textContent = label;
-    b.onclick = () => { if (txt) txt.value = id; renderBrHlModels(); };
-    return b;
-  };
-  row.appendChild(mk("", "default"));
-  for (const m of (FW_MODELS[brHlHarness] || [])) row.appendChild(mk(m, m));
-  const entry = fwModelCache[brHlHarness];
-  const dl = document.getElementById("br-hl-model-list");
-  if (dl) {
-    dl.replaceChildren();
-    const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[brHlHarness] || []);
-    for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
-  }
-  const src = document.getElementById("br-hl-model-src");
-  if (src) {
-    if (entry && entry.source === "dynamic" && entry.models.length) src.textContent = `· ${entry.models.length} live models — type to search`;
-    else if (entry && entry.source === "fallback") src.textContent = "· curated (this harness can't list models) — type any id";
-    else src.textContent = "";
-  }
-}
-function paintBrHlHarnessNote() {
-  const note = document.getElementById("br-hl-harness-note");
-  if (!note) return;
-  if (brHlHarness === "claude") {
-    note.textContent = "— token/cost meter on · commit ✓ / push ✗";
-    note.className = "fw-note";
-  } else {
-    note.textContent = `— experimental · runs on your ${FW_HARNESS_LABEL[brHlHarness]} subscription (no per-token meter) · broader commit grant`;
-    note.className = "fw-note fw-note-warn";
-  }
-}
+// Headless (#br-hl-*) instance of the SAME picker factory (#E4). Thin aliases keep call sites
+// (initBrHeadless, the onclick chain) unchanged.
+const brHlPicker = makeHarnessPicker({
+  prefix: "br-hl-",
+  getHarness: () => brHlHarness,
+  setHarness: (h) => { brHlHarness = h; },
+  modelTextEl: brHlModelTextEl,
+});
+function renderBrHlHarness() { brHlPicker.renderHarness(); }
+function renderBrHlModels() { brHlPicker.renderModels(); }
+function paintBrHlHarnessNote() { brHlPicker.paintNote(); }
 // Initialize the headless harness/model widgets (called from openBridge). Restores the last-picked
 // harness (shared key with Flywheel), renders tiles, kicks the live-model fetch.
 function initBrHeadless() {
-  try { brHlHarness = localStorage.getItem("at_fw_harness") || "claude"; } catch (_) { brHlHarness = "claude"; }
+  try { brHlHarness = localStorage.getItem(LS_KEYS.fwHarness) || "claude"; } catch (_) { brHlHarness = "claude"; }
   if (!FW_HARNESSES.includes(brHlHarness)) brHlHarness = "claude";
   brHlWorkers = 3;
-  for (const t of document.querySelectorAll("#br-hl-count .count-tile")) t.classList.toggle("active", t.dataset.n === String(brHlWorkers));
+  for (const t of document.querySelectorAll("#br-hl-count .count-tile")) setChipActive(t, t.dataset.n === String(brHlWorkers));
   const mt = brHlModelTextEl(); if (mt) mt.value = "";
   renderBrHlHarness();
   renderBrHlModels();
@@ -5483,7 +5343,7 @@ if (brHlCountEl) brHlCountEl.addEventListener("click", (e) => {
   const tile = e.target.closest(".count-tile");
   if (!tile) return;
   brHlWorkers = parseInt(tile.dataset.n, 10) || 3;
-  for (const t of brHlCountEl.querySelectorAll(".count-tile")) t.classList.toggle("active", t === tile);
+  for (const t of brHlCountEl.querySelectorAll(".count-tile")) setChipActive(t, t === tile);
 });
 
 // Paint #br-hl-gate + gate #br-primary (headless runner only) from the SAME delegate triple-gate.
@@ -5494,6 +5354,8 @@ async function refreshBridgeHeadlessGate() {
   if (!hasTauri()) return;
   let g;
   try { g = await invoke("delegate_gate_status"); } catch (_) { return; }
+  lastDelegateGate = g;
+  paintShipGateWarning();
   const mut = !!(g && g.allow_mutations);
   const live = !!(g && g.delegate_live);
   const armed = !!(g && Number(g.autonomy_ceiling) >= 1);
@@ -5507,7 +5369,7 @@ async function refreshBridgeHeadlessGate() {
     else if (!live) msg = "This build can't run headless workers yet (it needs the delegate-live build).";
     else if (!mut) msg = "Agent actions are off — set \"allow_mutations\": true in mcp-config.json, then reopen.";
     else msg = "Not armed yet — turn on “Autonomous delegation” in Settings to enable this.";
-    strip.textContent = msg;
+    strip.textContent = msg + fwGateChips(g); // flywheel apply/ship flags, only when the backend sends them
     strip.classList.toggle("ready", ready);
   }
 }
@@ -5668,6 +5530,8 @@ async function refreshDelegateGate() {
   let g;
   try { g = await invoke("delegate_gate_status"); }
   catch (_) { return; } // command missing (older backend) → leave UI as-is
+  lastDelegateGate = g;
+  paintShipGateWarning();
   const mut = !!(g && g.allow_mutations);
   const live = !!(g && g.delegate_live);
   const armed = !!(g && Number(g.autonomy_ceiling) >= 1);
@@ -5677,6 +5541,7 @@ async function refreshDelegateGate() {
   const st = document.getElementById("dl-gate-status");
   if (st) st.textContent =
     `mutations ${ok(mut)}   ·   autonomy ${armed ? "armed" : "off"}   ·   delegate-live ${ok(live)}` +
+    fwGateChips(g) + // flywheel apply/ship flags, only when the backend sends them
     (inFlight ? "   ·   a delegation is running" : "");
   const armToggle = document.getElementById("dl-arm-toggle");
   if (armToggle) armToggle.checked = armed;
@@ -5733,10 +5598,15 @@ function dlHudEl() {
     h = document.createElement("div");
     h.id = "dl-hud";
     h.className = "dl-hud hidden";
+    // a11y: the HUD is the only live sign a detached run is alive — announce its phase
+    // changes politely; the stall/stuck warning flips to assertive below (in pollDelegateHud).
+    h.setAttribute("role", "status");
+    h.setAttribute("aria-live", "polite");
     document.body.appendChild(h);
   }
   return h;
 }
+let _dlHudWasActive = false; // active→hidden edge → announce completion (the run finishes silently otherwise)
 function fmtElapsed(ms) {
   const s = Math.max(0, Math.floor((ms || 0) / 1000));
   const m = Math.floor(s / 60);
@@ -5751,6 +5621,10 @@ async function pollDelegateHud() {
     const stale = !!a.stale;
     h.classList.remove("hidden");
     h.classList.toggle("stale", stale);
+    // a stuck run is urgent — bump the live region to assertive so SRs interrupt; a
+    // healthy phase update stays polite.
+    h.setAttribute("aria-live", stale ? "assertive" : "polite");
+    _dlHudWasActive = true;
     h.replaceChildren(); // clear (all content below is set via textContent / createElement — no HTML injection)
     const bar = document.createElement("div"); bar.className = "dl-hud-bar";
     const fill = document.createElement("div"); fill.className = "dl-hud-fill"; bar.appendChild(fill);
@@ -5771,6 +5645,8 @@ async function pollDelegateHud() {
   } else {
     h.classList.add("hidden");
     h.classList.remove("stale");
+    // active→hidden edge: the run just finished. It was silent before — announce it once.
+    if (_dlHudWasActive) { _dlHudWasActive = false; showToast("Background run finished."); }
   }
   clearTimeout(_dlHudTimer);
   _dlHudTimer = setTimeout(pollDelegateHud, a ? 1200 : 4000);
@@ -5916,7 +5792,19 @@ function bridgeRunLabel() {
 // FAN-OUT: dispatch each synthesized task to ITS pane only (never broadcast); skip
 // dead panes. Each task is appended with an instruction to write the agent's result
 // to <runDir>/<pane>.md, so the Bridge can FAN-IN and synthesize a final document.
+// SYNCHRONOUS in-flight latch for dispatchBridge: setBridgePhase("running") only fires
+// after the first awaits, so a double-click during `bridge_new_run` used to start a
+// SECOND dispatch (two run dirs, tasks typed twice into every pane). The latch is set
+// before the first await and released on EVERY path (success, early return, throw).
+let _bridgeDispatching = false;
 async function dispatchBridge() {
+  if (_bridgeDispatching) return;
+  _bridgeDispatching = true;
+  try { await doDispatchBridge(); }
+  finally { _bridgeDispatching = false; }
+}
+
+async function doDispatchBridge() {
   // never dispatch while a synthesis is in flight — a restored/previewed plan can leave the
   // primary button enabled (phase "preview") while an auto PRD synth is still running; sending
   // now would race the synthesizer. Wait for it to finish.
@@ -5934,7 +5822,7 @@ async function dispatchBridge() {
   catch (_) { bridgeRunDir = null; }
   // persist so closing the modal (to watch the agents) doesn't lose the fan-in run
   if (bridgeRunDir) {
-    try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal })); } catch (_) {}
+    try { localStorage.setItem(LS_KEYS.bridgeRun, JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal })); } catch (_) {}
   }
   // Build a pane's full prompt: its task + (when we have a run dir) the fan-in
   // write-instruction. Appended INLINE (no embedded newline): send_input types raw
@@ -5957,7 +5845,7 @@ async function dispatchBridge() {
         + ' (create parent dirs; overwrite; use EXACTLY this filename, invent no other): '
         + bridgeRunDir + '/' + d.id + '.md . It MUST contain these H2 sections IN ORDER —'
         + ' "## BASE": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`;'
-        + ' "## CHANGED": paste `git diff --stat $(git merge-base HEAD main)` and `git status --short`;'
+        + ' "## CHANGED": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`;'
         + ' "## VERIFIED": for each check, the exact command and its verbatim tail output (never a result you did not run);'
         + ' "## CONTRACT": every public symbol/command/event/type signature other panes depend on, exact, one per line;'
         + ' "## UNVERIFIED": every claim you could NOT check and why (e.g. could not see a sibling worktree);'
@@ -6005,21 +5893,33 @@ async function dispatchBridge() {
   // unsubmitted in the TUI input when the trailing \n rides inside the paste).
   const sent = await Promise.all(liveTargets.map((d) =>
     sendTaskSubmit(d.id, buildTask(d))
-      .then(() => ({ id: d.id, ok: true }))
-      .catch((e) => ({ id: d.id, ok: !DEAD_RE.test(String(e)) }))));
+      .then(() => ({ id: d.id, ok: true, dead: false }))
+      // ANY send failure = the pane did NOT get its task. A dead-pane reject additionally
+      // marks the corpse; a non-dead error (IPC hiccup etc.) is still a FAILURE — the old
+      // `ok: !DEAD_RE.test(e)` counted it as dispatched and fan-in waited on a report that
+      // was never asked for.
+      .catch((e) => ({ id: d.id, ok: false, dead: DEAD_RE.test(String(e)), err: String(e) }))));
   const dispatchedIds = [];
   const newlyDead = [];
-  for (const r of sent) (r.ok ? dispatchedIds : newlyDead).push(r.id);
+  const failedSends = [];
+  for (const r of sent) {
+    if (r.ok) dispatchedIds.push(r.id);
+    else if (r.dead) newlyDead.push(r.id);
+    else failedSends.push(r);
+  }
   for (const id of newlyDead) deadPanes.add(id);
   if (newlyDead.length) renderWorkspaces(_lastQueue);
   dead += newlyDead.length;
+  if (failedSends.length) {
+    showToast(`${failedSends.length} send${failedSends.length === 1 ? "" : "s"} failed (not dead — not dispatched): ` + failedSends.map((r) => r.id).join(", "));
+  }
   const n = dispatchedIds.length;
   // every wave-1 target was a corpse → nothing dispatched: tell the user and tear down the
   // (now pointless) fan-in run so the monitor/synthesis don't wait on nobody. (In two-wave
   // mode this means no live CODE pane — there is nothing to assemble for the verify wave.)
   if (n === 0) {
     showToast(dead ? `${dead} pane${dead === 1 ? "" : "s"} dead, skipped — nothing dispatched` : (twoWave ? "No live code panes to dispatch (two-wave needs ≥1 code pane)." : "No live panes to dispatch."));
-    if (bridgeRunDir) { bridgeRunDir = null; try { localStorage.removeItem("at_bridge_run"); } catch (_) {} }
+    if (bridgeRunDir) { bridgeRunDir = null; try { localStorage.removeItem(LS_KEYS.bridgeRun); } catch (_) {} }
     bridgeVerifyPending = [];
     setBridgePhase("preview"); // plan is intact — let the user retry the send
     return;
@@ -6035,13 +5935,24 @@ async function dispatchBridge() {
     const plan = bridgePreview
       .filter((d) => dispatchedIds.includes(d.id))
       .map((d) => ({ id: d.id, role: d.role || null, task: d.task }));
-    invoke("bridge_write_manifest", {
-      dir: bridgeRunDir,
-      panes: dispatchedIds,
-      plan,
-      goal: bridgeGoal || null,
-      planPrompt: bridgePlanPrompt || null,
-    }).catch(() => {});
+    try {
+      // LOAD-BEARING await (was a swallowed fire-and-forget): compute_pane_ready reads the
+      // manifest, so a silently-failed write left the run permanently "running" with the
+      // monitor waiting on panes it couldn't see. On failure: toast LOUDLY and abort the
+      // fan-in run (the tasks are already typed into the panes — the agents keep working —
+      // but there is no monitorable run; the operator re-dispatches or reads panes directly).
+      await invoke("bridge_write_manifest", {
+        dir: bridgeRunDir,
+        panes: dispatchedIds,
+        plan,
+        goal: bridgeGoal || null,
+        planPrompt: bridgePlanPrompt || null,
+      });
+    } catch (e) {
+      showToast("Bridge manifest write FAILED — fan-in aborted (agents did get their tasks): " + String(e));
+      bridgeRunDir = null;
+      try { localStorage.removeItem(LS_KEYS.bridgeRun); } catch (_) {}
+    }
   }
   // 07-02: arm the readiness monitor for these panes (pollBridgeReady auto-fires synthesis,
   // OR — in two-wave mode — assembly + the verify wave, then synthesis).
@@ -6052,9 +5963,9 @@ async function dispatchBridge() {
   bridgeNudged = {};
   bridgeAnnounced = {};
   bridgeDispatchedAt = Date.now();
-  try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // a new run supersedes the old PRD
+  try { localStorage.removeItem(LS_KEYS.bridgePrd); } catch (_) {} // a new run supersedes the old PRD
   if (bridgeRunDir) {
-    try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal, panes: dispatchedIds, at: bridgeDispatchedAt, twoWave, verify: bridgeVerifyPending })); } catch (_) {}
+    try { localStorage.setItem(LS_KEYS.bridgeRun, JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal, panes: dispatchedIds, at: bridgeDispatchedAt, twoWave, verify: bridgeVerifyPending })); } catch (_) {}
   }
   const vN = bridgeVerifyPending.length;
   bcEmit({ type: "dispatched", n, dead, heldVerify: twoWave && vN > 0 });
@@ -6062,6 +5973,7 @@ async function dispatchBridge() {
   // mark the dispatched panes' chips so the modal shows the send landed.
   for (const id of dispatchedIds) setPaneState(id, "task sent — working…");
   for (const id of newlyDead) setPaneState(id, "✗ dead", "bad");
+  for (const r of failedSends) setPaneState(r.id, "✗ send failed — not dispatched", "bad");
   // FAN-IN step: keep the modal open; the primary button shows live progress.
   const note = document.getElementById("br-note");
   if (bridgeRunDir) {
@@ -6134,7 +6046,7 @@ async function assembleAndDispatchVerify() {
       + ' (create parent dirs; overwrite; use EXACTLY this filename, invent no other): '
       + dir + '/' + d.id + '.md . It MUST contain these H2 sections IN ORDER —'
       + ' "## BASE": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`;'
-      + ' "## CHANGED": paste `git diff --stat $(git merge-base HEAD main)` and `git status --short`;'
+      + ' "## CHANGED": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`;'
       + ' "## VERIFIED": for each check, the exact command and its verbatim tail output (never a result you did not run);'
       + ' "## CONTRACT": every public symbol/command/event/type signature other panes depend on, exact, one per line;'
       + ' "## UNVERIFIED": every claim you could NOT check and why;'
@@ -6149,14 +6061,30 @@ async function assembleAndDispatchVerify() {
   for (const r of sent) { if (r.ok) verifyIds.push(r.id); else deadPanes.add(r.id); }
   // the manifest + monitor must now include BOTH waves so synthesis fans in every report.
   const allIds = bridgeCodePaneIds.concat(verifyIds);
-  invoke("bridge_write_manifest", { dir, panes: allIds }).catch(() => {});
+  // LOAD-BEARING await (was a swallowed fire-and-forget): bridge_synthesize reads this
+  // manifest, so a silently-failed rewrite leaves it listing ONLY the code panes → the
+  // reviewer/security reports are dropped from the PRD without a trace. Mirror the wave-1
+  // hardened write (~main.js dispatch): on failure toast LOUDLY and abort the fan-in run
+  // (verify agents already got their tasks — they keep working; there's just no monitorable
+  // run to synthesize, so the operator re-dispatches or reads panes directly).
+  try {
+    await invoke("bridge_write_manifest", { dir, panes: allIds });
+  } catch (e) {
+    showToast("Bridge verify-wave manifest write FAILED — fan-in aborted (verify agents did get their tasks): " + String(e));
+    bridgeRunDir = null;
+    try { localStorage.removeItem(LS_KEYS.bridgeRun); } catch (_) {}
+    bridgeVerifyPending = [];
+    if (note) note.textContent = "Verify-wave manifest write failed — fan-in aborted. Read the verify panes directly, or re-run.";
+    bridgeAssembling = false;
+    return;
+  }
   bridgePaneIds = allIds;
   bridgeVerifyPending = [];
   bridgeReadyPrev = {};
   bridgeNudged = {};
   bridgeAnnounced = {};
   bridgeDispatchedAt = Date.now(); // reset the stuck-timer for the verify wave
-  try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir, goal, panes: allIds, at: bridgeDispatchedAt, twoWave: true, verify: [] })); } catch (_) {}
+  try { localStorage.setItem(LS_KEYS.bridgeRun, JSON.stringify({ dir, goal, panes: allIds, at: bridgeDispatchedAt, twoWave: true, verify: [] })); } catch (_) {}
   if (note) {
     const okMsg = bridgeIntegPath ? "assembled" : "assembly degraded (single-wave fallback)";
     note.textContent = `Wave 2: dispatched ${verifyIds.length} verify pane(s) against the ${okMsg} tree`
@@ -6256,7 +6184,7 @@ async function pollBridgeReady() {
               sendTaskSubmit(
                 r.id,
                 `REMINDER: write your COMPLETE report as Markdown to this EXACT path NOW (create parent dirs; overwrite; end with a "## BOUNDARIES" section): ${bridgeRunDir}/${r.id}.md — write it with whatever you have so far; if you already finished, write that same report to that exact path.`
-              );
+              ).catch(() => {}); // fire-and-forget nudge — a dead/closed pane reject must not throw out of the poll tick
               setPaneState(r.id, "nudged — write the report…");
             } else if (Date.now() - bridgeNudged[r.id] > BRIDGE_QUIET_MS) {
               // 2026-06-22: a LIVE pane is NEVER auto-abandoned into synthesis. The verify-wave
@@ -6279,7 +6207,24 @@ async function pollBridgeReady() {
       for (const r of rows) bridgeReadyPrev[r.id] = r.bytes;
       const autoGaveUp = bridgeAutoFails >= 3;
       const stuck = Date.now() - bridgeDispatchedAt > BRIDGE_STUCK_MS;
+      const allDead = rows.length > 0 && rows.every((r) => r.dead);
       const note = document.getElementById("br-note");
+      // WEDGE GUARD: every dispatched pane died with ZERO output. Dead panes settle without a
+      // report, so allSettled is true but anyOutput is false — neither the synth branch (needs
+      // anyOutput) nor the manual escape (gated on stuck && anyOutput) can ever fire, and the
+      // run sits "running" forever. Terminate it: error toast + reset the phase (not wedged).
+      if (allSettled && !anyOutput && allDead) {
+        if (note) note.textContent = `All ${total} pane(s) died with no output — run aborted.`;
+        showToast(`Orchestrate aborted — all ${total} pane(s) died before producing any output.`);
+        announcePaneOnce("__all", "dead", `All agents died with no output — the run was aborted.`);
+        bridgeRunDir = null;
+        try { localStorage.removeItem(LS_KEYS.bridgeRun); } catch (_) {}
+        bridgePaneIds = [];
+        bridgeVerifyPending = [];
+        if (bridgePhase === "running" || bridgePhase === "ready") setBridgePhase("preview"); // plan intact — allow a re-dispatch
+        setTimeout(pollBridgeReady, 2500); // keep the perpetual poll alive for a future run (this one is inert now)
+        return;
+      }
       // 07-04 two-wave: when the CODE wave has settled and we have not yet dispatched the
       // VERIFY wave, assemble the integration tree + dispatch verify INSTEAD of synthesizing.
       // The verify panes then write their own reports and the NEXT settle (all panes done)
@@ -6342,6 +6287,16 @@ async function pollBridgeReady() {
 async function synthesizeResults(auto = false) {
   if (!bridgeRunDir || bridgeSynthBusy) return;
   if (auto && bridgeAutoFails >= 3) return; // auto gave up after repeated failures; manual still works
+  // Two-wave guard (manual path): with the verify wave still HELD (e.g. Auto off, so the
+  // poll's auto chain never fired), a manual "Build PRD" here would synthesize WITHOUT any
+  // verification AND silently clear bridgeVerifyPending on success. Route through the SAME
+  // assembly+dispatch the auto path uses; synthesis re-fires when the verify reports settle
+  // (auto) or on the next manual click once wave 2 is out.
+  if (bridgeVerifyPending.length && !bridgeVerifyDispatched) {
+    showToast("Verify wave still held — assembling + dispatching it first; synthesize when it reports");
+    assembleAndDispatchVerify();
+    return;
+  }
   bridgeSynthBusy = true;
   const dir = bridgeRunDir;
   // goal fallback chain: the in-memory goal can be lost across spawn→reopen/reload paths
@@ -6355,7 +6310,7 @@ async function synthesizeResults(auto = false) {
   // next 2.5s poll sees no live run and cannot start a SECOND concurrent synthesis.
   bridgeRunDir = null;
   bridgePaneIds = [];
-  try { localStorage.removeItem("at_bridge_run"); } catch (_) {}
+  try { localStorage.removeItem(LS_KEYS.bridgeRun); } catch (_) {}
   const err = document.getElementById("br-error");
   err.textContent = "";
   setBridgePhase("collecting");
@@ -6379,7 +6334,7 @@ async function synthesizeResults(auto = false) {
     const path = await invoke("bridge_synthesize", { dir, goal });
     try { await invoke("open_external", { url: path }); } catch (_) {}
     showToast(`PRD ready: ${path}`);
-    try { localStorage.removeItem("at_bridge_goal_draft"); } catch (_) {} // run complete — draft served its purpose
+    try { localStorage.removeItem(LS_KEYS.bridgeGoalDraft); } catch (_) {} // run complete — draft served its purpose
     bridgeAutoFails = 0;
     // 07-04: this run is finished — clear two-wave state so the next run starts clean.
     bridgeVerifyPending = [];
@@ -6399,7 +6354,7 @@ async function synthesizeResults(auto = false) {
       // persist: auto-synth often completes with the MODAL CLOSED (the run survives close by
       // design) — without this, reopening drops the finished PRD and the user reopens to a
       // blank "Plan tasks" with no trace of their run (operator hit exactly that).
-      try { localStorage.setItem("at_bridge_prd", JSON.stringify({ path, at: Date.now(), shipDir: bridgeShipDir })); } catch (_) {}
+      try { localStorage.setItem(LS_KEYS.bridgePrd, JSON.stringify({ path, at: Date.now(), shipDir: bridgeShipDir })); } catch (_) {}
       bcEmit({ type: "prd", path });
       setBridgePhase("prd", bridgeShipDir ? "Open PR →" : undefined);
       paintBridgeFlywheelGate(); // surface arm-state at the checkpoint (don't click through blind)
@@ -6424,7 +6379,7 @@ async function synthesizeResults(auto = false) {
     // restore the run so a retry (manual always; auto until the cap) can re-fire
     bridgeRunDir = dir;
     bridgePaneIds = panes;
-    try { localStorage.setItem("at_bridge_run", JSON.stringify({ dir, goal, panes, at: bridgeDispatchedAt })); } catch (_) {}
+    try { localStorage.setItem(LS_KEYS.bridgeRun, JSON.stringify({ dir, goal, panes, at: bridgeDispatchedAt })); } catch (_) {}
     setBridgePhase("ready", "Retry — build PRD →");
   } finally {
     bridgeSynthBusy = false;
@@ -6481,7 +6436,7 @@ async function bridgeOpenPr() {
   setBridgePhase("collecting", "Opening PR…");
   try {
     const url = await invoke("bridge_open_pr", { dir: bridgeShipDir });
-    try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // shipped — don't re-offer
+    try { localStorage.removeItem(LS_KEYS.bridgePrd); } catch (_) {} // shipped — don't re-offer
     announce("Pull request opened — review and merge it.");
     showToast("PR opened — review + merge it: " + url);
     bcEmit({ type: "info", text: "PR opened: " + url });
@@ -6514,7 +6469,7 @@ async function runFlywheelFromPrd() {
     return;
   }
   setBridgePhase("prd");
-  try { localStorage.removeItem("at_bridge_prd"); } catch (_) {} // consumed — don't re-offer it
+  try { localStorage.removeItem(LS_KEYS.bridgePrd); } catch (_) {} // consumed — don't re-offer it
   // Strip the synthesizer's machine-verdict banner (e.g. "> [BRIDGE REJECT — authoritative
   // tests FAILED] …") from the top of the doc: it's meta about the RECON tree (a recon run's
   // reject just means "bug confirmed, unfixed"), not an instruction — left in, it becomes the
@@ -6544,6 +6499,8 @@ async function paintBridgeFlywheelGate() {
   if (!btn || !hasTauri()) return;
   let g;
   try { g = await invoke("delegate_gate_status"); } catch (_) { return; }
+  lastDelegateGate = g;
+  paintShipGateWarning();
   if (bridgePhase !== "prd") return; // only label the PRD checkpoint (the await may outlive the phase)
   // A PASS+folded run owns the "Open PR →" label (the integ tree is built — there's nothing for the
   // Flywheel to re-implement). Without this, paintBridgeFlywheelGate clobbered "Open PR →" back to
@@ -6588,7 +6545,7 @@ if (bcUnifyEl) {
   bcUnifyEl.onchange = () => {
     const m = document.getElementById("br-unify");
     if (m) { m.checked = bcUnifyEl.checked; m.dispatchEvent(new Event("change")); }
-    else { bridgeUnify = bcUnifyEl.checked; try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {} }
+    else { bridgeUnify = bcUnifyEl.checked; try { localStorage.setItem(LS_KEYS.bridgeUnify, bridgeUnify ? "1" : "0"); } catch (_) {} }
   };
 }
 // Feature toggle: the eve Team Planner (auto-role assignment). Default OFF → original manual
@@ -6622,18 +6579,21 @@ if (brAutoPlanEl) {
     bcEmit({ type: "error", text: t });
   }).observe(errEl, { childList: true, characterData: true, subtree: true });
 }
-const brCancelEl = document.getElementById("br-cancel");
-if (brCancelEl) brCancelEl.onclick = () => {
-  // Cancel actually cancels: invalidate any in-flight planner (so its late result can't flip the
-  // modal back / leave it stuck on "Planning…"), and reset a PRE-DISPATCH phase to idle so a
-  // reopen is clean. A live run (running/ready/prd) is left intact — the dock keeps tracking it.
+// Cancel actually cancels: invalidate any in-flight planner (so its late result can't flip the
+// modal back / leave it stuck on "Planning…"), and reset a PRE-DISPATCH phase to idle so a
+// reopen is clean. A live run (running/ready/prd) is left intact — the dock keeps tracking it.
+// SHARED by #br-cancel and the global Escape key so the two dismiss paths can never drift
+// (Escape used to bare-closeBridge, leaving a stuck "Planning…" for the reopen).
+function cancelBridge() {
   bridgePlanToken++;
   if (bridgePhase === "planning" || bridgePhase === "preview" || bridgePhase === "idle") {
     resetBridgePreview();
     setBridgePhase("idle");
   }
   closeBridge();
-};
+}
+const brCancelEl = document.getElementById("br-cancel");
+if (brCancelEl) brCancelEl.onclick = cancelBridge;
 // ONE primary button — THE single router. It reads three axes at click time:
 //   runner (at_orch_runner, default 'panes') · ship (bridgeUnify) · loop (at_orch_loop, default off).
 // DESIGN §2.3 matrix:
@@ -6662,7 +6622,7 @@ if (brPrimaryEl) brPrimaryEl.onclick = () => {
 // Every edit also persists the DRAFT (survives Cancel/reopen/restart).
 const brGoalEl = document.getElementById("br-goal");
 if (brGoalEl) brGoalEl.addEventListener("input", () => {
-  try { localStorage.setItem("at_bridge_goal_draft", brGoalEl.value); } catch (_) {}
+  try { localStorage.setItem(LS_KEYS.bridgeGoalDraft, brGoalEl.value); } catch (_) {}
   if (bridgePhase === "preview") { resetBridgePreview(); setBridgePhase("idle"); }
   clearBridgePlan(); // edited goal → any saved plan is for the OLD goal; drop it so reopen re-plans
 });
@@ -6672,7 +6632,7 @@ if (brSpawnGoEl) brSpawnGoEl.onclick = () => spawnBridgeTeam();
 for (const t of document.querySelectorAll("#br-count .count-tile")) {
   t.onclick = () => {
     bridgeSpawnCount = Number(t.dataset.n) || 3;
-    for (const x of document.querySelectorAll("#br-count .count-tile")) x.classList.toggle("active", x === t);
+    for (const x of document.querySelectorAll("#br-count .count-tile")) setChipActive(x, x === t);
   };
 }
 // 07-02: Auto-synthesize toggle (default ON, persisted). Flipping ON mid-run lets the
@@ -6691,7 +6651,9 @@ if (brUnifyEl) {
   brUnifyEl.checked = bridgeUnify;
   brUnifyEl.onchange = () => {
     bridgeUnify = brUnifyEl.checked;
-    try { localStorage.setItem("at_bridge_unify", bridgeUnify ? "1" : "0"); } catch (_) {}
+    try { localStorage.setItem(LS_KEYS.bridgeUnify, bridgeUnify ? "1" : "0"); } catch (_) {}
+    paintShipGateWarning(); // ship checked while flywheel_apply/flywheel_ship gated off → inline warn
+
     // ship-mode turned OFF at the PRD checkpoint → there's nothing left to do here; reset.
     if (!bridgeUnify && bridgePhase === "prd") { bridgePrdPath = null; bridgeShipDir = null; setBridgePhase("idle"); }
     // headless: the primary label is ship-driven (Delegate ↔ Start cycle) → repaint on toggle;
@@ -6740,8 +6702,8 @@ function paintBridgePrimaryLabel() {
 }
 function setBridgeRunner(runner) {
   bridgeRunner = (runner === "headless") ? "headless" : "panes";
-  try { localStorage.setItem("at_orch_runner", bridgeRunner); } catch (_) {}
-  for (const t of document.querySelectorAll("#br-runner .count-tile")) t.classList.toggle("active", t.dataset.runner === bridgeRunner);
+  try { localStorage.setItem(LS_KEYS.orchRunner, bridgeRunner); } catch (_) {}
+  for (const t of document.querySelectorAll("#br-runner .count-tile")) setChipActive(t, t.dataset.runner === bridgeRunner);
   const panesWrap = document.getElementById("br-panes-wrap");
   const headless = document.getElementById("br-headless");
   if (panesWrap) panesWrap.classList.toggle("hidden", bridgeRunner === "headless");
@@ -6768,7 +6730,7 @@ if (brLoopEl) {
   brLoopEl.checked = bridgeLoop;
   brLoopEl.onchange = () => {
     bridgeLoop = brLoopEl.checked;
-    try { localStorage.setItem("at_orch_loop", bridgeLoop ? "1" : "0"); } catch (_) {}
+    try { localStorage.setItem(LS_KEYS.orchLoop, bridgeLoop ? "1" : "0"); } catch (_) {}
     document.getElementById("br-loop-config")?.classList.toggle("hidden", !bridgeLoop);
   };
 }
@@ -6805,10 +6767,11 @@ async function openSpeak() {
   // session — keep it disabled so we don't re-prompt a known-denied device).
   if (typeof setMicState === "function") setMicState(micDisabled ? "disabled" : "idle");
   speakEl.classList.remove("hidden");
+  trapModalFocus(speakEl);
   requestAnimationFrame(() => ta.focus());
 }
 
-function closeSpeak() { speakEl.classList.add("hidden"); }
+function closeSpeak() { speakEl.classList.add("hidden"); releaseModalFocus(speakEl); }
 
 // mark a pane dead → light its error dot NOW (don't wait for the 1s poll) and stop
 // re-targeting it. Re-renders the workspace list from the cached last poll.
@@ -6877,8 +6840,6 @@ async function sendSpeak() {
   }
 }
 
-const speakBtnEl = document.getElementById("speak-btn");
-if (speakBtnEl) speakBtnEl.onclick = () => openSpeak();
 const spCancelEl = document.getElementById("sp-cancel");
 if (spCancelEl) spCancelEl.onclick = () => closeSpeak();
 const spSendEl = document.getElementById("sp-send");
@@ -7042,24 +7003,112 @@ function buildSettings() {
     ["atelier", "Atelier"],
     ["phosphor", "Phosphor"],
     ["precision", "Precision"],
+    ["liquid-glass", "Liquid Glass"],
   ];
   const active = currentSkin();
   for (const [name, display] of SKIN_TILES) {
     const tile = document.createElement("button");
     tile.type = "button";
     tile.className = "count-tile skin-tile" + (name === active ? " active" : "");
+    tile.setAttribute("aria-pressed", name === active ? "true" : "false");
     tile.dataset.skin = name;
     tile.textContent = display;
     tile.addEventListener("click", () => {
       setSkin(name);
       // Repaint the active marker live across the whole row.
       for (const t of skinRow.querySelectorAll(".skin-tile")) {
-        t.classList.toggle("active", t.dataset.skin === name);
+        setChipActive(t, t.dataset.skin === name);
       }
     });
     skinRow.appendChild(tile);
   }
   card.appendChild(skinRow);
+
+  // --- TRUSTED REPOSITORIES — navigable allowlist (add / remove) instead of editing
+  //     trusted-repos.txt by hand. Arming a repo lets autonomous workers run its build/tests
+  //     in throwaway worktrees (NOT a sandbox — cargo runs arbitrary code), so ADD is
+  //     confirm-gated (two-click); REMOVE only revokes trust, so it needs no confirm. ---
+  const trLabel = document.createElement("div");
+  trLabel.className = "br-section-label";
+  trLabel.textContent = "TRUSTED REPOSITORIES";
+  card.appendChild(trLabel);
+
+  const trHint = document.createElement("p");
+  trHint.className = "modal-sub";
+  trHint.style.cssText = "margin:0 0 var(--s-2);";
+  trHint.textContent =
+    "Repos your agents may run autonomous workers in (build/tests in throwaway worktrees). " +
+    "Remove to revoke. Adding arms a repo — workers execute its code, so only add repos you trust.";
+  card.appendChild(trHint);
+
+  const trList = document.createElement("div");
+  trList.id = "trusted-repos-list";
+  trList.style.cssText =
+    "display:flex;flex-direction:column;gap:var(--s-1);margin:0 0 var(--s-2);max-height:180px;overflow:auto;";
+  card.appendChild(trList);
+
+  const trAddRow = document.createElement("div");
+  trAddRow.style.cssText = "display:flex;gap:var(--s-1);align-items:center;";
+  const trInput = document.createElement("input");
+  trInput.id = "trusted-repo-add-input";
+  trInput.type = "text";
+  trInput.placeholder = "/absolute/path/to/repo";
+  trInput.setAttribute("aria-label", "Repository path to trust");
+  trInput.style.cssText =
+    "flex:1;min-width:0;padding:var(--s-1) var(--s-2);border:1px solid var(--line);" +
+    "border-radius:var(--r-2);background:var(--bg);color:var(--fg);font-family:var(--font-mono);font-size:12px;";
+  const trAddBtn = document.createElement("button");
+  trAddBtn.id = "trusted-repo-add-btn";
+  trAddBtn.type = "button";
+  trAddBtn.textContent = "Add";
+  trAddBtn.style.cssText =
+    "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--line-strong);" +
+    "background:var(--surface-2);color:var(--fg);cursor:pointer;font-size:12px;white-space:nowrap;";
+  trAddRow.append(trInput, trAddBtn);
+  card.appendChild(trAddRow);
+
+  const trAddErr = document.createElement("p");
+  trAddErr.id = "trusted-repo-add-err";
+  trAddErr.className = "modal-sub";
+  trAddErr.style.cssText = "min-height:14px;margin:var(--s-1) 0 var(--s-3);";
+  card.appendChild(trAddErr);
+
+  trAddBtn.addEventListener("click", () => addTrustedRepoFromSettings());
+  trInput.addEventListener("keydown", (e) => { if (e.key === "Enter") addTrustedRepoFromSettings(); });
+
+  // --- CONFIG FILES — reveal the on-disk files (no hunting). The mutation-authority gates
+  //     (allow_mutations, flywheel_apply/ship, …) stay file-only BY DESIGN — a compromised
+  //     webview must not be able to flip mutation authority — so they're not editable here;
+  //     this just opens the file for the rare manual edit. ---
+  const cfgLabel = document.createElement("div");
+  cfgLabel.className = "br-section-label";
+  cfgLabel.textContent = "CONFIG FILES";
+  card.appendChild(cfgLabel);
+
+  const cfgHint = document.createElement("p");
+  cfgHint.className = "modal-sub";
+  cfgHint.style.cssText = "margin:0 0 var(--s-2);";
+  cfgHint.textContent =
+    "The mutation-authority gates (allow_mutations, flywheel_apply/ship, …) are file-only by " +
+    "design — reveal the file to edit them by hand. Live gate state shows in the arming section below.";
+  card.appendChild(cfgHint);
+
+  const cfgRow = document.createElement("div");
+  cfgRow.style.cssText = "display:flex;gap:var(--s-1);flex-wrap:wrap;margin:0 0 var(--s-3);";
+  const revealCfgBtn = document.createElement("button");
+  revealCfgBtn.type = "button";
+  revealCfgBtn.textContent = "Reveal mcp-config.json";
+  revealCfgBtn.style.cssText =
+    "padding:var(--s-1) var(--s-3);border-radius:var(--r-2);border:1px solid var(--line-strong);" +
+    "background:var(--surface-2);color:var(--fg);cursor:pointer;font-size:12px;";
+  const revealTrBtn = document.createElement("button");
+  revealTrBtn.type = "button";
+  revealTrBtn.textContent = "Reveal trusted-repos.txt";
+  revealTrBtn.style.cssText = revealCfgBtn.style.cssText;
+  revealCfgBtn.addEventListener("click", () => revealConfigFile("mcp_config"));
+  revealTrBtn.addEventListener("click", () => revealConfigFile("trusted_repos"));
+  cfgRow.append(revealCfgBtn, revealTrBtn);
+  card.appendChild(cfgRow);
 
   // --- subsection header ---
   const subLabel = document.createElement("div");
@@ -7346,12 +7395,85 @@ async function openSettings() {
   maskMcpHttpToken();
   document.getElementById("mcp-http-launch-note")?.classList.add("hidden");
   settingsEl.classList.remove("hidden");
+  trapModalFocus(settingsEl);
   await refreshMcpHttpStatus();
   hideArmConfirm(); // P1.7: a prior session's revealed arm-confirm shouldn't persist
+  trustedAddPending = null; // don't carry a half-armed Add across opens
+  await refreshTrustedRepos(); // paint the trusted-repo list from backend truth
   await refreshDelegateGate(); // P1.7: paint the arming readout + toggle from backend truth
 }
 
-function closeSettings() { if (settingsEl) settingsEl.classList.add("hidden"); }
+function closeSettings() { if (settingsEl) { settingsEl.classList.add("hidden"); releaseModalFocus(settingsEl); } }
+
+// ---- Trusted-repositories manager (Settings) --------------------------------------------
+let trustedAddPending = null;      // repo path awaiting the confirming 2nd Add click
+let trustedAddPendingAt = 0;       // timestamp of the 1st Add click (6s confirm window)
+
+// (Re)render the trusted-repo list from backend truth. Each row = path + Remove.
+async function refreshTrustedRepos() {
+  const list = document.getElementById("trusted-repos-list");
+  if (!list || !hasTauri()) return;
+  let repos = [];
+  try { repos = await invoke("list_trusted_repos"); } catch (_) { repos = []; }
+  if (!Array.isArray(repos)) repos = []; // older backend without the command → null
+  renderTrustedReposList(list, repos, removeTrustedRepo); // DOM builder lives in ./settings-core.js
+}
+
+// Add is privilege-escalating (workers run the repo's code) → two-click confirm, mirroring the
+// arm-confirm pattern used elsewhere (no window.confirm — WKWebView may no-op it).
+async function addTrustedRepoFromSettings() {
+  const input = document.getElementById("trusted-repo-add-input");
+  const err = document.getElementById("trusted-repo-add-err");
+  if (!input || !hasTauri()) return;
+  const path = (input.value || "").trim();
+  if (err) { err.style.color = "var(--warning)"; err.textContent = ""; }
+  if (!path) { if (err) { err.style.color = "var(--danger)"; err.textContent = "Enter a repository path."; } return; }
+
+  const now = Date.now();
+  const dec = trustedAddDecision(trustedAddPending, trustedAddPendingAt, now, path); // pure; ./settings-core.js
+  trustedAddPending = dec.pending;
+  trustedAddPendingAt = dec.pendingAt;
+  if (dec.action === "confirm") {
+    try {
+      const armed = await invoke("trust_repo_cmd", { path });
+      input.value = "";
+      if (err) err.textContent = "";
+      showToast("Trusted: " + armed);
+      await refreshTrustedRepos();
+    } catch (e) {
+      if (err) { err.style.color = "var(--danger)"; err.textContent = String(e); }
+    }
+    return;
+  }
+  if (err) {
+    err.style.color = "var(--warning)";
+    err.textContent = "⚠ Arming lets workers run this repo's build/tests. Click Add again within 6s to confirm.";
+  }
+}
+
+async function removeTrustedRepo(path) {
+  if (!hasTauri()) return;
+  try {
+    await invoke("untrust_repo_cmd", { path });
+    showToast("Removed from trusted repos.");
+    await refreshTrustedRepos();
+  } catch (e) {
+    showToast("Couldn't remove: " + e);
+  }
+}
+
+// Open a config file in Finder so the user doesn't have to hunt for it.
+async function revealConfigFile(which) {
+  if (!hasTauri()) return;
+  try {
+    const locs = await invoke("config_file_locations");
+    const path = which === "trusted_repos" ? locs.trusted_repos : locs.mcp_config;
+    if (!path) { showToast("Path unavailable."); return; }
+    await invoke("reveal_path", { path });
+  } catch (e) {
+    showToast("Couldn't reveal file: " + e);
+  }
+}
 
 // Toggle enable/disable. Backend writes http_enabled in mcp-config.json and ensures a
 // token exists on enable; binding only takes effect next launch, so we surface that note
@@ -7499,9 +7621,17 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape" && !speakEl.classList.contains("hidden")) {
     closeSpeak();
   } else if (e.key === "Escape" && !bridgeEl.classList.contains("hidden")) {
-    closeBridge();
+    cancelBridge(); // SAME cancel path as #br-cancel (token bump + phase reset) — never a bare close
   } else if (e.key === "Escape" && delegationsEl && !delegationsEl.classList.contains("hidden")) {
     closeDelegations();
+  } else if (e.key === "Escape" && delegateEl && !delegateEl.classList.contains("hidden")) {
+    closeDelegate();
+  } else if (e.key === "Escape" && flywheelEl && !flywheelEl.classList.contains("hidden")) {
+    closeFlywheel();
+  } else if (e.key === "Escape" && historyEl && !historyEl.classList.contains("hidden")) {
+    closeHistory();
+  } else if (e.key === "Escape" && loopsEl && !loopsEl.classList.contains("hidden")) {
+    closeLoops();
   } else if (e.key === "Escape" && !modal.classList.contains("hidden")) {
     closeModal();
   }
@@ -7749,7 +7879,7 @@ const delegationsEl = document.getElementById("delegations");
 const historyEl = document.getElementById("history"); // dedicated run-history panel (workspace-scoped)
 const dgWorkers = new Map(); // worker -> { status, runId, repo, lines:[{kind,text}], finalDoc }
 const dgRuns = new Map(); // run_id -> { verdict, path, digest } — run-level completion card (P0.2)
-const DG_MAX_LINES = 200;    // cap the in-memory + rendered feed for a long run
+// DG_MAX_LINES + the pure feed/time/verdict helpers now live in ./delegation-log-core.js (imported).
 let dgSeenAnyEvent = false;
 // run_id we've already auto-surfaced the panel for — so a delegation AUTO-OPENS the panel the
 // first time a worker goes live (the user shouldn't have to hunt for a toolbar button to see
@@ -7830,35 +7960,7 @@ function renderSessionCost() {
   metric.classList.toggle("metric--accent", SESSION_COST_BUDGET > 0 && usd > SESSION_COST_BUDGET);
 }
 
-// Compact relative time ("just now" / "5m" / "3h" / "2d", else a date). For the one-line row.
-function dgRelTime(ts) {
-  if (!ts) return "";
-  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  if (s < 604800) return `${Math.floor(s / 86400)}d ago`;
-  return new Date(ts).toLocaleDateString();
-}
-
-// Run DURATION = completion (ts_ms) − start (parsed from run_id "delegate-<ms>"). The full flywheel
-// time (orchestrate→spawn→fix→fold→test→synth→PR) — the per-run TIMING for model-speed benchmarking.
-function dgDurationMs(runId, run) {
-  // Prefer the backend's stored overall wall-clock; fall back to the legacy run_id parse for old
-  // records / live headless cards (correct only for the `delegate-<ms>` id — a panes date-string
-  // run_id parseInts to a tiny year → ts_ms-as-duration, the "29784739m" bug duration_ms fixes).
-  if (run && Number(run.duration_ms) > 0) return Number(run.duration_ms);
-  const start = parseInt(String(runId).replace(/^delegate-/, ""), 10);
-  const end = run && run.ts_ms;
-  return (start && end && end > start) ? (end - start) : 0;
-}
-function dgFmtDur(ms) {
-  if (!ms || ms < 0) return "";
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60), r = s % 60;
-  return r ? `${m}m ${r}s` : `${m}m`;
-}
+// dgRelTime / dgDurationMs / dgFmtDur → ./delegation-log-core.js (pure, unit-tested).
 
 // Lazily create (or fetch) a worker's accumulator. Called from BOTH listeners so an early
 // log line creates the entry before the status arrives (and vice-versa).
@@ -7868,55 +7970,7 @@ function dgEntry(worker) {
   return w;
 }
 
-// Push a rendered feed entry (capped). `kind` ∈ "text" | "tool" | "result" | "raw".
-function dgPush(w, kind, text) {
-  w.lines.push({ kind, text });
-  if (w.lines.length > DG_MAX_LINES) w.lines.splice(0, w.lines.length - DG_MAX_LINES);
-}
-
-// Parse ONE stream-json line into zero or more feed entries appended to `w`. The blocks are
-// nested: an assistant/user line carries `message.content[]` (an array) where each block has
-// its own `.type` (text | tool_use | tool_result). A single line can therefore yield several
-// entries. On any parse failure we show the raw trimmed line (still via textContent).
-function dgIngestLine(w, rawLine) {
-  const trimmed = (rawLine || "").trim();
-  if (!trimmed) return;
-  // stderr lines (backend prefixes "[stderr]") → an ERROR entry so a failed worker shows WHY
-  // (e.g. a transient "Service temporarily unavailable") instead of a silent "waiting…".
-  if (trimmed.startsWith("[stderr]")) { dgPush(w, "error", trimmed.slice(0, 200)); return; }
-  let obj;
-  try { obj = JSON.parse(trimmed); } catch (_) { dgPush(w, "raw", trimmed.slice(0, 200)); return; }
-  if (!obj || typeof obj !== "object") { dgPush(w, "raw", trimmed.slice(0, 200)); return; }
-  const t = obj.type;
-  if (t === "assistant" || t === "user") {
-    const content = obj.message && Array.isArray(obj.message.content) ? obj.message.content : [];
-    for (const block of content) {
-      if (!block || typeof block !== "object") continue;
-      if (block.type === "text" && typeof block.text === "string") {
-        // cap at ingest (perf-2026-06-10 seam 2): a worker can emit multi-KB text
-        // blocks; the feed is a glanceable stream, and every char ingested is re-laid-
-        // out on each renderWorkers — 400 chars is plenty for the card.
-        const s = block.text.trim().slice(0, 400);
-        if (s) dgPush(w, "text", s);
-      } else if (block.type === "tool_use") {
-        const name = typeof block.name === "string" ? block.name : "tool";
-        let inp = "";
-        try { inp = block.input != null ? JSON.stringify(block.input) : ""; } catch (_) { inp = ""; }
-        dgPush(w, "tool", `🔧 ${name}: ${inp.slice(0, 80)}`);
-      } else if (block.type === "tool_result") {
-        dgPush(w, "text", "↳ tool result");
-      }
-    }
-  } else if (t === "result") {
-    // terminal stream-json line: the run finished. Mark done; show a short ✓.
-    if (w.status !== "retired") w.status = "done";
-    dgPush(w, "result", obj.is_error ? "✗ ended with error" : "✓ done");
-  } else if (t === "system") {
-    // init/system lines are noise for an observer — skip (keeps the feed signal-dense).
-  } else {
-    dgPush(w, "raw", trimmed.slice(0, 200));
-  }
-}
+// dgPush / dgIngestLine (stream-json → feed entries) → ./delegation-log-core.js (pure, unit-tested).
 
 // Render the whole panel from `dgWorkers` (cheap — only when open or on open). Uses
 // textContent for every model-derived string.
@@ -7927,33 +7981,7 @@ function renderDelegations() {
   renderWorkers();
 }
 
-// ts for a run: explicit record ts, else parsed from the run_id (delegate-<unix-ms>).
-function dgRunTs(id, r) {
-  return (r && r.ts_ms) || parseInt(String(id).replace(/^delegate-/, ""), 10) || 0;
-}
-
-// Plain-language verdict copy (icon pill + what it means / what to do) — NOT the raw PASS/HOLD jargon.
-function dgVerdictUx(v) {
-  return {
-    pass:     { pill: "✓ Verified",     mean: "A test passed and the findings were cross-checked against your code — trustworthy." },
-    advisory: { pill: "✓ Report ready", mean: "An investigation run — nothing in your repo was changed. This is an advisory report; the findings aren't machine-tested, so read them as analysis to act on." },
-    hold:     { pill: "⚠ Held — needs a human", mean: "Not merged. A check or a cross-examination finding needs a human decision before this can ship — open the report; the top line says exactly why (a security/scope/quality finding, or no test to confirm)." },
-    reject:   { pill: "✕ Needs review", mean: "The automated check didn't pass — often a setup issue (a test failed or couldn't build), not your task itself. Open the report; the top explains why." },
-  }[v] || { pill: "Done", mean: "The run finished — open the report to read the findings." };
-}
-
-// P5 (unified-engine §3.6/§3.10): does THIS run carry a smart-PR-review verdict or a CRAP delta?
-// Advisory/old runs carry none → null (caller skips the whole block). Pure read of the record;
-// the gate-2 reviewer's APPROVE/REQUEST_CHANGES is LOGGED here but does NOT drive the verdict pill.
-function dgReviewData(run) {
-  if (!run) return null;
-  const dec = (run.review_decision || "").toLowerCase();
-  const findings = Array.isArray(run.review_findings) ? run.review_findings : [];
-  const crap = (run.crap_delta && typeof run.crap_delta === "object") ? run.crap_delta : null;
-  // Nothing to show: no decision word, no findings, no crap delta, and calibration unknown.
-  if (!dec && !findings.length && !crap && run.review_calibrated == null) return null;
-  return { dec, findings, crap, calibrated: run.review_calibrated };
-}
+// dgRunTs / dgVerdictUx / dgReviewData → ./delegation-log-core.js (pure, unit-tested).
 
 // Render the READ-ONLY P5 review/CRAP block into `wrap` (an EXPANDED run detail). Display only —
 // the verdict pill above remains driven by the pure bridge/CRAP verdict; here we surface the
@@ -8109,7 +8137,7 @@ function dgBuildDetail(runId, run) {
     const cost = Number(u.cost_usd) || 0;
     const costEl = document.createElement("div");
     costEl.className = "dg-result-cost";
-    costEl.textContent = `💰 $${cost.toFixed(cost < 1 ? 4 : 2)} · ${k(u.input)} in / ${k(u.output)} out`
+    costEl.textContent = `💰 ${benchCost(cost, 1)} · ${k(u.input)} in / ${k(u.output)} out`
       + (u.cache_read ? ` · ${k(u.cache_read)} cached` : "");
     costEl.title = "Run cost — orchestrator + workers + synthesizer (input/output = billed tokens; cached = cache-read).";
     wrap.appendChild(costEl);
@@ -8246,7 +8274,7 @@ function renderHistory() {
   host.appendChild(rows);
   for (const [runId, run] of visible) {
     const v = (run.verdict || "").toLowerCase();
-    const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory";
+    const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory" || v === "pr-failed";
     const ux = dgVerdictUx(v);
     const expanded = runId === dgExpandedId;
 
@@ -8293,8 +8321,8 @@ function renderHistory() {
     }
     const cost = run.usage && Number(run.usage.cost_usd);
     if (cost) {
-      txt(" · $");
-      const m = document.createElement("span"); m.className = "metric"; m.textContent = cost.toFixed(cost < 1 ? 4 : 2); meta.appendChild(m);
+      txt(" · ");
+      const m = document.createElement("span"); m.className = "metric"; m.textContent = benchCost(cost, 1); meta.appendChild(m);
     }
     if (run.pr_url) txt(" · 🔀 PR");
     // P5: at-a-glance review markers on the collapsed row (full detail on expand). The reviewer is
@@ -8445,7 +8473,7 @@ function dgRenderCompletionDigest(host) {
 
   const ux = dgVerdictUx((run.verdict || "").toLowerCase());
   const v = (run.verdict || "").toLowerCase();
-  const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory";
+  const known = v === "pass" || v === "hold" || v === "reject" || v === "advisory" || v === "pr-failed";
 
   const sec = document.createElement("div");
   sec.className = "dg-section";
@@ -8557,7 +8585,7 @@ function openDelegations() {
   if (!delegationsEl) return;
   renderDelegations(); // live workers only
   delegationsEl.classList.remove("hidden");
-  document.getElementById("delegations-btn")?.classList.add("active");
+  trapModalFocus(delegationsEl);
   const badge = document.getElementById("dg-badge");
   if (badge) badge.classList.add("hidden"); // clear the badge on open
 }
@@ -8603,7 +8631,7 @@ async function loadDelegateHistory() {
 function closeDelegations() {
   if (!delegationsEl) return;
   delegationsEl.classList.add("hidden");
-  document.getElementById("delegations-btn")?.classList.remove("active");
+  releaseModalFocus(delegationsEl);
   // prune RETIRED workers from prior runs (bound memory — review LOW) and re-arm the badge so
   // the NEXT delegation re-alerts (dgSeenAnyEvent otherwise sticks true → badge never re-shows).
   for (const [k, v] of dgWorkers) if (v.status === "retired") dgWorkers.delete(k);
@@ -8632,13 +8660,13 @@ async function openHistory() {
   histWsFilter = scopeOwnsNewest ? scope : "__all__";
   dgExpandedId = dgNewestInScope(); // default-expand the newest run in this scope (accordion)
   historyEl.classList.remove("hidden");
-  document.getElementById("history-btn")?.classList.add("active");
+  trapModalFocus(historyEl);
   renderHistory();
 }
 function closeHistory() {
   if (!historyEl) return;
   historyEl.classList.add("hidden");
-  document.getElementById("history-btn")?.classList.remove("active");
+  releaseModalFocus(historyEl);
 }
 
 // Auto-surface the panel ONCE per run when its run_id first becomes known (a worker went
@@ -8724,16 +8752,12 @@ function dgUpdateStop() {
 const dgStopEl = document.getElementById("dg-stop");
 if (dgStopEl) dgStopEl.onclick = () => onStopClick(); // two-click arm→confirm (no window.confirm)
 
-const delegationsBtnEl = document.getElementById("delegations-btn");
-if (delegationsBtnEl) delegationsBtnEl.onclick = () => openDelegations();
 const dgCloseEl = document.getElementById("dg-close");
 if (dgCloseEl) dgCloseEl.onclick = () => closeDelegations();
 // click the scrim (outside the card) to close, mirroring nothing-special — additive nicety
 if (delegationsEl) delegationsEl.addEventListener("click", (e) => { if (e.target === delegationsEl) closeDelegations(); });
 
-// Dedicated History panel wiring (topbar button → open; close; scrim; workspace-scope picker).
-const historyBtnEl = document.getElementById("history-btn");
-if (historyBtnEl) historyBtnEl.onclick = () => openHistory();
+// Dedicated History panel wiring (opened via the More menu; close; scrim; workspace-scope picker).
 const histCloseEl = document.getElementById("hist-close");
 if (histCloseEl) histCloseEl.onclick = () => closeHistory();
 if (historyEl) historyEl.addEventListener("click", (e) => { if (e.target === historyEl) closeHistory(); });
@@ -8803,7 +8827,7 @@ function renderLoops() {
 
     const verd = document.createElement("span");
     const lastV = (lp.last_run && lp.last_run.verdict || "").toLowerCase();
-    const knownV = lastV === "pass" || lastV === "hold" || lastV === "reject" || lastV === "advisory";
+    const knownV = lastV === "pass" || lastV === "hold" || lastV === "reject" || lastV === "advisory" || lastV === "pr-failed";
     verd.className = "dg-verdict " + (knownV ? lastV : (lp.enabled ? "unknown" : "hold"));
     verd.textContent = lp.enabled ? (knownV ? lastV : "loop") : "paused";
 
@@ -8839,7 +8863,7 @@ function buildLoopDetail(lp) {
   wrap.className = "dg-result-detail";
 
   const goal = document.createElement("p");
-  goal.className = "modal-sub";
+  goal.className = "modal-sub loop-goal";
   goal.textContent = lp.goal || "(no goal)";
   wrap.appendChild(goal);
 
@@ -8868,7 +8892,7 @@ function buildLoopDetail(lp) {
   const editBtn = document.createElement("button");
   editBtn.type = "button";
   editBtn.textContent = "Edit goal";
-  editBtn.addEventListener("click", () => loopEditGoal(lp));
+  editBtn.addEventListener("click", () => beginLoopGoalEdit(lp, goal));
 
   const delBtn = document.createElement("button");
   delBtn.type = "button";
@@ -8903,33 +8927,80 @@ async function loopDelete(id) {
   await loadLoops();
   renderLoops();
 }
-async function loopEditGoal(lp) {
-  if (!lp || !lp.id || !hasTauri()) return;
-  // Minimal in-place edit for P3: prompt for a new goal; full edit-form lives in the modal save path.
-  const next = window.prompt("Edit loop goal", lp.goal || "");
-  if (next == null) return;
-  const goal = next.trim();
-  if (!goal || goal === (lp.goal || "")) return;
-  loopsSetError("");
-  const name = goal.length > 60 ? goal.slice(0, 57) + "…" : goal;
-  try { await invoke("loop_update", { id: lp.id, patch: { goal, name } }); }
-  catch (e) { loopsSetError("Couldn't save edit: " + String(e)); return; }
-  await loadLoops();
-  renderLoops();
+// Minimal in-place goal edit for P3 — an INLINE input swapped over the goal line, NOT
+// window.prompt (wry/WKWebView can no-op the native dialogs; same reason onStopClick and
+// the force-respawn path use in-app patterns). Mirrors beginWorkspaceRename: Enter commits,
+// Escape cancels, blur commits; renderLoops repaints the row either way.
+function beginLoopGoalEdit(lp, goalEl) {
+  if (!lp || !lp.id || !hasTauri() || !goalEl || goalEl.querySelector("input")) return;
+  const input = document.createElement("input");
+  input.className = "ws-rename";
+  input.value = lp.goal || "";
+  input.spellcheck = false;
+  goalEl.textContent = "";
+  goalEl.appendChild(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = async (commit) => {
+    if (done) return;
+    done = true;
+    const goal = commit ? (input.value || "").trim() : "";
+    if (!commit || !goal || goal === (lp.goal || "")) { renderLoops(); return; }
+    loopsSetError("");
+    const name = goal.length > 60 ? goal.slice(0, 57) + "…" : goal;
+    try { await invoke("loop_update", { id: lp.id, patch: { goal, name } }); }
+    catch (e) { loopsSetError("Couldn't save edit: " + String(e)); renderLoops(); return; }
+    await loadLoops();
+    renderLoops();
+  };
+  input.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener("blur", () => finish(true));
+  input.addEventListener("click", (e) => e.stopPropagation());
+  input.addEventListener("mousedown", (e) => e.stopPropagation());
+}
+// Read-only auto-refire arm line for the Loops panel. `loop_autonomy` is OPTIONAL in
+// delegate_gate_status (older backend omits it) — absent → say nothing (line stays hidden).
+async function paintLoopAutonomyLine() {
+  const existing = document.getElementById("loops-autonomy");
+  if (existing) existing.classList.add("hidden");
+  if (!hasTauri()) return;
+  let g;
+  try { g = await invoke("delegate_gate_status"); } catch (_) { return; }
+  lastDelegateGate = g;
+  if (!g || g.loop_autonomy === undefined) return;
+  let el = existing;
+  if (!el) {
+    const list = document.getElementById("loops-list");
+    if (!list || !list.parentNode) return;
+    el = document.createElement("p");
+    el.id = "loops-autonomy";
+    el.className = "modal-sub";
+    list.parentNode.insertBefore(el, list);
+  }
+  el.textContent = `auto-refire: ${g.loop_autonomy ? "armed" : "off"} (loop_autonomy)`;
+  el.classList.remove("hidden");
 }
 async function openLoops() {
   if (!loopsEl) return;
   loopsSetError("");
+  paintLoopAutonomyLine(); // fire-and-forget — presence-gated, hidden on older backends
   await loadLoops();
   // default-expand the first loop (mirrors History's newest-expanded default)
   loopsExpandedId = loopsCache.length ? loopsCache[0].id : null;
   loopsEl.classList.remove("hidden");
+  trapModalFocus(loopsEl);
   document.getElementById("loops-btn")?.classList.add("active");
   renderLoops();
 }
 function closeLoops() {
   if (!loopsEl) return;
   loopsEl.classList.add("hidden");
+  releaseModalFocus(loopsEl);
   document.getElementById("loops-btn")?.classList.remove("active");
 }
 const loopsBtnEl = document.getElementById("loops-btn");
@@ -9053,8 +9124,6 @@ const gridBtnEl = document.getElementById("grid-btn");
 if (gridBtnEl) gridBtnEl.onclick = () => toggleGrid();
 const broadcastBtnEl = document.getElementById("broadcast-btn");
 if (broadcastBtnEl) broadcastBtnEl.onclick = () => toggleBroadcast();
-const colsSelEl = document.getElementById("cols-sel");
-if (colsSelEl) colsSelEl.onchange = () => { gridCols = parseInt(colsSelEl.value, 10) || 0; relayout(); };
 
 // WORKSPACES section header: + New (modal) and a collapse caret.
 const wsQuickBtnEl = document.getElementById("ws-quick-btn");
@@ -9092,6 +9161,7 @@ const moreMenuEl = document.getElementById("topbar-more-menu");
 function closeTopbarMore() {
   if (!moreMenuEl) return;
   moreMenuEl.classList.add("hidden");
+  if (moreBtnEl) moreBtnEl.setAttribute("aria-expanded", "false");
   document.removeEventListener("mousedown", onTopbarMoreOutside, true);
   document.removeEventListener("keydown", onTopbarMoreKey, true);
 }
@@ -9107,6 +9177,7 @@ if (moreBtnEl && moreMenuEl) {
     // like the pane kebab (openPaneMenu appends to body for the same reason).
     if (moreMenuEl.parentElement !== document.body) document.body.appendChild(moreMenuEl);
     moreMenuEl.classList.remove("hidden");
+    moreBtnEl.setAttribute("aria-expanded", "true");
     const r = moreBtnEl.getBoundingClientRect();
     const mw = moreMenuEl.offsetWidth || 230;
     let left = Math.min(r.right - mw, window.innerWidth - mw - 8);
@@ -9149,18 +9220,18 @@ if (tauriEvent && tauriEvent.listen) {
   });
 }
 
-loadGridFr();  // restore per-workspace drag fractions (relayout's length-guard drops any that no longer fit)
 loadWorkspaces();
 // Restored workspaces are DORMANT (no live panes), so `sessions` is empty on launch but
 // relayout()/syncEmptyState() never ran — leaving the DOM in its HTML default (bare
 // #placeholder shown, rich #launcher hidden). Resolve the empty state once at startup so
 // an empty launch shows the centered landing menu, not the fallback hint line.
 syncEmptyState();
+setActiveLabel(activeId); // seed #main's .no-session class at boot (styles.css keys the label's live tick on it)
 loadPending(); // restore queued Scheduler rows so a webview reload doesn't orphan them
 // Push the cap at startup ONLY if the user explicitly set one (v2 key); otherwise just
 // render — the backend already booted with its core-scaled default, and pushing the
 // frontend fallback here is exactly the bug that pinned every machine to cap 3.
-if (Number.isFinite(parseInt(localStorage.getItem("at_max_concurrent2"), 10))) setSchedMax(schedMax());
+if (Number.isFinite(parseInt(localStorage.getItem(LS_KEYS.maxConcurrent), 10))) setSchedMax(schedMax());
 else renderScheduler();
 pollOutput();
 pollQueue();
@@ -9171,7 +9242,7 @@ restoreBridgeRun(); // resume an in-flight Bridge fan-in after a webview reload 
 // above already emitted its turns via the wrappers/observers).
 if (bridgeChatDock) {
   let dockOpen = false;
-  try { dockOpen = localStorage.getItem("at_bridge_dock_open") === "1"; } catch (_) {}
+  try { dockOpen = localStorage.getItem(LS_KEYS.bridgeDockOpen) === "1"; } catch (_) {}
   if (dockOpen) openBridgeDock();
 }
 pollBridgeReady(); // 07-02: auto-synthesize when a dispatched run's agents finish

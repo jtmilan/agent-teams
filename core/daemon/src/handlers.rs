@@ -102,7 +102,11 @@ impl PaneStream for supervisor::Supervisor {
 /// replicate the prime (one-time Esc + 250ms settle, keyed by a per-pane "primed" set)
 /// BEFORE this call, or the first daemon submit silently fails. Tracked in the §9 build
 /// checklist of `08-04-SUBBUILD3-HARDENED-DESIGN.md`.
-pub fn handle_send_input<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, text: &str) -> SocketResponse {
+pub fn handle_send_input<V: PaneWrite>(
+    sups: &DaemonSups<V>,
+    id: &str,
+    text: &str,
+) -> SocketResponse {
     match normalize_input(text) {
         Ok(normalized) => handle_split_write(sups, id, normalized.as_bytes()),
         Err(e) => SocketResponse::err(response_code::BAD_REQUEST, e),
@@ -139,7 +143,11 @@ pub fn handle_send_input<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, text: &st
 /// - `Some(Ok)`  → `OK` (`"written"`)
 /// - `Some(Err)` → `DEAD_PANE`
 /// - `None`      → `UNKNOWN_WORKSPACE`
-pub(crate) fn handle_split_write<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, data: &[u8]) -> SocketResponse {
+pub(crate) fn handle_split_write<V: PaneWrite>(
+    sups: &DaemonSups<V>,
+    id: &str,
+    data: &[u8],
+) -> SocketResponse {
     // MEMORY BOUND (MF-A): mint the per-pane write lock ONLY for a KNOWN pane. The slice-2
     // socket router (`route_request`) feeds ARBITRARY peer-supplied ids straight in; without
     // this gate, `write_lock` would lazily insert a permanent `write_locks` entry for every
@@ -163,12 +171,15 @@ pub(crate) fn handle_split_write<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, d
             return Err("workspace is no longer alive".to_string());
         }
         match data.strip_suffix(b"\r") {
-            // split-submit harness with a trailing \r → write the body now, defer the \r.
-            Some(body) if harness_needs_split_submit(sup.harness_wire()) => {
+            // split-submit harness with a trailing \r AND a non-empty body → write the body
+            // now, defer the \r. A bare `\r` (empty body) has nothing to coalesce, so it falls
+            // to the fast `_` arm: a single direct write, no settle sleep (mirrors the GUI
+            // `write_to_pane` fast path — avoids a pointless per-Enter stall).
+            Some(body) if !body.is_empty() && harness_needs_split_submit(sup.harness_wire()) => {
                 sup.write(body).map_err(|e| e.to_string())?;
                 Ok(Some((sup.harness_wire(), body.len())))
             }
-            // bash, or no trailing \r → single write, no defer.
+            // bash, no trailing \r, or a bare \r → single write, no defer.
             _ => {
                 sup.write(data).map_err(|e| e.to_string())?;
                 Ok(None)
@@ -183,7 +194,9 @@ pub(crate) fn handle_split_write<V: PaneWrite>(sups: &DaemonSups<V>, id: &str, d
     };
     if let Some((wire, body_len)) = defer {
         // Per-harness, payload-scaled settle before the lone submit \r (OUTSIDE the lock).
-        std::thread::sleep(std::time::Duration::from_millis(split_settle_ms(wire, body_len)));
+        std::thread::sleep(std::time::Duration::from_millis(split_settle_ms(
+            wire, body_len,
+        )));
         // Absent id here is a no-op (the pane vanished during the settle); only a
         // live-pane write error propagates as DEAD_PANE.
         let outcome = sups
@@ -236,7 +249,9 @@ pub fn maybe_prime_claude<V: PaneWrite>(
     }
     // Only a claude pane needs the banner-prime. (A non-claude pane stays "claimed" — a
     // harmless marker; it just means we never reconsider it.)
-    let is_claude = sups.with_mut(id, |s| s.harness_wire() == "claude").unwrap_or(false);
+    let is_claude = sups
+        .with_mut(id, |s| s.harness_wire() == "claude")
+        .unwrap_or(false);
     if !is_claude {
         return;
     }
@@ -305,7 +320,11 @@ mod tests {
 
     impl FakePane {
         fn new(harness: &'static str) -> Self {
-            FakePane { harness, alive: true, writes: Vec::new() }
+            FakePane {
+                harness,
+                alive: true,
+                writes: Vec::new(),
+            }
         }
     }
 
@@ -346,7 +365,11 @@ mod tests {
         let r = handle_split_write(&sups, "sh", b"ls\r");
         assert!(r.ok);
         let writes = sups.with_snapshot("sh", |p| p.writes.clone()).unwrap();
-        assert_eq!(writes, vec![b"ls\r".to_vec()], "bash: one shot, no deferred \\r");
+        assert_eq!(
+            writes,
+            vec![b"ls\r".to_vec()],
+            "bash: one shot, no deferred \\r"
+        );
     }
 
     #[test]
@@ -377,7 +400,11 @@ mod tests {
         // A KNOWN pane DOES mint exactly one stable lock (the serialization seam still works).
         sups.insert("ws", FakePane::new("claude"));
         assert!(handle_send_input(&sups, "ws", "approve").ok);
-        assert_eq!(sups.write_lock_count(), 1, "a known pane mints exactly one write lock");
+        assert_eq!(
+            sups.write_lock_count(),
+            1,
+            "a known pane mints exactly one write lock"
+        );
     }
 
     #[test]
@@ -385,7 +412,14 @@ mod tests {
         // D30 gate: a write to a dead PTY is rejected (never silently swallowed), and
         // nothing is written to the corpse.
         let sups: DaemonSups<FakePane> = DaemonSups::new();
-        sups.insert("ws", FakePane { harness: "codex", alive: false, writes: Vec::new() });
+        sups.insert(
+            "ws",
+            FakePane {
+                harness: "codex",
+                alive: false,
+                writes: Vec::new(),
+            },
+        );
         let r = handle_split_write(&sups, "ws", b"do the thing\r");
         assert!(!r.ok);
         assert_eq!(r.code, response_code::DEAD_PANE);
@@ -415,7 +449,10 @@ mod tests {
         assert!(!r.ok);
         assert_eq!(r.code, response_code::BAD_REQUEST);
         let writes = sups.with_snapshot("ws", |p| p.writes.clone()).unwrap();
-        assert!(writes.is_empty(), "a rejected payload must not write any bytes");
+        assert!(
+            writes.is_empty(),
+            "a rejected payload must not write any bytes"
+        );
     }
 
     #[test]
@@ -426,7 +463,10 @@ mod tests {
         let r = handle_send_input(&sups, "ws", "\x1b[A");
         assert!(!r.ok);
         assert_eq!(r.code, response_code::BAD_REQUEST);
-        assert!(sups.with_snapshot("ws", |p| p.writes.clone()).unwrap().is_empty());
+        assert!(sups
+            .with_snapshot("ws", |p| p.writes.clone())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -451,11 +491,29 @@ mod tests {
         assert!(a.join().unwrap().ok, "writer A must succeed");
         assert!(b.join().unwrap().ok, "writer B must succeed");
         let writes = sups.with_snapshot("ws", |p| p.writes.clone()).unwrap();
-        assert_eq!(writes.len(), 4, "two split-submit writes = 4 PTY writes, got {writes:?}");
+        assert_eq!(
+            writes.len(),
+            4,
+            "two split-submit writes = 4 PTY writes, got {writes:?}"
+        );
         let valid = writes
-            == vec![b"aaa".to_vec(), b"\r".to_vec(), b"bbb".to_vec(), b"\r".to_vec()]
-            || writes == vec![b"bbb".to_vec(), b"\r".to_vec(), b"aaa".to_vec(), b"\r".to_vec()];
-        assert!(valid, "body+\\r must submit atomically per pane (no splice), got {writes:?}");
+            == vec![
+                b"aaa".to_vec(),
+                b"\r".to_vec(),
+                b"bbb".to_vec(),
+                b"\r".to_vec(),
+            ]
+            || writes
+                == vec![
+                    b"bbb".to_vec(),
+                    b"\r".to_vec(),
+                    b"aaa".to_vec(),
+                    b"\r".to_vec(),
+                ];
+        assert!(
+            valid,
+            "body+\\r must submit atomically per pane (no splice), got {writes:?}"
+        );
     }
 
     // The handlers are GENERIC over the stored value only through DaemonSups<V>; a real
@@ -493,7 +551,9 @@ mod tests {
         // bash pane → never primed (no Esc).
         maybe_prime_claude(&sups, &primed, "sh");
         assert!(
-            sups.with_snapshot("sh", |p| p.writes.clone()).unwrap().is_empty(),
+            sups.with_snapshot("sh", |p| p.writes.clone())
+                .unwrap()
+                .is_empty(),
             "bash never gets a banner-prime"
         );
     }

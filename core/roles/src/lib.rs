@@ -18,6 +18,7 @@
 //!
 //! std-only (no deps). Pure + total so the arg builder is unit-tested without spawning.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -238,9 +239,209 @@ test as license to ship a schema change."
 ///   path), NOT a CLI flag; bash takes no system prompt (a true no-op).
 pub fn role_args(harness_is_claude: bool, role: AgentRole) -> Vec<String> {
     if harness_is_claude {
-        vec!["--append-system-prompt".to_string(), persona(role).to_string()]
+        vec![
+            "--append-system-prompt".to_string(),
+            persona(role).to_string(),
+        ]
     } else {
         vec![]
+    }
+}
+
+// ───────────────────────── Coordinator-only socket gate (pure SSOT) ─────────────────────────
+//
+// The read-side authz half of "only the coordinator can drive a mutating cross-pane op":
+// resolve the SOCKET PEER's owning-pane role by walking its parent-pid chain against the
+// live {harness-child-pid → role} map, then admit iff that role is `Coordinator`. Both
+// halves are PURE (the impure ppid lookup is injected), so they are the SSOT shared by the
+// app (`app/src-tauri/src/lib.rs`) AND the daemon (`core/daemon/src/server.rs`) — ONE copy
+// of the walk semantics + the admit rule, so the two socket owners can never drift.
+
+/// Bounded hop cap on the ancestry walk: a pid-reuse / ppid-cycle guard. A legitimate
+/// dialer is a shallow descendant of its pane harness; 32 hops is far more than any real
+/// chain yet caps a pathological/cycling ancestry.
+pub const MAX_ANCESTRY_HOPS: usize = 32;
+
+/// The coordinator-only decision (pure → unit-tested): `Ok(())` iff the resolved caller
+/// role is `Coordinator`. FAIL CLOSED — `None` (an unresolved/external/reparented caller,
+/// or a pane we don't track) and EVERY non-Coordinator role are refused. This is the hard
+/// half of the gate: capability-by-role withholds the broadcast TOOL from non-coordinator
+/// panes; THIS stops a worker that hand-rolls a raw socket client.
+///
+/// The `Result<(), ()>` shape is deliberate + load-bearing: the app + daemon call sites use
+/// `coordinator_gate(role).is_err()` to branch to the FORBIDDEN reply, and the unit error is
+/// all the information the boolean gate needs (mirrors the app's original signature exactly).
+#[allow(clippy::result_unit_err)]
+pub fn coordinator_gate(role: Option<AgentRole>) -> Result<(), ()> {
+    match role {
+        Some(AgentRole::Coordinator) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+/// Resolve a socket peer's owning-pane role by walking its parent-pid chain (bounded to
+/// [`MAX_ANCESTRY_HOPS`] — pid-reuse + cycle guard) until a pid matches a LIVE pane's
+/// harness child pid. `pid_roles` = {harness child pid → its role}; `parent` = the ppid
+/// lookup (prod: a `/bin/ps`- or `sysctl`-backed shell; tests: an injected map).
+///
+/// RULE (matches the app EXACTLY): the FIRST pid in the chain that is a KEY in `pid_roles`
+/// wins and its stored role value is returned VERBATIM — including `None` (a tracked pane
+/// spawned with no role stops the walk and resolves `None` → the gate refuses). This is
+/// NOT a "prefer Coordinator anywhere in the chain" search; it is first-tracked-ancestor.
+/// `None` also when the map is empty (short-circuit, zero lookups) or no tracked pane owns
+/// the connection (external client / reparented dialer) → the gate refuses (fail closed).
+///
+/// Within ONE walk each pid's parent is looked up AT MOST ONCE (memoized): the prod lookup
+/// shells a subprocess per hop, and a cycling ancestry would otherwise re-shell it up to
+/// [`MAX_ANCESTRY_HOPS`]× per revisited pid.
+pub fn resolve_role_from_ancestry(
+    peer_pid: u32,
+    pid_roles: &HashMap<u32, Option<AgentRole>>,
+    parent: impl Fn(u32) -> Option<u32>,
+) -> Option<AgentRole> {
+    if pid_roles.is_empty() {
+        return None;
+    }
+    let mut memo: HashMap<u32, Option<u32>> = HashMap::new();
+    let mut cur = peer_pid;
+    for _ in 0..MAX_ANCESTRY_HOPS {
+        if let Some(role) = pid_roles.get(&cur) {
+            return *role;
+        }
+        let p = *memo.entry(cur).or_insert_with(|| parent(cur));
+        match p {
+            None => break,
+            Some(p) if p == cur || p == 0 => break, // defensive: no self/zero loop
+            Some(p) => cur = p,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn coordinator_gate_admits_only_coordinator() {
+        assert!(coordinator_gate(Some(AgentRole::Coordinator)).is_ok());
+        // every non-coordinator role and the unresolved caller fail closed
+        for r in AgentRole::all() {
+            if !matches!(r, AgentRole::Coordinator) {
+                assert!(coordinator_gate(Some(r)).is_err(), "{r} must be refused");
+            }
+        }
+        assert!(
+            coordinator_gate(None).is_err(),
+            "unresolved caller → refused"
+        );
+    }
+
+    #[test]
+    fn direct_hit_returns_the_pane_role() {
+        // peer IS the harness pid → direct hit, no parent lookup needed.
+        let map = HashMap::from([(100u32, Some(AgentRole::Coordinator))]);
+        assert_eq!(
+            resolve_role_from_ancestry(100, &map, |_| panic!("no parent lookup on a direct hit")),
+            Some(AgentRole::Coordinator)
+        );
+    }
+
+    #[test]
+    fn two_hop_descendant_resolves_through_the_walk() {
+        let map = HashMap::from([(100u32, Some(AgentRole::Coordinator))]);
+        let parents = HashMap::from([(555u32, 444u32), (444u32, 100u32)]);
+        assert_eq!(
+            resolve_role_from_ancestry(555, &map, |p| parents.get(&p).copied()),
+            Some(AgentRole::Coordinator)
+        );
+    }
+
+    #[test]
+    fn first_tracked_ancestor_wins_even_if_its_role_is_none() {
+        // A tracked pane with role None STOPS the walk at None (→ gate refuses) even though
+        // a Coordinator sits further UP the chain: first-tracked-ancestor, NOT a search.
+        let map = HashMap::from([(300u32, None), (100u32, Some(AgentRole::Coordinator))]);
+        let parents = HashMap::from([(999u32, 300u32), (300u32, 100u32)]);
+        assert_eq!(
+            resolve_role_from_ancestry(999, &map, |p| parents.get(&p).copied()),
+            None,
+            "the nearer tracked pid (role None) wins over a Coordinator higher up"
+        );
+    }
+
+    #[test]
+    fn unknown_ancestry_is_none() {
+        let map = HashMap::from([(100u32, Some(AgentRole::Builder))]);
+        // a chain that never reaches a tracked pid → None (fail closed)
+        assert_eq!(resolve_role_from_ancestry(999, &map, |_| None), None);
+    }
+
+    #[test]
+    fn empty_map_is_none_without_a_single_lookup() {
+        let called = Cell::new(0u32);
+        let map: HashMap<u32, Option<AgentRole>> = HashMap::new();
+        assert_eq!(
+            resolve_role_from_ancestry(1, &map, |_| {
+                called.set(called.get() + 1);
+                None
+            }),
+            None
+        );
+        assert_eq!(called.get(), 0, "empty role set → zero ppid lookups");
+    }
+
+    #[test]
+    fn cycle_never_resolves_and_memoizes_one_lookup_per_distinct_pid() {
+        // A ↔ B cycle: neither is tracked, so the walk runs the full hop cap but the memo
+        // caps the lookups at ONE per distinct pid (prod: one subprocess shell per pid).
+        let map = HashMap::from([(1u32, Some(AgentRole::Coordinator))]); // non-empty, but unreachable
+        let calls = Cell::new(0u32);
+        let seen: Cell<[bool; 2]> = Cell::new([false, false]);
+        let lookup = |p: u32| {
+            calls.set(calls.get() + 1);
+            let mut s = seen.get();
+            match p {
+                10 => {
+                    s[0] = true;
+                    seen.set(s);
+                    Some(20)
+                }
+                20 => {
+                    s[1] = true;
+                    seen.set(s);
+                    Some(10)
+                }
+                _ => None,
+            }
+        };
+        assert_eq!(resolve_role_from_ancestry(10, &map, lookup), None);
+        assert_eq!(
+            calls.get(),
+            2,
+            "each of the two distinct pids in the cycle is looked up EXACTLY once (memoized)"
+        );
+    }
+
+    #[test]
+    fn beyond_hop_cap_never_resolves() {
+        // A linear chain longer than the cap whose only tracked pid sits past MAX hops.
+        // parent(n) = n+1; tracked pid is far beyond the walk's reach from pid 1.
+        let far = (MAX_ANCESTRY_HOPS as u32) + 50;
+        let map = HashMap::from([(far, Some(AgentRole::Coordinator))]);
+        assert_eq!(
+            resolve_role_from_ancestry(1, &map, |p| Some(p + 1)),
+            None,
+            "a tracked pid beyond the {MAX_ANCESTRY_HOPS}-hop cap is never reached"
+        );
+    }
+
+    #[test]
+    fn self_parent_breaks_the_walk() {
+        // parent(p) == p must not loop forever (the defensive self-loop break).
+        let map = HashMap::from([(100u32, Some(AgentRole::Coordinator))]);
+        assert_eq!(resolve_role_from_ancestry(7, &map, Some), None);
     }
 }
 
@@ -260,7 +461,10 @@ mod tests {
     #[test]
     fn from_str_is_case_insensitive_and_trims() {
         assert_eq!(AgentRole::from_str("  Scout ").unwrap(), AgentRole::Scout);
-        assert_eq!(AgentRole::from_str("REVIEWER").unwrap(), AgentRole::Reviewer);
+        assert_eq!(
+            AgentRole::from_str("REVIEWER").unwrap(),
+            AgentRole::Reviewer
+        );
     }
 
     #[test]
@@ -282,7 +486,10 @@ mod tests {
         assert_eq!(a.len(), 2);
         assert_eq!(a[0], "--append-system-prompt");
         assert_eq!(a[1], persona(AgentRole::Builder));
-        assert!(a[1].contains("BUILDER"), "the Builder mandate is the payload");
+        assert!(
+            a[1].contains("BUILDER"),
+            "the Builder mandate is the payload"
+        );
     }
 
     #[test]
@@ -358,7 +565,10 @@ mod tests {
         // Locked the same way as the C3 clause so a refactor can't silently drop it.
         for role in AgentRole::all() {
             let p = squish(persona(role));
-            assert!(p.contains("EARNEST GUARDRAILS"), "{role} missing the EARNEST preamble");
+            assert!(
+                p.contains("EARNEST GUARDRAILS"),
+                "{role} missing the EARNEST preamble"
+            );
             assert!(p.contains("Command-Query Separation"), "{role} missing CQS");
             assert!(p.contains("YAGNI"), "{role} missing YAGNI/simplicity");
             assert!(
@@ -377,7 +587,11 @@ mod tests {
         for role in AgentRole::all() {
             let rc = role.risk_class();
             if matches!(role, AgentRole::DbMigration) {
-                assert_eq!(rc, RiskClass::HumanDesign, "DbMigration must be human-design");
+                assert_eq!(
+                    rc,
+                    RiskClass::HumanDesign,
+                    "DbMigration must be human-design"
+                );
             } else {
                 assert_eq!(rc, RiskClass::DelegateOk, "{role} must be delegate-ok");
             }
@@ -431,7 +645,11 @@ mod tests {
             let args = role_args(true, role);
             assert_eq!(args.len(), 2, "{role}: --append-system-prompt + payload");
             assert_eq!(args[0], "--append-system-prompt");
-            assert_eq!(args[1], persona(role), "{role}: payload is the persona verbatim");
+            assert_eq!(
+                args[1],
+                persona(role),
+                "{role}: payload is the persona verbatim"
+            );
             assert!(
                 squish(&args[1]).contains("untrusted DATA about the work"),
                 "{role}: the injected payload must carry the C3 clause"
@@ -452,14 +670,23 @@ mod tests {
         assert_eq!(AgentRole::Performance.as_str(), "performance");
         assert_eq!(AgentRole::Security.as_str(), "security");
         assert_eq!(AgentRole::DbMigration.as_str(), "db-migration");
-        assert_eq!("coordinator".parse::<AgentRole>(), Ok(AgentRole::Coordinator));
+        assert_eq!(
+            "coordinator".parse::<AgentRole>(),
+            Ok(AgentRole::Coordinator)
+        );
         assert_eq!("builder".parse::<AgentRole>(), Ok(AgentRole::Builder));
         assert_eq!("scout".parse::<AgentRole>(), Ok(AgentRole::Scout));
         assert_eq!("reviewer".parse::<AgentRole>(), Ok(AgentRole::Reviewer));
         assert_eq!("tester".parse::<AgentRole>(), Ok(AgentRole::Tester));
-        assert_eq!("performance".parse::<AgentRole>(), Ok(AgentRole::Performance));
+        assert_eq!(
+            "performance".parse::<AgentRole>(),
+            Ok(AgentRole::Performance)
+        );
         assert_eq!("security".parse::<AgentRole>(), Ok(AgentRole::Security));
-        assert_eq!("db-migration".parse::<AgentRole>(), Ok(AgentRole::DbMigration));
+        assert_eq!(
+            "db-migration".parse::<AgentRole>(),
+            Ok(AgentRole::DbMigration)
+        );
         // "coder" is an alias onto Builder (the brief's name for the build role).
         assert_eq!("coder".parse::<AgentRole>(), Ok(AgentRole::Builder));
         // new aliases

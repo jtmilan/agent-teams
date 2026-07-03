@@ -564,7 +564,11 @@ mod tests {
             let deferred = normalize(&ev(h, e, Some(Decision::Defer)));
             assert_eq!(deferred.state, State::Waiting, "{:?} {:?}", h, e);
             assert_eq!(deferred.waiting_reason, Some(WaitingReason::Approval));
-            assert!(deferred.needs_human, "defer must need human: {:?} {:?}", h, e);
+            assert!(
+                deferred.needs_human,
+                "defer must need human: {:?} {:?}",
+                h, e
+            );
 
             for d in [Some(Decision::Allow), None] {
                 let routine = normalize(&ev(h, e, d));
