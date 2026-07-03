@@ -16,8 +16,6 @@
 // along the mutated path), never mutating the input.
 
 export function leaf(pane) { return { t: "leaf", pane }; }
-export function isLeaf(n) { return !!n && n.t === "leaf"; }
-export function isSplit(n) { return !!n && n.t === "split"; }
 
 // In-order DFS list of pane ids. INVARIANT (enforced by reconcileTree): equals the set of
 // the workspace's live paneIds.
