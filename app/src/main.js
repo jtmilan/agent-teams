@@ -24,6 +24,9 @@ import { BOARD_COLS, columnFor, boardRows, bucketByColumn, applyOrder, boardReor
 import { SKIN_KEY, isValidSkin, normalizeSkin, resolveBootSkin, skinAttrFor, skinStorageOp } from "./skin-core.js";
 import { flywheelPhaseCopy, fwGateChips } from "./flywheel-gate-core.js";
 import { trustedAddDecision, renderTrustedReposList } from "./settings-core.js";
+import { stateBlindBadge } from "./state-blind-core.js";
+import { dgRunTs, dgRelTime, dgDurationMs, dgFmtDur, dgVerdictUx, dgReviewData, dgIngestLine } from "./delegation-log-core.js";
+import { TILE_GAP, MIN_V, MIN_H, layoutRects, collectSplits, seamOf } from "./layout-geometry.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -496,10 +499,22 @@ function ensureSession(id) {
   // operator had no way to see a pane's model anywhere. idx-keyed like spawnPane.
   const phMeta = document.createElement("span");
   phMeta.className = "ph-meta";
+  // state-blind badge (#D5): codex/commandcode/opencode/cline emit no state signal, so this
+  // pane's "Working" tick is unreported — not live. Flag it so the operator isn't misled.
+  const phBlind = document.createElement("span");
+  phBlind.className = "ph-blind";
+  phBlind.style.display = "none";
   {
     const { harness, model } = paneInfo(id); // id-keyed (survives a workspace migrate)
     phMeta.textContent = harness ? (model ? `${harness} · ${model}` : harness) : "";
     phMeta.title = model ? `${harness} running ${model}` : (harness ? `${harness} on its account-default model` : "");
+    const blind = stateBlindBadge(harness);
+    if (blind) {
+      phBlind.textContent = blind.label;
+      phBlind.title = blind.title;
+      phBlind.setAttribute("aria-label", blind.title); // a11y: the short chip text alone is cryptic
+      phBlind.style.display = "";
+    }
   }
   // git branch chip (#3): read-only `pane_branch` (git rev-parse --abbrev-ref HEAD on the
   // pane's worktree). Display-only — NEVER the machine ws…-pN id. Hidden when the pane has
@@ -545,7 +560,7 @@ function ensureSession(id) {
   phMenu.setAttribute("aria-label", "More pane actions"); // a11y: glyph-only button
   phMenu.setAttribute("aria-haspopup", "true");
   phMenu.onclick = (e) => { e.stopPropagation(); openPaneMenu(id, phMenu, phId, head); };
-  head.append(phId, phMeta, phBranch, phMenu, phMax, phClose);
+  head.append(phId, phMeta, phBlind, phBranch, phMenu, phMax, phClose);
   const mount = document.createElement("div");
   mount.className = "pane-term";
   // click anywhere in the tile body → select it as the active pane (the active
@@ -921,53 +936,9 @@ function relayout() {
 // Rects are computed by recursively slicing the host box per the split tree (absolute-rects
 // design). Panes get inline left/top/w/h; one .grid-handle divider per internal split node
 // (reuses the existing overlay CSS + the mutate-only-on-move / one-refit-on-up discipline).
-const TILE_GAP = 6; // gutter between tiles, == the old grid gap
+// TILE_GAP / MIN_V / MIN_H + splitAxis / layoutRects / collectSplits / seamOf → ./layout-geometry.js
+// (pure split-tree→rect math, unit-tested). hostBox() stays here — it reads the live host DOM box.
 function hostBox() { return { x: 0, y: 0, w: host.clientWidth, h: host.clientHeight }; }
-// split `total` px along an axis at `ratio`, flooring each side at `min` when there's room.
-function splitAxis(total, ratio, min) {
-  const avail = total - TILE_GAP;
-  if (avail <= 0) return [0, 0];
-  let a = Math.round(avail * ratio);
-  if (avail >= 2 * min) a = Math.max(min, Math.min(avail - min, a));
-  else a = Math.max(0, Math.min(avail, a));
-  return [a, avail - a];
-}
-const MIN_V = 160, MIN_H = 90; // min pane width / height floors
-function layoutRects(node, box) {
-  if (!node) return [];
-  if (node.t === "leaf") return [{ pane: node.pane, x: box.x, y: box.y, w: box.w, h: box.h }];
-  if (node.dir === "v") {
-    const [aw, bw] = splitAxis(box.w, node.ratio, MIN_V);
-    return [
-      ...layoutRects(node.a, { x: box.x, y: box.y, w: aw, h: box.h }),
-      ...layoutRects(node.b, { x: box.x + aw + TILE_GAP, y: box.y, w: bw, h: box.h }),
-    ];
-  }
-  const [ah, bh] = splitAxis(box.h, node.ratio, MIN_H);
-  return [
-    ...layoutRects(node.a, { x: box.x, y: box.y, w: box.w, h: ah }),
-    ...layoutRects(node.b, { x: box.x, y: box.y + ah + TILE_GAP, w: box.w, h: bh }),
-  ];
-}
-// collect every internal split node WITH its resolved box (for divider placement + resize).
-function collectSplits(node, box, out) {
-  if (!node || node.t !== "split") return;
-  out.push({ node, dir: node.dir, box: { ...box } });
-  if (node.dir === "v") {
-    const [aw, bw] = splitAxis(box.w, node.ratio, MIN_V);
-    collectSplits(node.a, { x: box.x, y: box.y, w: aw, h: box.h }, out);
-    collectSplits(node.b, { x: box.x + aw + TILE_GAP, y: box.y, w: bw, h: box.h }, out);
-  } else {
-    const [ah, bh] = splitAxis(box.h, node.ratio, MIN_H);
-    collectSplits(node.a, { x: box.x, y: box.y, w: box.w, h: ah }, out);
-    collectSplits(node.b, { x: box.x, y: box.y + ah + TILE_GAP, w: box.w, h: bh }, out);
-  }
-}
-function seamOf(rec) {
-  const { node, box } = rec;
-  if (node.dir === "v") { const [aw] = splitAxis(box.w, node.ratio, MIN_V); return { left: box.x + aw + TILE_GAP / 2, top: box.y, height: box.h }; }
-  const [ah] = splitAxis(box.h, node.ratio, MIN_H); return { top: box.y + ah + TILE_GAP / 2, left: box.x, width: box.w };
-}
 // re-place pane rects ONLY (no divider rebuild) — used during a resize drag (zero IPC).
 function applyPaneRects(ws) {
   if (!ws || !ws.layout) return;
@@ -5050,80 +5021,101 @@ function fillHarnessDatalist(h) {
   for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
 }
 
-function renderFlywheelModels() {
-  const row = document.getElementById("fw-model");
-  if (!row) return;
-  const txt = fwModelTextEl();
-  const cur = txt ? txt.value.trim() : "";
-  row.replaceChildren();
-  const mk = (id, label) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "count-tile" + ((id === "" ? cur === "" : cur === id) ? " active" : "");
-    b.setAttribute("aria-pressed", (id === "" ? cur === "" : cur === id) ? "true" : "false");
-    b.textContent = label;
-    b.onclick = () => { if (txt) txt.value = id; renderFlywheelModels(); };
-    return b;
-  };
-  row.appendChild(mk("", "default")); // clears the override → harness account default
-  for (const m of (FW_MODELS[fwHarness] || [])) row.appendChild(mk(m, m));
-  // Back the free-text field with a <datalist> of the FULL live list (autocomplete over all real
-  // ids without exploding the tile row). Falls back to the curated set when there's no live list.
-  const entry = fwModelCache[fwHarness];
-  const dl = document.getElementById("fw-model-list");
-  if (dl) {
-    dl.replaceChildren();
-    const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[fwHarness] || []);
-    for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
-  }
-  // Honest source badge: live (dynamic enumeration) vs curated (this harness can't list).
-  const src = document.getElementById("fw-model-src");
-  if (src) {
-    if (entry && entry.source === "dynamic" && entry.models.length) {
-      src.textContent = `· ${entry.models.length} live models — type to search`;
-    } else if (entry && entry.source === "fallback") {
-      src.textContent = "· curated (this harness can't list models) — type any id";
-    } else {
-      src.textContent = "";
+// ── Shared harness/model picker factory (#E4) ─────────────────────────────────────────────
+// The SAME harness-tiles + model-tiles + harness-note picker is rendered in TWO places: the
+// Flywheel modal's #fw-* widgets and the unified Orchestrate modal's headless #br-hl-* widgets.
+// They were byte-near twins (only the id-prefix + the module-level harness `let` differed), so
+// this one factory builds both, keyed by `prefix` (fw- vs br-hl-) plus get/set closures over the
+// shared harness state and the harness-specific model-text input getter. DOM + behavior are
+// preserved exactly; the fw*/brHl* names below stay as thin aliases so every call site is
+// unchanged. Shared FW_HARNESSES / FW_MODELS / FW_HARNESS_LABEL / fwModelCache / ensureModelsLoaded.
+function makeHarnessPicker({ prefix, getHarness, setHarness, modelTextEl }) {
+  const $ = (suffix) => document.getElementById(prefix + suffix);
+  function renderModels() {
+    const row = $("model");
+    if (!row) return;
+    const txt = modelTextEl();
+    const cur = txt ? txt.value.trim() : "";
+    row.replaceChildren();
+    const mk = (id, label) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "count-tile" + ((id === "" ? cur === "" : cur === id) ? " active" : "");
+      b.setAttribute("aria-pressed", (id === "" ? cur === "" : cur === id) ? "true" : "false");
+      b.textContent = label;
+      b.onclick = () => { if (txt) txt.value = id; renderModels(); };
+      return b;
+    };
+    row.appendChild(mk("", "default")); // clears the override → harness account default
+    for (const m of (FW_MODELS[getHarness()] || [])) row.appendChild(mk(m, m));
+    // Back the free-text field with a <datalist> of the FULL live list (autocomplete over all real
+    // ids without exploding the tile row). Falls back to the curated set when there's no live list.
+    const entry = fwModelCache[getHarness()];
+    const dl = $("model-list");
+    if (dl) {
+      dl.replaceChildren();
+      const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[getHarness()] || []);
+      for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
+    }
+    // Honest source badge: live (dynamic enumeration) vs curated (this harness can't list).
+    const src = $("model-src");
+    if (src) {
+      if (entry && entry.source === "dynamic" && entry.models.length) {
+        src.textContent = `· ${entry.models.length} live models — type to search`;
+      } else if (entry && entry.source === "fallback") {
+        src.textContent = "· curated (this harness can't list models) — type any id";
+      } else {
+        src.textContent = "";
+      }
     }
   }
+  function paintNote() {
+    const note = $("harness-note");
+    if (!note) return;
+    if (getHarness() === "claude") {
+      note.textContent = "— token/cost meter on · commit ✓ / push ✗";
+      note.className = "fw-note";
+    } else {
+      note.textContent = `— experimental · runs on your ${FW_HARNESS_LABEL[getHarness()]} subscription (no per-token meter) · broader commit grant`;
+      note.className = "fw-note fw-note-warn";
+    }
+  }
+  function renderHarness() {
+    const row = $("harness");
+    if (!row) return;
+    row.replaceChildren();
+    for (const h of FW_HARNESSES) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "count-tile" + (h === getHarness() ? " active" : "");
+      b.setAttribute("aria-pressed", h === getHarness() ? "true" : "false");
+      b.textContent = FW_HARNESS_LABEL[h] || h;
+      b.onclick = () => {
+        if (getHarness() === h) return;
+        setHarness(h);
+        try { localStorage.setItem(LS_KEYS.fwHarness, h); } catch (_) {} // shared key — last pick sticks
+        const txt = modelTextEl(); if (txt) txt.value = ""; // a model id is harness-specific
+        renderHarness();
+        renderModels();
+        paintNote();
+        ensureModelsLoaded(h); // fetch this harness's live models (fills tiles' datalist when it lands)
+      };
+      row.appendChild(b);
+    }
+  }
+  return { renderHarness, renderModels, paintNote };
 }
 
-function paintFlywheelHarnessNote() {
-  const note = document.getElementById("fw-harness-note");
-  if (!note) return;
-  if (fwHarness === "claude") {
-    note.textContent = "— token/cost meter on · commit ✓ / push ✗";
-    note.className = "fw-note";
-  } else {
-    note.textContent = `— experimental · runs on your ${FW_HARNESS_LABEL[fwHarness]} subscription (no per-token meter) · broader commit grant`;
-    note.className = "fw-note fw-note-warn";
-  }
-}
-
-function renderFlywheelHarness() {
-  const row = document.getElementById("fw-harness");
-  if (!row) return;
-  row.replaceChildren();
-  for (const h of FW_HARNESSES) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "count-tile" + (h === fwHarness ? " active" : "");
-    b.setAttribute("aria-pressed", h === fwHarness ? "true" : "false");
-    b.textContent = FW_HARNESS_LABEL[h] || h;
-    b.onclick = () => {
-      if (fwHarness === h) return;
-      fwHarness = h;
-      try { localStorage.setItem(LS_KEYS.fwHarness, h); } catch (_) {}
-      const txt = fwModelTextEl(); if (txt) txt.value = ""; // a model id is harness-specific
-      renderFlywheelHarness();
-      renderFlywheelModels();
-      paintFlywheelHarnessNote();
-      ensureModelsLoaded(h); // fetch this harness's live models (fills tiles' datalist when it lands)
-    };
-    row.appendChild(b);
-  }
-}
+// Flywheel-modal instance + thin aliases (call sites unchanged).
+const fwPicker = makeHarnessPicker({
+  prefix: "fw-",
+  getHarness: () => fwHarness,
+  setHarness: (h) => { fwHarness = h; },
+  modelTextEl: fwModelTextEl,
+});
+function renderFlywheelModels() { fwPicker.renderModels(); }
+function paintFlywheelHarnessNote() { fwPicker.paintNote(); }
+function renderFlywheelHarness() { fwPicker.renderHarness(); }
 
 async function openFlywheel() {
   if (!flywheelEl) return;
@@ -5305,71 +5297,17 @@ if (flywheelEl) flywheelEl.addEventListener("mousedown", (e) => { if (e.target =
 // into the #br-hl-* ids inside the unified Orchestrate modal. Reuses FW_HARNESSES / FW_MODELS /
 // FW_HARNESS_LABEL / ensureModelsLoaded (the model cache is keyed by harness → shared). No new
 // backend; these only collect the {workers, harness, model} the unified submit forwards.
-function renderBrHlHarness() {
-  const row = document.getElementById("br-hl-harness");
-  if (!row) return;
-  row.replaceChildren();
-  for (const h of FW_HARNESSES) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "count-tile" + (h === brHlHarness ? " active" : "");
-    b.setAttribute("aria-pressed", h === brHlHarness ? "true" : "false");
-    b.textContent = FW_HARNESS_LABEL[h] || h;
-    b.onclick = () => {
-      if (brHlHarness === h) return;
-      brHlHarness = h;
-      try { localStorage.setItem(LS_KEYS.fwHarness, h); } catch (_) {} // shared key with Flywheel — last pick sticks
-      const txt = brHlModelTextEl(); if (txt) txt.value = ""; // a model id is harness-specific
-      renderBrHlHarness();
-      renderBrHlModels();
-      paintBrHlHarnessNote();
-      ensureModelsLoaded(h);
-    };
-    row.appendChild(b);
-  }
-}
-function renderBrHlModels() {
-  const row = document.getElementById("br-hl-model");
-  if (!row) return;
-  const txt = brHlModelTextEl();
-  const cur = txt ? txt.value.trim() : "";
-  row.replaceChildren();
-  const mk = (id, label) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "count-tile" + ((id === "" ? cur === "" : cur === id) ? " active" : "");
-    b.setAttribute("aria-pressed", (id === "" ? cur === "" : cur === id) ? "true" : "false");
-    b.textContent = label;
-    b.onclick = () => { if (txt) txt.value = id; renderBrHlModels(); };
-    return b;
-  };
-  row.appendChild(mk("", "default"));
-  for (const m of (FW_MODELS[brHlHarness] || [])) row.appendChild(mk(m, m));
-  const entry = fwModelCache[brHlHarness];
-  const dl = document.getElementById("br-hl-model-list");
-  if (dl) {
-    dl.replaceChildren();
-    const full = (entry && entry.models.length) ? entry.models : (FW_MODELS[brHlHarness] || []);
-    for (const m of full) { const o = document.createElement("option"); o.value = m; dl.appendChild(o); }
-  }
-  const src = document.getElementById("br-hl-model-src");
-  if (src) {
-    if (entry && entry.source === "dynamic" && entry.models.length) src.textContent = `· ${entry.models.length} live models — type to search`;
-    else if (entry && entry.source === "fallback") src.textContent = "· curated (this harness can't list models) — type any id";
-    else src.textContent = "";
-  }
-}
-function paintBrHlHarnessNote() {
-  const note = document.getElementById("br-hl-harness-note");
-  if (!note) return;
-  if (brHlHarness === "claude") {
-    note.textContent = "— token/cost meter on · commit ✓ / push ✗";
-    note.className = "fw-note";
-  } else {
-    note.textContent = `— experimental · runs on your ${FW_HARNESS_LABEL[brHlHarness]} subscription (no per-token meter) · broader commit grant`;
-    note.className = "fw-note fw-note-warn";
-  }
-}
+// Headless (#br-hl-*) instance of the SAME picker factory (#E4). Thin aliases keep call sites
+// (initBrHeadless, the onclick chain) unchanged.
+const brHlPicker = makeHarnessPicker({
+  prefix: "br-hl-",
+  getHarness: () => brHlHarness,
+  setHarness: (h) => { brHlHarness = h; },
+  modelTextEl: brHlModelTextEl,
+});
+function renderBrHlHarness() { brHlPicker.renderHarness(); }
+function renderBrHlModels() { brHlPicker.renderModels(); }
+function paintBrHlHarnessNote() { brHlPicker.paintNote(); }
 // Initialize the headless harness/model widgets (called from openBridge). Restores the last-picked
 // harness (shared key with Flywheel), renders tiles, kicks the live-model fetch.
 function initBrHeadless() {
@@ -7797,7 +7735,7 @@ const delegationsEl = document.getElementById("delegations");
 const historyEl = document.getElementById("history"); // dedicated run-history panel (workspace-scoped)
 const dgWorkers = new Map(); // worker -> { status, runId, repo, lines:[{kind,text}], finalDoc }
 const dgRuns = new Map(); // run_id -> { verdict, path, digest } — run-level completion card (P0.2)
-const DG_MAX_LINES = 200;    // cap the in-memory + rendered feed for a long run
+// DG_MAX_LINES + the pure feed/time/verdict helpers now live in ./delegation-log-core.js (imported).
 let dgSeenAnyEvent = false;
 // run_id we've already auto-surfaced the panel for — so a delegation AUTO-OPENS the panel the
 // first time a worker goes live (the user shouldn't have to hunt for a toolbar button to see
@@ -7878,35 +7816,7 @@ function renderSessionCost() {
   metric.classList.toggle("metric--accent", SESSION_COST_BUDGET > 0 && usd > SESSION_COST_BUDGET);
 }
 
-// Compact relative time ("just now" / "5m" / "3h" / "2d", else a date). For the one-line row.
-function dgRelTime(ts) {
-  if (!ts) return "";
-  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  if (s < 604800) return `${Math.floor(s / 86400)}d ago`;
-  return new Date(ts).toLocaleDateString();
-}
-
-// Run DURATION = completion (ts_ms) − start (parsed from run_id "delegate-<ms>"). The full flywheel
-// time (orchestrate→spawn→fix→fold→test→synth→PR) — the per-run TIMING for model-speed benchmarking.
-function dgDurationMs(runId, run) {
-  // Prefer the backend's stored overall wall-clock; fall back to the legacy run_id parse for old
-  // records / live headless cards (correct only for the `delegate-<ms>` id — a panes date-string
-  // run_id parseInts to a tiny year → ts_ms-as-duration, the "29784739m" bug duration_ms fixes).
-  if (run && Number(run.duration_ms) > 0) return Number(run.duration_ms);
-  const start = parseInt(String(runId).replace(/^delegate-/, ""), 10);
-  const end = run && run.ts_ms;
-  return (start && end && end > start) ? (end - start) : 0;
-}
-function dgFmtDur(ms) {
-  if (!ms || ms < 0) return "";
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60), r = s % 60;
-  return r ? `${m}m ${r}s` : `${m}m`;
-}
+// dgRelTime / dgDurationMs / dgFmtDur → ./delegation-log-core.js (pure, unit-tested).
 
 // Lazily create (or fetch) a worker's accumulator. Called from BOTH listeners so an early
 // log line creates the entry before the status arrives (and vice-versa).
@@ -7916,55 +7826,7 @@ function dgEntry(worker) {
   return w;
 }
 
-// Push a rendered feed entry (capped). `kind` ∈ "text" | "tool" | "result" | "raw".
-function dgPush(w, kind, text) {
-  w.lines.push({ kind, text });
-  if (w.lines.length > DG_MAX_LINES) w.lines.splice(0, w.lines.length - DG_MAX_LINES);
-}
-
-// Parse ONE stream-json line into zero or more feed entries appended to `w`. The blocks are
-// nested: an assistant/user line carries `message.content[]` (an array) where each block has
-// its own `.type` (text | tool_use | tool_result). A single line can therefore yield several
-// entries. On any parse failure we show the raw trimmed line (still via textContent).
-function dgIngestLine(w, rawLine) {
-  const trimmed = (rawLine || "").trim();
-  if (!trimmed) return;
-  // stderr lines (backend prefixes "[stderr]") → an ERROR entry so a failed worker shows WHY
-  // (e.g. a transient "Service temporarily unavailable") instead of a silent "waiting…".
-  if (trimmed.startsWith("[stderr]")) { dgPush(w, "error", trimmed.slice(0, 200)); return; }
-  let obj;
-  try { obj = JSON.parse(trimmed); } catch (_) { dgPush(w, "raw", trimmed.slice(0, 200)); return; }
-  if (!obj || typeof obj !== "object") { dgPush(w, "raw", trimmed.slice(0, 200)); return; }
-  const t = obj.type;
-  if (t === "assistant" || t === "user") {
-    const content = obj.message && Array.isArray(obj.message.content) ? obj.message.content : [];
-    for (const block of content) {
-      if (!block || typeof block !== "object") continue;
-      if (block.type === "text" && typeof block.text === "string") {
-        // cap at ingest (perf-2026-06-10 seam 2): a worker can emit multi-KB text
-        // blocks; the feed is a glanceable stream, and every char ingested is re-laid-
-        // out on each renderWorkers — 400 chars is plenty for the card.
-        const s = block.text.trim().slice(0, 400);
-        if (s) dgPush(w, "text", s);
-      } else if (block.type === "tool_use") {
-        const name = typeof block.name === "string" ? block.name : "tool";
-        let inp = "";
-        try { inp = block.input != null ? JSON.stringify(block.input) : ""; } catch (_) { inp = ""; }
-        dgPush(w, "tool", `🔧 ${name}: ${inp.slice(0, 80)}`);
-      } else if (block.type === "tool_result") {
-        dgPush(w, "text", "↳ tool result");
-      }
-    }
-  } else if (t === "result") {
-    // terminal stream-json line: the run finished. Mark done; show a short ✓.
-    if (w.status !== "retired") w.status = "done";
-    dgPush(w, "result", obj.is_error ? "✗ ended with error" : "✓ done");
-  } else if (t === "system") {
-    // init/system lines are noise for an observer — skip (keeps the feed signal-dense).
-  } else {
-    dgPush(w, "raw", trimmed.slice(0, 200));
-  }
-}
+// dgPush / dgIngestLine (stream-json → feed entries) → ./delegation-log-core.js (pure, unit-tested).
 
 // Render the whole panel from `dgWorkers` (cheap — only when open or on open). Uses
 // textContent for every model-derived string.
@@ -7975,34 +7837,7 @@ function renderDelegations() {
   renderWorkers();
 }
 
-// ts for a run: explicit record ts, else parsed from the run_id (delegate-<unix-ms>).
-function dgRunTs(id, r) {
-  return (r && r.ts_ms) || parseInt(String(id).replace(/^delegate-/, ""), 10) || 0;
-}
-
-// Plain-language verdict copy (icon pill + what it means / what to do) — NOT the raw PASS/HOLD jargon.
-function dgVerdictUx(v) {
-  return {
-    pass:     { pill: "✓ Verified",     mean: "A test passed and the findings were cross-checked against your code — trustworthy." },
-    advisory: { pill: "✓ Report ready", mean: "An investigation run — nothing in your repo was changed. This is an advisory report; the findings aren't machine-tested, so read them as analysis to act on." },
-    hold:     { pill: "⚠ Held — needs a human", mean: "Not merged. A check or a cross-examination finding needs a human decision before this can ship — open the report; the top line says exactly why (a security/scope/quality finding, or no test to confirm)." },
-    reject:   { pill: "✕ Needs review", mean: "The automated check didn't pass — often a setup issue (a test failed or couldn't build), not your task itself. Open the report; the top explains why." },
-    "pr-failed": { pill: "⚠ PR failed", mean: "The branch was pushed but opening the PR failed (auth/network/gh). The work is safe on the remote — open the report for the branch name, then create the PR manually." },
-  }[v] || { pill: "Done", mean: "The run finished — open the report to read the findings." };
-}
-
-// P5 (unified-engine §3.6/§3.10): does THIS run carry a smart-PR-review verdict or a CRAP delta?
-// Advisory/old runs carry none → null (caller skips the whole block). Pure read of the record;
-// the gate-2 reviewer's APPROVE/REQUEST_CHANGES is LOGGED here but does NOT drive the verdict pill.
-function dgReviewData(run) {
-  if (!run) return null;
-  const dec = (run.review_decision || "").toLowerCase();
-  const findings = Array.isArray(run.review_findings) ? run.review_findings : [];
-  const crap = (run.crap_delta && typeof run.crap_delta === "object") ? run.crap_delta : null;
-  // Nothing to show: no decision word, no findings, no crap delta, and calibration unknown.
-  if (!dec && !findings.length && !crap && run.review_calibrated == null) return null;
-  return { dec, findings, crap, calibrated: run.review_calibrated };
-}
+// dgRunTs / dgVerdictUx / dgReviewData → ./delegation-log-core.js (pure, unit-tested).
 
 // Render the READ-ONLY P5 review/CRAP block into `wrap` (an EXPANDED run detail). Display only —
 // the verdict pill above remains driven by the pure bridge/CRAP verdict; here we surface the

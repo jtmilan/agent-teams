@@ -96,6 +96,31 @@
   white-space: nowrap; border: 0;
 }
 
+/* a11y: skip-link — the FIRST tabbable element in <body>. Parked off the top edge for
+   pointer users; the moment a keyboard/SR user Tabs into the page it slides into view so
+   they can jump past the rail nav straight to <main id="main">. z above --z-modal (40) so
+   it is never hidden behind an open dialog. */
+.skip-link {
+  position: absolute;
+  left: var(--s-2);
+  top: -48px;
+  z-index: 100;
+  padding: var(--s-2) var(--s-3);
+  background: var(--panel);
+  color: var(--fg);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-2);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  text-decoration: none;
+  transition: top var(--dur-fast) var(--ease-standard);
+}
+.skip-link:focus {
+  top: var(--s-2);
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 /* ============================================================
    THEMEABLE SKINS — html[data-skin="<name>"] token overrides.
    The whole app keys off the :root custom properties above, so
@@ -2373,6 +2398,17 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
   border-radius: var(--r-pill); padding: 1px var(--s-2); flex: 0 0 auto;
   max-width: 38%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   display: inline-flex; align-items: center; gap: 4px;
+}
+/* state-blind badge (#D5): a muted amber pill warning that this pane's harness reports no
+   state — the "Working" tick is unreported, not live. Amber (--need) reads as "attention /
+   unknown", distinct from the accent-red error tint. */
+.ph-blind {
+  font-family: var(--font-mono); font-size: 10px; color: var(--need);
+  background: transparent;
+  border: 1px solid var(--need); border-radius: var(--r-pill);
+  padding: 1px var(--s-2); flex: 0 0 auto;
+  max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  opacity: 0.85;
 }
 .ph-btn { display: inline-flex; align-items: center; justify-content: center; transition: color var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard); }
 .ph-btn:hover { color: var(--display); background: transparent; }

@@ -71,6 +71,9 @@
     </style>
   </head>
   <body>
+    <!-- a11y: skip-link — first tabbable element; jumps keyboard/SR users past the rail nav
+         straight to the main content region. Visually hidden until focused (see .skip-link). -->
+    <a href="#main" class="skip-link">Skip to content</a>
     <svg id="icon-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
       <symbol id="i-zap" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></symbol>
       <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
@@ -126,7 +129,7 @@
         <button id="update-pill" class="hidden" title="A new build is ready — click to update &amp; relaunch"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg> Update Now</button>
         <div id="hint">⌘⇧J → jump to top of queue</div>
       </nav>
-      <main id="main">
+      <main id="main" tabindex="-1">
         <div id="topbar">
           <button id="rail-toggle" class="rail-toggle" title="Hide / show the sidebar (⌘\)" aria-label="Toggle sidebar" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
           <span id="active-label">no session</span>
