@@ -337,7 +337,10 @@ fn registry_rewrite(registry: &std::path::Path, kept: &[String]) {
     if !out.is_empty() {
         out.push('\n');
     }
-    let _ = std::fs::write(registry, out);
+    // Atomic temp+rename: a crash mid-write must not truncate the worktree registry (a
+    // read→filter→rewrite-whole RMW); the trailing newline the readers rely on is
+    // load-bearing, so a torn write could strand a half-line the sweep can't parse.
+    let _ = write_atomic(registry, out.as_bytes());
 }
 
 /// Drop a worktree from the registry by id (rewrite without that line).
@@ -1774,6 +1777,12 @@ fn mcp_http_reveal_token(state: tauri::State<AppState>) -> Result<String, String
 /// (async): `remove_worktree` is a git subprocess + `remove_dir_all` is disk I/O.
 #[tauri::command(async)]
 fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), String> {
+    // Drop the one-shot claude priming flag for this pane id up front, on EVERY close path
+    // (local or daemon-owned). It is inserted on a local claude spawn (see `claude_primed`)
+    // but was previously never removed on close, so the set grew one id per closed claude
+    // pane (an unbounded leak over a long session). `remove` is a no-op when the id was never
+    // primed (e.g. a daemon-owned pane), so this is safe to run before the daemon branch.
+    state.claude_primed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
     // F1 (Q4 Stage-4): a Daemon-owned pane is closed via the daemon's `Close` op (the daemon
     // owns the child kill + worktree removal + live registry + audit-log). SKIP every local
     // cleanup — the app holds none of it. Only on a SUCCESSFUL close drop the F1 ownership +
@@ -11418,6 +11427,33 @@ fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::Uni
 /// failure is NON-FATAL — logged; reads keep working app-independently. One bad
 /// connection can never kill the listener (each is contained in `serve_socket_conn`).
 #[cfg(unix)]
+/// Connect-probe: true iff a live listener is currently accepting on the Unix-domain socket
+/// at `path`. A local `connect` is effectively instant — `Ok` means a peer is bound and
+/// accepting; `Err` (ECONNREFUSED / missing) means the path is stale or absent. Used so a
+/// second app instance never unlinks a first instance's LIVE socket (the multi-instance
+/// collision: clobbering the first's socket file strands it on an orphaned, unreachable inode).
+#[cfg(unix)]
+fn socket_has_live_peer(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// Single-instance guard: take a non-blocking exclusive `flock` on an `instance.lock` file that
+/// is a SIBLING of `state_root` (so it survives the startup wipe and is never itself wiped).
+/// Returns `Some(file)` when acquired — the caller MUST keep the handle alive for the process
+/// lifetime (dropping it releases the lock). Returns `None` when another live instance already
+/// holds it (two apps sharing one `state_root`). The lock keys on the `state_root` path, so the
+/// isolated-dev sandbox (nested state dir) never false-collides with prod, and a clean relaunch
+/// after quit re-acquires immediately (the OS frees the lock when the prior process exits).
+#[cfg(unix)]
+fn acquire_instance_lock(state_root: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let path = state_sibling(state_root, "instance.lock");
+    let file = std::fs::OpenOptions::new().create(true).write(true).open(&path).ok()?;
+    // LOCK_EX | LOCK_NB: fail fast (EWOULDBLOCK) rather than block if another fd holds it.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 { Some(file) } else { None }
+}
+
 fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -11426,6 +11462,16 @@ fn spawn_socket_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) 
         eprintln!("[agent-teams] mcp socket: no parent for state_root — listener disabled");
         return;
     };
+    // Connect-probe BEFORE unlinking: if another live instance is already accepting here,
+    // unlinking its socket would strand that peer on an orphaned inode (the multi-instance
+    // collision bug). Leave mutations disabled for THIS instance; reads don't use the socket.
+    if socket_has_live_peer(&path) {
+        eprintln!(
+            "[agent-teams] mcp socket: another instance is live at {} — mutations disabled for this instance (reads unaffected)",
+            path.display()
+        );
+        return;
+    }
     // Remove a stale socket left by a prior run (bind fails on an existing path).
     let _ = std::fs::remove_file(&path);
     let listener = match UnixListener::bind(&path) {
@@ -12469,9 +12515,34 @@ pub fn run() {
             if swept_cline > 0 {
                 eprintln!("[agent-teams] swept {swept_cline} stale cline home(s)");
             }
+            // Single-instance guard (multi-instance collision fix): take an exclusive flock on
+            // an `instance.lock` sibling BEFORE the destructive wipe. If ANOTHER live app already
+            // holds it, two instances are sharing this state_root — do NOT wipe (that would nuke
+            // the running instance's live queue/state out from under it). Held for the process
+            // lifetime via the intentional forget below (freed by the OS on exit, so a clean
+            // relaunch re-acquires). Keyed on state_root, so the isolated-dev sandbox never
+            // false-collides with prod.
+            #[cfg(unix)]
+            let instance_lock = acquire_instance_lock(&state_root);
+            #[cfg(unix)]
+            let single_instance = instance_lock.is_some();
+            #[cfg(not(unix))]
+            let single_instance = true;
             // within-session only (D7): clear stale per-workspace event files from
-            // prior runs so the queue reflects only sessions live in THIS process.
-            let _ = std::fs::remove_dir_all(&state_root);
+            // prior runs so the queue reflects only sessions live in THIS process. SKIP on a
+            // detected second instance so we don't clobber the first instance's state.
+            if single_instance {
+                let _ = std::fs::remove_dir_all(&state_root);
+            } else {
+                eprintln!(
+                    "[agent-teams] another instance holds {} — preserving state_root (skipping startup wipe)",
+                    state_sibling(&state_root, "instance.lock").display()
+                );
+            }
+            // Hold the single-instance lock for the whole process lifetime (intentional fd
+            // leak — the OS releases it on exit, which is exactly the singleton's lifetime).
+            #[cfg(unix)]
+            std::mem::forget(instance_lock);
             // hooks_dir needs the app handle (to find bundled resources), so build
             // and register state here rather than before the builder.
             let hooks_dir = resolve_hooks_dir(app);
@@ -14745,6 +14816,67 @@ mod integration_tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(strays.is_empty(), "no .tmp left, found {strays:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // A5: registry_rewrite is atomic (temp+rename, no torn file) and keeps the load-bearing
+    // trailing newline; an empty rewrite leaves an empty file and no stray temp.
+    #[test]
+    fn registry_rewrite_is_atomic_and_newline_terminated() {
+        let base = std::env::temp_dir().join(format!("at-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let reg = base.join("worktrees.jsonl");
+        registry_rewrite(&reg, &["a".to_string(), "b".to_string()]);
+        assert_eq!(std::fs::read_to_string(&reg).unwrap(), "a\nb\n");
+        registry_rewrite(&reg, &[]);
+        assert_eq!(std::fs::read_to_string(&reg).unwrap(), "", "empty rewrite → empty file");
+        let strays: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(strays.is_empty(), "no .tmp left, found {strays:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // A5: the single-instance flock allows exactly one live holder per state_root; a second
+    // acquire (a colliding instance) is refused, and releasing the first frees it so a clean
+    // relaunch re-acquires. This is the guard that stops a 2nd app wiping the 1st's state_root.
+    #[cfg(unix)]
+    #[test]
+    fn acquire_instance_lock_is_single_holder() {
+        let base = std::env::temp_dir().join(format!("at-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let state_root = base.join("state");
+        let first = acquire_instance_lock(&state_root);
+        assert!(first.is_some(), "first acquire holds the lock");
+        let second = acquire_instance_lock(&state_root);
+        assert!(second.is_none(), "second acquire refused while first is held (collision)");
+        drop(first);
+        let third = acquire_instance_lock(&state_root);
+        assert!(third.is_some(), "re-acquire after release succeeds (clean relaunch)");
+        drop(third);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // A5: the socket connect-probe distinguishes a LIVE listener (do-not-unlink) from a stale
+    // socket file left by a dead instance (safe to unlink+bind) — the multi-instance guard that
+    // stops a 2nd app clobbering a 1st app's live socket onto an orphaned inode.
+    #[cfg(unix)]
+    #[test]
+    fn socket_probe_detects_live_and_stale() {
+        use std::os::unix::net::UnixListener;
+        let base = std::env::temp_dir().join(format!("at-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("probe.sock");
+        assert!(!socket_has_live_peer(&path), "absent socket has no live peer");
+        let listener = UnixListener::bind(&path).unwrap();
+        assert!(socket_has_live_peer(&path), "bound listener is a live peer");
+        drop(listener); // closes the listener but leaves the socket FILE (the stale-inode case)
+        assert!(!socket_has_live_peer(&path), "closed listener → stale, not a live peer");
         let _ = std::fs::remove_dir_all(&base);
     }
 
