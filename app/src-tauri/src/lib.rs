@@ -114,7 +114,9 @@ struct AppState {
     early_respawned: Mutex<std::collections::HashSet<String>>,
     // Handle back to the app, for detached lifecycle threads (the early-death watcher
     // needs `.state::<AppState>()` + `emit` after `do_spawn`'s `&AppState` borrow ends).
-    app_handle: tauri::AppHandle,
+    // OnceLock (seeded in setup) so unit tests can build an AppState without a running
+    // app — unseeded ⇒ the watcher is simply never armed.
+    app_handle: std::sync::OnceLock<tauri::AppHandle>,
     hooks_dir: PathBuf,
     // resolved absolute path to the bundled read-only `agent-teams-mcp` stdio
     // sidecar (16-01 / D56). Resolved ONCE at setup (mirrors hooks_dir) and threaded
@@ -1591,7 +1593,9 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
     // for the startup window and respawn the same spec ONCE. Workers are excluded (the
     // delegate controller owns their lifecycle + deadline accounting).
     if !ps.is_worker {
-        arm_early_death_respawn(state.app_handle.clone(), ps.clone());
+        if let Some(h) = state.app_handle.get() {
+            arm_early_death_respawn(h.clone(), ps.clone());
+        }
     }
     Ok(())
 }
@@ -13276,7 +13280,11 @@ pub fn run() {
                 meta: Mutex::new(HashMap::new()),
                 claude_primed: Mutex::new(std::collections::HashSet::new()),
                 early_respawned: Mutex::new(std::collections::HashSet::new()),
-                app_handle: app.handle().clone(),
+                app_handle: {
+                    let cell = std::sync::OnceLock::new();
+                    let _ = cell.set(app.handle().clone());
+                    cell
+                },
                 hooks_dir,
                 sidecar_bin,
                 coordinator_sidecar_bin,
@@ -18089,7 +18097,7 @@ mod socket_seam_tests {
             vec![
                 SocketRequest::SendInput { id: "w".into(), text: "y".into() },
                 SocketRequest::Focus { id: "w".into() },
-                SocketRequest::Orchestrate { goal: "g".into(), dispatch: false },
+                SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None },
                 SocketRequest::Broadcast { text: "x".into() },
                 SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "go".into() },
                 SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() },
@@ -19862,6 +19870,8 @@ mod daemon_spawn_routing_tests {
                 sups: DaemonSups::new(),
                 meta: Mutex::new(HashMap::new()),
                 claude_primed: Mutex::new(std::collections::HashSet::new()),
+                early_respawned: Mutex::new(std::collections::HashSet::new()),
+                app_handle: std::sync::OnceLock::new(), // unseeded — no watcher in tests
                 hooks_dir: self.dir.join("hooks"),
                 sidecar_bin: self.dir.join("sidecar"),
                 coordinator_sidecar_bin: self.dir.join("sidecar-coordinator"),
