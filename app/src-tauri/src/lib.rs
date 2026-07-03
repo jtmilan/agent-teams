@@ -6551,7 +6551,14 @@ fn socket_broadcast(app: &tauri::AppHandle, text: &str) -> SocketResponse {
         Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
     };
     let st = app.state::<AppState>();
-    let ids: Vec<String> = st.sups.live_ids();
+    // B5 (Phase-16): exclude delegate WORKERS — a worker is mid-subtask and human-invisible, so an
+    // operator's `team_broadcast` must not hijack it. Mirrors `live_pane_ctxs`'s `!is_worker` filter
+    // (the `team_orchestrate` path) so both Context-Router fan-outs honor the SAME invariant. No-op in
+    // the default build (no pane is `is_worker` without `delegate-live`); same alive/dead set as
+    // `live_ids` otherwise (a dead pane folds into `skipped` via the write gate in `send_to_panes`).
+    let ids: Vec<String> = st
+        .sups
+        .with_map(|m| m.iter().filter(|(_, sup)| !sup.is_worker).map(|(id, _)| id.clone()).collect());
     let targets: Vec<(String, String)> = ids.into_iter().map(|id| (id, line.clone())).collect();
     let result = send_to_panes(&st, targets);
     SocketResponse::ok("broadcast").with_data(result)
