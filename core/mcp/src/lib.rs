@@ -913,6 +913,25 @@ pub fn external_spawn_cap(cfg: &McpConfig) -> u32 {
     cfg.external_spawn_max_panes.unwrap_or(EXTERNAL_SPAWN_MAX_PANES).clamp(1, 16)
 }
 
+/// The EFFECTIVE pinned external-orchestrator executable set: the singular
+/// `external_orchestrator_path` plus every `external_orchestrator_paths` entry — trimmed,
+/// empties dropped, deduped (order-preserving). The pid-ancestry gate admits a caller
+/// matching ANY of these. Empty ⇒ no external caller is ever admitted (fail closed).
+/// Pure → unit-tested.
+pub fn external_orchestrator_pins(cfg: &McpConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let singular = cfg.external_orchestrator_path.as_deref().unwrap_or("");
+    for p in
+        std::iter::once(singular).chain(cfg.external_orchestrator_paths.iter().map(String::as_str))
+    {
+        let t = p.trim();
+        if !t.is_empty() && !out.iter().any(|e| e == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
 /// Default returned-bytes cap for a [`SocketRequest::ReadOutput`] live-scrollback tail.
 /// MIRRORS the sidecar's `agent-teams-mcp/src/read_output.rs` disk-read default so the
 /// two read surfaces (disk artifact vs live buffer) obey ONE tail contract.
@@ -1396,6 +1415,13 @@ pub struct McpConfig {
     /// (kernel-reported, unforgeable). `None`/empty ⇒ no external caller is ever admitted.
     #[serde(default)]
     pub external_orchestrator_path: Option<String>,
+    /// ADDITIONAL authorized external orchestrator executables — the same trust class as
+    /// `external_orchestrator_path` (e.g. pin BOTH the GlikaAgents Dev and main app
+    /// binaries). The gate admits a caller whose pid ancestry matches ANY pinned path;
+    /// resolve the merged, deduped set via [`external_orchestrator_pins`], never read the
+    /// two fields separately. File-only; not LLM-settable.
+    #[serde(default)]
+    pub external_orchestrator_paths: Vec<String>,
     /// Transport gate: should the app BIND the opt-in loopback-HTTP listener
     /// (127.0.0.1 only, ephemeral port, Bearer + Origin/Host gated)? Default
     /// `false` — no listener, nothing reachable over TCP. Independent of
@@ -1572,6 +1598,7 @@ impl Default for McpConfig {
             external_spawn_no_confirm: false,
             external_spawn_max_panes: None,
             external_orchestrator_path: None,
+            external_orchestrator_paths: Vec::new(),
             http_enabled: false,
             autonomy_ceiling: 0,
             flywheel_apply: false,
@@ -3165,6 +3192,35 @@ mod tests {
         let p = mcp_config_path(s.path()).unwrap();
         fs::write(&p, r#"{"external_spawn_max_panes":6}"#).unwrap();
         assert_eq!(external_spawn_cap(&read_mcp_config(s.path())), 6);
+    }
+
+    #[test]
+    fn external_orchestrator_pins_merges_dedupes_and_fails_closed() {
+        // Default: no pins → no external caller ever admitted.
+        let mut cfg = McpConfig::default();
+        assert!(external_orchestrator_pins(&cfg).is_empty());
+        // Singular only (today's installs) — unchanged behavior.
+        cfg.external_orchestrator_path = Some("/Applications/Dev.app/Contents/MacOS/x".into());
+        assert_eq!(external_orchestrator_pins(&cfg), vec!["/Applications/Dev.app/Contents/MacOS/x"]);
+        // Plural adds MORE authorized binaries (e.g. the main app too)…
+        cfg.external_orchestrator_paths =
+            vec!["/Applications/Main.app/Contents/MacOS/x".into(), "  ".into(), "/Applications/Dev.app/Contents/MacOS/x".into()];
+        // …trimmed, empties dropped, duplicates of the singular deduped, order-preserving.
+        assert_eq!(
+            external_orchestrator_pins(&cfg),
+            vec!["/Applications/Dev.app/Contents/MacOS/x", "/Applications/Main.app/Contents/MacOS/x"]
+        );
+        // Plural works without the singular too.
+        cfg.external_orchestrator_path = None;
+        assert_eq!(
+            external_orchestrator_pins(&cfg),
+            vec!["/Applications/Main.app/Contents/MacOS/x", "/Applications/Dev.app/Contents/MacOS/x"]
+        );
+        // File round-trip: both fields are plain JSON in mcp-config.json.
+        let s = Scratch::new("mcp-config-pins");
+        let p = mcp_config_path(s.path()).unwrap();
+        fs::write(&p, r#"{"external_orchestrator_path":"/a","external_orchestrator_paths":["/b","/a"]}"#).unwrap();
+        assert_eq!(external_orchestrator_pins(&read_mcp_config(s.path())), vec!["/a", "/b"]);
     }
 
     #[test]

@@ -11,8 +11,8 @@ use agent_teams_core::{
 // 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
 // 06-03 Context Router: the structured payload + per-op timeout SSOT.
 use agent_teams_core::{
-    external_spawn_cap, external_spawn_harness_allowed, external_spawn_role_allowed,
-    op_external_orchestrator_allowed, op_external_spawn_allowed,
+    external_orchestrator_pins, external_spawn_cap, external_spawn_harness_allowed,
+    external_spawn_role_allowed, op_external_orchestrator_allowed, op_external_spawn_allowed,
     op_requires_mutations, op_timeout, read_mcp_config, read_mcp_config_checked, read_output_cap,
     response_code, socket_path, validate_spawn_id,
     DispatchEntry, PaneSpec, PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
@@ -6071,21 +6071,23 @@ fn peer_exe_path(pid: u32) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-/// Whether the socket peer's pid ancestry includes the configured authorized external
-/// orchestrator executable (e.g. GlikaAgents). The external twin of `caller_pane_role`:
-/// walk parent-pid up to 32 hops and match each ancestor's `proc_pidpath` against
-/// `configured` (exact, non-empty). Unforgeable kernel identity, NOT a wire field. Fail
-/// closed: no config / no match / any error ⇒ false.
+/// Whether the socket peer's pid ancestry includes ANY configured authorized external
+/// orchestrator executable (e.g. the GlikaAgents Dev AND/OR main binaries). The external
+/// twin of `caller_pane_role`: walk parent-pid up to 32 hops and match each ancestor's
+/// `proc_pidpath` against the pinned set (exact paths — the resolved, deduped
+/// `external_orchestrator_pins(&cfg)`). Unforgeable kernel identity, NOT a wire field.
+/// Fail closed: empty pin set / no match / any error ⇒ false.
 #[cfg(all(unix, target_os = "macos"))]
-fn caller_is_external_orchestrator(peer_pid: u32, configured: Option<&str>) -> bool {
-    let want = match configured.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(w) => w,
-        None => return false,
-    };
+fn caller_is_external_orchestrator(peer_pid: u32, pins: &[String]) -> bool {
+    if pins.is_empty() {
+        return false;
+    }
     let mut cur = peer_pid;
     for _ in 0..32 {
-        if peer_exe_path(cur).as_deref() == Some(want) {
-            return true;
+        if let Some(exe) = peer_exe_path(cur) {
+            if pins.iter().any(|w| w == &exe) {
+                return true;
+            }
         }
         match parent_pid(cur) {
             None => break,
@@ -6096,7 +6098,7 @@ fn caller_is_external_orchestrator(peer_pid: u32, configured: Option<&str>) -> b
     false
 }
 #[cfg(not(all(unix, target_os = "macos")))]
-fn caller_is_external_orchestrator(_peer_pid: u32, _configured: Option<&str>) -> bool {
+fn caller_is_external_orchestrator(_peer_pid: u32, _pins: &[String]) -> bool {
     false
 }
 
@@ -6946,7 +6948,7 @@ fn handle_socket_request(
         && coordinator_gate(caller_role).is_err();
     let ancestry_match = need_ancestry
         && peer_pid
-            .map(|p| caller_is_external_orchestrator(p, cfg.external_orchestrator_path.as_deref()))
+            .map(|p| caller_is_external_orchestrator(p, &external_orchestrator_pins(&cfg)))
             .unwrap_or(false);
     match gate_socket_request(
         SocketGateCfg {
