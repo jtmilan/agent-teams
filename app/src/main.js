@@ -6,6 +6,7 @@ import { FitAddon } from "/vendor/addon-fit.mjs";
 // WebglAddon is LAZY-loaded (see attachWebgl): its ~124KB module is parsed only on the first
 // terminal that attaches WebGL, not at launcher boot (the launcher opens zero terminals).
 import { openWizard } from "./wizard.js";
+import { trapModalFocus, releaseModalFocus } from "./focus-trap-core.js";
 import * as ltree from "./layout-tree.js";
 import { reconcilePlan, railMeta } from "./rail-core.js";
 import { paneIdx, survivorIdxList } from "./pane-reopen.js";
@@ -740,7 +741,6 @@ function syncRenderers(visibleIds) {
 }
 
 let gridMode = false;
-let gridCols = 0; // 0 = auto (ceil(sqrt(n)))
 let dragState = null;
 let broadcast = false; // type once → every pane in the active workspace
 
@@ -989,8 +989,15 @@ function buildDividers(ws) {
     h._node = rec.node;
     h.setAttribute("role", "separator");
     h.setAttribute("aria-orientation", rec.dir === "v" ? "vertical" : "horizontal");
-    h.title = "Drag to resize · double-click to reset";
+    // a11y: keyboard-focusable slider — arrow keys nudge the split ratio (see onSplitResizeKey).
+    h.tabIndex = 0;
+    h.setAttribute("aria-label", rec.dir === "v" ? "Resize columns" : "Resize rows");
+    h.setAttribute("aria-valuemin", "0");
+    h.setAttribute("aria-valuemax", "100");
+    h.setAttribute("aria-valuenow", String(Math.round((rec.node.ratio ?? 0.5) * 100)));
+    h.title = "Drag or arrow keys to resize · double-click to reset";
     h.addEventListener("pointerdown", startSplitResize);
+    h.addEventListener("keydown", onSplitResizeKey);
     h.addEventListener("dblclick", resetSplit);
     host.appendChild(h);
   }
@@ -1005,6 +1012,7 @@ function positionDividers(ws) {
     const s = seamOf(rec);
     if (rec.dir === "v") { h.style.left = s.left + "px"; h.style.top = s.top + "px"; h.style.height = s.height + "px"; h.style.width = ""; }
     else { h.style.top = s.top + "px"; h.style.left = s.left + "px"; h.style.width = s.width + "px"; h.style.height = ""; }
+    h.setAttribute("aria-valuenow", String(Math.round((rec.node.ratio ?? 0.5) * 100))); // keep SR value in sync with drags
   }
 }
 function startSplitResize(e) {
@@ -1061,6 +1069,35 @@ function resetSplit(e) {
   if (!node || !ws) return;
   node.ratio = 0.5;
   applyPaneRects(ws); positionDividers(ws); refitVisible(); persistLayout(ws);
+}
+// a11y: keyboard resize for a focused split divider. A col (vertical) divider responds to
+// ←/→, a row (horizontal) one to ↑/↓; Home/End jump to the min/max clamp. Reuses the exact
+// ratio-clamp + apply path the pointer drag uses (applyPaneRects → positionDividers → refit).
+const SPLIT_KEY_STEP = 0.03; // ~3% per key press
+function onSplitResizeKey(e) {
+  const key = e.key;
+  const node = e.currentTarget._node;
+  const ws = activeWs ? workspaces[activeWs] : null;
+  if (!node || !ws || !ws.layout) return;
+  const horiz = node.dir === "v"; // col divider slides horizontally
+  const along = horiz ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+  if (!along.includes(key) && key !== "Home" && key !== "End") return;
+  e.preventDefault();
+  const splits = []; collectSplits(ws.layout, hostBox(), splits);
+  const rec = splits.find((r) => r.node === node);
+  if (!rec) return;
+  const len = (horiz ? rec.box.w : rec.box.h) - TILE_GAP;
+  if (len <= 0) return;
+  const minR = (horiz ? MIN_V : MIN_H) / len;
+  let r = node.ratio;
+  if (key === "Home") r = minR;
+  else if (key === "End") r = 1 - minR;
+  else r += (key === "ArrowRight" || key === "ArrowDown" ? 1 : -1) * SPLIT_KEY_STEP;
+  r = Math.max(minR, Math.min(1 - minR, r));
+  if (!Number.isFinite(r)) return;
+  node.ratio = r;
+  applyPaneRects(ws); positionDividers(ws); refitVisible(); persistLayout(ws);
+  e.currentTarget.setAttribute("aria-valuenow", String(Math.round(r * 100)));
 }
 // Migrate a single pane to another workspace (live reorg). The pane keeps its id + running PTY;
 // only the owning ws.paneIds + split layout change. harness/model travel via paneMetaById (id-
@@ -1583,6 +1620,20 @@ function renderRail(queue, all) {
     li.classList.add("pulse");
     li.addEventListener("animationend", () => li.classList.remove("pulse"), { once: true });
   }
+
+  // a11y: the amber pulse is silent to screen readers. When ≥1 row NEWLY needs a human,
+  // announce the current total via the SR-only polite live region (not #queue itself — the
+  // FLIP re-render churn would make it read the whole list every tick).
+  if (pulses.length) announceQueueNeeds(rows);
+}
+
+// SR-only "N agents need you" announcement — fired only on a needs edge (see renderRail).
+function announceQueueNeeds(rows) {
+  const el = document.getElementById("queue-sr-status");
+  if (!el) return;
+  const n = rows.filter((r) => r.needs_human).length;
+  if (n <= 0) return;
+  el.textContent = `${n} agent${n === 1 ? "" : "s"} need${n === 1 ? "s" : ""} you.`;
 }
 
 async function focusTop() {
@@ -3447,43 +3498,6 @@ async function reopenWorkspace(wsId) {
 // trigger. Re-entrant (a stack): opening dialog B over dialog A pushes a frame; closing B
 // restores focus into A. Escape stays with the existing global chain — this helper only
 // owns Tab and focus restore.
-const _focusTraps = []; // stack of { root, onKey, trigger }
-function _trapFocusables(card) {
-  return [...card.querySelectorAll(
-    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-  )].filter((el) => !el.disabled && el.getAttribute("aria-hidden") !== "true" && el.offsetParent !== null);
-}
-function trapModalFocus(root) {
-  if (!root || _focusTraps.some((t) => t.root === root)) return; // one trap per dialog
-  const card = root.querySelector(".modal-card") || root;
-  const trigger = (document.activeElement && document.activeElement !== document.body) ? document.activeElement : null;
-  const onKey = (e) => {
-    if (e.key !== "Tab") return;
-    const f = _trapFocusables(card);
-    if (!f.length) return;
-    const first = f[0], last = f[f.length - 1];
-    const a = document.activeElement;
-    if (e.shiftKey) {
-      if (a === first || !card.contains(a)) { e.preventDefault(); last.focus(); }
-    } else if (a === last || !card.contains(a)) { e.preventDefault(); first.focus(); }
-  };
-  root.addEventListener("keydown", onKey);
-  _focusTraps.push({ root, onKey, trigger });
-  // Initial focus: only when the card doesn't already hold it (dialogs that rAF-focus a
-  // specific field overwrite this a frame later — both paths end inside the card).
-  const f = _trapFocusables(card);
-  if (f.length && !card.contains(document.activeElement)) { try { f[0].focus(); } catch (_) {} }
-}
-function releaseModalFocus(root) {
-  for (let i = _focusTraps.length - 1; i >= 0; i--) {
-    if (_focusTraps[i].root !== root) continue;
-    const { onKey, trigger } = _focusTraps.splice(i, 1)[0];
-    root.removeEventListener("keydown", onKey);
-    if (trigger && document.contains(trigger)) { try { trigger.focus(); } catch (_) {} }
-    return;
-  }
-}
-
 // ---- new-workspace / add-agent modal ----
 const modal = document.getElementById("modal");
 let selectedCount = 1;
@@ -3572,20 +3586,6 @@ function rememberFolder(f) {
   rec.unshift(f);
   localStorage.setItem("at_recent_folders", JSON.stringify(rec.slice(0, 6)));
 }
-function renderRecents() {
-  const box = document.getElementById("f-recents");
-  box.replaceChildren();
-  for (const f of getRecents()) {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "recent-chip";
-    chip.textContent = f;
-    chip.title = f;
-    chip.onclick = () => { document.getElementById("f-repo").value = f; };
-    box.appendChild(chip);
-  }
-}
-
 // (openModal — the modal's old "create" mode — was deleted 2026-07: the create flow moved
 // wholly to the layout wizard (launchWizard) and openModal had zero call sites left. #modal
 // now opens ONLY via openAddAgent below, so submitModal is add-mode-only.)
@@ -5644,10 +5644,15 @@ function dlHudEl() {
     h = document.createElement("div");
     h.id = "dl-hud";
     h.className = "dl-hud hidden";
+    // a11y: the HUD is the only live sign a detached run is alive — announce its phase
+    // changes politely; the stall/stuck warning flips to assertive below (in pollDelegateHud).
+    h.setAttribute("role", "status");
+    h.setAttribute("aria-live", "polite");
     document.body.appendChild(h);
   }
   return h;
 }
+let _dlHudWasActive = false; // active→hidden edge → announce completion (the run finishes silently otherwise)
 function fmtElapsed(ms) {
   const s = Math.max(0, Math.floor((ms || 0) / 1000));
   const m = Math.floor(s / 60);
@@ -5662,6 +5667,10 @@ async function pollDelegateHud() {
     const stale = !!a.stale;
     h.classList.remove("hidden");
     h.classList.toggle("stale", stale);
+    // a stuck run is urgent — bump the live region to assertive so SRs interrupt; a
+    // healthy phase update stays polite.
+    h.setAttribute("aria-live", stale ? "assertive" : "polite");
+    _dlHudWasActive = true;
     h.replaceChildren(); // clear (all content below is set via textContent / createElement — no HTML injection)
     const bar = document.createElement("div"); bar.className = "dl-hud-bar";
     const fill = document.createElement("div"); fill.className = "dl-hud-fill"; bar.appendChild(fill);
@@ -5682,6 +5691,8 @@ async function pollDelegateHud() {
   } else {
     h.classList.add("hidden");
     h.classList.remove("stale");
+    // active→hidden edge: the run just finished. It was silent before — announce it once.
+    if (_dlHudWasActive) { _dlHudWasActive = false; showToast("Background run finished."); }
   }
   clearTimeout(_dlHudTimer);
   _dlHudTimer = setTimeout(pollDelegateHud, a ? 1200 : 4000);
@@ -6096,7 +6107,23 @@ async function assembleAndDispatchVerify() {
   for (const r of sent) { if (r.ok) verifyIds.push(r.id); else deadPanes.add(r.id); }
   // the manifest + monitor must now include BOTH waves so synthesis fans in every report.
   const allIds = bridgeCodePaneIds.concat(verifyIds);
-  invoke("bridge_write_manifest", { dir, panes: allIds }).catch(() => {});
+  // LOAD-BEARING await (was a swallowed fire-and-forget): bridge_synthesize reads this
+  // manifest, so a silently-failed rewrite leaves it listing ONLY the code panes → the
+  // reviewer/security reports are dropped from the PRD without a trace. Mirror the wave-1
+  // hardened write (~main.js dispatch): on failure toast LOUDLY and abort the fan-in run
+  // (verify agents already got their tasks — they keep working; there's just no monitorable
+  // run to synthesize, so the operator re-dispatches or reads panes directly).
+  try {
+    await invoke("bridge_write_manifest", { dir, panes: allIds });
+  } catch (e) {
+    showToast("Bridge verify-wave manifest write FAILED — fan-in aborted (verify agents did get their tasks): " + String(e));
+    bridgeRunDir = null;
+    try { localStorage.removeItem(LS_KEYS.bridgeRun); } catch (_) {}
+    bridgeVerifyPending = [];
+    if (note) note.textContent = "Verify-wave manifest write failed — fan-in aborted. Read the verify panes directly, or re-run.";
+    bridgeAssembling = false;
+    return;
+  }
   bridgePaneIds = allIds;
   bridgeVerifyPending = [];
   bridgeReadyPrev = {};
@@ -6203,7 +6230,7 @@ async function pollBridgeReady() {
               sendTaskSubmit(
                 r.id,
                 `REMINDER: write your COMPLETE report as Markdown to this EXACT path NOW (create parent dirs; overwrite; end with a "## BOUNDARIES" section): ${bridgeRunDir}/${r.id}.md — write it with whatever you have so far; if you already finished, write that same report to that exact path.`
-              );
+              ).catch(() => {}); // fire-and-forget nudge — a dead/closed pane reject must not throw out of the poll tick
               setPaneState(r.id, "nudged — write the report…");
             } else if (Date.now() - bridgeNudged[r.id] > BRIDGE_QUIET_MS) {
               // 2026-06-22: a LIVE pane is NEVER auto-abandoned into synthesis. The verify-wave
@@ -6226,7 +6253,24 @@ async function pollBridgeReady() {
       for (const r of rows) bridgeReadyPrev[r.id] = r.bytes;
       const autoGaveUp = bridgeAutoFails >= 3;
       const stuck = Date.now() - bridgeDispatchedAt > BRIDGE_STUCK_MS;
+      const allDead = rows.length > 0 && rows.every((r) => r.dead);
       const note = document.getElementById("br-note");
+      // WEDGE GUARD: every dispatched pane died with ZERO output. Dead panes settle without a
+      // report, so allSettled is true but anyOutput is false — neither the synth branch (needs
+      // anyOutput) nor the manual escape (gated on stuck && anyOutput) can ever fire, and the
+      // run sits "running" forever. Terminate it: error toast + reset the phase (not wedged).
+      if (allSettled && !anyOutput && allDead) {
+        if (note) note.textContent = `All ${total} pane(s) died with no output — run aborted.`;
+        showToast(`Orchestrate aborted — all ${total} pane(s) died before producing any output.`);
+        announcePaneOnce("__all", "dead", `All agents died with no output — the run was aborted.`);
+        bridgeRunDir = null;
+        try { localStorage.removeItem(LS_KEYS.bridgeRun); } catch (_) {}
+        bridgePaneIds = [];
+        bridgeVerifyPending = [];
+        if (bridgePhase === "running" || bridgePhase === "ready") setBridgePhase("preview"); // plan intact — allow a re-dispatch
+        setTimeout(pollBridgeReady, 2500); // keep the perpetual poll alive for a future run (this one is inert now)
+        return;
+      }
       // 07-04 two-wave: when the CODE wave has settled and we have not yet dispatched the
       // VERIFY wave, assemble the integration tree + dispatch verify INSTEAD of synthesizing.
       // The verify panes then write their own reports and the NEXT settle (all panes done)
@@ -9101,8 +9145,6 @@ const gridBtnEl = document.getElementById("grid-btn");
 if (gridBtnEl) gridBtnEl.onclick = () => toggleGrid();
 const broadcastBtnEl = document.getElementById("broadcast-btn");
 if (broadcastBtnEl) broadcastBtnEl.onclick = () => toggleBroadcast();
-const colsSelEl = document.getElementById("cols-sel");
-if (colsSelEl) colsSelEl.onchange = () => { gridCols = parseInt(colsSelEl.value, 10) || 0; relayout(); };
 
 // WORKSPACES section header: + New (modal) and a collapse caret.
 const wsQuickBtnEl = document.getElementById("ws-quick-btn");
@@ -9140,6 +9182,7 @@ const moreMenuEl = document.getElementById("topbar-more-menu");
 function closeTopbarMore() {
   if (!moreMenuEl) return;
   moreMenuEl.classList.add("hidden");
+  if (moreBtnEl) moreBtnEl.setAttribute("aria-expanded", "false");
   document.removeEventListener("mousedown", onTopbarMoreOutside, true);
   document.removeEventListener("keydown", onTopbarMoreKey, true);
 }
@@ -9155,6 +9198,7 @@ if (moreBtnEl && moreMenuEl) {
     // like the pane kebab (openPaneMenu appends to body for the same reason).
     if (moreMenuEl.parentElement !== document.body) document.body.appendChild(moreMenuEl);
     moreMenuEl.classList.remove("hidden");
+    moreBtnEl.setAttribute("aria-expanded", "true");
     const r = moreBtnEl.getBoundingClientRect();
     const mw = moreMenuEl.offsetWidth || 230;
     let left = Math.min(r.right - mw, window.innerWidth - mw - 8);

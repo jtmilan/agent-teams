@@ -87,6 +87,15 @@
   letter-spacing: 0.005em;
 }
 
+/* a11y: visually-hidden but exposed to assistive tech (SR-only live regions etc.). */
+.sr-only {
+  position: absolute !important;
+  width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0);
+  white-space: nowrap; border: 0;
+}
+
 /* ============================================================
    THEMEABLE SKINS — html[data-skin="<name>"] token overrides.
    The whole app keys off the :root custom properties above, so
@@ -155,7 +164,9 @@ html[data-skin="aurora"] #terminal > * { position: relative; z-index: 1; }
 html[data-skin="atelier"] {
   --bg:#f6f4ee; --panel:#ffffff; --elevated:#fbfaf6; --overlay:#f1eee5;
   --line:#e6e1d6; --line-strong:#d6d0c2; --hairline-hi:#efece3;
-  --fg:#1c1a16; --fg-secondary:#6b665c; --muted:#9a9488; --disabled:#b7b1a4;
+  /* --muted darkened #9a9488→#706a5f: the old taupe was ~2.7:1 on --bg (#f6f4ee) — fails
+     WCAG AA; #706a5f clears ~4.9:1 while staying in the warm-taupe hue family. */
+  --fg:#1c1a16; --fg-secondary:#6b665c; --muted:#706a5f; --disabled:#b7b1a4;
   --display:#000000;
 
   --accent:#c8551f; --accent-hover:#e0641f; --accent-strong:#a8430f; --on-accent:#ffffff;
@@ -195,7 +206,9 @@ html[data-skin="atelier"] body {
 html[data-skin="phosphor"] {
   --bg:#050705; --panel:#070b08; --elevated:#0b110d; --overlay:#101a13;
   --line:#143a23; --line-strong:#1d5232; --hairline-hi:#1a4a2c;
-  --fg:#8fdcb0; --fg-secondary:#6fb88c; --muted:#4f6b58; --disabled:#385041;
+  /* --muted lightened #4f6b58→#5f8b6d: the old green was ~3.4:1 on --bg (#050705) — fails
+     WCAG AA; #5f8b6d clears ~5.2:1 while staying in the CRT-green hue family. */
+  --fg:#8fdcb0; --fg-secondary:#6fb88c; --muted:#5f8b6d; --disabled:#385041;
   --display:#d6ffe9;
 
   --accent:#33ff99; --accent-hover:#5bffae; --accent-strong:#16e07d; --on-accent:#021008;
@@ -236,7 +249,9 @@ html[data-skin="phosphor"] body::after {
 html[data-skin="precision"] {
   --bg:#08090c; --panel:#0c0e13; --elevated:#13161d; --overlay:#191d26;
   --line:#1c2029; --line-strong:#2a2f3a; --hairline-hi:#2a2f3a;
-  --fg:#e6e8ec; --fg-secondary:#9aa0ab; --muted:#636a76; --disabled:#474d58;
+  /* --muted lightened #636a76→#7c8290: the old blue-grey was ~3.6:1 on --bg (#08090c) —
+     fails WCAG AA; #7c8290 clears ~5.2:1 while staying in the cool blue-grey hue family. */
+  --fg:#e6e8ec; --fg-secondary:#9aa0ab; --muted:#7c8290; --disabled:#474d58;
   --display:#ffffff;
 
   --accent:#7c6cff; --accent-hover:#9385ff; --accent-strong:#6a58f5; --on-accent:#ffffff;
@@ -538,8 +553,14 @@ html[data-skin="liquid-glass"] .modal-card textarea {
 }
 html[data-skin="liquid-glass"] .modal-card input:focus,
 html[data-skin="liquid-glass"] .modal-card select:focus,
-html[data-skin="liquid-glass"] .modal-card textarea:focus {
+html[data-skin="liquid-glass"] .modal-card textarea:focus,
+html[data-skin="liquid-glass"] #bc-input:focus {
+  /* a11y: a border-color-only focus washes out over translucent glass. Add a 2px accent
+     ring backed by a dark contrasting offset ring so focus reads regardless of the bright
+     blurred backdrop behind the field (never relies on the glass surface). */
   border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 4px rgba(0, 0, 0, 0.6);
+  outline: none;
 }
 
 /* ---- Board overlay — overlay tier (covers the terminal, near-opaque tint). ---- */
@@ -722,6 +743,12 @@ html[data-skin="liquid-glass"] .dl-hud:hover {
 html[data-skin="liquid-glass"] :where(button, select, input, textarea, [tabindex], [role="button"]):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+/* a11y: back the accent outline with a dark ring in the offset gap so it never blends into
+   a bright blurred backdrop. Scoped to form controls (NOT [tabindex]) so focusable glass
+   floaters keep their own depth box-shadow. */
+html[data-skin="liquid-glass"] :where(button, select, input, textarea, [role="button"]):focus-visible {
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.6);
 }
 
 /* --- optional soft glow on live pane-state ticks ----------------------------

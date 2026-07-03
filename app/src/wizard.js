@@ -13,6 +13,7 @@
 
 import * as core from "./wizard-core.js";
 import { listPresets, savePreset, deletePreset, getPreset, KNOWN_HARNESSES, KNOWN_ROLES } from "./presets.js";
+import { trapModalFocus, releaseModalFocus } from "./focus-trap-core.js";
 
 // Compact per-pane role labels (the wire id is on dataset.role; the full name is the
 // button title). Keeps the 5-option role segment readable beside the harness segment.
@@ -50,11 +51,12 @@ export function openWizard(opts = {}) {
   setError("");
   render();
   $("wizard").classList.remove("hidden");
+  trapModalFocus($("wizard")); // a11y: same focus-trap contract as the app's other 9 dialogs
   // focus the folder field after the open animation settles
   requestAnimationFrame(() => { const f = $("wiz-folder"); if (f) f.focus(); });
 }
 
-export function closeWizard() { $("wizard").classList.add("hidden"); }
+export function closeWizard() { $("wizard").classList.add("hidden"); releaseModalFocus($("wizard")); }
 
 function setError(msg) { const e = $("wiz-error"); if (e) e.textContent = msg || ""; }
 
