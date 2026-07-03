@@ -150,7 +150,7 @@ fn genesis_owner(log: &[Transition], task_id: &str) -> Option<String> {
         .find(|t| t.task_id == task_id && t.from.is_none())
         .and_then(|t| match &t.by {
             Actor::Pane { workspace_id } => Some(workspace_id.clone()),
-            Actor::Operator => None,
+            Actor::Operator | Actor::Unknown => None,
         })
 }
 

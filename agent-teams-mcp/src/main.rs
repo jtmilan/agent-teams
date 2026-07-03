@@ -282,6 +282,11 @@ team_orchestrate, team_broadcast, team_handoff) require BOTH the app running AND
 allow_mutations=true in mcp-config.json (a sibling of the state dir); they are absent by default. \
 team_send_input has its OWN NARROW gate: send_input_enabled=true (decoupled from allow_mutations; \
 armed via the app's Settings toggle). \
+COORDINATOR-ONLY: on TOP of those config gates, EVERY mutating op also requires that the CALLING \
+pane resolve to a Coordinator role — the app derives the caller from the connected peer's pid via \
+LOCAL_PEERPID ancestry (not agent-forgeable) and refuses any non-Coordinator pane with FORBIDDEN. \
+So a mutation needs the config gate AND a Coordinator caller; a plain worker pane cannot broadcast, \
+delegate, focus, or send-input even with allow_mutations on. \
 Model A: this server NEVER auto-approves an agent's pending prompt — it only delivers the operator's \
 text, verbatim, one line.\n\n\
 NAMING: native names only. There are NO BridgeMCP-style compat aliases (e.g. no list_agents) — a \
@@ -313,6 +318,8 @@ impl TeamServer {
             the app appends the single trailing newline). Requires the app running \
             AND send_input_enabled=true in mcp-config.json (its OWN narrow gate, \
             DECOUPLED from allow_mutations; armed via the app's Settings toggle). \
+            The calling pane must ALSO be a Coordinator (the app resolves the caller \
+            role via peer-pid ancestry) — a non-Coordinator pane is refused FORBIDDEN. \
             Returns a structured error on a dead pane (DEAD_PANE), unknown id \
             (UNKNOWN_WORKSPACE), gate-off (SEND_INPUT_DISABLED), or app-down \
             (APP_NOT_RUNNING). NEVER auto-approves an agent's pending prompt — it \
@@ -332,7 +339,9 @@ impl TeamServer {
     #[tool(
         name = "team_focus_workspace",
         description = "Raise the Agent Teams app and focus a workspace by id. \
-            Requires the app running AND allow_mutations=true in mcp-config.json. \
+            Requires the app running AND allow_mutations=true in mcp-config.json, \
+            and the calling pane must be a Coordinator (peer-pid ancestry gate) — a \
+            non-Coordinator pane is refused FORBIDDEN. \
             Returns UNKNOWN_WORKSPACE for an unknown id, APP_NOT_RUNNING if the app \
             is down."
     )]
@@ -362,7 +371,9 @@ impl TeamServer {
             task (each pane writes <run_dir>/<id>.md ending '## BOUNDARIES'), returning \
             {run_dir, sent, skipped}. Pass that run_dir to team_synthesize to fan the \
             reports into one final.md — the full orchestrate->synthesize loop, no GUI. \
-            Requires the app running AND allow_mutations=true. Uses the same single \
+            Requires the app running AND allow_mutations=true, and the calling pane \
+            must be a Coordinator (peer-pid ancestry gate) — a non-Coordinator pane is \
+            refused FORBIDDEN. Uses the same single \
             in-app synthesizer as the Bridge (no second copy); a synthesis failure \
             dispatches nothing. NEVER auto-approves a pane's pending prompt."
     )]
@@ -382,7 +393,9 @@ impl TeamServer {
         description = "Context Router: send one line of text to EVERY live pane \
             through the same gate as team_send_input (is_alive, one line + newline). \
             Returns {sent:[ids], skipped:[dead ids]} — dead panes are reported, never \
-            silently dropped. Requires the app running AND allow_mutations=true. \
+            silently dropped. Requires the app running AND allow_mutations=true, and \
+            the calling pane must be a Coordinator (peer-pid ancestry gate) — a \
+            non-Coordinator pane is refused FORBIDDEN. \
             Model A: delivers the operator's text verbatim — NEVER auto-answers a \
             pending approval."
     )]
@@ -399,7 +412,9 @@ impl TeamServer {
         description = "Context Router: relay ONE single-line handoff message \
             (provenance 'from' + your instruction) to pane 'to' through the gate — \
             one hop, no multi-turn loop. Requires the app running AND \
-            allow_mutations=true. Returns DEAD_PANE / UNKNOWN_WORKSPACE / \
+            allow_mutations=true, and the calling pane must be a Coordinator (peer-pid \
+            ancestry gate) — a non-Coordinator pane is refused FORBIDDEN. Returns \
+            DEAD_PANE / UNKNOWN_WORKSPACE / \
             APP_NOT_RUNNING on failure."
     )]
     async fn team_handoff(
@@ -425,7 +440,9 @@ impl TeamServer {
             Bridge (no second copy). ADVISORY: no git ground-truth / authoritative test \
             is run over the socket, so every claim is marked [CLAIMED] — read final.md as \
             a consolidation, not a verified result. Requires the app running AND \
-            allow_mutations=true. Errors BAD_REQUEST if the dir has no manifest or no \
+            allow_mutations=true, and the calling pane must be a Coordinator (peer-pid \
+            ancestry gate) — a non-Coordinator pane is refused FORBIDDEN. Errors \
+            BAD_REQUEST if the dir has no manifest or no \
             reports written yet, APP_NOT_RUNNING if the app is down."
     )]
     async fn team_synthesize(
@@ -456,7 +473,9 @@ impl TeamServer {
             (default 3) is clamped to the fairness budget (cap-1, a human slot is \
             always reserved). `depth` (default 1) >1 is rejected — no recursion in the \
             MVP. Requires the app running AND allow_mutations=true AND \
-            autonomy_ceiling>=1 in mcp-config.json. Returns {run_id,workers} on accept; \
+            autonomy_ceiling>=1 in mcp-config.json, and the calling pane must be a \
+            Coordinator (peer-pid ancestry gate) — a non-Coordinator pane is refused \
+            FORBIDDEN. Returns {run_id,workers} on accept; \
             AUTONOMY_DISABLED / DEPTH_EXCEEDED / UNKNOWN_WORKSPACE / MUTATIONS_DISABLED \
             / APP_NOT_RUNNING on refusal. The work result arrives in your pane, not \
             this reply."

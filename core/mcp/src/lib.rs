@@ -1203,6 +1203,40 @@ pub fn read_mcp_config(state_root: &Path) -> McpConfig {
         .unwrap_or_default()
 }
 
+/// Read + parse the MCP config for a **read-modify-write** writer, distinguishing
+/// "absent" from "present-but-corrupt".
+///
+/// - file ABSENT (or `state_root` has no config path) ⇒ `Ok(McpConfig::default())`
+///   (a first write legitimately creates the file);
+/// - file PRESENT and valid ⇒ `Ok(parsed)` (including the `extra` unknown-key
+///   carry-through, so the RMW re-emits sibling writers' keys);
+/// - file PRESENT but unreadable or unparseable ⇒ `Err(msg)`.
+///
+/// # Why a checked variant exists alongside [`read_mcp_config`]
+/// The infallible [`read_mcp_config`] fails CLOSED (malformed ⇒ locked-down default)
+/// — correct for the hot READ/authorization path, where a corrupt file must never
+/// fail *open*. But an RMW WRITER (a Settings toggle) that starts from that default
+/// would then serialize it back and **overwrite the corrupt file**, ERASING whatever
+/// gates + unknown sibling keys it actually held. A writer must instead REFUSE on a
+/// malformed file rather than clobber it. This variant surfaces that error so the
+/// caller can abort the write and preserve the on-disk bytes.
+pub fn read_mcp_config_checked(state_root: &Path) -> Result<McpConfig, String> {
+    let Some(path) = mcp_config_path(state_root) else {
+        return Ok(McpConfig::default());
+    };
+    match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(McpConfig::default()),
+        Err(e) => Err(format!("cannot read MCP config {}: {e}", path.display())),
+        Ok(body) => serde_json::from_str::<McpConfig>(&body).map_err(|e| {
+            format!(
+                "MCP config {} is malformed ({e}); refusing to overwrite it and wipe existing \
+                 gates/keys",
+                path.display()
+            )
+        }),
+    }
+}
+
 // ─────────────── loopback-HTTP transport guards (DRAFT — security review) ───────
 //
 // Pure, dep-free validators for the OPT-IN loopback-HTTP transport. On the Unix
@@ -2182,6 +2216,41 @@ mod tests {
         // Malformed ⇒ STILL the locked-down default (never fail open).
         fs::write(&p, "{ not json").unwrap();
         assert!(!read_mcp_config(s.path()).daemon_spawn_enabled);
+    }
+
+    #[test]
+    fn read_mcp_config_checked_distinguishes_absent_valid_and_malformed() {
+        let s = Scratch::new("checked-read");
+        let p = mcp_config_path(s.path()).unwrap();
+
+        // ABSENT ⇒ Ok(default) (a first RMW write legitimately creates the file).
+        assert!(!p.exists());
+        let absent = read_mcp_config_checked(s.path()).expect("absent must be Ok(default)");
+        assert_eq!(absent, McpConfig::default());
+
+        // VALID ⇒ Ok(parsed), including unknown sibling keys carried in `extra`.
+        fs::write(
+            &p,
+            r#"{"allow_mutations":true,"insforge_dashboard":{"port":9000}}"#,
+        )
+        .unwrap();
+        let valid = read_mcp_config_checked(s.path()).expect("valid must parse");
+        assert!(valid.allow_mutations, "typed gate parsed");
+        assert!(
+            valid.extra.contains_key("insforge_dashboard"),
+            "an unknown sibling key is carried through so an RMW re-emits it"
+        );
+
+        // MALFORMED ⇒ Err (so an RMW writer REFUSES to overwrite and wipe gates/keys).
+        fs::write(&p, "{ not json").unwrap();
+        let err = read_mcp_config_checked(s.path())
+            .expect_err("malformed must be Err, not a silent default");
+        assert!(
+            err.contains("malformed"),
+            "error explains the refusal: {err}"
+        );
+        // The infallible reader still fails CLOSED on the same bytes (hot path unchanged).
+        assert!(!read_mcp_config(s.path()).allow_mutations);
     }
 
     #[test]

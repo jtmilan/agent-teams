@@ -146,18 +146,47 @@ pub(crate) fn add_worktree(selected: &Path, id: &str) -> std::io::Result<Worktre
     })
 }
 
-/// Remove a worktree and its `agent-teams/<id>` branch (best-effort).
+/// Remove a worktree and its `agent-teams/<id>` branch.
+///
+/// # Why the status is checked (data-loss / orphan-leak fix)
+/// The old body called `.output()?` but NEVER inspected `status.success()`, so a git
+/// that *refused* to remove the worktree (it is `git worktree lock`ed, its dir is a
+/// live process cwd, an admin record is wedged, …) still returned `Ok(())`. The
+/// callers (`sweep_manifest`, `RunContext::drop`) treat `Ok` as "reclaimed" and then
+/// delete the manifest/registry line — so a worktree git could NOT remove is FORGOTTEN
+/// forever (leaked disk + a dangling `agent-teams/<id>` branch, with no record left to
+/// reclaim it later).
+///
+/// Now: force-remove, and on failure `git worktree prune` (clears stale admin records
+/// for dirs that are already gone) then retry once. Only if the worktree PATH still
+/// exists after that do we return a real `Err`, so the caller can KEEP its tracking
+/// record and retry on a later sweep. We deliberately do NOT escalate to a double
+/// `--force` (which would blow past a deliberate `git worktree lock`); a genuinely
+/// held worktree is preserved-and-reported, not nuked. Branch deletion is best-effort
+/// (an orphan branch ref is a trivial leak next to a live worktree, and the branch may
+/// be checked out elsewhere or already gone).
 pub(crate) fn remove_worktree(repo: &Path, id: &str, path: &Path) -> std::io::Result<()> {
     let branch = format!("agent-teams/{id}");
-    std::process::Command::new("git")
-        .current_dir(repo)
-        .args(["worktree", "remove", "--force"])
-        .arg(path)
-        .output()?;
-    std::process::Command::new("git")
-        .current_dir(repo)
-        .args(["branch", "-D", &branch])
-        .output()?;
+    let path_str = path.to_string_lossy().to_string();
+
+    let first = git_out(repo, &["worktree", "remove", "--force", &path_str])?;
+    if !first.status.success() {
+        // Stale admin record for an already-deleted dir → prune reconciles it. Then
+        // retry the forced removal once.
+        let _ = git_out(repo, &["worktree", "prune"]);
+        let retry = git_out(repo, &["worktree", "remove", "--force", &path_str])?;
+        if !retry.status.success() && path.exists() {
+            // Genuinely un-removable (locked / held): report so the caller keeps the record.
+            return Err(io_err(format!(
+                "git worktree remove --force failed for {} (kept for later reclaim): {} | {}",
+                path.display(),
+                String::from_utf8_lossy(&first.stderr).trim(),
+                String::from_utf8_lossy(&retry.stderr).trim(),
+            )));
+        }
+    }
+    // Best-effort branch cleanup (never fatal to the worktree reclaim).
+    let _ = git_out(repo, &["branch", "-D", &branch]);
     Ok(())
 }
 
@@ -268,6 +297,66 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&st.stdout).trim().is_empty(),
             "pristine after reuse"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// R3 orphan-leak fix: a worktree git genuinely REFUSES to remove (here: a
+    /// `git worktree lock`, which a single `--force` cannot override) must return
+    /// `Err` — NOT a silent `Ok` that would let the caller delete the reclaim record
+    /// and leak the worktree forever. After the failed removal the worktree must
+    /// still exist (its record is preserved for a later sweep).
+    #[test]
+    fn locked_worktree_removal_returns_err_not_silent_ok() {
+        let repo = temp_repo("locked");
+        let wt = add_worktree(&repo, "wlock").expect("add");
+        // Lock it: a single `git worktree remove --force` refuses a locked worktree.
+        let lock = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["worktree", "lock"])
+            .arg(&wt.root)
+            .output()
+            .unwrap();
+        assert!(lock.status.success(), "git worktree lock must succeed");
+
+        let err = remove_worktree(&wt.git_root, "wlock", &wt.root)
+            .expect_err("a locked worktree must NOT return silent Ok");
+        assert!(
+            err.to_string().contains("kept for later reclaim"),
+            "error explains the record is preserved: {err}"
+        );
+        assert!(
+            wt.root.exists(),
+            "the un-removable worktree must still be on disk (record kept)"
+        );
+
+        // Cleanup: unlock + force-remove for a tidy temp dir.
+        let _ = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["worktree", "unlock"])
+            .arg(&wt.root)
+            .output();
+        let _ = remove_worktree(&wt.git_root, "wlock", &wt.root);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// The happy path still works AND now returns a meaningful `Ok`: a normal
+    /// worktree is removed, its dir gone, and the branch deleted.
+    #[test]
+    fn normal_worktree_removal_succeeds_and_cleans_branch() {
+        let repo = temp_repo("normalrm");
+        let wt = add_worktree(&repo, "wnorm").expect("add");
+        assert!(wt.root.exists());
+        remove_worktree(&wt.git_root, "wnorm", &wt.root).expect("normal removal must succeed");
+        assert!(!wt.root.exists(), "worktree dir removed");
+        let branches = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["branch", "--list", "agent-teams/wnorm"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+            "the agent-teams/<id> branch was deleted"
         );
         let _ = std::fs::remove_dir_all(&repo);
     }
