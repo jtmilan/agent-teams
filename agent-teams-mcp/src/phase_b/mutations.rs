@@ -69,8 +69,11 @@ pub enum MutationError {
     AppNotRunning,
     /// The app replied with a non-`OK` [`super::socket::SocketResponse`] (e.g.
     /// `DEAD_PANE` from the D30 gate, `UNKNOWN_WORKSPACE`, `FORBIDDEN`,
-    /// `MUTATIONS_DISABLED`) — carries the code string.
-    Rejected(String),
+    /// `MUTATIONS_DISABLED`) — carries the code AND the app's `detail` string. The
+    /// detail is load-bearing: one code (FORBIDDEN) covers several distinct refusals
+    /// (euid, coordinator-only, trusted-repo, read admission) — discarding it made the
+    /// sidecar INVENT a cause and mislead the calling brain.
+    Rejected { code: String, detail: String },
     /// Still unimplemented (scaffold) — mirrors [`PhaseBError::Incomplete`].
     Incomplete(&'static str),
 }
@@ -93,7 +96,7 @@ pub fn map_reply(reply: Result<socket::SocketResponse, PhaseBError>) -> Result<M
         // Any dial failure means we could not reach the live app.
         Err(_) => Err(MutationError::AppNotRunning),
         Ok(resp) if resp.ok => Ok(MutationAck { ok: true, detail: resp.detail }),
-        Ok(resp) => Err(MutationError::Rejected(resp.code)),
+        Ok(resp) => Err(MutationError::Rejected { code: resp.code, detail: resp.detail }),
     }
 }
 
@@ -124,22 +127,31 @@ pub fn mutation_error_message(e: &MutationError) -> String {
         MutationError::AppNotRunning => format!(
             "{APP_NOT_RUNNING}: the Agent Teams app is not running (mutations require the live app; reads still work)"
         ),
-        MutationError::Rejected(code) if code == response_code::DEAD_PANE => {
+        // The app's own `detail` is authoritative — relay it VERBATIM (one code covers
+        // several distinct refusals; inventing a cause here misled the calling brain,
+        // e.g. a trusted-repo refusal surfaced as a bogus "same-user check" failure).
+        MutationError::Rejected { code, detail } if !detail.trim().is_empty() => {
+            format!("{code}: {detail}")
+        }
+        // Empty-detail fallbacks (older apps / codes whose reply carries no detail):
+        MutationError::Rejected { code, .. } if code == response_code::DEAD_PANE => {
             "DEAD_PANE: the target workspace PTY is no longer alive (write rejected, not dropped)".to_string()
         }
-        MutationError::Rejected(code) if code == response_code::UNKNOWN_WORKSPACE => {
+        MutationError::Rejected { code, .. } if code == response_code::UNKNOWN_WORKSPACE => {
             "UNKNOWN_WORKSPACE: no such workspace id in the live set".to_string()
         }
-        MutationError::Rejected(code) if code == response_code::MUTATIONS_DISABLED => {
+        MutationError::Rejected { code, .. } if code == response_code::MUTATIONS_DISABLED => {
             "MUTATIONS_DISABLED: mutations are off in mcp-config.json (allow_mutations=false)".to_string()
         }
-        MutationError::Rejected(code) if code == response_code::FORBIDDEN => {
-            "FORBIDDEN: caller failed the same-user (euid) check".to_string()
+        MutationError::Rejected { code, .. } if code == response_code::FORBIDDEN => {
+            "FORBIDDEN: the app refused this caller/op (no detail supplied — could be the \
+             same-user gate, coordinator-only, the external pid-pin, or the trusted-repos \
+             allowlist)".to_string()
         }
-        MutationError::Rejected(code) if code == response_code::DELEGATION_IN_FLIGHT => {
+        MutationError::Rejected { code, .. } if code == response_code::DELEGATION_IN_FLIGHT => {
             "DELEGATION_IN_FLIGHT: a delegation is already running (one at a time) — wait for its write-back".to_string()
         }
-        MutationError::Rejected(code) => format!("rejected by the app: {code}"),
+        MutationError::Rejected { code, .. } => format!("rejected by the app: {code}"),
         MutationError::Incomplete(s) => (*s).to_string(),
     }
 }
@@ -400,7 +412,7 @@ pub fn map_router_reply(
     match reply {
         Err(_) => Err(MutationError::AppNotRunning),
         Ok(resp) if resp.ok => Ok(RouterAck { ok: true, detail: resp.detail, data: resp.data }),
-        Ok(resp) => Err(MutationError::Rejected(resp.code)),
+        Ok(resp) => Err(MutationError::Rejected { code: resp.code, detail: resp.detail }),
     }
 }
 
@@ -655,10 +667,14 @@ mod tests {
             map_reply(Ok(SocketResponse::ok("sent"))),
             Ok(MutationAck { ok: true, detail: "sent".into() })
         );
-        // ok:false (D30 dead-pane gate) ⇒ Rejected, NOT a silent vanish (AC-2)
+        // ok:false (D30 dead-pane gate) ⇒ Rejected, NOT a silent vanish (AC-2);
+        // the app's detail rides along.
         assert_eq!(
             map_reply(Ok(SocketResponse::err(response_code::DEAD_PANE, "dead"))),
-            Err(MutationError::Rejected(response_code::DEAD_PANE.to_string()))
+            Err(MutationError::Rejected {
+                code: response_code::DEAD_PANE.to_string(),
+                detail: "dead".to_string(),
+            })
         );
         // transport failure ⇒ AppNotRunning (AC-3)
         assert_eq!(
@@ -671,9 +687,10 @@ mod tests {
     fn error_messages_are_structured_and_secret_free() {
         let m = mutation_error_message(&MutationError::AppNotRunning);
         assert!(m.starts_with(APP_NOT_RUNNING));
-        let m = mutation_error_message(&MutationError::Rejected(
-            response_code::MUTATIONS_DISABLED.to_string(),
-        ));
+        let m = mutation_error_message(&MutationError::Rejected {
+            code: response_code::MUTATIONS_DISABLED.to_string(),
+            detail: String::new(),
+        });
         assert!(m.contains("MUTATIONS_DISABLED"));
     }
 
@@ -684,13 +701,28 @@ mod tests {
         // "rejected by the app: {code}" fallback never contains — so an arm
         // reorder/drop or a constant drift that fell through to the generic arm
         // is caught (the existing test only checks AppNotRunning + MUTATIONS_DISABLED).
+        fn rej(code: &str, detail: &str) -> MutationError {
+            MutationError::Rejected { code: code.to_string(), detail: detail.to_string() }
+        }
         assert!(mutation_error_message(&AppNotRunning).contains("not running"));
-        assert!(mutation_error_message(&Rejected(response_code::DEAD_PANE.to_string())).contains("no longer alive"));
-        assert!(mutation_error_message(&Rejected(response_code::UNKNOWN_WORKSPACE.to_string())).contains("no such workspace"));
-        assert!(mutation_error_message(&Rejected(response_code::MUTATIONS_DISABLED.to_string())).contains("mutations are off"));
-        assert!(mutation_error_message(&Rejected(response_code::FORBIDDEN.to_string())).contains("euid"));
+        // The app's detail is AUTHORITATIVE — relayed verbatim, whatever the code.
+        // (Regression: a trusted-repo FORBIDDEN used to surface as a bogus
+        // "same-user check" — the brain relayed the invented cause to the operator.)
+        let m = mutation_error_message(&rej(
+            response_code::FORBIDDEN,
+            "external spawn: repo is not in the trusted-repos allowlist (trust it in Agent Teams first)",
+        ));
+        assert!(m.contains("trusted-repos allowlist") && m.contains("FORBIDDEN"), "{m}");
+        assert!(!m.contains("euid"), "must NOT invent a same-user cause: {m}");
+        // Empty-detail fallbacks keep the canned, code-specific texts.
+        assert!(mutation_error_message(&rej(response_code::DEAD_PANE, "")).contains("no longer alive"));
+        assert!(mutation_error_message(&rej(response_code::UNKNOWN_WORKSPACE, "")).contains("no such workspace"));
+        assert!(mutation_error_message(&rej(response_code::MUTATIONS_DISABLED, "")).contains("mutations are off"));
+        // FORBIDDEN with no detail: honest ambiguity — names the candidate gates, asserts none.
+        let f = mutation_error_message(&rej(response_code::FORBIDDEN, ""));
+        assert!(f.contains("no detail") && f.contains("trusted-repos"), "{f}");
         // an UNRECOGNIZED code falls through to the generic arm (echoing the code).
-        let g = mutation_error_message(&Rejected("WAT_UNKNOWN".to_string()));
+        let g = mutation_error_message(&rej("WAT_UNKNOWN", ""));
         assert!(g.contains("rejected by the app") && g.contains("WAT_UNKNOWN"));
         // Incomplete carries its &'static str verbatim.
         assert!(mutation_error_message(&Incomplete("scaffolded")).contains("scaffolded"));
@@ -735,7 +767,10 @@ mod tests {
         // non-OK reply ⇒ Rejected (NOT a silent vanish), carrying the code.
         assert_eq!(
             map_router_reply(Ok(SocketResponse::err(response_code::DEAD_PANE, "dead"))),
-            Err(MutationError::Rejected(response_code::DEAD_PANE.to_string()))
+            Err(MutationError::Rejected {
+                code: response_code::DEAD_PANE.to_string(),
+                detail: "dead".to_string(), // the app's detail rides along — never dropped
+            })
         );
         // transport failure ⇒ AppNotRunning.
         assert_eq!(
