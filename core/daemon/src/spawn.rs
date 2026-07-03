@@ -1582,6 +1582,7 @@ mod tests {
             schema: agent_teams_core::LIVE_REGISTRY_SCHEMA,
             app_pid,
             updated_at: Some(now_millis()),
+            active: None,
             workspaces: panes
                 .iter()
                 .map(|(id, pid)| agent_teams_core::LiveWorkspace {
@@ -1590,6 +1591,9 @@ mod tests {
                     harness: None,
                     repo: None,
                     spawned_at: None,
+                    role: None,
+                    session_id: None,
+                    tag: None,
                 })
                 .collect(),
         };
