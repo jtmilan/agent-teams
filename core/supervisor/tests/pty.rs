@@ -252,6 +252,12 @@ fn spawn_injects_dev_path() {
         "injected dev PATH must reach the child; got: {:?}",
         sup.snapshot()
     );
+    // bun/pnpm bin dirs are GUARANTEED prepends (their exports live in .zshrc, which
+    // the non-interactive login-shell probe never sources — a bun-installed opencode
+    // was unspawnable without this).
+    let snap = sup.snapshot();
+    assert!(snap.contains("/.bun/bin"), "~/.bun/bin must be in the injected PATH; got: {snap:?}");
+    assert!(snap.contains("/Library/pnpm"), "~/Library/pnpm must be in the injected PATH; got: {snap:?}");
 
     sup.kill();
     let _ = std::fs::remove_dir_all(&dir);

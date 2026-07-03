@@ -42,6 +42,13 @@ pub mod subscribers;
 /// with ENOENT — the binaries live in Homebrew / `~/.local/bin`. Build a real
 /// PATH once: ask the user's login shell for its PATH (sources their profile →
 /// Homebrew, etc.) and always prepend the common dev bin dirs as a guarantee.
+///
+/// The guaranteed prepends matter because the shell probe is `-lc` (login,
+/// NON-interactive): it sources `.zprofile`/`.zshenv` but NOT `.zshrc` — and
+/// several installers export their bin dir only from `.zshrc` (bun does; pnpm
+/// often too). `opencode` installed via bun lives in `~/.bun/bin` and was
+/// invisible to the probe → "Spawn failed: … not found in PATH". So `~/.bun/bin`
+/// and `~/Library/pnpm` are pinned in the prepend list, not left to the probe.
 pub fn harness_path() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -62,7 +69,10 @@ pub fn harness_path() -> &'static str {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
-        format!("/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:{home}/.cargo/bin:{from_shell}")
+        format!(
+            "/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:{home}/.cargo/bin:\
+             {home}/.bun/bin:{home}/Library/pnpm:{from_shell}"
+        )
     })
 }
 
