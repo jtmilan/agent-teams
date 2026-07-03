@@ -92,8 +92,17 @@ impl DaemonPane for supervisor::Supervisor {
 /// crash leaves a reclaimable trail (design §7 step 12). Serializable for the sibling file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorktreeRecord {
+    // `#[serde(default)]` on every field: a record written by a FUTURE daemon that adds
+    // or renames a field still deserializes here (missing fields fall back to their type
+    // default) rather than failing the WHOLE trail parse. That matters because the trail
+    // is the sole crash-reclaim record — see `cold_start_sweep`, which now also refuses
+    // to DELETE the trail file when it fails to parse (so a corrupt/newer trail is never
+    // silently forgotten).
+    #[serde(default)]
     pub git_root: PathBuf,
+    #[serde(default)]
     pub root: PathBuf,
+    #[serde(default)]
     pub spawned_at: u64,
 }
 
@@ -708,10 +717,20 @@ fn pid_alive(pid: u32) -> bool {
 /// and OWNS those panes — their pids are NOT orphans and are never killed. The daemon's
 /// own worktree trail is still swept (only the daemon writes it).
 pub fn cold_start_sweep(state_root: &Path) {
+    // Resolve the SHARED live-registry writer's liveness ONCE up front. The registry file
+    // is co-owned with the GUI app; `writer_alive` gates BOTH the orphan-kill (a) and the
+    // registry clear (c) so a daemon cold-start that races a LIVE GUI never touches the
+    // GUI's panes.
+    let reg = agent_teams_core::read_registry(state_root);
+    let writer_alive = reg
+        .as_ref()
+        .and_then(|r| r.app_pid)
+        .map(pid_alive)
+        .unwrap_or(false);
+
     // (a) prior live registry → kill orphaned children (only when the writer is DEAD).
-    if let Some(reg) = agent_teams_core::read_registry(state_root) {
-        let writer_alive = reg.app_pid.map(pid_alive).unwrap_or(false);
-        if !writer_alive {
+    if !writer_alive {
+        if let Some(reg) = reg.as_ref() {
             for ws in &reg.workspaces {
                 if let Some(pid) = ws.pid.filter(|p| *p > 0) {
                     if pid_alive(pid) {
@@ -728,22 +747,41 @@ pub fn cold_start_sweep(state_root: &Path) {
             }
         }
     }
-    // (b) the durable worktree trail → remove every recorded worktree.
+
+    // (b) the durable worktree trail → remove every recorded worktree. Distinguish
+    // "absent/empty" (nothing to reclaim) from "present-but-CORRUPT": on a parse error we
+    // must NOT delete the file (see (c)), else the sole crash-reclaim record for worktrees
+    // we could not parse+remove is destroyed and the worktrees leak forever.
     let wt_path = DaemonSpawnState::worktrees_path(state_root);
-    let records: HashMap<String, WorktreeRecord> = wt_path
+    let trail_body = wt_path
         .as_deref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+        .and_then(|p| std::fs::read_to_string(p).ok());
+    let parsed: Result<HashMap<String, WorktreeRecord>, ()> = match trail_body.as_deref() {
+        // Absent, or present-but-empty → an empty map is the correct, non-corrupt read.
+        None => Ok(HashMap::new()),
+        Some(body) if body.trim().is_empty() => Ok(HashMap::new()),
+        Some(body) => serde_json::from_str(body).map_err(|_| ()),
+    };
+    let trail_ok = parsed.is_ok();
+    let records = parsed.unwrap_or_default();
     for (id, rec) in &records {
         let _ = supervisor::remove_worktree(&rec.git_root, id, &rec.root);
         audit::audit_event(state_root, "cold_start_sweep", id);
     }
-    // (c) clear both files (the trail is consumed; the registry restarts empty — AC-4).
-    if let Some(p) = wt_path {
-        let _ = std::fs::remove_file(&p);
+
+    // (c) consume the reclaim records — but each only when it is SAFE to:
+    //   - the worktree trail is deleted ONLY if it parsed cleanly (a corrupt/newer trail
+    //     is LEFT so its records aren't silently forgotten);
+    //   - the shared live registry is cleared ONLY when its writer (the GUI) is DEAD —
+    //     clearing it under a live GUI would erase that GUI's live panes.
+    if trail_ok {
+        if let Some(p) = wt_path {
+            let _ = std::fs::remove_file(&p);
+        }
     }
-    clear_live_registry(state_root);
+    if !writer_alive {
+        clear_live_registry(state_root);
+    }
 }
 
 // ───────────────────────── live production wiring (feature only) ────────────────────────
@@ -1617,6 +1655,63 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn cold_start_sweep_does_not_clear_a_live_writers_registry() {
+        // R3 fix: `clear_live_registry` moved INSIDE the `!writer_alive` guard. A daemon
+        // cold-start while the GUI (this process) is ALIVE must LEAVE the shared registry
+        // intact — clearing it would erase the live GUI's panes.
+        let s = Scratch::new("cold-sweep-preserve");
+        let mut child = spawn_sleeper();
+        write_prior_registry(
+            s.state_root(),
+            Some(std::process::id()), // writer alive
+            &[("ws-live", child.id())],
+        );
+
+        cold_start_sweep(s.state_root());
+
+        let reg = agent_teams_core::read_registry(s.state_root())
+            .expect("registry must NOT be cleared under a live writer");
+        let ids: Vec<&str> = reg.workspaces.iter().map(|w| w.id.as_str()).collect();
+        assert!(
+            ids.contains(&"ws-live") && reg.app_pid == Some(std::process::id()),
+            "the live GUI's registry entries survive the daemon cold-start: {ids:?}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn cold_start_sweep_keeps_a_corrupt_worktree_trail() {
+        // R3 fix: a trail that FAILS to parse must NOT be deleted — it is the sole
+        // crash-reclaim record for worktrees the sweep could not parse+remove.
+        let s = Scratch::new("cold-sweep-corrupt-trail");
+        // Dead prior writer so the sweep runs its full body.
+        write_prior_registry(s.state_root(), Some(dead_pid()), &[]);
+        let wt_path = DaemonSpawnState::worktrees_path(s.state_root()).unwrap();
+        std::fs::write(&wt_path, "{ not valid json at all").unwrap();
+
+        cold_start_sweep(s.state_root());
+
+        assert!(
+            wt_path.exists(),
+            "a corrupt worktree trail must be LEFT for later reclaim, not silently deleted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&wt_path).unwrap(),
+            "{ not valid json at all",
+            "the trail bytes are preserved untouched"
+        );
+
+        // A CLEAN (parseable, empty-map) trail is still consumed as before.
+        std::fs::write(&wt_path, "{}").unwrap();
+        cold_start_sweep(s.state_root());
+        assert!(
+            !wt_path.exists(),
+            "a clean trail is still deleted after the sweep"
+        );
     }
 
     // ── reaper (D1/D2) ──

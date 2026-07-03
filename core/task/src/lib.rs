@@ -57,6 +57,16 @@ pub enum Column {
     Doing,
     Review,
     Done,
+    /// A FUTURE / unknown column value from a newer writer. `#[serde(other)]` makes
+    /// an unrecognized wire token deserialize HERE instead of failing the whole
+    /// `Task` line — critical because the mutable store is a full-file rewrite, so a
+    /// line that fails to parse would be silently ERASED on the next `write_tasks`.
+    /// A Task with an unknown column is preserved (folded to the backlog/first column
+    /// for display — see the app's `column_display_ord`). Serializes back as
+    /// `"unknown"` (the original future token is not round-tripped, but the Task
+    /// survives).
+    #[serde(other)]
+    Unknown,
 }
 
 /// A persisted Task — one JSONL line in the sibling-of-`state_root` task store.
@@ -128,6 +138,33 @@ pub fn read_tasks(path: &Path) -> Vec<Task> {
 /// duplicate ids). A pathological serialize failure falls back to a blank line,
 /// which the tolerant [`read_tasks`] skips, rather than poisoning the file.
 pub fn write_tasks(path: &Path, tasks: &[Task]) -> std::io::Result<()> {
+    // SHRINK GUARD (data-loss prevention): a full-file rewrite of a store that
+    // currently holds lines we could NOT parse would silently ERASE those lines
+    // (`read_tasks` drops unparseable lines; `write_tasks` then persists only the
+    // survivors). If the file on disk has any non-empty line that does not parse as
+    // a `Task`, REFUSE to rewrite and leave the file untouched, so a partial-parse
+    // never destroys data. (An unknown *column* value is NOT a parse failure — it
+    // folds to `Column::Unknown` — so this only fires on genuinely corrupt lines.)
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let mut non_empty = 0usize;
+        let mut parsed = 0usize;
+        for line in existing.lines().filter(|l| !l.trim().is_empty()) {
+            non_empty += 1;
+            if serde_json::from_str::<Task>(line).is_ok() {
+                parsed += 1;
+            }
+        }
+        if parsed < non_empty {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to rewrite task store: {} of {non_empty} on-disk line(s) unparseable \
+                     (a full-file rewrite would erase them)",
+                    non_empty - parsed
+                ),
+            ));
+        }
+    }
     let mut body = String::with_capacity(tasks.len() * 128);
     for t in tasks {
         body.push_str(&serde_json::to_string(t).unwrap_or_default());
@@ -201,6 +238,15 @@ pub enum Lifecycle {
     Doing,
     Review,
     Done,
+    /// A FUTURE / unknown lifecycle stage from a newer writer. `#[serde(other)]`
+    /// makes an unrecognized wire token deserialize HERE instead of failing the
+    /// whole `Transition` line. On the APPEND-ONLY log a line that fails to parse is
+    /// dropped by `read_transitions`, so a future `to` value would make `fold` /
+    /// `current_lifecycle` silently REVERT to the prior stage; folding to `Unknown`
+    /// instead preserves the fact that the task advanced past the known graph. Never
+    /// a legal `valid_transition` source/target (defensive parse-only sentinel).
+    #[serde(other)]
+    Unknown,
 }
 
 impl Lifecycle {
@@ -212,6 +258,7 @@ impl Lifecycle {
             Lifecycle::Doing => "doing",
             Lifecycle::Review => "review",
             Lifecycle::Done => "done",
+            Lifecycle::Unknown => "unknown",
         }
     }
 }
@@ -277,6 +324,13 @@ pub enum Actor {
     Pane { workspace_id: String },
     /// A human / Tauri-side transition.
     Operator,
+    /// A FUTURE / unknown actor `kind` from a newer writer. `#[serde(other)]` (on an
+    /// internally-tagged enum) makes an unrecognized `kind` deserialize HERE instead
+    /// of failing the whole `Transition` line — so an unknown actor on a GENESIS line
+    /// doesn't make the line unparseable and thus dropped (which would lose the task
+    /// from `log_task_ids` / `current_lifecycle`). Carries no fields.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One appended line in `<name>-tasks-log.jsonl` — an attributable, timestamped
@@ -769,7 +823,7 @@ mod tests {
             assert!(t.at > 0, "every line carries `at` (when)");
             match &t.by {
                 Actor::Pane { workspace_id } => assert_eq!(workspace_id, "ws1"),
-                Actor::Operator => panic!("expected Pane actor"),
+                Actor::Operator | Actor::Unknown => panic!("expected Pane actor"),
             }
         }
     }
@@ -1391,5 +1445,109 @@ mod tests {
             MAX_TASKS,
             "genesis count reaches MAX_TASKS at the cap boundary"
         );
+    }
+
+    // ─── R3 data-integrity: serde fallbacks + shrink guard (no silent erase) ──
+
+    /// 22. `Column` gains `#[serde(other)] Unknown`: an unknown/future column token
+    ///     deserializes to `Unknown` (so the whole `Task` line still parses) rather
+    ///     than erroring and being dropped on the next full-file rewrite.
+    #[test]
+    fn unknown_column_folds_to_unknown_not_error() {
+        let line = r#"{"id":"t1","title":"future","column":"archived","order":0,"created_at":1,"updated_at":1}"#;
+        let task: Task = serde_json::from_str(line).expect("unknown column must still parse");
+        assert_eq!(task.column, Column::Unknown);
+        assert_eq!(task.id, "t1");
+        // The known values still map to themselves (fallback did not shadow them).
+        let known: Task = serde_json::from_str(
+            r#"{"id":"t2","title":"x","column":"doing","order":0,"created_at":1,"updated_at":1}"#,
+        )
+        .unwrap();
+        assert_eq!(known.column, Column::Doing);
+    }
+
+    /// 23. `Lifecycle` gains `#[serde(other)] Unknown`: a future `to` value on the
+    ///     append-only log parses to `Unknown` (so `fold` reflects "advanced past
+    ///     the known graph") instead of the line being dropped and the fold silently
+    ///     reverting to the prior stage.
+    #[test]
+    fn unknown_lifecycle_folds_to_unknown_not_dropped() {
+        let s = Scratch::new("unknownlc");
+        let path = tasks_log_path(s.state_root()).unwrap();
+        // Genesis + a future-stage line written by a newer writer.
+        append_transition(&path, &trans("x", None, Lifecycle::Created, 1)).unwrap();
+        let future =
+            r#"{"task_id":"x","from":"created","to":"archived","by":{"kind":"operator"},"at":2}"#;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(format!("{future}\n").as_bytes())
+            .unwrap();
+
+        let log = read_transitions(&path);
+        assert_eq!(
+            log.len(),
+            2,
+            "the future-stage line still parses (not dropped)"
+        );
+        assert_eq!(log[1].to, Lifecycle::Unknown);
+        assert_eq!(
+            current_lifecycle(&log, "x"),
+            Lifecycle::Unknown,
+            "fold reflects the unknown advance, not a silent revert to Created"
+        );
+    }
+
+    /// 24. `Actor` gains an `#[serde(other)] Unknown` arm: a future `kind` on a
+    ///     transition line parses to `Actor::Unknown` (line kept) rather than
+    ///     failing to parse (line dropped → task lost from the log).
+    #[test]
+    fn unknown_actor_kind_folds_to_unknown() {
+        let line = r#"{"task_id":"t","from":null,"to":"created","by":{"kind":"scheduler"},"at":9}"#;
+        let t: Transition =
+            serde_json::from_str(line).expect("unknown actor kind must still parse");
+        assert_eq!(t.by, Actor::Unknown);
+        assert!(t.from.is_none());
+        assert_eq!(t.to, Lifecycle::Created);
+        // Known kinds still resolve to their concrete variants.
+        let op: Transition = serde_json::from_str(
+            r#"{"task_id":"t","from":null,"to":"created","by":{"kind":"operator"},"at":1}"#,
+        )
+        .unwrap();
+        assert_eq!(op.by, Actor::Operator);
+    }
+
+    /// 25. THE ANTI-ERASE GUARD — a store file with one GOOD + one genuinely
+    ///     unparseable (malformed JSON) line: an `upsert_task` must NOT rewrite the
+    ///     file and silently erase the unparseable line. `write_tasks`/`upsert_task`
+    ///     return `Err` and the on-disk bytes are preserved verbatim.
+    #[test]
+    fn upsert_does_not_erase_unparseable_line() {
+        let s = Scratch::new("noerase");
+        let path = tasks_path(s.state_root()).unwrap();
+        let good = r#"{"id":"good","title":"keep","column":"doing","order":0,"created_at":1,"updated_at":1}"#;
+        let corrupt = r#"{"id":"corrupt", THIS IS NOT JSON"#;
+        let original = format!("{good}\n{corrupt}\n");
+        fs::write(&path, &original).unwrap();
+
+        // upsert would read 1 good task, drop the corrupt line, and rewrite → erase.
+        // The guard must refuse.
+        let err = upsert_task(&path, &sample("new", Column::Backlog, 5))
+            .expect_err("upsert must refuse to rewrite a store with unparseable lines");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // The file is byte-for-byte preserved — nothing erased, nothing added.
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            after, original,
+            "the unparseable line (and the good one) must survive untouched"
+        );
+
+        // A clean store (all lines parse) still rewrites normally.
+        fs::write(&path, format!("{good}\n")).unwrap();
+        upsert_task(&path, &sample("new", Column::Backlog, 5)).unwrap();
+        let back = read_tasks(&path);
+        assert_eq!(back.len(), 2, "a clean store rewrites as before");
     }
 }

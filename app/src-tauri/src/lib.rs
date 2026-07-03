@@ -11,7 +11,8 @@ use agent_teams_core::{
 // 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
 // 06-03 Context Router: the structured payload + per-op timeout SSOT.
 use agent_teams_core::{
-    op_requires_mutations, op_timeout, read_mcp_config, response_code, socket_path, DispatchEntry,
+    op_requires_mutations, op_timeout, read_mcp_config, read_mcp_config_checked, response_code,
+    socket_path, DispatchEntry,
     PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
 };
 // 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
@@ -860,6 +861,21 @@ fn append_run(path: &std::path::Path, r: &RunRecord) {
         // emits the payload and the '\n' as two separate write() syscalls.
         let _ = f.write_all(format!("{}\n", run_log_line(r)).as_bytes());
     }
+    // runs.jsonl is a state_root SIBLING → it survives the startup wipe and would otherwise grow one
+    // line per pane spawn FOREVER. Mirror the delegate-runs cap: stat-gated (common path is pure
+    // append), rewrite to the newest RUNS_CAP lines only when the file gets fat. Atomic rewrite.
+    const RUNS_CAP: usize = 2000;
+    const RUNS_TRIM_AT_BYTES: u64 = 1_000_000;
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) <= RUNS_TRIM_AT_BYTES {
+        return;
+    }
+    if let Ok(body) = std::fs::read_to_string(path) {
+        let lines: Vec<&str> = body.lines().collect();
+        if lines.len() > RUNS_CAP {
+            let kept = lines[lines.len() - RUNS_CAP..].join("\n");
+            let _ = write_atomic(path, format!("{kept}\n").as_bytes());
+        }
+    }
 }
 
 /// Read all run records (tolerant: skips blank/garbage lines). The reader half of
@@ -1220,8 +1236,15 @@ fn daemon_ahead_write(path: &std::path::Path, ids: &[String]) {
 /// refusal) and `final.md` (now concurrently reachable via the threaded accept loop). The temp name
 /// carries the pid so a crashed prior process's temp can't collide with this rename.
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Temp name is unique PER CALL, not just per-pid: the #271 threaded accept loop means two
+    // connections on the SAME process (e.g. two Synthesize on one run dir, or two concurrent
+    // Settings toggles rewriting mcp-config.json) run on different threads sharing one pid — a
+    // pid-only temp name would let them both write the same `.name.<pid>.tmp` and interleave into a
+    // torn file (or race the rename → ENOENT). The atomic counter makes every write its own temp.
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmpfile");
-    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, bytes)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -1698,7 +1721,8 @@ fn mcp_http_status(state: tauri::State<AppState>) -> serde_json::Value {
 #[tauri::command]
 fn mcp_http_set_enabled(state: tauri::State<AppState>, enabled: bool) -> Result<(), String> {
     // Read-modify-write the WHOLE McpConfig so allow_mutations survives untouched.
-    let mut cfg: McpConfig = read_mcp_config(&state.state_root);
+    let mut cfg: McpConfig = read_mcp_config_checked(&state.state_root)
+        .map_err(|e| format!("refusing to write mcp-config.json: it is present but malformed ({e}); fix or remove it so the write can't wipe your gates"))?;
     cfg.http_enabled = enabled;
     let path = mcp_config_path(&state.state_root)
         .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
@@ -1720,7 +1744,8 @@ fn mcp_http_set_enabled(state: tauri::State<AppState>, enabled: bool) -> Result<
 /// fresh) — no respawn. Disarm is immediate (safe direction).
 #[tauri::command]
 fn set_send_input_enabled(state: tauri::State<AppState>, enabled: bool) -> Result<(), String> {
-    let mut cfg: McpConfig = read_mcp_config(&state.state_root);
+    let mut cfg: McpConfig = read_mcp_config_checked(&state.state_root)
+        .map_err(|e| format!("refusing to write mcp-config.json: it is present but malformed ({e}); fix or remove it so the write can't wipe your gates"))?;
     cfg.send_input_enabled = enabled;
     let path = mcp_config_path(&state.state_root)
         .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
@@ -1769,6 +1794,9 @@ fn close_workspace(state: tauri::State<AppState>, id: String) -> Result<(), Stri
     if let Some(mut sup) = state.sups.remove(&id) {
         sup.kill();
     }
+    // Drop this pane's per-pane write lock — otherwise the map grows one entry per distinct pane id
+    // over a long high-churn session (thousands of opens/closes) and never shrinks.
+    state.pane_write_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
     if let Some(Some((git_root, wt_root))) = state.meta.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id) {
         let _ = remove_worktree(&git_root, &id, &wt_root);
     }
@@ -5674,16 +5702,21 @@ fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
     // leaf hash → same DR → the grant is preserved. The churn is the cost of moving
     // off ad-hoc, paid a single time; the ad-hoc fallback below stays as the safety
     // net so the app is never left unsigned/dead when no identity exists.
+    // Steps are `&&`-chained (NOT `;`): a FAILED ditto (source gone / disk full / killed) must not
+    // proceed to codesign+open a half-overwritten bundle — that bricks the install silently. Each
+    // step gates the next, and `open` fires only after `codesign --verify` confirms a valid bundle.
+    // (A full fix would ditto to a staging path + atomic swap; this at least never launches — and
+    // never vouches for — a broken copy.)
     let script = format!(
         "while /bin/kill -0 {pid} 2>/dev/null; do /bin/sleep 0.3; done; \
-         /usr/bin/ditto '{src}' '{dest}'; \
-         if /usr/bin/security find-identity -p codesigning 2>/dev/null | /usr/bin/grep -qF '\"Agent Teams Dev\"'; then \
-           /usr/bin/codesign --force --deep -s 'Agent Teams Dev' '{dest}'; \
-         else \
-           /usr/bin/codesign --force --deep -s - '{dest}'; \
-         fi; \
+         /usr/bin/ditto '{src}' '{dest}' && \
+         {{ if /usr/bin/security find-identity -p codesigning 2>/dev/null | /usr/bin/grep -qF '\"Agent Teams Dev\"'; then \
+              /usr/bin/codesign --force --deep -s 'Agent Teams Dev' '{dest}'; \
+            else \
+              /usr/bin/codesign --force --deep -s - '{dest}'; \
+            fi; }} && \
          /usr/bin/xattr -dr com.apple.quarantine '{dest}'; \
-         /usr/bin/open '{dest}'",
+         if /usr/bin/codesign --verify --deep '{dest}' 2>/dev/null; then /usr/bin/open '{dest}'; fi",
         pid = pid,
         src = src.display(),
         dest = dest,
@@ -6789,10 +6822,21 @@ fn loops_lock() -> std::sync::MutexGuard<'static, ()> {
 /// Read the WHOLE managed loop list (empty on absent/malformed — NEVER errors, fail-soft like
 /// `read_mcp_config`). Preserves order. The read half of every read-modify-write-whole mutation.
 fn read_loops(state_root: &Path) -> Vec<LoopConfig> {
-    std::fs::read_to_string(loops_path(state_root))
-        .ok()
-        .and_then(|body| serde_json::from_str::<Vec<LoopConfig>>(&body).ok())
-        .unwrap_or_default()
+    let Ok(body) = std::fs::read_to_string(loops_path(state_root)) else {
+        return Vec::new(); // absent → empty (fine; nothing to lose)
+    };
+    // PER-ELEMENT salvage: parse the array as raw Values, then each element independently. A single
+    // schema-drifted/corrupt loop no longer collapses the WHOLE list to empty (which the write-whole
+    // mutation would then persist, erasing every OTHER saved loop). A wholly non-array file still
+    // yields empty. The write side (`write_loops`) additionally backs up the prior file so even a
+    // dropped element is recoverable.
+    match serde_json::from_str::<Vec<serde_json::Value>>(&body) {
+        Ok(vals) => vals
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<LoopConfig>(v).ok())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Write the WHOLE managed loop list back (pretty), atomically (temp + rename) so a crash mid-write
@@ -6803,10 +6847,15 @@ fn read_loops(state_root: &Path) -> Vec<LoopConfig> {
 /// array entries.
 fn write_loops(state_root: &Path, loops: &[LoopConfig]) -> Result<(), String> {
     let path = loops_path(state_root);
+    // Data-loss safety net: keep the PRIOR file as `loops.json.bak` before every overwrite. If a
+    // benign schema drift ever made `read_loops` drop an element, the mutation that follows would
+    // persist the truncation — but the `.bak` still holds the user's real prior state for recovery.
+    // Best-effort (never fails the write).
+    if path.exists() {
+        let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+    }
     let body = serde_json::to_string_pretty(loops).map_err(|e| e.to_string())?;
-    let tmp = state_sibling(state_root, "loops.json.tmp");
-    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    write_atomic(&path, body.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// The §5-P4/§6 minimum interval (in seconds) a SHIP loop may auto-fire at. Each scheduled ship
@@ -8010,12 +8059,9 @@ fn append_delegate_run_record(state_root: &Path, rec: &DelegateRunRecord) {
         let lines: Vec<&str> = body.lines().collect();
         if lines.len() > DELEGATE_RUNS_CAP {
             let kept = lines[lines.len() - DELEGATE_RUNS_CAP..].join("\n");
-            // Atomic: write a temp sibling then rename OVER the log, so a crash mid-rewrite can't
-            // leave a truncated/empty audit trail (we just restored this feature — don't lose it).
-            let tmp = state_sibling(state_root, "delegate-runs.jsonl.tmp");
-            if std::fs::write(&tmp, format!("{kept}\n")).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            // Atomic with a PER-CALL-unique temp (write_atomic) so this rewrite can't collide with a
+            // concurrent backfill_pr_url rewrite on the shared fixed tmp name.
+            let _ = write_atomic(&path, format!("{kept}\n").as_bytes());
         }
     }
 }
@@ -8393,7 +8439,8 @@ fn delegate_stop(state: tauri::State<AppState>) -> Result<(), String> {
 /// that gate has blast radius beyond delegation, so it stays file-only by design in this slice.
 #[tauri::command]
 fn delegate_set_autonomy(state: tauri::State<AppState>, ceiling: u8) -> Result<(), String> {
-    let mut cfg: McpConfig = read_mcp_config(&state.state_root);
+    let mut cfg: McpConfig = read_mcp_config_checked(&state.state_root)
+        .map_err(|e| format!("refusing to write mcp-config.json: it is present but malformed ({e}); fix or remove it so the write can't wipe your gates"))?;
     cfg.autonomy_ceiling = ceiling;
     let path = mcp_config_path(&state.state_root)
         .ok_or_else(|| "state_root has no parent for mcp-config.json".to_string())?;
@@ -12224,7 +12271,15 @@ fn start_dictation(state: tauri::State<AppState>) -> Result<(), String> {
     // generous timeout so a slow first-time TCC prompt doesn't false-fail.
     match ready_rx.recv_timeout(std::time::Duration::from_secs(15)) {
         Ok(Ok(())) => {
-            *state.dictation.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Dictation { stop, handle, raw_wav });
+            let mut slot = state.dictation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Stop any prior in-flight capture before overwriting the slot — otherwise the previous
+            // thread (which holds its OWN stop-flag Arc) parks in its 50ms poll loop forever, holding
+            // the mic stream open (a double-start without an intervening stop_dictation leaks it).
+            if let Some(prev) = slot.take() {
+                prev.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = prev.handle.join();
+            }
+            *slot = Some(Dictation { stop, handle, raw_wav });
             Ok(())
         }
         Ok(Err(e)) => {
@@ -13315,6 +13370,9 @@ fn column_display_ord(col: &agent_teams_task::Column) -> u8 {
         Column::Doing => 1,
         Column::Review => 2,
         Column::Done => 3,
+        // A future/unknown wire column (serde(other) fallback) sorts to the front like Backlog
+        // rather than dropping the card — matches the "never silently lose a task" data-integrity goal.
+        Column::Unknown => 0,
     }
 }
 
