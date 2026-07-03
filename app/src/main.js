@@ -7695,6 +7695,31 @@ if (tauriEvent && tauriEvent.listen) {
   });
 }
 
+// One-shot early-death auto-respawn (backend arm_early_death_respawn): a harness that
+// crashed within seconds of spawn (sporadic opencode/Bun startup segfault,
+// anomalyco/opencode#31607) was respawned ONCE at the same pane id — a brand-new PTY,
+// so this pane's read cursor must restart from 0 and its corpse UI state must clear
+// (dead dot / typing short-circuit). A failed respawn is surfaced honestly instead.
+if (tauriEvent && tauriEvent.listen) {
+  tauriEvent.listen("pane-early-respawn", (e) => {
+    const p = (e && e.payload) || {};
+    const id = p.id;
+    if (!id) return;
+    if (p.ok) {
+      const s = sessions[id];
+      if (s) {
+        s.consumed = 0; // fresh PTY buffer — restart the delta cursor
+        try { s.term.reset(); } catch (_) {}
+      }
+      deadPanes.delete(id);
+      _deadHintShown.delete(id);
+      showToast(`${p.harness || "harness"} crashed at startup — respawned ${id} automatically (one retry)`);
+    } else {
+      showToast(`${id} crashed at startup and the auto-respawn failed: ${p.error || "unknown error"}`);
+    }
+  });
+}
+
 // #262 ext: EXTERNAL visible-grid spawn. The socket handler already gated WHO (pid-pin to
 // the authorized GlikaAgents binary) + WHAT (trusted-repo allowlist, harness allowlist [no
 // bash], count cap). This listener adds the load-bearing HUMAN CONFIRM the pid-pin cannot

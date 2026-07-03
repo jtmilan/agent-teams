@@ -108,6 +108,13 @@ struct AppState {
     // (Esc on EVERY write would interrupt claude mid-generation — Esc is its interrupt key).
     // Cleared on (re)spawn so a fresh pane at the same id re-primes.
     claude_primed: Mutex<std::collections::HashSet<String>>,
+    // Pane ids that already spent their ONE early-death auto-respawn (the sporadic
+    // opencode/Bun startup-segfault class — see arm_early_death_respawn). Per app run,
+    // never cleared: a second startup death stays an honest dead pane, no crash-loop.
+    early_respawned: Mutex<std::collections::HashSet<String>>,
+    // Handle back to the app, for detached lifecycle threads (the early-death watcher
+    // needs `.state::<AppState>()` + `emit` after `do_spawn`'s `&AppState` borrow ends).
+    app_handle: tauri::AppHandle,
     hooks_dir: PathBuf,
     // resolved absolute path to the bundled read-only `agent-teams-mcp` stdio
     // sidecar (16-01 / D56). Resolved ONCE at setup (mirrors hooks_dir) and threaded
@@ -1578,7 +1585,65 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
             spawned_at: Some(now),
         });
     });
+    // One-shot early-death auto-respawn (operator-approved): some harness binaries crash
+    // SPORADICALLY in their first seconds (upstream opencode/OpenTUI bun:ffi startup
+    // segfault, anomalyco/opencode#31607 — Bun 1.3.14, no fixed release). Watch this pane
+    // for the startup window and respawn the same spec ONCE. Workers are excluded (the
+    // delegate controller owns their lifecycle + deadline accounting).
+    if !ps.is_worker {
+        arm_early_death_respawn(state.app_handle.clone(), ps.clone());
+    }
     Ok(())
+}
+
+/// How long after spawn a harness death counts as a STARTUP crash (auto-respawn window).
+const EARLY_DEATH_WINDOW_SECS: u64 = 10;
+
+/// True exactly ONCE per pane id: records the id in the spent-retry set and reports
+/// whether this call was the first use. Pure over the set (poison-tolerated) so the
+/// one-retry-no-crash-loop invariant is unit-testable without threads/PTYs.
+fn early_respawn_first_use(seen: &Mutex<std::collections::HashSet<String>>, id: &str) -> bool {
+    seen.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id.to_string())
+}
+
+/// Watch a freshly spawned pane for [`EARLY_DEATH_WINDOW_SECS`]; if its harness process
+/// dies inside the window (a startup crash — e.g. the sporadic opencode/Bun segfault in
+/// OpenTUI's native renderer), respawn the SAME [`PendingSpawn`] spec ONCE per pane id
+/// per app run, then notify the frontend (`pane-early-respawn` — it resets the terminal
+/// cursor and toasts). A second early death is left alone: honest dead pane, never a
+/// crash-loop. Detached thread per spawn, exits within the window; a pane that was
+/// closed/replaced (id absent from `sups`) ends the watch immediately. The respawn goes
+/// straight through `do_spawn` (run_now-style force-admit — it occupies the same slot
+/// the crashed pane just freed).
+fn arm_early_death_respawn(app: tauri::AppHandle, ps: PendingSpawn) {
+    std::thread::spawn(move || {
+        for _ in 0..EARLY_DEATH_WINDOW_SECS {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let st = app.state::<AppState>();
+            match st.sups.with_mut(&ps.id, |s| s.is_alive()) {
+                Some(true) => {} // still running — keep watching
+                Some(false) => {
+                    if !early_respawn_first_use(&st.early_respawned, &ps.id) {
+                        return; // this pane's one retry is already spent
+                    }
+                    let outcome = do_spawn(st.inner(), &ps);
+                    let _ = app.emit(
+                        "pane-early-respawn",
+                        serde_json::json!({
+                            "id": ps.id,
+                            "harness": ps.harness,
+                            "ok": outcome.is_ok(),
+                            "error": outcome.err(),
+                        }),
+                    );
+                    return;
+                }
+                None => return, // closed / replaced / daemon-owned — not ours to respawn
+            }
+        }
+    });
 }
 
 /// Spawn a workspace — or QUEUE it when the working-agent cap is already full (D33).
@@ -13210,6 +13275,8 @@ pub fn run() {
                 sups: DaemonSups::new(),
                 meta: Mutex::new(HashMap::new()),
                 claude_primed: Mutex::new(std::collections::HashSet::new()),
+                early_respawned: Mutex::new(std::collections::HashSet::new()),
+                app_handle: app.handle().clone(),
                 hooks_dir,
                 sidecar_bin,
                 coordinator_sidecar_bin,
@@ -17595,6 +17662,17 @@ mod socket_seam_tests {
         assert!(matches!(e, Err((_, d)) if d.contains("out of range")));
         // Exactly the cap (8) is allowed.
         assert!(normalize_external_spawn(vec![pspec("claude", None, 8)], "".into(), 0, None, None, EXTERNAL_SPAWN_MAX_PANES).is_ok());
+    }
+
+    #[test]
+    fn early_respawn_is_one_shot_per_pane_id() {
+        // The no-crash-loop invariant: the FIRST early death of a pane id may respawn;
+        // every later one must not (per app run). Distinct ids are independent.
+        let seen = Mutex::new(std::collections::HashSet::new());
+        assert!(early_respawn_first_use(&seen, "ws1-p0"), "first death → retry allowed");
+        assert!(!early_respawn_first_use(&seen, "ws1-p0"), "second death → NO second respawn");
+        assert!(!early_respawn_first_use(&seen, "ws1-p0"), "still spent");
+        assert!(early_respawn_first_use(&seen, "ws1-p1"), "another pane gets its own retry");
     }
 
     #[test]
