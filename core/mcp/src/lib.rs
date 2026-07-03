@@ -898,10 +898,20 @@ pub fn external_spawn_role_allowed(role: &str) -> bool {
     )
 }
 
-/// Hard per-request cap on panes an external `CreateWorkspace` may open (refuse above it —
+/// DEFAULT per-request cap on panes an external `CreateWorkspace` may open (refuse above it —
 /// never enqueue a flood). Bounded on purpose; the operator confirms each spawn anyway.
 /// 8 fits a realistic mixed team (e.g. 2 builders + 2 reviewers + a coordinator + spares).
+/// Operator-overridable per install via `McpConfig.external_spawn_max_panes` — resolve the
+/// EFFECTIVE cap through [`external_spawn_cap`], never this const directly.
 pub const EXTERNAL_SPAWN_MAX_PANES: u32 = 8;
+
+/// The EFFECTIVE external-spawn pane cap for this install: the operator's
+/// `external_spawn_max_panes` (mcp-config.json) if set, else [`EXTERNAL_SPAWN_MAX_PANES`];
+/// clamped to 1..=16 (16 = the daemon's `MAX_DAEMON_PANES` live ceiling — a bigger
+/// per-request cap could never spawn anyway). Pure → unit-tested.
+pub fn external_spawn_cap(cfg: &McpConfig) -> u32 {
+    cfg.external_spawn_max_panes.unwrap_or(EXTERNAL_SPAWN_MAX_PANES).clamp(1, 16)
+}
 
 /// Default returned-bytes cap for a [`SocketRequest::ReadOutput`] live-scrollback tail.
 /// MIRRORS the sidecar's `agent-teams-mcp/src/read_output.rs` disk-read default so the
@@ -1373,6 +1383,13 @@ pub struct McpConfig {
     /// audit, + the brain's own in-chat confirm) still apply. File-only opt-out.
     #[serde(default)]
     pub external_spawn_no_confirm: bool,
+    /// EXTERNAL-SPAWN per-request pane cap (#262 ext): how many panes ONE external
+    /// `CreateWorkspace` may open (summed across its specs). Absent → the built-in default
+    /// [`EXTERNAL_SPAWN_MAX_PANES`] (8). Read through [`external_spawn_cap`], which CLAMPS
+    /// to 1..=16 (16 = the daemon's live-pane ceiling) so a typo can neither zero the spawn
+    /// surface nor unbound it. File-only; not LLM-settable.
+    #[serde(default)]
+    pub external_spawn_max_panes: Option<u32>,
     /// Absolute executable path of the authorized external orchestrator app (e.g. the
     /// GlikaAgents binary). The UDS gate admits an external caller ONLY if the connecting
     /// process's parent-pid ancestry includes a process whose executable path equals this
@@ -1553,6 +1570,7 @@ impl Default for McpConfig {
             allow_external_orchestrator: false,
             allow_external_spawn: false,
             external_spawn_no_confirm: false,
+            external_spawn_max_panes: None,
             external_orchestrator_path: None,
             http_enabled: false,
             autonomy_ceiling: 0,
@@ -3127,6 +3145,26 @@ mod tests {
             assert_eq!(op_timeout(&fast), FAST_OP_TIMEOUT);
         }
         assert_eq!(FAST_OP_TIMEOUT.as_secs(), 5);
+    }
+
+    #[test]
+    fn external_spawn_cap_defaults_and_clamps() {
+        // Absent ⇒ the built-in default.
+        let mut cfg = McpConfig::default();
+        assert_eq!(external_spawn_cap(&cfg), EXTERNAL_SPAWN_MAX_PANES);
+        // Operator raise within range honored.
+        cfg.external_spawn_max_panes = Some(12);
+        assert_eq!(external_spawn_cap(&cfg), 12);
+        // Clamped: 0 can't zero the surface; huge can't unbound it past the daemon ceiling.
+        cfg.external_spawn_max_panes = Some(0);
+        assert_eq!(external_spawn_cap(&cfg), 1);
+        cfg.external_spawn_max_panes = Some(999);
+        assert_eq!(external_spawn_cap(&cfg), 16);
+        // File round-trip: the knob is plain JSON in mcp-config.json.
+        let s = Scratch::new("mcp-config-spawncap");
+        let p = mcp_config_path(s.path()).unwrap();
+        fs::write(&p, r#"{"external_spawn_max_panes":6}"#).unwrap();
+        assert_eq!(external_spawn_cap(&read_mcp_config(s.path())), 6);
     }
 
     #[test]

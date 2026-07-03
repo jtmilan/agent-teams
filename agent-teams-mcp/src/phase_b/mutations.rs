@@ -200,7 +200,8 @@ pub struct CreateWorkspaceArgs {
     pub repo: String,
     /// PREFERRED for mixed teams: a per-pane spec list. When provided it OVERRIDES the scalar
     /// harness/count/role/model below, opening ONE workspace with all the panes. Total panes
-    /// (sum of each spec's count) must be 1..=8. Example:
+    /// (sum of each spec's count) must be within the app's cap (default 8; operator-
+    /// configurable via external_spawn_max_panes in mcp-config.json, max 16). Example:
     /// `[{"harness":"claude","role":"builder","count":2},{"harness":"codex","role":"reviewer"}]`.
     #[serde(default)]
     pub panes: Vec<PaneSpecArg>,
@@ -208,7 +209,8 @@ pub struct CreateWorkspaceArgs {
     /// Ignored when `panes` is provided.
     #[serde(default)]
     pub harness: Option<String>,
-    /// Panes to open (homogeneous). Default 1; the app caps total to 1..=8. Ignored when `panes` is provided.
+    /// Panes to open (homogeneous). Default 1; the app caps the total (default 8, operator-configurable
+    /// via external_spawn_max_panes in mcp-config.json, max 16). Ignored when `panes` is provided.
     #[serde(default)]
     pub count: Option<u32>,
     /// Optional typed role for every pane (homogeneous). Ignored when `panes` is provided.
