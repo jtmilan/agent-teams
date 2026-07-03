@@ -11,6 +11,8 @@ source: "problem-first interview + 11-agent ideate→develop→multi-judge-panel
 
 # Agent Teams — Product Requirements (MVP)
 
+> ⚠️ **Historical planning doc — NOT shipped-state.** This is the original 2026-06-02 MVP PRD; the product has since shipped far beyond it (flywheel, delegate, daemon, six harnesses, MCP sidecars). For current, actually-shipped features see [`README.md`](README.md); for build/test state see `.github/workflows/ci.yml`. Kept for planning history.
+
 ## 0. One-liner
 
 A local macOS app that runs a **team of interactive coding agents** — each workspace pinned to a harness (Claude Code / Cursor / Codex) and model — and surfaces **one ranked queue of which agent needs you right now**, so you stop alt-tab hunting for the session that stalled on an approval.

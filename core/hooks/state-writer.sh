@@ -114,6 +114,27 @@ PJSON="$(compact_json "$PAYLOAD")"
 printf '{"ts":%s,"harness":"%s","event":"%s","workspace_id":"%s","decision":"%s","payload":%s}\n' \
   "$TS" "$HARNESS" "$EVENT" "$WSID" "$decision" "$PJSON" >> "$LOG" 2>/dev/null
 
+# --- writer-side rotation (byte-cap) ---
+# events.jsonl is append-only and otherwise grows unbounded (a live pane measured
+# 9.1 MB / 395 lines on 2026-06-10). When it exceeds ROTATE_BYTES, keep only the
+# last ROTATE_KEEP whole lines via a temp + atomic mv — the file stays valid JSONL
+# (only complete leading lines are dropped) and the append protocol is unchanged.
+# FAIL-SOFT: every step is guarded; a rotation error must NEVER break the state
+# write (the hook still returns cleanly below).
+ROTATE_BYTES="${AGENT_TEAMS_EVENTS_MAX_BYTES:-2097152}"   # 2 MiB cap
+ROTATE_KEEP="${AGENT_TEAMS_EVENTS_KEEP_LINES:-2000}"       # lines retained on rotate
+{
+  SZ="$(stat -f%z "$LOG" 2>/dev/null || stat -c%s "$LOG" 2>/dev/null || echo 0)"
+  if [ "${SZ:-0}" -gt "$ROTATE_BYTES" ] 2>/dev/null; then
+    TMP="$LOG.rot.$$"
+    if tail -n "$ROTATE_KEEP" "$LOG" > "$TMP" 2>/dev/null; then
+      mv -f "$TMP" "$LOG" 2>/dev/null || rm -f "$TMP" 2>/dev/null
+    else
+      rm -f "$TMP" 2>/dev/null
+    fi
+  fi
+} 2>/dev/null || true
+
 # --- respond to the harness ---
 REASON="Agent Teams policy: agents never merge PRs or enable auto-merge. The PR is the human review/merge boundary — open it for review and merge it yourself in GitHub."
 if [ "$decision" = "deny-merge" ]; then

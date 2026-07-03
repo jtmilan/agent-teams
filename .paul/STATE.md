@@ -1,5 +1,11 @@
 # Agent Teams — STATE
 
+> ⚠️ **HISTORICAL — DO NOT USE AS CURRENT STATE.** This log predates the
+> flywheel / delegate / deep-review arc (PRs #248–#276, July 2026) and is no
+> longer maintained. It does not reflect the shipped product. For current state
+> use the crate table in [`README.md`](../README.md) and the CI suites in
+> `.github/workflows/ci.yml`. Kept only for historical reference.
+
 ## Current Position
 
 **LATEST (2026-06-27 — 4 FEATURES SHIPPED + MERGED + BOTH APPS REBUILT FROM MAIN) — UNIFY `.paul/phases/06-mcp-context-router/06-send-input-arm-SUMMARY.md`.** A multi-feature session, all MERGED to `main` (`befa7ad`) and live in prod + dev apps:
