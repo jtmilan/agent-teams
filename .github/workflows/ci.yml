@@ -86,6 +86,66 @@ jobs:
       - name: cargo clippy -D warnings
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  sidecar-drift:
+    name: Sidecar binaries drift-guard
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Rebuild the THREE agent-teams sidecars from source (whisper-cli is EXCLUDED —
+      # it is a third-party whisper.cpp build, not our source). These scripts
+      # `cargo build --release` the crates and cp the Mach-O into
+      # app/src-tauri/binaries/agent-teams-{mcp,mcp-coordinator,daemon}-<triple>.
+      #
+      # HARD gate: the rebuild itself is NOT continue-on-error, so a compile break in
+      # any sidecar source (incl. the phase-b-mutations coordinator feature) FAILS CI
+      # here — the primary value of this job. build-mcp-sidecar.sh builds both the
+      # read-only pane sidecar AND the coordinator (phase-b) sidecar.
+      - name: Rebuild MCP + coordinator sidecars from source
+        run: bash scripts/build-mcp-sidecar.sh
+      - name: Rebuild daemon sidecar from source
+        run: bash scripts/build-daemon-sidecar.sh
+      # ADVISORY drift check (continue-on-error): a BYTE-EXACT diff of committed vs
+      # freshly-built binaries is deliberately advisory, NOT a hard gate. Rust release
+      # Mach-O output is not bit-reproducible across toolchains — the CI `stable`
+      # rustc will differ from whatever patch version the committer built locally, so
+      # a hard `git diff --exit-code` would flake on nearly every run for reasons
+      # unrelated to source drift. So we REPORT the diff (surfaces genuine "forgot to
+      # rebuild + commit the sidecar" drift for a human to eyeball) while the compile
+      # step above is the real hard gate. Promote to a hard gate only if/when the
+      # build is made reproducible (e.g. pinned rustc + --remap-path-prefix).
+      - name: Drift check (advisory — committed vs rebuilt)
+        continue-on-error: true
+        run: |
+          echo "== git diff --stat of rebuilt sidecar binaries =="
+          git diff --stat -- \
+            app/src-tauri/binaries/agent-teams-mcp-* \
+            app/src-tauri/binaries/agent-teams-daemon-*
+          git diff --exit-code -- \
+            app/src-tauri/binaries/agent-teams-mcp-* \
+            app/src-tauri/binaries/agent-teams-daemon-* \
+          && echo "OK: committed sidecar binaries match a fresh source build." \
+          || echo "::warning::Committed sidecar binaries differ from a fresh source build (may be toolchain nondeterminism, or a stale committed binary — verify with a local rebuild)."
+
+  cargo-audit:
+    name: cargo audit (advisory)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # RustSec advisory scan of the workspace dependency tree (Cargo.lock).
+      # ADVISORY on first landing (continue-on-error): this is the first run and may
+      # surface pre-existing transitive advisories that need triage before they can
+      # legitimately block PRs. FLIP to a hard gate (drop continue-on-error) once the
+      # advisory backlog is triaged / allowlisted (see `cargo audit --ignore RUSTSEC-…`).
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: cargo audit
+        continue-on-error: true
+        run: cargo audit
+
   frontend:
     name: Frontend (vitest + DOM units, visual advisory)
     runs-on: macos-latest

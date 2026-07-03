@@ -80,6 +80,32 @@ sidecar binaries (whisper-cli, MCP sidecars, daemon) are committed under
 `app/src-tauri/binaries/`; rebuild them with `scripts/build-*.sh` if you change
 their sources.
 
+## Testing
+
+CI (`.github/workflows/ci.yml`) runs on every PR. Reproduce the same suites
+locally in one shot before opening a PR:
+
+```bash
+bash scripts/test-all.sh      # runs all 5 suites, prints a pass/fail summary
+```
+
+The five suites (mirroring the CI jobs):
+
+1. **Rust workspace** — `cargo test --workspace --locked` (all model-free crates:
+   `core/*` + `agent-teams-mcp`).
+2. **App crate** — `bash scripts/test-app-crate.sh` (the whisper-model-gated
+   `app/src-tauri` crate + a `delegate-live` type-check).
+3. **Frontend unit tests** — `cd app && npm ci && npm test` (vitest + happy-dom).
+4. **Frontend lint** — `npm run lint` (eslint; advisory in CI).
+5. **Visual regression** — `npm run test:visual` (Playwright/WebKit; advisory in
+   CI — pixel baselines are machine-specific, authoritative only locally).
+
+`test-all.sh` runs every suite even if an earlier one fails (so you see the full
+picture) and exits non-zero if any hard suite failed. CI additionally runs a
+`cargo fmt`/`clippy` lint gate, a **sidecar drift-guard** (rebuilds the MCP +
+daemon sidecars from source; compile break = hard fail, byte-drift = advisory),
+and an advisory `cargo audit`.
+
 ## Architecture
 
 | Crate | Role |

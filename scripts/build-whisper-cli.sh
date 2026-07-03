@@ -14,9 +14,18 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="$REPO/app/src-tauri/binaries/whisper-cli-aarch64-apple-darwin"  # Tauri externalBin name (host triple)
 WORK="${WHISPER_BUILD_DIR:-$(mktemp -d)/whisper.cpp}"
 
-echo "==> cloning whisper.cpp (shallow) -> $WORK"
+# PINNED to the exact recipe commit (99613cb — ggml 0.13.1) instead of a moving
+# HEAD, so a rebuild is byte-reproducible against the verified recipe above. We
+# shallow-fetch that one commit by SHA (GitHub allows want-by-SHA), then check it
+# out — keeping the shallow-clone speed while nailing the source revision.
+WHISPER_COMMIT="99613cb720b65036237d44b52f753b51f75c2797"
+echo "==> fetching whisper.cpp @ $WHISPER_COMMIT (shallow, pinned) -> $WORK"
 rm -rf "$WORK"
-git clone --depth 1 https://github.com/ggml-org/whisper.cpp "$WORK"
+mkdir -p "$WORK"
+git -C "$WORK" init -q
+git -C "$WORK" remote add origin https://github.com/ggml-org/whisper.cpp
+git -C "$WORK" fetch --depth 1 -q origin "$WHISPER_COMMIT"
+git -C "$WORK" checkout -q FETCH_HEAD
 
 echo "==> configuring (static libs + embedded Metal library)"
 cmake -S "$WORK" -B "$WORK/build" \
