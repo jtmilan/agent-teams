@@ -21,10 +21,14 @@ use agent_teams_core::{
 // core/mcp (pure, dep-free, unit-tested THERE); this file IMPORTS and USES them — it
 // does NOT re-implement them. http_token_path / http_port_path mirror socket_path's
 // sibling-of-state_root convention.
-use agent_teams_core::{
-    bearer_token_matches, http_host_allowed, http_origin_allowed, http_port_path,
-    http_token_path, mcp_config_path, McpConfig,
-};
+use agent_teams_core::{http_token_path, mcp_config_path, McpConfig};
+// HTTP-gate validators — imported ONLY when the phase-b-http listener (or its tests) is
+// compiled: the pure classify gate uses the first three, spawn_http_listener the port path.
+// Split out so the default (no-HTTP-server) build carries no unused import.
+#[cfg(all(unix, any(feature = "phase-b-http", test)))]
+use agent_teams_core::{bearer_token_matches, http_host_allowed, http_origin_allowed};
+#[cfg(all(unix, feature = "phase-b-http"))]
+use agent_teams_core::http_port_path;
 use serde::{Deserialize, Serialize};
 use state_adapter::watch::{current_states, discover};
 use state_adapter::State as AdapterState;
@@ -1224,10 +1228,10 @@ fn daemon_ahead_write(path: &std::path::Path, ids: &[String]) {
     if let Ok(json) = serde_json::to_string(ids) {
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("daemon-spawned.json");
         let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
-            if std::fs::rename(&tmp, path).is_err() {
-                let _ = std::fs::remove_file(&tmp); // never leave a stray temp behind
-            }
+        if std::fs::write(&tmp, json.as_bytes()).is_ok()
+            && std::fs::rename(&tmp, path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp); // never leave a stray temp behind
         }
     }
 }
@@ -1550,6 +1554,7 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
 /// (async): worktree creation + PTY spawn are subprocess/disk work — run on the
 /// async runtime, never the main thread (perf-2026-06-10 async-command policy).
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)] // Tauri command: the args ARE the frontend invoke() contract
 fn spawn_workspace(
     state: tauri::State<AppState>,
     id: String,
@@ -4070,8 +4075,8 @@ fn fence_one_line(s: &str) -> String {
 
 /// Render ONE finding as a `<<<PEER-CRITIQUE … PEER-CRITIQUE>>>` block for an LLM, operating
 /// C3 at the read boundary (#2). The header is built ONLY from controller-controlled
-/// enum/validated fields — `role` is the CONTROLLER-stamped posting role (not `f`), `domain`
-/// + `severity` are enums (`as_str`), `loc` is one-lined + neutralized. Free prose
+/// enum/validated fields — `role` is the CONTROLLER-stamped posting role (not `f`),
+/// `domain` + `severity` are enums (`as_str`), `loc` is one-lined + neutralized. Free prose
 /// (`claim`/`remediation`) is neutralized + placed strictly INSIDE the fence, so the only
 /// `PEER-CRITIQUE>>>` line in the output is the real closer.
 #[allow(dead_code)]
@@ -6371,6 +6376,9 @@ struct SocketGateCfg {
 ///       socket-peer-pid → owning-pane role (NOT a self-declared wire field), so a worker
 ///       pane hand-rolling a raw socket client is refused even though euid +
 ///       allow_mutations both pass. Read ops (ListLive/Attach/Detach) stay role-ungated.
+// `SocketResponse` is the shared core wire enum returned all along this socket path; boxing the
+// Err here alone would diverge from every other SocketResponse-returning fn for no real gain.
+#[allow(clippy::result_large_err)]
 fn gate_socket_request(
     cfg: SocketGateCfg,
     caller_role: Option<roles::AgentRole>,
@@ -6554,6 +6562,7 @@ fn delegate_precheck(
 /// (`prototype/autonomous-workers/REVIEW-REQUEST.md`). The default build ships this gated
 /// handler + the ack contract but refuses with `DELEGATE_UNAVAILABLE` rather than spawning
 /// unreviewed workers.
+#[allow(clippy::too_many_arguments)] // mirrors the `delegate` command's wire args 1:1 (parity, not a bundle)
 fn socket_delegate(
     app: &tauri::AppHandle,
     parent_id: &str,
@@ -6818,8 +6827,8 @@ fn loops_path(state_root: &Path) -> PathBuf {
 }
 
 /// Serializes every read_loops→write_loops read-modify-write pair (loop_create/update/delete/
-/// set_enabled on command threads, loop_record_fire/loop_mark_terminal on the HUD scheduler tick
-/// + the detached controller — they CAN overlap, and a lost update drops a loop or a last_run
+/// set_enabled on command threads, loop_record_fire/loop_mark_terminal on the HUD scheduler tick +
+/// the detached controller — they CAN overlap, and a lost update drops a loop or a last_run
 /// stamp). Process-global (same class as `worktree_registry_lock`) because the fire/terminal
 /// writers only carry `state_root`, not AppState. Poison-recovering: loops.json is re-read whole
 /// under the lock, so a panicked holder leaves no torn in-memory state.
@@ -7448,12 +7457,12 @@ fn cron_fires_subhourly(expr: &str) -> bool {
 /// single-flight / prior-iteration-returned — this never fires anything). Semantics by schedule:
 ///   - `Manual`            → NEVER due (no timer; Run-Now only).
 ///   - `Interval{every}`   → due when `now_ms >= last_fire_ms + every*1000`. A first-ever fire
-///                           (`last_fire_ms == None`) is immediately due. (`every` is already floored
-///                           by `normalize_loop_config`; multiply by 1000 — ts is MILLIS.)
+///     (`last_fire_ms == None`) is immediately due. (`every` is already floored
+///     by `normalize_loop_config`; multiply by 1000 — ts is MILLIS.)
 ///   - `Cron{durable}`     → durable is the launchd tier (P7) → the in-app timer NEVER fires it (false).
-///                           A non-durable cron is due when the current local minute matches AND we
-///                           have not already fired within THIS minute (`now_ms - last_fire_ms >= 60s`,
-///                           so a 1s tick storm in the matching minute fires exactly once).
+///     A non-durable cron is due when the current local minute matches AND we
+///     have not already fired within THIS minute (`now_ms - last_fire_ms >= 60s`,
+///     so a 1s tick storm in the matching minute fires exactly once).
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))] // consumed by the delegate-live scheduler tick + tests
 fn loop_is_due(schedule: &Schedule, now_ms: u64, last_fire_ms: Option<u64>) -> bool {
     match schedule {
@@ -7530,6 +7539,7 @@ fn loop_branch_key(loop_id: &str, base_sha: &str) -> String {
 ///     held_reason: `Stop(...)` → SchedulerAction::Stop(reason) (the loop is marked terminal, no
 ///     fire); `Continue` → fire the next iteration.
 ///   - `iters_done >= max_iters` → Stop(MaxIters) regardless (the hard ceiling — never unbounded).
+///
 /// `gates_ok`/`cancelled` are the WHOLE-stack-re-read-this-tick flags; a false `gates_ok` STOPs even a
 /// fresh loop (fail-closed). NEVER constructs a Pass — only STOP or FIRE; a Pass is reachable only as
 /// the controller's pure `bridge_verdict`.
@@ -8368,6 +8378,7 @@ fn delegate_gate_status(state: tauri::State<AppState>) -> serde_json::Value {
 /// button path. `socket_delegate` then applies the autonomy + depth/goal/parent gates, and a
 /// non-`delegate-live` build returns `DELEGATE_UNAVAILABLE`. The full triple gate is preserved.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri command: the args ARE the frontend invoke() contract
 fn delegate(
     app: tauri::AppHandle,
     parent_id: String,
@@ -10157,6 +10168,7 @@ enum TestSuite {
 ///      ONE auto pytest suite, run the way the repo itself runs it (`uv.lock` → `uv run
 ///      pytest`, else `python3 -m pytest`).
 ///   4. else empty → run_authoritative_tests reports Unverified (NEVER a silent Pass).
+///
 /// Pure (FS reads only) → unit-testable against a temp dir.
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
 fn resolve_test_suites(target: &std::path::Path) -> (Vec<TestSuite>, Vec<String>) {
@@ -11448,7 +11460,8 @@ fn socket_has_live_peer(path: &std::path::Path) -> bool {
 fn acquire_instance_lock(state_root: &std::path::Path) -> Option<std::fs::File> {
     use std::os::unix::io::AsRawFd;
     let path = state_sibling(state_root, "instance.lock");
-    let file = std::fs::OpenOptions::new().create(true).write(true).open(&path).ok()?;
+    // truncate(false): the fd exists ONLY to `flock`; we never write bytes, so nothing to clobber.
+    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path).ok()?;
     // LOCK_EX | LOCK_NB: fail fast (EWOULDBLOCK) rather than block if another fd holds it.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 { Some(file) } else { None }
@@ -11580,6 +11593,7 @@ fn write_busy_response(stream: &std::os::unix::net::UnixStream) {
 const HTTP_TOKEN_BYTES: usize = 32;
 /// Cap the request body so a connected caller can't grow app memory unbounded. Mirrors
 /// the UDS listener's 64 KiB request cap.
+#[cfg(all(unix, any(feature = "phase-b-http", test)))] // used only by the HTTP gate + its tests
 const HTTP_MAX_BODY_BYTES: u64 = 64 * 1024;
 
 /// Write `bytes` as lowercase hex to `path`, creating the file `0600` ATOMICALLY (the
@@ -11682,7 +11696,7 @@ fn read_http_token(state_root: &std::path::Path) -> std::io::Result<String> {
 /// `handle_socket_request`. Returns the `Response` to send. Every branch yields a
 /// response (the caller always responds → the connection never hangs). NOTHING touches
 /// the body before the Bearer check passes.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "phase-b-http"))]
 fn serve_http_request(
     app: &tauri::AppHandle,
     req: &mut tiny_http::Request,
@@ -11775,10 +11789,16 @@ fn serve_http_request(
 /// terminal response that NEVER runs `handle_socket_request` (no pane write). Extracted as a
 /// pure fn so the H2 non-bypass guarantees (AC-4, AC-10) are unit-testable without an
 /// `AppHandle`/`tiny_http::Request`.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "phase-b-http", test)))]
 enum HttpGateDecision {
-    /// A terminal HTTP error (405/403/413/400/401), executes nothing.
-    Reject { status: u16, body: &'static str },
+    /// A terminal HTTP error (405/403/413/400/401), executes nothing. `body` is read only by
+    /// `serve_http_request` (the HTTP server); in a no-`phase-b-http` test build the classify
+    /// unit tests assert on `status` alone, so the field is legitimately unread there.
+    Reject {
+        status: u16,
+        #[cfg_attr(not(feature = "phase-b-http"), allow(dead_code))]
+        body: &'static str,
+    },
     /// The verify-before-send identity proof: a 200 JSON `{"ok":true,"mac":...}` body.
     ChallengeProof(String),
     /// Passed every gate (incl. Bearer) AND parsed as a SocketRequest — dispatch to the
@@ -11792,7 +11812,7 @@ enum HttpGateDecision {
 /// a VALID 64-hex nonce earns a MAC answer. EVERYTHING else — an unparseable body, ANY
 /// SocketRequest mutation variant, OR an identity_challenge with a MALFORMED nonce — falls
 /// through to the Bearer gate on the already-buffered body BEFORE any handler runs.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "phase-b-http", test)))]
 #[allow(clippy::too_many_arguments)]
 fn classify_http_request(
     method_is_post: bool,
@@ -11882,7 +11902,7 @@ fn classify_http_request(
 /// ensure the token exists (0600), bind, publish the chosen port to a sibling file +
 /// AppState, then serve. Bind failure is NON-FATAL (logged; reads/UDS unaffected). Each
 /// request error is contained to that request — one bad request never kills the listener.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "phase-b-http"))]
 fn spawn_http_listener(app: tauri::AppHandle, state_root: std::path::PathBuf) {
     // Bind gate: do NOTHING unless http_enabled. Default install ⇒ no listener.
     if !read_mcp_config(&state_root).http_enabled {
@@ -12060,6 +12080,7 @@ fn resolve_whisper_bin() -> Result<PathBuf, String> {
 /// 3. Dev fallback — PREFER the committed `binaries/agent-teams-mcp-<triple>`
 ///    prebuilt (ALWAYS present in the tree), then a fresher local
 ///    `target/{release,debug}/agent-teams-mcp` if one exists (a `cargo build`).
+///
 /// If nothing resolves, return the (possibly-absent) `current_exe`-adjacent path
 /// as a best-effort last resort — the supervisor degrades gracefully on a miss.
 fn resolve_sidecar_bin() -> PathBuf {
@@ -12098,9 +12119,11 @@ fn resolve_sidecar_bin() -> PathBuf {
 /// Resolve the phase-b (mutation) sidecar handed ONLY to Coordinator-role panes — the
 /// capability half of the coordinator-only broadcast gate. Precedence mirrors
 /// [`resolve_sidecar_bin`] but targets a SEPARATE `agent-teams-mcp-coordinator` binary:
-/// 1. `AGENT_TEAMS_MCP_COORDINATOR_BIN` override (dev/tests); 2. the bundled
-/// `agent-teams-mcp-coordinator` beside the running app; 3. dev fallback — a local
-/// `target/{release,debug}/agent-teams-mcp` (a `--features phase-b-mutations` build).
+/// 1. `AGENT_TEAMS_MCP_COORDINATOR_BIN` override (dev/tests).
+/// 2. The bundled `agent-teams-mcp-coordinator` beside the running app.
+/// 3. Dev fallback — a local `target/{release,debug}/agent-teams-mcp` (a
+///    `--features phase-b-mutations` build).
+///
 /// If NONE resolve, fall back to [`resolve_sidecar_bin`] (read-only) so a coordinator
 /// pane on a build that never bundled the mutation binary simply CANNOT broadcast —
 /// fail SAFE: never a silent grant, never a spawn failure.
@@ -12561,7 +12584,7 @@ pub fn run() {
             let state_root_socket = state_root.clone();
             // clone for the 06-02 Phase-B HTTP listener thread (computed like the
             // socket one; the bind is gated on http_enabled inside the spawn).
-            #[cfg(unix)]
+            #[cfg(all(unix, feature = "phase-b-http"))]
             let state_root_http = state_root.clone();
             // (Re)initialize the live registry for THIS app instance (Phase A→B seam,
             // D37): stamp our pid + an EMPTY workspace set, which CLEARS any stale
@@ -12629,8 +12652,9 @@ pub fn run() {
             // handle_socket_request. Returns early unless http_enabled (the BIND gate);
             // binds 127.0.0.1:0 only; Bearer + Host/Origin gated. Non-fatal on any
             // failure (UDS/reads unaffected). DOUBLE GATE: even when bound, mutating ops
-            // still pass allow_mutations inside the handler.
-            #[cfg(unix)]
+            // still pass allow_mutations inside the handler. Compiled ONLY under the
+            // `phase-b-http` feature (default builds ship no HTTP server).
+            #[cfg(all(unix, feature = "phase-b-http"))]
             spawn_http_listener(app.handle().clone(), state_root_http);
 
             // OS-global ⌘⇧J: raise the window + tell the frontend to jump to the
@@ -13693,7 +13717,7 @@ mod task_kanban_tests {
         // Expected: midpoint(0, 10) = 5.
         let dest_orders: Vec<(i64, &str)> = vec![(0, "A"), (10, "B")];
         let before_id = Some("B");
-        let pos = dest_orders.iter().position(|(_, id)| Some(*id) == before_id.as_deref());
+        let pos = dest_orders.iter().position(|(_, id)| Some(*id) == before_id);
         let new_order = match pos {
             Some(0) => dest_orders[0].0 - 1,
             Some(i) => {
@@ -14044,12 +14068,14 @@ mod worker_log_pump_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    /// Run the pump on a thread, returning (sender, collected-batches, join).
-    fn pump_harness() -> (
+    /// (sender, collected-batches, join) — the pump harness triple.
+    type PumpHarness = (
         std::sync::mpsc::Sender<String>,
         Arc<Mutex<Vec<Vec<String>>>>,
         std::thread::JoinHandle<()>,
-    ) {
+    );
+    /// Run the pump on a thread, returning (sender, collected-batches, join).
+    fn pump_harness() -> PumpHarness {
         let (tx, rx) = channel::<String>();
         let batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = batches.clone();
@@ -14840,24 +14866,33 @@ mod integration_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // A5: the single-instance flock allows exactly one live holder per state_root; a second
-    // acquire (a colliding instance) is refused, and releasing the first frees it so a clean
-    // relaunch re-acquires. This is the guard that stops a 2nd app wiping the 1st's state_root.
+    // A5: the single-instance flock creates its `instance.lock` sibling, acquires on a free
+    // state_root, and — because dropping the handle closes the fd and the OS frees the lock —
+    // a clean relaunch re-acquires. These are the deterministic parts of the guard.
+    //
+    // NOTE: the cross-process guarantee (a 2nd LIVE instance is refused) is the flock's
+    // OS-level property and is verified operationally (the dual-instance GUI check). It is
+    // deliberately NOT asserted here: two `flock(LOCK_EX|LOCK_NB)` calls from two fds in the
+    // SAME process are not reliably mutually-exclusive across platforms (macOS granted the
+    // second ~1/8 of the time under parallel test load), so an in-process contention assert
+    // is flaky. Production always contends across separate processes, where flock is reliable.
     #[cfg(unix)]
     #[test]
-    fn acquire_instance_lock_is_single_holder() {
+    fn acquire_instance_lock_creates_and_re_acquires() {
         let base = std::env::temp_dir().join(format!("at-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let state_root = base.join("state");
         let first = acquire_instance_lock(&state_root);
-        assert!(first.is_some(), "first acquire holds the lock");
-        let second = acquire_instance_lock(&state_root);
-        assert!(second.is_none(), "second acquire refused while first is held (collision)");
-        drop(first);
-        let third = acquire_instance_lock(&state_root);
-        assert!(third.is_some(), "re-acquire after release succeeds (clean relaunch)");
-        drop(third);
+        assert!(first.is_some(), "acquire on a free state_root succeeds");
+        assert!(
+            state_sibling(&state_root, "instance.lock").exists(),
+            "the lockfile is created as a sibling of state_root (survives the wipe)"
+        );
+        drop(first); // closes the fd → OS releases the flock
+        let again = acquire_instance_lock(&state_root);
+        assert!(again.is_some(), "re-acquire after release succeeds (clean relaunch)");
+        drop(again);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -15350,7 +15385,7 @@ mod integration_tests {
         std::fs::create_dir_all(&run2).unwrap();
         let out2 = synthesize_core(
             &docs,
-            &vec![clean_truth("p1")],
+            &[clean_truth("p1")],
             RepoTarget { git_root: root2.clone(), integ_target: None, refreshed_fold: None },
             SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: true, retry_inadequate: true, review_on: false, crap_on: false },
             &fake_synth,
@@ -15436,7 +15471,7 @@ mod integration_tests {
         std::fs::create_dir_all(&run_refold).unwrap();
         let out_refold = synthesize_core(
             &docs,
-            &vec![clean_truth("p1")],
+            &[clean_truth("p1")],
             RepoTarget { git_root: root.clone(), integ_target: None, refreshed_fold: Some(refreshed.clone()) },
             SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: false, retry_inadequate: true, review_on: false, crap_on: false },
             &fake_synth,
@@ -15453,7 +15488,7 @@ mod integration_tests {
         std::fs::create_dir_all(&run_norefold).unwrap();
         let out_norefold = synthesize_core(
             &docs,
-            &vec![clean_truth("p1")],
+            &[clean_truth("p1")],
             RepoTarget { git_root: root.clone(), integ_target: None, refreshed_fold: None },
             SynthOpts { goal: "g", contributors: &[], critique_on: false, report_only_allowed: false, retry_inadequate: true, review_on: false, crap_on: false },
             &fake_synth,

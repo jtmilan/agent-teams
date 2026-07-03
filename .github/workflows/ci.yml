@@ -49,6 +49,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       # The app crate is its OWN cargo workspace (excluded from the repo root
       # workspace), so point rust-cache at it explicitly.
       - uses: Swatinem/rust-cache@v2
@@ -69,6 +71,16 @@ jobs:
       # exit 0 — a non-gate, never a false REJECT.
       - name: App-crate tests + delegate-live type-check
         run: bash scripts/test-app-crate.sh
+      # HARD GATE: the app crate is EXCLUDED from the root workspace, so the `lint` job's
+      # `cargo clippy --workspace` never covered it — its clippy warnings went ungated until
+      # now. Runs here (not in `lint`) because this job already has the app-crate cache warmed.
+      - name: cargo clippy -D warnings (app crate)
+        # Lint BOTH build configs: default (HTTP gated out) + phase-b-http (the tiny_http
+        # server bodies), so a clippy regression inside the feature-gated HTTP path can't
+        # pass CI silently.
+        run: |
+          cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets --features phase-b-http -- -D warnings
 
   lint:
     name: Lint (fmt + clippy)
