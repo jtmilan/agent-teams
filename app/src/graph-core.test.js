@@ -60,6 +60,28 @@ describe("layoutGraph — node placement", () => {
     expect(out.nodes.map((n) => n.id)).toEqual(["hub", "mid1", "mid2", "low"]);
   });
 
+  it("passes hover-card fields through (tags/snippet/origin/updated_at) with safe defaults", () => {
+    const out = layoutGraph(
+      G(
+        [
+          { id: "a", title: "A", degree: 2, updated_at: 1234, tags: ["rust", "mcp"], snippet: "First line of the note…", origin: "daily/2026-07-04.md" },
+          { id: "b", title: "B", degree: 0 }, // older projection — no card fields
+        ],
+        [],
+      ),
+    );
+    const a = out.nodes.find((n) => n.id === "a");
+    expect(a.tags).toEqual(["rust", "mcp"]);
+    expect(a.snippet).toBe("First line of the note…");
+    expect(a.origin).toBe("daily/2026-07-04.md");
+    expect(a.updated_at).toBe(1234);
+    const b = out.nodes.find((n) => n.id === "b");
+    expect(b.tags).toEqual([]);
+    expect(b.snippet).toBe("");
+    expect(b.origin).toBe(null);
+    expect(b.updated_at).toBe(0);
+  });
+
   it("falls back to id when a title is missing/blank", () => {
     const out = layoutGraph(G([{ id: "note-7", title: "", degree: 0 }], []));
     expect(out.nodes[0].title).toBe("note-7");

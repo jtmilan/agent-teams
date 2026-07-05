@@ -2265,6 +2265,33 @@ function syncBoardToggle() {
 let graphOpen = false;
 let _graphLoading = false;
 
+// Live handle (`{ dispose }` — nothing else) to the Three.js lightning renderer
+// (memory-lightning.js) when the WebGL path is active; null while the SVG fallback
+// (or no view) is showing. Resizes go through a full re-render, not the handle. ONE
+// handle at a time — every re-render/hide disposes first, so a resize storm can
+// never stack live WebGL contexts (same WKWebView context-budget concern as the
+// terminal renderers above).
+let lightningHandle = null;
+// Monotonic render generation. renderGraph awaits a dynamic import, so a newer
+// render can start while an older one is parked on the await; the stale render
+// re-checks its generation after the await and backs off instead of attaching a
+// context the newer render would never dispose (mirrors attachWebgl's re-checks).
+let _graphRenderGen = 0;
+// Warn ONCE (not per re-render) when the lightning module is missing or broken.
+let _lightningWarned = false;
+
+// Tear down the live lightning renderer, if any. Called before every re-render,
+// before the SVG fallback paints, and whenever the overlay hides — the WebGL
+// context must die with the view, never linger behind a detached canvas.
+function disposeLightning() {
+  if (!lightningHandle) return;
+  try { lightningHandle.dispose(); } catch (_) {}
+  lightningHandle = null;
+  // The hover card belongs to the lightning view — never leave it showing after
+  // the renderer dies (overlay close, re-render, SVG fallback all land here).
+  hideMemoryCard();
+}
+
 const GRAPH_SVG_NS = "http://www.w3.org/2000/svg";
 
 // Build the graph overlay once (absolute over #main; the Queue rail stays visible →
@@ -2287,11 +2314,13 @@ function ensureGraphOverlay() {
   lLink.className = "graph-legend-item";
   const lLinkSwatch = document.createElement("i");
   lLinkSwatch.className = "graph-legend-swatch graph-legend-link";
+  lLinkSwatch.setAttribute("aria-hidden", "true"); // decorative — the text label carries the meaning
   lLink.append(lLinkSwatch, document.createTextNode("link"));
   const lSug = document.createElement("span");
   lSug.className = "graph-legend-item";
   const lSugSwatch = document.createElement("i");
   lSugSwatch.className = "graph-legend-swatch graph-legend-suggested";
+  lSugSwatch.setAttribute("aria-hidden", "true");
   lSug.append(lSugSwatch, document.createTextNode("suggested"));
   legend.append(lLink, lSug);
   const close = document.createElement("button");
@@ -2313,16 +2342,30 @@ function ensureGraphOverlay() {
 function openGraph() {
   // One overlay shows at a time — opening Graph closes the Board (and vice versa).
   if (boardOpen) closeBoard();
-  ensureGraphOverlay().classList.remove("hidden");
+  const overlay = ensureGraphOverlay();
+  overlay.classList.remove("hidden");
   graphOpen = true;
   syncGraphToggle();
+  // Land keyboard focus inside the overlay (its only control). Read-only view with
+  // Escape-to-close — no full focus trap needed.
+  const close = overlay.querySelector(".graph-close");
+  if (close) close.focus();
   loadGraph();
 }
 function closeGraph() {
   const o = document.getElementById("graph-overlay");
+  // Capture BEFORE hiding — display:none drops focus to <body>, losing the signal.
+  const focusWasInside = !!(o && o.contains(document.activeElement));
   if (o) o.classList.add("hidden");
   graphOpen = false;
+  disposeLightning(); // every hide path (close button, Queue/Board toggles) lands here
   syncGraphToggle();
+  // Hand focus back to the Graph segment ONLY when the overlay held it (close button,
+  // Escape) — never steal from a Queue/Board segment the user just clicked.
+  if (focusWasInside) {
+    const g = document.getElementById("view-graph");
+    if (g) g.focus();
+  }
 }
 
 // Queue / Graph segmented-toggle sync. Queue is active whenever NEITHER overlay is
@@ -2344,27 +2387,40 @@ function loadGraph() {
   const body = document.getElementById("graph-body");
   if (!body) return;
   _graphLoading = true;
+  disposeLightning(); // the loading message replaces the canvas — free its context too
   renderGraphMessage(body, "Loading graph…");
   invoke("memory_graph")
-    .then((g) => { _graphLoading = false; if (graphOpen) renderGraph(g || { nodes: [], edges: [] }); })
+    // renderGraph is async (lazy renderer import) — return its promise so an
+    // unexpected rejection lands in the catch below, never as an unhandled one.
+    .then((g) => { _graphLoading = false; if (graphOpen) return renderGraph(g || { nodes: [], edges: [] }); })
     .catch((e) => { _graphLoading = false; if (graphOpen) renderGraphMessage(body, "Graph unavailable — " + String(e && e.message ? e.message : e)); });
 }
 
 // Centered status / empty message inside the graph body (textContent only).
 function renderGraphMessage(body, msg) {
   body.replaceChildren();
+  // The body is a message region now, not a graph image — drop the stale name
+  // renderGraph stamped; the wrap announces politely (loading / empty / error).
+  body.removeAttribute("role");
+  body.removeAttribute("aria-label");
   const wrap = document.createElement("div");
   wrap.className = "graph-empty";
+  wrap.setAttribute("role", "status");
   wrap.textContent = msg;
   body.appendChild(wrap);
 }
 
-// Render the SVG node-link view from the `{nodes,edges}` projection. Edges first
-// (under the nodes), then node dots + labels. Solid for "link", dashed for the
-// "suggested" heuristic. Empty store → empty state (handled before layout).
-function renderGraph(graph) {
+// Render the `{nodes,edges}` projection: the Three.js lightning view when WebGL is
+// allowed and the renderer module loads, else the SVG node-link fallback (below,
+// unchanged). Empty store → empty state (handled before layout). async only for
+// the renderer's lazy dynamic import — the sole caller (loadGraph) chains it.
+async function renderGraph(graph) {
   const body = document.getElementById("graph-body");
   if (!body) return;
+  // Bump the generation FIRST — before the empty branch — so a stale in-flight
+  // lightning render parked on its await can never clobber a newer empty state.
+  const gen = ++_graphRenderGen;
+  disposeLightning(); // never re-render over a live WebGL context
   if (isEmptyGraph(graph)) {
     renderGraphMessage(body, "No notes yet — the memory graph is empty.");
     return;
@@ -2376,6 +2432,161 @@ function renderGraph(graph) {
   const height = Math.max(280, Math.round(rect.height) || 600);
   const laid = layoutGraph(graph, { width, height, pad: 56 });
 
+  const handled = await tryRenderLightning(body, laid, width, height, gen);
+  // Superseded or closed mid-await — the newer render (or nobody) owns the body now.
+  if (!graphOpen || gen !== _graphRenderGen) return;
+  if (!handled) renderGraphSvg(body, laid, width, height);
+  // Accessible name for the graph surface (WebGL and SVG paths alike): announce the
+  // graph's size; refreshed on every render, cleared by renderGraphMessage.
+  body.setAttribute("role", "img");
+  body.setAttribute("aria-label", `Memory graph: ${graph.nodes.length} notes, ${graph.edges.length} links`);
+}
+
+// WebGL lightning branch. Dynamically imports the Three.js renderer (mirrors the
+// lazy addon-webgl import in loadWebglCtor — the bundle is parsed only on first
+// use; the SVG path never pays for it). Honors the SAME webglDisabled policy as
+// the terminals (at_no_webgl kill-switch + the WebGL2-absent latch). Returns true
+// when the caller must NOT paint the SVG fallback: either the lightning view took
+// the body, or this render went stale mid-await (overlay closed / a newer render
+// superseded it and now owns the body). Returns false → paint the SVG. Never
+// throws — any failure warns once and falls back.
+async function tryRenderLightning(body, layout, width, height, gen) {
+  if (webglDisabled) return false;
+  let mod;
+  try {
+    mod = await import("/memory-lightning.js");
+  } catch (e) {
+    warnLightningOnce(e);
+    return false;
+  }
+  // The world may have moved during the await — re-check before touching the DOM.
+  if (!graphOpen || gen !== _graphRenderGen) return true;
+  try {
+    body.replaceChildren(); // the renderer appends its own canvas + label layer
+    const handle = mod.createLightningGraph({ container: body, layout, width, height, onHover: onGraphNodeHover });
+    if (!handle) return false; // renderer declined (e.g. no WebGL context) → SVG
+    lightningHandle = handle;
+    return true;
+  } catch (e) {
+    warnLightningOnce(e);
+    disposeLightning(); // defensive: nothing should be live after a throw
+    return false;
+  }
+}
+
+function warnLightningOnce(e) {
+  if (_lightningWarned) return;
+  _lightningWarned = true;
+  console.warn("memory-lightning unavailable — falling back to the SVG graph:", e);
+}
+
+// ── Memory hover card (lightning/WebGL path ONLY — the SVG fallback keeps its
+// native <title> tooltips). ONE reusable element inside #graph-body, fed by the
+// renderer's onHover(node, anchor) callback: `node` is the LAID node (carries the
+// tags/snippet/origin/updated_at passthrough from layoutGraph), `anchor` is {x,y}
+// in #graph-body-local px. Populated with textContent only — never innerHTML.
+//
+// Lifecycle: #graph-body is replaceChildren()'d on every re-render, which silently
+// DETACHES the card — so ensureMemoryCard re-creates it whenever the module-level
+// ref no longer sits inside the current body. Hiding goes through disposeLightning
+// (every close/re-render/fallback path), so the card can never outlive its renderer.
+let _memoryCard = null;
+
+function ensureMemoryCard(body) {
+  if (_memoryCard && _memoryCard.parentElement === body) return _memoryCard;
+  const card = document.createElement("div");
+  card.className = "memory-card";
+  card.setAttribute("role", "tooltip");
+  card.setAttribute("aria-hidden", "true");
+  body.appendChild(card);
+  _memoryCard = card;
+  return card;
+}
+
+// Hide = visually fade (opacity via .show) + aria-hidden. The node stays in the DOM
+// (pointer-events:none) so the next hover reuses it without a re-append.
+function hideMemoryCard() {
+  if (!_memoryCard) return;
+  _memoryCard.classList.remove("show");
+  _memoryCard.setAttribute("aria-hidden", "true");
+}
+
+// onHover callback handed to createLightningGraph. Fires with (node, anchor) on
+// hover change and (null) on clear.
+function onGraphNodeHover(node, anchor) {
+  if (!node || !anchor) { hideMemoryCard(); return; }
+  const body = document.getElementById("graph-body");
+  if (!body) return;
+  const card = ensureMemoryCard(body);
+  card.replaceChildren();
+
+  // Title row.
+  const title = document.createElement("div");
+  title.className = "memory-card-title";
+  title.textContent = node.title;
+  card.appendChild(title);
+
+  // Tag chips (+ origin pill, when the note carries one).
+  const tags = Array.isArray(node.tags) ? node.tags : [];
+  if (tags.length || node.origin) {
+    const row = document.createElement("div");
+    row.className = "memory-card-tags";
+    for (const t of tags) {
+      const chip = document.createElement("span");
+      chip.className = "memory-card-tag";
+      chip.textContent = String(t);
+      row.appendChild(chip);
+    }
+    if (node.origin) {
+      const o = document.createElement("span");
+      o.className = "memory-card-origin";
+      o.textContent = String(node.origin);
+      row.appendChild(o);
+    }
+    card.appendChild(row);
+  }
+
+  // Snippet paragraph — skipped entirely when empty.
+  if (node.snippet) {
+    const p = document.createElement("p");
+    p.className = "memory-card-snippet";
+    p.textContent = node.snippet;
+    card.appendChild(p);
+  }
+
+  // Meta row: "N links · updated <relative>". dgRelTime (delegation-log-core) is the
+  // repo's relative-time helper — "" for a missing timestamp drops the updated half.
+  const meta = document.createElement("div");
+  meta.className = "memory-card-meta";
+  const deg = node.degree || 0;
+  const rel = dgRelTime(node.updated_at);
+  meta.textContent = `${deg} link${deg === 1 ? "" : "s"}` + (rel ? ` · updated ${rel}` : "");
+  card.appendChild(meta);
+
+  // Show FIRST (the hidden state is opacity-only, so offsetWidth/Height are live
+  // either way), then measure the populated card and place it +14px right/down of
+  // the anchor — flipping to the left/above when that side would overflow, and
+  // clamping to the body box as the final guard (tiny bodies, huge cards).
+  card.setAttribute("aria-hidden", "false");
+  card.classList.add("show");
+  const bw = body.clientWidth;
+  const bh = body.clientHeight;
+  const cw = card.offsetWidth;
+  const ch = card.offsetHeight;
+  const OFF = 14, PAD = 8;
+  let x = anchor.x + OFF;
+  let y = anchor.y + OFF;
+  if (x + cw > bw - PAD) x = anchor.x - OFF - cw; // overflow right → flip left
+  if (y + ch > bh - PAD) y = anchor.y - OFF - ch; // overflow bottom → flip above
+  x = Math.max(PAD, Math.min(x, bw - cw - PAD));
+  y = Math.max(PAD, Math.min(y, bh - ch - PAD));
+  card.style.left = `${Math.round(x)}px`;
+  card.style.top = `${Math.round(y)}px`;
+}
+
+// SVG node-link fallback. Edges first (under the nodes), then node dots + labels.
+// Solid for "link", dashed for the "suggested" heuristic.
+function renderGraphSvg(body, laid, width, height) {
   const svg = document.createElementNS(GRAPH_SVG_NS, "svg");
   svg.setAttribute("class", "graph-svg");
   svg.setAttribute("width", String(width));
@@ -2437,6 +2648,8 @@ function renderGraph(graph) {
   const seg = document.querySelector(".view-toggle");
   if (!seg) return;
   if (document.getElementById("view-graph")) return;
+  // The group grows a third segment here — keep its accessible name truthful.
+  seg.setAttribute("aria-label", "Queue, Board, or Graph view");
   const g = document.createElement("button");
   g.id = "view-graph";
   g.className = "view-seg";
