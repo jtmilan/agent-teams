@@ -28,7 +28,7 @@ use super::PhaseBError;
 // per-op read/write window SSOT both sides import (06-03 GAP 2).
 #[allow(unused_imports)]
 pub use agent_teams_core::{
-    op_timeout, response_code, socket_path, SocketRequest, SocketResponse, SOCKET_FILE,
+    op_timeout, response_code, socket_path, PaneSpec, SocketRequest, SocketResponse, SOCKET_FILE,
 };
 
 /// Dial the app's mutation socket and round-trip one request, using the PER-OP

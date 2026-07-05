@@ -44,11 +44,11 @@ export function expandHarnesses(selected, count) {
 }
 
 // Role ids the wizard can assign per pane (17-01). "none" = homogeneous (no role,
-// today's default). The other four map 1:1 to core/roles `AgentRole`
-// (coordinator/builder/scout/reviewer) — keep in sync with that enum + the app's
-// `parse::<AgentRole>` (app/src-tauri). Bash panes ignore roles. The wizard stores
-// "none" for the no-role slot; createWorkspace maps "none" → undefined at spawn.
-export const KNOWN_ROLES = ["none", "coordinator", "builder", "scout", "reviewer", "tester"];
+// today's default). The rest map 1:1 to core/roles `AgentRole` — keep in sync with
+// that enum + the app's `parse::<AgentRole>` (app/src-tauri) AND the external-spawn
+// `external_spawn_role_allowed` (core/mcp). Bash panes ignore roles. The wizard
+// stores "none" for the no-role slot; createWorkspace maps "none" → undefined at spawn.
+export const KNOWN_ROLES = ["none", "coordinator", "builder", "scout", "reviewer", "tester", "performance", "security", "db-migration"];
 
 // Shipped presets. builtin:true => read-only (duplicate to edit), never persisted to
 // localStorage, never deletable. ids are stable + readable ("builtin-*").

@@ -311,6 +311,9 @@ fn column_wire(c: Column) -> String {
         Column::Doing => "doing",
         Column::Review => "review",
         Column::Done => "done",
+        // A future/unknown column token from a newer writer (serde(other)) — surface it
+        // honestly; the crate serializes it back as "unknown" too.
+        Column::Unknown => "unknown",
     }
     .to_string()
 }

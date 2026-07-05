@@ -5,15 +5,18 @@
 //! "who needs you" queue (from the Phase-01 state adapter).
 
 use agent_teams_core::{
-    compute_queue, read_registry, registry_path, LiveRegistry, LiveWorkspace, QueueRow,
-    LIVE_REGISTRY_SCHEMA,
+    compute_queue, enrich_queue, read_registry, registry_path, LiveRegistry, LiveWorkspace,
+    QueueRow, LIVE_REGISTRY_SCHEMA,
 };
 // 06-02 Phase-B socket seam: shared SSOT wire protocol + config + path policy.
 // 06-03 Context Router: the structured payload + per-op timeout SSOT.
 use agent_teams_core::{
-    op_requires_mutations, op_timeout, read_mcp_config, read_mcp_config_checked, response_code,
-    socket_path, DispatchEntry,
-    PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
+    external_orchestrator_pins, external_spawn_cap, external_spawn_harness_allowed,
+    external_spawn_role_allowed, op_external_orchestrator_allowed, op_external_spawn_allowed,
+    op_requires_mutations, op_timeout, read_mcp_config, read_mcp_config_checked, read_output_cap,
+    response_code, socket_path, validate_spawn_id,
+    DispatchEntry, PaneSpec, PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
+    EXTERNAL_SPAWN_MAX_PANES,
 };
 // 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
 // NO peer euid (macOS gives no clean TCP peer-cred), so the Bearer token + Host/Origin
@@ -105,6 +108,15 @@ struct AppState {
     // (Esc on EVERY write would interrupt claude mid-generation — Esc is its interrupt key).
     // Cleared on (re)spawn so a fresh pane at the same id re-primes.
     claude_primed: Mutex<std::collections::HashSet<String>>,
+    // Pane ids that already spent their ONE early-death auto-respawn (the sporadic
+    // opencode/Bun startup-segfault class — see arm_early_death_respawn). Per app run,
+    // never cleared: a second startup death stays an honest dead pane, no crash-loop.
+    early_respawned: Mutex<std::collections::HashSet<String>>,
+    // Handle back to the app, for detached lifecycle threads (the early-death watcher
+    // needs `.state::<AppState>()` + `emit` after `do_spawn`'s `&AppState` borrow ends).
+    // OnceLock (seeded in setup) so unit tests can build an AppState without a running
+    // app — unseeded ⇒ the watcher is simply never armed.
+    app_handle: std::sync::OnceLock<tauri::AppHandle>,
     hooks_dir: PathBuf,
     // resolved absolute path to the bundled read-only `agent-teams-mcp` stdio
     // sidecar (16-01 / D56). Resolved ONCE at setup (mirrors hooks_dir) and threaded
@@ -674,6 +686,10 @@ fn run_model_list(program: &str, args: &[&str], parse: fn(&str) -> Vec<String>) 
     std::thread::spawn(move || {
         let out = std::process::Command::new(&prog)
             .args(&argv)
+            // Gap #6: a deliberate cwd (HOME) — never the app's inherited `/`. cursor-agent
+            // keys chats by cwd and every harness CLI may read/write cwd-relative state, so
+            // even a model-list probe must not run at filesystem root.
+            .current_dir(supervisor::resolve_spawn_cwd(None, None))
             .env("PATH", supervisor::harness_path()) // trusted harness PATH, like flywheel_push_and_pr
             .output();
         let _ = tx.send(out);
@@ -798,6 +814,12 @@ struct PendingSpawn {
     /// 17-01: typed agent role in WIRE form ("coordinator"/"builder"/"scout"/
     /// "reviewer"). `None`/unknown → a homogeneous pane (do_spawn parses fail-soft).
     role: Option<String>,
+    /// Gap #4 (identity-on-rows): the workspace's CREATE-TIME tag (external
+    /// `create_workspace {tag}` → the frontend stamps it on every pane of that
+    /// workspace, reopens included). Recorded into the live registry at spawn so
+    /// queue rows carry it and an external brain can find its panes. `None` =
+    /// untagged (every pre-tag call site).
+    tag: Option<String>,
     enqueued_at: u64,
     /// 07-03 / L4b (D41): opt-in — freshen a REUSED worktree back to `main` at spawn (RC-2).
     /// Default false: the normal reopen keeps uncommitted files (D19). The Bridge auto-spawn
@@ -1424,10 +1446,20 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
                 .map_err(|e| format!("freshen worktree to main failed: {e}"))?;
         }
     }
-    let cwd = wt
-        .as_ref()
-        .map(|w| w.cwd.clone())
-        .unwrap_or_else(|| repo_path.clone());
+    // Gap #6: resolve the pane cwd DELIBERATELY — the per-pane worktree when it
+    // exists, else the selected repo/folder (preserving the intentional bare-folder
+    // fallback for a non-git dir, ruling D), else HOME. Never an accidental
+    // inherited `/`: the GUI app is launched via `open`/launchd with cwd `/`, and a
+    // claude pane that starts there slugs its `~/.claude/projects/<encoded-cwd>` dir
+    // to a bare `-` — colliding transcripts across unrelated panes (the Phase-19
+    // session-id locator compensates on the read side; this fixes the cause). Also
+    // keeps `cursor_chat_exists(&cwd)` below consistent with where the pane REALLY
+    // runs (previously a missing dir silently ran the pane in HOME via portable-pty
+    // while the resume check probed the bogus path).
+    let cwd = supervisor::resolve_spawn_cwd(
+        wt.as_ref().map(|w| w.cwd.as_path()),
+        Some(&repo_path),
+    );
 
     // Plan 04-05 safety net: on a reopen, only resume if a session actually
     // exists on disk; otherwise start FRESH so a missing session never errors
@@ -1541,10 +1573,81 @@ fn do_spawn(state: &AppState, ps: &PendingSpawn) -> Result<(), String> {
             pid: None,
             harness: Some(ps.harness.clone()),
             repo: Some(ps.repo.clone()),
+            // Gap #4 (identity-on-rows): record the pane's spawn identity so queue rows
+            // (core `enrich_queue`) can answer "which pane is the coordinator" / "which
+            // panes are mine". `role` is the PARSED persona's canonical wire form (an
+            // unknown wire string was fail-softed to None above — no persona was actually
+            // injected, so none is claimed); `tag` is the workspace's create-time tag.
+            role: spec.role.map(|r| r.as_str().to_string()),
+            tag: ps.tag.clone(),
+            // C1: persist the pane's stable claude session id so team_read_output can locate
+            // the transcript by filename (~/.claude/projects/*/<session_id>.jsonl) regardless of
+            // the launch-cwd encoding of the project dir. None for cursor / no-session spawns.
+            session_id: ps.session_id.clone(),
             spawned_at: Some(now),
         });
     });
+    // One-shot early-death auto-respawn (operator-approved): some harness binaries crash
+    // SPORADICALLY in their first seconds (upstream opencode/OpenTUI bun:ffi startup
+    // segfault, anomalyco/opencode#31607 — Bun 1.3.14, no fixed release). Watch this pane
+    // for the startup window and respawn the same spec ONCE. Workers are excluded (the
+    // delegate controller owns their lifecycle + deadline accounting).
+    if !ps.is_worker {
+        if let Some(h) = state.app_handle.get() {
+            arm_early_death_respawn(h.clone(), ps.clone());
+        }
+    }
     Ok(())
+}
+
+/// How long after spawn a harness death counts as a STARTUP crash (auto-respawn window).
+const EARLY_DEATH_WINDOW_SECS: u64 = 10;
+
+/// True exactly ONCE per pane id: records the id in the spent-retry set and reports
+/// whether this call was the first use. Pure over the set (poison-tolerated) so the
+/// one-retry-no-crash-loop invariant is unit-testable without threads/PTYs.
+fn early_respawn_first_use(seen: &Mutex<std::collections::HashSet<String>>, id: &str) -> bool {
+    seen.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id.to_string())
+}
+
+/// Watch a freshly spawned pane for [`EARLY_DEATH_WINDOW_SECS`]; if its harness process
+/// dies inside the window (a startup crash — e.g. the sporadic opencode/Bun segfault in
+/// OpenTUI's native renderer), respawn the SAME [`PendingSpawn`] spec ONCE per pane id
+/// per app run, then notify the frontend (`pane-early-respawn` — it resets the terminal
+/// cursor and toasts). A second early death is left alone: honest dead pane, never a
+/// crash-loop. Detached thread per spawn, exits within the window; a pane that was
+/// closed/replaced (id absent from `sups`) ends the watch immediately. The respawn goes
+/// straight through `do_spawn` (run_now-style force-admit — it occupies the same slot
+/// the crashed pane just freed).
+fn arm_early_death_respawn(app: tauri::AppHandle, ps: PendingSpawn) {
+    std::thread::spawn(move || {
+        for _ in 0..EARLY_DEATH_WINDOW_SECS {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let st = app.state::<AppState>();
+            match st.sups.with_mut(&ps.id, |s| s.is_alive()) {
+                Some(true) => {} // still running — keep watching
+                Some(false) => {
+                    if !early_respawn_first_use(&st.early_respawned, &ps.id) {
+                        return; // this pane's one retry is already spent
+                    }
+                    let outcome = do_spawn(st.inner(), &ps);
+                    let _ = app.emit(
+                        "pane-early-respawn",
+                        serde_json::json!({
+                            "id": ps.id,
+                            "harness": ps.harness,
+                            "ok": outcome.is_ok(),
+                            "error": outcome.err(),
+                        }),
+                    );
+                    return;
+                }
+                None => return, // closed / replaced / daemon-owned — not ours to respawn
+            }
+        }
+    });
 }
 
 /// Spawn a workspace — or QUEUE it when the working-agent cap is already full (D33).
@@ -1568,6 +1671,10 @@ fn spawn_workspace(
     // 17-01: typed agent role in wire form. Optional/additive — Tauri ignores a
     // missing arg, so older call sites (and reopen) spawn a homogeneous pane.
     role: Option<String>,
+    // Gap #4: the workspace's create-time tag (external create_workspace {tag}).
+    // Optional/additive like role — older call sites spawn untagged. Recorded into
+    // the live registry so queue rows carry identity.
+    tag: Option<String>,
     // model-at-spawn: optional per-pane model override (verbatim CLI model flag).
     // Optional/additive like role — older call sites spawn on the account default.
     model: Option<String>,
@@ -1623,6 +1730,7 @@ fn spawn_workspace(
                     session_id,
                     resume: false,
                     role,
+                    tag,
                     enqueued_at: now_millis(),
                     fresh_from_main: fresh_from_main.unwrap_or(false),
                     force_fresh: force_fresh.unwrap_or(false),
@@ -1651,6 +1759,7 @@ fn spawn_workspace(
             session_id,
             resume: is_reopen,
             role,
+            tag,
             enqueued_at: now_millis(),
             fresh_from_main: fresh_from_main.unwrap_or(false),
             force_fresh: force_fresh.unwrap_or(false),
@@ -2359,7 +2468,16 @@ fn list_workspaces(state: tauri::State<AppState>) -> Vec<String> {
 fn list_queue(state: tauri::State<AppState>) -> Vec<QueueRow> {
     let live: std::collections::HashSet<String> =
         state.sups.live_ids().into_iter().collect();
-    compute_queue(&state.state_root, Some(&live))
+    let mut rows = compute_queue(&state.state_root, Some(&live));
+    // Gap #4 (identity-on-rows): join each row's spawn identity (role/tag) from the
+    // live registry this app writes at do_spawn — the same enrichment the MCP sidecar
+    // serves, so in-app and external consumers see identical rows. Best-effort: a
+    // missing/unreadable registry just leaves role/tag None (workspace is id-derived
+    // in core's projection and always present).
+    if let Some(reg) = read_registry(&state.state_root) {
+        enrich_queue(&mut rows, &reg);
+    }
+    rows
 }
 
 /// Per-tick liveness sweep (D30 deterministic death): the ids whose PTY child has
@@ -2470,6 +2588,7 @@ fn reconcile_daemon_panes_inner(state: &AppState) -> Result<Vec<String>, String>
 fn live_registry_write(
     state_root: &std::path::Path,
     app_pid: Option<u32>,
+    active: Option<String>,
     workspaces: Vec<LiveWorkspace>,
 ) {
     let Some(path) = registry_path(state_root) else { return };
@@ -2477,6 +2596,7 @@ fn live_registry_write(
         schema: LIVE_REGISTRY_SCHEMA,
         app_pid,
         updated_at: Some(now_millis()),
+        active,
         workspaces,
     };
     if let Ok(json) = serde_json::to_string(&reg) {
@@ -2494,9 +2614,27 @@ fn live_registry_update(state: &AppState, f: impl FnOnce(&mut Vec<LiveWorkspace>
     let _guard = state.live_registry_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let existing = read_registry(&state.state_root);
     let app_pid = existing.as_ref().and_then(|r| r.app_pid);
+    let active = existing.as_ref().and_then(|r| r.active.clone()); // preserve across rewrites
     let mut workspaces = existing.map(|r| r.workspaces).unwrap_or_default();
     f(&mut workspaces);
-    live_registry_write(&state.state_root, app_pid, workspaces);
+    live_registry_write(&state.state_root, app_pid, active, workspaces);
+}
+
+/// Record the frontend's active workspace into the live registry (preserving the live
+/// workspace set + app_pid). Called by the frontend on `setActive` so external tooling
+/// (GlikaAgents) can name "the workspace we're on". Best-effort.
+#[tauri::command]
+fn set_active_workspace(state: tauri::State<AppState>, id: Option<String>) {
+    let st = state.inner();
+    let _guard = st.live_registry_lock.lock().unwrap();
+    let existing = read_registry(&st.state_root);
+    let app_pid = existing.as_ref().and_then(|r| r.app_pid);
+    let workspaces = existing.map(|r| r.workspaces).unwrap_or_default();
+    let active = id.and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() { None } else { Some(t.to_string()) }
+    });
+    live_registry_write(&st.state_root, app_pid, active, workspaces);
 }
 
 fn default_state_root() -> PathBuf {
@@ -3793,9 +3931,10 @@ fn run_capture_cmd(
 /// Pure → unit-tested (you cannot read `Command::current_dir` back in std, so this
 /// helper is what AC4 asserts).
 fn resolve_synth_cwd(repo: Option<&Path>) -> PathBuf {
-    repo.filter(|p| p.is_dir())
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".to_string())))
+    // Gap #6: same repo→HOME preference as before, via the deliberate-cwd SSOT —
+    // which additionally refuses the filesystem root (a `/` repo, or HOME unset,
+    // can no longer land the synthesizer at `/`; it degrades to HOME/temp instead).
+    supervisor::resolve_spawn_cwd(None, repo)
 }
 
 /// Map an Anthropic-1P model ALIAS (`claude-haiku-4-5`, `claude-opus-4-8`, `claude-sonnet-4-6`) to
@@ -3900,6 +4039,9 @@ fn claude_supports_effort() -> bool {
     *SUPPORTS.get_or_init(|| {
         std::process::Command::new("claude")
             .arg("--help")
+            // Gap #6: a deliberate cwd (HOME) — the GUI app inherits cwd `/` from
+            // `open`/launchd, and NO harness spawn may inherit it, even a --help probe.
+            .current_dir(supervisor::resolve_spawn_cwd(None, None))
             .env("PATH", supervisor::harness_path())
             .output()
             .ok()
@@ -5979,6 +6121,210 @@ fn caller_pane_role(app: &tauri::AppHandle, peer_pid: u32) -> Option<roles::Agen
     resolve_caller_role_via_ancestry(&pid_roles, parent_pid, peer_pid)
 }
 
+/// Absolute executable path of `pid` (macOS) via `proc_pidpath`. `None` on any error.
+/// Kernel-reported, unforgeable from an agent prompt (argv[0] tricks don't change it) —
+/// the load-bearing signal for pinning the authorized EXTERNAL orchestrator binary.
+#[cfg(all(unix, target_os = "macos"))]
+fn peer_exe_path(pid: u32) -> Option<String> {
+    const MAXSIZE: usize = 4096;
+    let mut buf = vec![0u8; MAXSIZE];
+    // SAFETY: proc_pidpath writes up to buf.len() bytes and returns the path length (>0) on
+    // success, <=0 on error; we own the buffer.
+    let n = unsafe {
+        libc::proc_pidpath(pid as libc::c_int, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32)
+    };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    String::from_utf8(buf).ok()
+}
+
+/// Whether the socket peer's pid ancestry includes ANY configured authorized external
+/// orchestrator executable (e.g. the GlikaAgents Dev AND/OR main binaries). The external
+/// twin of `caller_pane_role`: walk parent-pid up to 32 hops and match each ancestor's
+/// `proc_pidpath` against the pinned set (exact paths — the resolved, deduped
+/// `external_orchestrator_pins(&cfg)`). Unforgeable kernel identity, NOT a wire field.
+/// Fail closed: empty pin set / no match / any error ⇒ false.
+#[cfg(all(unix, target_os = "macos"))]
+fn caller_is_external_orchestrator(peer_pid: u32, pins: &[String]) -> bool {
+    if pins.is_empty() {
+        return false;
+    }
+    let mut cur = peer_pid;
+    for _ in 0..32 {
+        if let Some(exe) = peer_exe_path(cur) {
+            if pins.iter().any(|w| w == &exe) {
+                return true;
+            }
+        }
+        match parent_pid(cur) {
+            None => break,
+            Some(p) if p == cur || p == 0 => break,
+            Some(p) => cur = p,
+        }
+    }
+    false
+}
+#[cfg(not(all(unix, target_os = "macos")))]
+fn caller_is_external_orchestrator(_peer_pid: u32, _pins: &[String]) -> bool {
+    false
+}
+
+/// One normalized pane group for an external `CreateWorkspace` (post-validation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalPaneGroup {
+    harness: String,
+    role: Option<String>,
+    model: Option<String>,
+    count: u32,
+}
+
+/// Pure WHAT-validation for an external `CreateWorkspace` (the security-critical core,
+/// extracted so it is unit-testable without an `AppHandle`): normalize the scalar fields
+/// or the explicit `panes` list into groups, validate EVERY group's harness + role
+/// (all-or-nothing), and enforce the SUMMED count cap with a SATURATING add (so a wrapping
+/// `u32` sum can never slip past the cap). `cap` is the install's EFFECTIVE per-request
+/// pane cap — the caller resolves it via `external_spawn_cap(&cfg)` (operator-configurable
+/// `external_spawn_max_panes`, default 8, clamped 1..=16). Returns the groups + total, or
+/// `(code, detail)` to refuse. Trusted-repo is enforced separately (it needs `AppState`);
+/// this fn is dep-free so the gate's WHAT-logic is fully covered by tests.
+fn normalize_external_spawn(
+    panes: Vec<PaneSpec>,
+    harness: String,
+    count: u32,
+    role: Option<String>,
+    model: Option<String>,
+    cap: u32,
+) -> Result<(Vec<ExternalPaneGroup>, u32), (&'static str, String)> {
+    let groups: Vec<ExternalPaneGroup> = if !panes.is_empty() {
+        panes
+            .into_iter()
+            .map(|p| ExternalPaneGroup {
+                harness: p.harness,
+                role: p.role,
+                model: p.model,
+                count: p.count.max(1),
+            })
+            .collect()
+    } else {
+        vec![ExternalPaneGroup { harness, role, model, count: count.max(1) }]
+    };
+    for g in &groups {
+        if !external_spawn_harness_allowed(&g.harness) {
+            return Err((
+                response_code::BAD_REQUEST,
+                "external spawn: harness not allowed (agent harnesses only; no bash/shell)".into(),
+            ));
+        }
+        if let Some(r) = g.role.as_deref() {
+            if !external_spawn_role_allowed(r) {
+                return Err((
+                    response_code::BAD_REQUEST,
+                    "external spawn: role not recognized (use a known agent role, or omit it)".into(),
+                ));
+            }
+        }
+    }
+    let total: u32 = groups.iter().fold(0u32, |a, g| a.saturating_add(g.count));
+    if total == 0 || total > cap {
+        return Err((
+            response_code::BAD_REQUEST,
+            format!(
+                "external spawn: total panes out of range (1..={cap} across all specs; \
+                 raise external_spawn_max_panes in mcp-config.json up to 16 if you need more)"
+            ),
+        ));
+    }
+    Ok((groups, total))
+}
+
+/// Pure admit decision (unit-tested) for the external-orchestrator path: ALL three must
+/// hold — operator opted in, the op is in the visible-pane subset, AND the caller's pid
+/// ancestry resolved to the authorized external binary. Default-OFF: any false ⇒ refuse.
+fn external_orchestrator_admit(allow_external: bool, op_allowed: bool, ancestry_match: bool) -> bool {
+    allow_external && op_allowed && ancestry_match
+}
+
+/// Pure admit decision (unit-tested) for the external-SPAWN path — a SEPARATE axis from
+/// `external_orchestrator_admit`: all three must hold (its own `allow_external_spawn` opt-in,
+/// op in the spawn subset, AND the caller pid-pinned to the authorized binary). Default-OFF.
+fn external_spawn_admit(allow_external_spawn: bool, op_allowed: bool, ancestry_match: bool) -> bool {
+    allow_external_spawn && op_allowed && ancestry_match
+}
+
+/// Append-only audit of every externally-driven mutation (the #18 run-log for the
+/// external-orchestrator path — the single forensic trail of what the external brain
+/// dispatched). Best-effort: a failed write never blocks the op. Sibling of the state
+/// root, mirroring the live registry / socket file placement.
+fn audit_external_mutation(app: &tauri::AppHandle, req: &SocketRequest, peer_pid: Option<u32>) {
+    let st = app.state::<AppState>();
+    let Some(parent) = st.state_root.parent() else { return };
+    let path = parent.join("agent-teams-external-mutations.jsonl");
+    // `details` carries op-specific structured fields (per-pane role/model/count for spawns)
+    // so the forensic trail records the SECURITY-relevant role, not just harness×count.
+    let (op, target, text, details): (&str, Option<String>, Option<String>, serde_json::Value) = match req {
+        SocketRequest::SendInput { id, text } => ("send_input", Some(id.clone()), Some(text.clone()), serde_json::Value::Null),
+        SocketRequest::Broadcast { text } => ("broadcast", None, Some(text.clone()), serde_json::Value::Null),
+        SocketRequest::Orchestrate { goal, dispatch, target_workspace } => (
+            if *dispatch { "orchestrate_dispatch" } else { "orchestrate_preview" },
+            // B4: record the workspace the fan-out was scoped to (None = the single live one).
+            target_workspace.clone(),
+            Some(goal.clone()),
+            serde_json::Value::Null,
+        ),
+        SocketRequest::Focus { id } => ("focus", Some(id.clone()), None, serde_json::Value::Null),
+        SocketRequest::CreateWorkspace { repo, harness, count, role, model, panes, tag } => {
+            // Normalize to the effective per-pane list so the audit reflects what is spawned.
+            let groups: Vec<serde_json::Value> = if !panes.is_empty() {
+                panes.iter().map(|p| serde_json::json!({
+                    "harness": p.harness, "role": p.role, "model": p.model, "count": p.count,
+                })).collect()
+            } else {
+                vec![serde_json::json!({
+                    "harness": harness, "role": role, "model": model, "count": count,
+                })]
+            };
+            let total: u32 = if !panes.is_empty() {
+                panes.iter().fold(0u32, |a, p| a.saturating_add(p.count.max(1)))
+            } else {
+                *count
+            };
+            (
+                "create_workspace",
+                Some(format!("{total} pane(s)")),
+                Some(repo.clone()),
+                serde_json::json!({ "panes": groups, "pane_count": total, "tag": tag }),
+            )
+        }
+        SocketRequest::AddPane { harness, role, model, target_workspace } => (
+            "add_pane",
+            target_workspace.clone(),
+            None,
+            serde_json::json!({ "harness": harness, "role": role, "model": model }),
+        ),
+        _ => ("other", None, None, serde_json::Value::Null),
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let text_snip = text.map(|t| t.chars().take(200).collect::<String>());
+    let rec = serde_json::json!({
+        "ts": ts,
+        "source": "external_orchestrator",
+        "peer_pid": peer_pid,
+        "op": op,
+        "target": target,
+        "text": text_snip,
+        "details": details,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{rec}");
+    }
+}
+
 /// Raise + focus the main window and tell the frontend to select a workspace by id
 /// (06-02). Distinct from `raise_and_jump` (which jumps to the queue TOP): this
 /// focuses a SPECIFIC id via the `focus-workspace` event → main.js `setActive(id)`.
@@ -6111,12 +6457,81 @@ fn orchestrate_run_dir(state_root: &Path) -> PathBuf {
         .join(format!("run-{}", now_millis()))
 }
 
-fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> SocketResponse {
+/// The workspace id embedded in a pane id: `${wsId}-p${idx}` → `${wsId}` (a wsId like
+/// `ws76101x0` carries no interior `-p`, so a right-split on `-p` is unambiguous). When
+/// the id has no `-p<idx>` tail (an unexpected shape) the WHOLE id is returned so it is
+/// still counted as its own distinct workspace group (never silently merged).
+fn ws_prefix_of(id: &str) -> &str {
+    match id.rsplit_once("-p") {
+        Some((ws, _)) => ws,
+        None => id,
+    }
+}
+
+/// B4: scope a live pane set to ONE workspace. Pure → unit-tested without an `AppHandle`.
+/// Pane ids embed the workspace (`${wsId}-p${idx}`), so a workspace's panes all share the
+/// `${ws}-p` prefix.
+///   - `target = Some(ws)` ⇒ keep only `${ws}-p…` panes; an EMPTY result is a structured
+///     `UNKNOWN_WORKSPACE` (the named workspace has no live panes) — never a silent no-op.
+///   - `target = None` + exactly ONE distinct workspace live ⇒ keep all (unambiguous).
+///   - `target = None` + MORE THAN ONE distinct workspace live ⇒ refuse with `BAD_REQUEST`
+///     (the caller must name the target — we never blast every workspace).
+fn scope_panes_to_workspace(
+    panes: Vec<PaneCtx>,
+    target: Option<&str>,
+) -> Result<Vec<PaneCtx>, (&'static str, String)> {
+    match target {
+        Some(ws) => {
+            let prefix = format!("{ws}-p");
+            let kept: Vec<PaneCtx> =
+                panes.into_iter().filter(|p| p.id.starts_with(&prefix)).collect();
+            if kept.is_empty() {
+                return Err((
+                    response_code::UNKNOWN_WORKSPACE,
+                    format!(
+                        "no live panes in workspace {ws} (name a workspace id like ws76101x0; \
+                         list them with team_get_queue)"
+                    ),
+                ));
+            }
+            Ok(kept)
+        }
+        None => {
+            let distinct: std::collections::BTreeSet<&str> =
+                panes.iter().map(|p| ws_prefix_of(&p.id)).collect();
+            if distinct.len() > 1 {
+                return Err((
+                    response_code::BAD_REQUEST,
+                    "team_orchestrate needs target_workspace when multiple workspaces are live \
+                     (pass a workspace id like ws76101x0 to scope the fan-out to its panes)"
+                        .to_string(),
+                ));
+            }
+            Ok(panes)
+        }
+    }
+}
+
+fn socket_orchestrate(
+    app: &tauri::AppHandle,
+    goal: &str,
+    dispatch: bool,
+    target_workspace: Option<&str>,
+) -> SocketResponse {
     let st = app.state::<AppState>();
-    let panes = live_pane_ctxs(&st);
-    if panes.is_empty() {
+    let all_panes = live_pane_ctxs(&st);
+    if all_panes.is_empty() {
         return SocketResponse::err(response_code::UNKNOWN_WORKSPACE, "no live panes to orchestrate");
     }
+    // B4: SCOPE the fan-out to ONE workspace so a goal never blasts across every live
+    // workspace. Pane ids embed the workspace (`${wsId}-p${idx}`), so scoping is a prefix
+    // filter; when the target is omitted AND >1 workspace is live we REFUSE rather than
+    // blast (the pure decision lives in `scope_panes_to_workspace`, unit-tested). Delegate
+    // workers are already excluded upstream by `live_pane_ctxs`.
+    let panes = match scope_panes_to_workspace(all_panes, target_workspace) {
+        Ok(p) => p,
+        Err((code, msg)) => return SocketResponse::err(code, msg),
+    };
     // The ONE synthesizer (D22/D43). Runs headless claude up to 120s — this is the
     // op the per-op `op_timeout` gives the long socket window so it isn't cut short.
     // 17-01: the MCP socket path has no single workspace repo in hand (panes can span
@@ -6167,16 +6582,12 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
             ..Default::default()
         })
         .collect();
-    let dispatched_ids: Vec<String> = with_report.iter().map(|d| d.id.clone()).collect();
     // Persist the CLEAN planned prompts (from `to_write`, pre report-path-append) so the PRD
     // fan-in can record what each pane was ASKED, not only what it reported back.
     let plan: Vec<PlanEntry> = to_write
         .iter()
         .map(|d| PlanEntry { id: d.id.clone(), role: d.role.clone(), task: d.task.clone() })
         .collect();
-    // Manifest = the authoritative dispatched-id set `team_synthesize` fans in (atomic write).
-    // Persist the goal too; no planner prompt on the headless path (delegate doesn't plan roles).
-    let _ = bridge_write_manifest(run_dir_str.clone(), dispatched_ids, Some(plan), Some(goal.to_string()), None);
     // A task that fails normalize (interior newline / control char) is folded into `skipped`,
     // never silently dropped (send_to_panes' contract).
     let (targets, dropped) = partition_normalizable(&with_report);
@@ -6185,6 +6596,13 @@ fn socket_orchestrate(app: &tauri::AppHandle, goal: &str, dispatch: bool) -> Soc
         _ => (Vec::new(), Vec::new()),
     };
     skipped.extend(dropped);
+    // Manifest = the authoritative dispatched-id set `team_synthesize` fans in (atomic write).
+    // Built from the panes ACTUALLY sent (post normalize-partition + send), NOT the pre-send
+    // planned set: a dropped/skipped pane never wrote a `<id>.md`, so listing it would make it a
+    // permanent `missing` verdict — and a misleading 404 for any reader (incl. a brain reading
+    // a pane's report). Only panes that received the task can produce a report. Persist the goal
+    // too; no planner prompt on the headless path (delegate doesn't plan roles).
+    let _ = bridge_write_manifest(run_dir_str.clone(), sent.clone(), Some(plan), Some(goal.to_string()), None);
     SocketResponse::ok(format!(
         "dispatched {} task(s) — fan in with team_synthesize{{dir:\"{}\"}}",
         sent.len(),
@@ -6204,7 +6622,14 @@ fn socket_broadcast(app: &tauri::AppHandle, text: &str) -> SocketResponse {
         Err(e) => return SocketResponse::err(response_code::BAD_REQUEST, e),
     };
     let st = app.state::<AppState>();
-    let ids: Vec<String> = st.sups.live_ids();
+    // B5 (Phase-16): exclude delegate WORKERS — a worker is mid-subtask and human-invisible, so an
+    // operator's `team_broadcast` must not hijack it. Mirrors `live_pane_ctxs`'s `!is_worker` filter
+    // (the `team_orchestrate` path) so both Context-Router fan-outs honor the SAME invariant. No-op in
+    // the default build (no pane is `is_worker` without `delegate-live`); same alive/dead set as
+    // `live_ids` otherwise (a dead pane folds into `skipped` via the write gate in `send_to_panes`).
+    let ids: Vec<String> = st
+        .sups
+        .with_map(|m| m.iter().filter(|(_, sup)| !sup.is_worker).map(|(id, _)| id.clone()).collect());
     let targets: Vec<(String, String)> = ids.into_iter().map(|id| (id, line.clone())).collect();
     let result = send_to_panes(&st, targets);
     SocketResponse::ok("broadcast").with_data(result)
@@ -6353,15 +6778,125 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
     })
 }
 
+// ─────────────── gap-7: live-scrollback read (socket ReadOutput) ────────────────
+//
+// The read primitive for STATE-BLIND harnesses (commandcode/codex/opencode/cline):
+// they persist no on-disk transcript, so the sidecar's `team_read_output` disk
+// locators all miss and it could only answer an honest `source:"none"`. This serves
+// the pane's LIVE in-memory output tail instead — the same retained bytes the GUI
+// terminal repaints from. READ-ONLY: both buffer seams are only ever LOCKED + COPIED
+// (`PaneBuffer::delta(0)` / `StreamBuf::delta(0)` — the whole retained window);
+// nothing about the pane mutates.
+
+/// Pure tail extraction over a pane's retained output window (unit-tested): keep at
+/// most `cap` bytes from the END (the newest output). The cut is advanced FORWARD to
+/// the next UTF-8 char boundary (≤3 continuation bytes — the exact `PaneBuffer::push`
+/// compaction policy) so the tail never starts mid-codepoint; the bytes are then
+/// lossy-decoded (raw PTY output can carry ANSI escapes / binary garbage). Returns
+/// `(content, truncated)`.
+fn scrollback_tail(window: &[u8], cap: usize) -> (String, bool) {
+    if window.len() <= cap {
+        return (String::from_utf8_lossy(window).into_owned(), false);
+    }
+    let mut cut = window.len() - cap;
+    // A UTF-8 continuation byte is 0b10xxxxxx; a valid stream has ≤3 in a row, so
+    // advance ≤3 (binary garbage: stop after 3, the lossy decode handles it).
+    let mut steps = 0;
+    while steps < 3 && cut < window.len() && window[cut] & 0xC0 == 0x80 {
+        cut += 1;
+        steps += 1;
+    }
+    (String::from_utf8_lossy(&window[cut..]).into_owned(), true)
+}
+
+/// Append-only audit of every live-scrollback read served over the socket — the
+/// forensic trail for the gap-7 read surface. SIBLING of the state root and the SAME
+/// file + line shape the sidecar's disk reads append to
+/// (`agent-teams-external-reads.jsonl`: `{ts,op,id,source,bytes}`), so one file tells
+/// the whole read story. id + byte count + ts ONLY — NEVER the content. Best-effort:
+/// a failed write never blocks the read.
+fn audit_external_read(app: &tauri::AppHandle, id: &str, bytes: usize) {
+    let st = app.state::<AppState>();
+    let Some(parent) = st.state_root.parent() else { return };
+    let path = parent.join("agent-teams-external-reads.jsonl");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0) as u64;
+    let rec = serde_json::json!({
+        "ts": ts,
+        "op": "read_output",
+        "id": id,
+        "source": "live_scrollback",
+        "bytes": bytes,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{rec}");
+    }
+}
+
+/// `ReadOutput` handler (gap-7). Admission (coordinator OR pid-pinned external
+/// orchestrator) has ALREADY passed in `handle_socket_request`; this owns the
+/// WHAT: (1) `validate_spawn_id` — the caller sends an id, NEVER a path (traversal
+/// structurally impossible); (2) resolve the pane's LIVE buffer through the SAME two
+/// seams `read_output_delta` serves the GUI from — a daemon-owned pane's attach-stream
+/// buffer (`daemon_stream_handle`), else the in-process supervisor registry's
+/// `output_handle()` (handle cloned UNDER the registry lock, read OFF it — the A2
+/// lock-shedding rule); (3) tail-cap via the shared `read_output_cap` (default 64 KiB,
+/// hard 256 KiB); (4) audit id + byte count (never content).
+fn socket_read_output(app: &tauri::AppHandle, id: &str, max_bytes: Option<u64>) -> SocketResponse {
+    if !validate_spawn_id(id) {
+        return SocketResponse::err(
+            response_code::BAD_REQUEST,
+            "read_output: invalid pane id (only [A-Za-z0-9_-]; an id, never a filesystem path)",
+        );
+    }
+    let cap = read_output_cap(max_bytes);
+    let st = app.state::<AppState>();
+    // Resolve the live in-memory window: daemon-owned panes read from the per-id
+    // Attach-stream buffer (INERT on a default build — daemon_panes is empty), everything
+    // else from the supervisor registry. `delta(0)` = "everything retained" on both
+    // buffer types (since < base ⇒ the whole window), so this shares the exact clamped
+    // read path the GUI cursor protocol trusts. Copy is made under the BUFFER lock only.
+    let window: Option<Vec<u8>> = if pane_owner_is_daemon(&st, id) {
+        daemon_stream_handle(&st, id).map(|h| {
+            let (_start, bytes) = h.lock().unwrap().delta(0);
+            bytes
+        })
+    } else {
+        st.sups.with_snapshot(id, |s| s.output_handle()).map(|h| {
+            let (_start, bytes) = h.lock().unwrap().delta(0);
+            bytes
+        })
+    };
+    let Some(window) = window else {
+        return SocketResponse::err(
+            response_code::UNKNOWN_WORKSPACE,
+            "read_output: no such live pane (list live panes with team_get_queue)",
+        );
+    };
+    let (content, truncated) = scrollback_tail(&window, cap);
+    audit_external_read(app, id, content.len());
+    SocketResponse::ok(
+        "live scrollback tail — unverified, may be mid-stream (not a persisted report)",
+    )
+    .with_data(SocketData::Output { content, truncated })
+}
+
 /// The config bits the socket gate reads — a VIEW of `McpConfig` so the pure gate fn is
 /// testable without disk I/O.
 #[derive(Clone, Copy)]
 struct SocketGateCfg {
     allow_mutations: bool,
     send_input_enabled: bool,
+    /// #262 external CONTROL axis (visible-pane op subset; default OFF, pid-pinned).
+    allow_external_orchestrator: bool,
+    /// #262 ext external SPAWN axis (CreateWorkspace/AddPane; its OWN opt-in, default OFF).
+    allow_external_spawn: bool,
 }
 
-/// PURE capability/role gate for one socket request — `Ok(())` = proceed to routing,
+/// PURE capability/role gate for one socket request — `Ok(_)` = proceed to routing,
 /// `Err(resp)` = the exact structured refusal `handle_socket_request` returns. Extracted so
 /// the security-critical gate ORDER and deny codes are pinned by a table test without an
 /// AppHandle. The order is LOAD-BEARING and preserved exactly:
@@ -6369,6 +6904,8 @@ struct SocketGateCfg {
 ///   (1) `SendInput` → its OWN narrow axis `send_input_enabled` (SEND_INPUT_DISABLED),
 ///       DECOUPLED from the broad `allow_mutations`: arming the Settings toggle enables
 ///       ONLY send-input, never the rest of the mutation surface;
+///       `ReadOutput` → EXEMPT from the mutation gate (gap-7: it is a READ op — the
+///       honest-none fix is useless if the read needs the whole mutation surface armed);
 ///       every OTHER op → `allow_mutations` (MUTATIONS_DISABLED);
 ///   (2) Coordinator-only HARD gate: EVERY mutating Context-Router op (the exact
 ///       `op_requires_mutations` SSOT set, so the two can never drift) may be driven ONLY
@@ -6376,14 +6913,25 @@ struct SocketGateCfg {
 ///       socket-peer-pid → owning-pane role (NOT a self-declared wire field), so a worker
 ///       pane hand-rolling a raw socket client is refused even though euid +
 ///       allow_mutations both pass. Read ops (ListLive/Attach/Detach) stay role-ungated.
+///       #262 ADDITIVE OR: a NON-pane caller whose pid ancestry resolved to the pinned
+///       external binary (`ancestry_match`, kernel-reported — computed by the CALLER, false
+///       for the HTTP path) is admitted for ONLY the allowlisted op subsets — CONTROL ops
+///       under `allow_external_orchestrator`, SPAWN ops under `allow_external_spawn` (its
+///       own axis, so spawn can't ride the control opt-in). `Ok(true)` = admitted via that
+///       external path — the caller MUST audit it (`audit_external_mutation`).
+///   (3) gap-7 `ReadOutput` admission: pane CONTENT crossing the socket must NOT be
+///       euid-only (scrollback-exfil primitive) — admit a Coordinator pane OR the
+///       pid-pinned external orchestrator; fail closed. The read itself is audited in
+///       `socket_read_output` (id + byte count, never content).
 // `SocketResponse` is the shared core wire enum returned all along this socket path; boxing the
 // Err here alone would diverge from every other SocketResponse-returning fn for no real gain.
 #[allow(clippy::result_large_err)]
 fn gate_socket_request(
     cfg: SocketGateCfg,
     caller_role: Option<roles::AgentRole>,
+    ancestry_match: bool,
     req: &SocketRequest,
-) -> Result<(), SocketResponse> {
+) -> Result<bool, SocketResponse> {
     if matches!(req, SocketRequest::SendInput { .. }) {
         if !cfg.send_input_enabled {
             return Err(SocketResponse::err(
@@ -6391,19 +6939,50 @@ fn gate_socket_request(
                 "send_input_enabled is false in mcp-config.json (arm it in Settings → agent→agent send-input)",
             ));
         }
+    } else if matches!(req, SocketRequest::ReadOutput { .. }) {
+        // gap-7: READ op — exempt from allow_mutations; its OWN admission is step (3).
     } else if mutation_gate(cfg.allow_mutations).is_err() {
         return Err(SocketResponse::err(
             response_code::MUTATIONS_DISABLED,
             "allow_mutations is false in mcp-config.json",
         ));
     }
+    let mut external_admitted = false;
     if op_requires_mutations(req) && coordinator_gate(caller_role).is_err() {
-        return Err(SocketResponse::err(
-            response_code::FORBIDDEN,
-            "coordinator-only: the calling pane is not an AgentRole::Coordinator",
-        ));
+        let admitted = external_orchestrator_admit(
+            cfg.allow_external_orchestrator,
+            op_external_orchestrator_allowed(req),
+            ancestry_match,
+        ) || external_spawn_admit(
+            cfg.allow_external_spawn,
+            op_external_spawn_allowed(req),
+            ancestry_match,
+        );
+        if admitted {
+            external_admitted = true;
+        } else {
+            return Err(SocketResponse::err(
+                response_code::FORBIDDEN,
+                "coordinator-only: the calling pane is not an AgentRole::Coordinator",
+            ));
+        }
     }
-    Ok(())
+    if matches!(req, SocketRequest::ReadOutput { .. }) && coordinator_gate(caller_role).is_err() {
+        let admitted = external_orchestrator_admit(
+            cfg.allow_external_orchestrator,
+            op_external_orchestrator_allowed(req),
+            ancestry_match,
+        );
+        if !admitted {
+            return Err(SocketResponse::err(
+                response_code::FORBIDDEN,
+                "read_output: caller is neither a Coordinator pane nor the pid-pinned \
+                 external orchestrator (arm allow_external_orchestrator + \
+                 external_orchestrator_path in mcp-config.json)",
+            ));
+        }
+    }
+    Ok(external_admitted)
 }
 
 /// Handle ONE already-authorized (peer euid checked) [`SocketRequest`] → a
@@ -6417,6 +6996,7 @@ fn handle_socket_request(
     app: &tauri::AppHandle,
     req: SocketRequest,
     caller_role: Option<roles::AgentRole>,
+    peer_pid: Option<u32>,
 ) -> SocketResponse {
     // Capability gates — extracted into the PURE `gate_socket_request` (order + deny codes
     // pinned by the per-op table test) so the security-critical decision is unit-testable
@@ -6426,15 +7006,36 @@ fn handle_socket_request(
         let st = app.state::<AppState>();
         read_mcp_config(&st.state_root)
     };
-    if let Err(deny) = gate_socket_request(
+    // Capability + role gates — extracted into the PURE `gate_socket_request` (order + deny
+    // codes pinned by the per-op table test) so the security-critical decision is
+    // unit-testable without an AppHandle. Kernel pid-ancestry is the ONE OS-dependent input:
+    // resolved HERE (lazily — only when a coordinator-gated op has a non-coordinator caller,
+    // exactly the cases the gate consults it) and passed in as a plain bool. UDS-only: the
+    // HTTP path passes peer_pid None → ancestry_match false → never admitted externally.
+    let need_ancestry = (op_requires_mutations(&req)
+        || matches!(req, SocketRequest::ReadOutput { .. }))
+        && coordinator_gate(caller_role).is_err();
+    let ancestry_match = need_ancestry
+        && peer_pid
+            .map(|p| caller_is_external_orchestrator(p, &external_orchestrator_pins(&cfg)))
+            .unwrap_or(false);
+    match gate_socket_request(
         SocketGateCfg {
             allow_mutations: cfg.allow_mutations,
             send_input_enabled: cfg.send_input_enabled,
+            allow_external_orchestrator: cfg.allow_external_orchestrator,
+            allow_external_spawn: cfg.allow_external_spawn,
         },
         caller_role,
+        ancestry_match,
         &req,
     ) {
-        return deny;
+        // Admitted via the #262 external path → every admit is audited (WHO passed; the
+        // WHAT-validation for spawn ops — trusted repo, harness allowlist, count cap —
+        // happens in the CreateWorkspace/AddPane arms below).
+        Ok(true) => audit_external_mutation(app, &req, peer_pid),
+        Ok(false) => {}
+        Err(deny) => return deny,
     }
     match req {
         SocketRequest::SendInput { id, text } => {
@@ -6463,7 +7064,9 @@ fn handle_socket_request(
         },
         // 06-03 Context Router. All three inherit the capability gate checked above
         // and route through the EXISTING gated paths (no second synthesizer/write).
-        SocketRequest::Orchestrate { goal, dispatch } => socket_orchestrate(app, &goal, dispatch),
+        SocketRequest::Orchestrate { goal, dispatch, target_workspace } => {
+            socket_orchestrate(app, &goal, dispatch, target_workspace.as_deref())
+        }
         SocketRequest::Broadcast { text } => socket_broadcast(app, &text),
         SocketRequest::Handoff { from, to, instruction } => {
             socket_handoff(app, &from, &to, &instruction)
@@ -6507,6 +7110,80 @@ fn handle_socket_request(
             response_code::BAD_REQUEST,
             "daemon-spawn op is served by the daemon, not the app socket",
         ),
+
+        // #262 ext: EXTERNAL visible-grid spawn. Already WHO-gated above (external_spawn_admit:
+        // allow_external_spawn + pid-pin). Here we enforce WHAT — the validations the GUI gets
+        // for free from a human at a folder-picker/dropdown but an external+LLM caller does not:
+        // harness allowlist (NO bash/shell), per-request count cap, trusted-repo allowlist. Then
+        // EMIT to the frontend (the only path that mints the wsId + renders the grid), which ALSO
+        // pops a human confirm before spawning. Fire-and-ack: the wsId is minted async, so we
+        // return SpawnRequested + the echoed tag; the brain re-lists to find its panes.
+        SocketRequest::CreateWorkspace { repo, harness, count, role, model, panes, tag } => {
+            // WHAT-validation (harness + role allowlists, summed count cap) in a pure,
+            // unit-tested fn; an explicit `panes` list OVERRIDES the scalar fields so one op
+            // opens a mixed-harness/mixed-role team in ONE workspace (all-or-nothing — never
+            // partial-spawn). The cap is the install's effective external_spawn_cap (operator-
+            // configurable in mcp-config.json). Trusted-repo is enforced below (needs AppState).
+            let (groups, total) = match normalize_external_spawn(
+                panes, harness, count, role, model, external_spawn_cap(&cfg),
+            ) {
+                Ok(v) => v,
+                Err((code, detail)) => return SocketResponse::err(code, detail),
+            };
+            let st = app.state::<AppState>();
+            if !is_trusted_repo(&trusted_repos_path(&st.state_root), std::path::Path::new(&repo)) {
+                return SocketResponse::err(
+                    response_code::FORBIDDEN,
+                    "external spawn: repo is not in the trusted-repos allowlist (trust it in Agent Teams first)",
+                );
+            }
+            let panes_json: Vec<serde_json::Value> = groups
+                .iter()
+                .map(|g| serde_json::json!({
+                    "harness": g.harness, "role": g.role, "model": g.model, "count": g.count,
+                }))
+                .collect();
+            let payload = serde_json::json!({
+                "op": "create_workspace", "repo": repo,
+                "panes": panes_json, "total": total, "tag": tag.clone(),
+                "no_confirm": cfg.external_spawn_no_confirm,
+            });
+            let _ = app.emit("external-spawn", payload);
+            SocketResponse::ok("spawn requested — confirm in Agent Teams, then re-list workspaces to see it")
+                .with_data(SocketData::SpawnRequested { op: "create_workspace".into(), tag })
+        }
+        SocketRequest::AddPane { harness, role, model, target_workspace } => {
+            if let Some(h) = harness.as_deref() {
+                if !external_spawn_harness_allowed(h) {
+                    return SocketResponse::err(
+                        response_code::BAD_REQUEST,
+                        "external spawn: harness not allowed (agent harnesses only; no bash/shell)",
+                    );
+                }
+            }
+            if let Some(r) = role.as_deref() {
+                if !external_spawn_role_allowed(r) {
+                    return SocketResponse::err(
+                        response_code::BAD_REQUEST,
+                        "external spawn: role not recognized (use a known agent role, or omit it)",
+                    );
+                }
+            }
+            let payload = serde_json::json!({
+                "op": "add_pane", "harness": harness, "role": role, "model": model,
+                "target_workspace": target_workspace,
+                "no_confirm": cfg.external_spawn_no_confirm,
+            });
+            let _ = app.emit("external-spawn", payload);
+            SocketResponse::ok("pane spawn requested — confirm in Agent Teams, then re-list workspaces to see it")
+                .with_data(SocketData::SpawnRequested { op: "add_pane".into(), tag: None })
+        }
+
+        // gap-7: live-scrollback read. Admission already enforced above (coordinator
+        // pane OR the pid-pinned external orchestrator); the handler validates the id
+        // (validate_spawn_id — an id, never a caller path), resolves the pane's LIVE
+        // in-memory output buffer read-only, tail-caps it, and audits (id + byte count).
+        SocketRequest::ReadOutput { id, max_bytes } => socket_read_output(app, &id, max_bytes),
     }
 }
 
@@ -7678,6 +8355,7 @@ fn ensure_loop_parent_pane(app: &tauri::AppHandle, cfg: &LoopConfig) -> Result<S
         session_id: None,
         resume: false,
         role: None,
+        tag: None,
         enqueued_at: now_millis(),
         fresh_from_main: false,
         force_fresh: false,
@@ -11390,12 +12068,15 @@ fn serve_socket_conn(app: &tauri::AppHandle, mut stream: std::os::unix::net::Uni
                         // closed (None ⇒ mutating ops refused) on any non-macOS target
                         // or unresolved peer.
                         #[cfg(target_os = "macos")]
-                        let caller_role =
-                            socket_peer_pid(&stream).and_then(|pid| caller_pane_role(app, pid));
+                        let peer_pid = socket_peer_pid(&stream);
+                        #[cfg(not(target_os = "macos"))]
+                        let peer_pid: Option<u32> = None;
+                        #[cfg(target_os = "macos")]
+                        let caller_role = peer_pid.and_then(|pid| caller_pane_role(app, pid));
                         #[cfg(not(target_os = "macos"))]
                         let caller_role: Option<roles::AgentRole> = None;
                         match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            handle_socket_request(app, req, caller_role)
+                            handle_socket_request(app, req, caller_role, peer_pid)
                         })) {
                             Ok(resp) => resp,
                             Err(payload) => {
@@ -11771,7 +12452,10 @@ fn serve_http_request(
             // the coordinator-only gate refuses mutating ops over HTTP (fail closed). The
             // loopback-HTTP path is for read/observability; pane-driven mutations come over
             // the UDS socket where the peer pid binds the caller to its pane.
-            let resp = handle_socket_request(app, parsed, None);
+            // HTTP transport: no Unix peer pid → caller_role None AND peer_pid None, so both
+            // the coordinator gate and the external-orchestrator path refuse mutating ops
+            // (external admission is UDS-only by construction). Fail closed.
+            let resp = handle_socket_request(app, parsed, None, None);
             let body = serde_json::to_string(&resp).unwrap_or_else(|_| {
                 r#"{"ok":false,"code":"INTERNAL","message":"serialize failed"}"#.to_string()
             });
@@ -12590,11 +13274,17 @@ pub fn run() {
             // D37): stamp our pid + an EMPTY workspace set, which CLEARS any stale
             // entries a prior run left behind. Sibling of state_root, so it outlives the
             // wipe above. Single-threaded here (timer/commands not yet running) → no lock.
-            live_registry_write(&state_root, Some(std::process::id()), Vec::new());
+            live_registry_write(&state_root, Some(std::process::id()), None, Vec::new());
             app.manage(AppState {
                 sups: DaemonSups::new(),
                 meta: Mutex::new(HashMap::new()),
                 claude_primed: Mutex::new(std::collections::HashSet::new()),
+                early_respawned: Mutex::new(std::collections::HashSet::new()),
+                app_handle: {
+                    let cell = std::sync::OnceLock::new();
+                    let _ = cell.set(app.handle().clone());
+                    cell
+                },
                 hooks_dir,
                 sidecar_bin,
                 coordinator_sidecar_bin,
@@ -12866,6 +13556,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             spawn_workspace,
             close_workspace,
+            set_active_workspace,
             default_folder,
             path_is_dir,
             capture_region,
@@ -15850,16 +16541,20 @@ mod scheduler_tests {
         live_registry_write(
             &state,
             Some(111),
+            None,
             vec![LiveWorkspace {
                 id: "stale".into(),
                 pid: None,
                 harness: None,
                 repo: None,
+                role: None,
+                tag: None,
+                session_id: None,
                 spawned_at: None,
             }],
         );
         // ...startup rewrites with our pid + an EMPTY set (the "clear stale" contract).
-        live_registry_write(&state, Some(999), Vec::new());
+        live_registry_write(&state, Some(999), None, Vec::new());
         let reg = read_registry(&state).expect("startup registry parses");
         assert_eq!(reg.schema, LIVE_REGISTRY_SCHEMA);
         assert_eq!(reg.app_pid, Some(999));
@@ -16855,6 +17550,177 @@ mod socket_seam_tests {
     }
 
     #[test]
+    fn external_orchestrator_admit_requires_all_three() {
+        // #262 unblock: admit ONLY when opted-in AND op-in-subset AND pid-ancestry matched.
+        assert!(external_orchestrator_admit(true, true, true));
+        // Any single gate off ⇒ refuse (default-OFF, fail closed).
+        assert!(!external_orchestrator_admit(false, true, true)); // not opted in
+        assert!(!external_orchestrator_admit(true, false, true)); // op not in subset (e.g. Delegate)
+        assert!(!external_orchestrator_admit(true, true, false)); // caller not the authorized binary
+        assert!(!external_orchestrator_admit(false, false, false));
+    }
+
+    #[test]
+    fn external_spawn_admit_is_its_own_axis_all_three_required() {
+        // Spawn admit is a SEPARATE flag from orchestrator — all three still required.
+        assert!(external_spawn_admit(true, true, true));
+        assert!(!external_spawn_admit(false, true, true)); // allow_external_spawn off
+        assert!(!external_spawn_admit(true, false, true)); // op not a spawn op
+        assert!(!external_spawn_admit(true, true, false)); // not pid-pinned
+    }
+
+    // ─────────── gap-7: live-scrollback read — pure tail extraction + gating ───────────
+
+    #[test]
+    fn scrollback_tail_caps_at_boundary_and_snaps_utf8() {
+        // Under the cap → whole window, not truncated.
+        let (s, t) = scrollback_tail(b"hello", 10);
+        assert_eq!(s, "hello");
+        assert!(!t);
+        // EXACTLY at the cap → whole window, not truncated (the boundary case).
+        let (s, t) = scrollback_tail(b"hello", 5);
+        assert_eq!(s, "hello");
+        assert!(!t);
+        // One past the cap → newest tail only, truncated.
+        let (s, t) = scrollback_tail(b"abcdefghij", 4);
+        assert_eq!(s, "ghij");
+        assert!(t);
+        // cap 0 → empty tail, truncated (an explicit liveness probe).
+        let (s, t) = scrollback_tail(b"abc", 0);
+        assert_eq!(s, "");
+        assert!(t);
+        // Empty window → empty, never truncated, never panics.
+        let (s, t) = scrollback_tail(b"", 4);
+        assert_eq!(s, "");
+        assert!(!t);
+        // Multibyte: a cut landing mid-codepoint advances FORWARD to the next char
+        // boundary (≤3 continuation bytes) so the tail starts on a whole glyph.
+        let src = "aé€b"; // bytes: a(1) é(2) €(3) b(1) = 7
+        let (s, t) = scrollback_tail(src.as_bytes(), 5); // cut lands inside 'é'
+        assert!(t);
+        assert!(src.ends_with(&s), "tail must be a valid suffix, got {s:?}");
+        assert!(!s.contains('\u{FFFD}'), "no replacement char on a valid stream: {s:?}");
+        // Binary garbage (lone continuation bytes) never panics; lossy decode covers it.
+        let (_s, t) = scrollback_tail(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80], 2);
+        assert!(t);
+    }
+
+    #[test]
+    fn read_output_is_a_read_op_in_the_external_subset_with_id_validation() {
+        let req = SocketRequest::ReadOutput { id: "ws9-p4".into(), max_bytes: None };
+        // A READ op: never behind allow_mutations…
+        assert!(!op_requires_mutations(&req));
+        // …but IN the external-orchestrator subset (the admission it shares with
+        // SendInput/Orchestrate — allow_external_orchestrator + pid-pin), and NOT a
+        // spawn op (the axes stay disjoint).
+        assert!(op_external_orchestrator_allowed(&req));
+        assert!(!op_external_spawn_allowed(&req));
+        // The same pure admit decision gates it: all three or nothing.
+        assert!(external_orchestrator_admit(true, op_external_orchestrator_allowed(&req), true));
+        assert!(!external_orchestrator_admit(false, op_external_orchestrator_allowed(&req), true));
+        assert!(!external_orchestrator_admit(true, op_external_orchestrator_allowed(&req), false));
+        // The id contract is validate_spawn_id — an id, NEVER a caller path.
+        assert!(validate_spawn_id("ws9-p4"));
+        for bad in ["../escape", "/etc/passwd", "ws..-p0", "a b", ""] {
+            assert!(!validate_spawn_id(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    fn pspec(harness: &str, role: Option<&str>, count: u32) -> PaneSpec {
+        PaneSpec { harness: harness.into(), role: role.map(String::from), model: None, count }
+    }
+
+    #[test]
+    fn normalize_external_spawn_scalar_fallback_and_mixed() {
+        // Empty panes → a single homogeneous group from the scalar fields.
+        let (g, total) = normalize_external_spawn(vec![], "claude".into(), 2, Some("builder".into()), None, EXTERNAL_SPAWN_MAX_PANES).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].harness, "claude");
+        assert_eq!(g[0].count, 2);
+        // Explicit panes OVERRIDE the scalar fields; per-spec count.max(1).
+        let (g, total) = normalize_external_spawn(
+            vec![pspec("claude", Some("builder"), 2), pspec("codex", Some("reviewer"), 1)],
+            "ignored".into(), 99, None, None, EXTERNAL_SPAWN_MAX_PANES,
+        ).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[1].role.as_deref(), Some("reviewer"));
+    }
+
+    #[test]
+    fn normalize_external_spawn_rejects_bad_harness_and_role() {
+        // bash/shell is refused (no partial spawn — the whole request errs).
+        let e = normalize_external_spawn(vec![pspec("claude", None, 1), pspec("bash", None, 1)], "".into(), 0, None, None, EXTERNAL_SPAWN_MAX_PANES);
+        assert!(matches!(e, Err((_, d)) if d.contains("harness not allowed")));
+        // An unknown/garbage role is rejected (fail-closed), even mixed with valid panes.
+        let e = normalize_external_spawn(vec![pspec("claude", Some("root"), 1)], "".into(), 0, None, None, EXTERNAL_SPAWN_MAX_PANES);
+        assert!(matches!(e, Err((_, d)) if d.contains("role not recognized")));
+        // coordinator IS permitted on this path (operator opt-in).
+        assert!(normalize_external_spawn(vec![pspec("cursor", Some("coordinator"), 1)], "".into(), 0, None, None, EXTERNAL_SPAWN_MAX_PANES).is_ok());
+    }
+
+    #[test]
+    fn normalize_external_spawn_caps_the_sum_and_resists_overflow() {
+        // Summed count over the cap is refused (never per-entry).
+        let e = normalize_external_spawn(vec![pspec("claude", None, 5), pspec("codex", None, 5)], "".into(), 0, None, None, EXTERNAL_SPAWN_MAX_PANES);
+        assert!(matches!(e, Err((_, d)) if d.contains("out of range")));
+        // A wrapping u32 sum must SATURATE past the cap, not wrap under it.
+        let e = normalize_external_spawn(vec![pspec("claude", None, u32::MAX), pspec("codex", None, 5)], "".into(), 0, None, None, EXTERNAL_SPAWN_MAX_PANES);
+        assert!(matches!(e, Err((_, d)) if d.contains("out of range")));
+        // Exactly the cap (8) is allowed.
+        assert!(normalize_external_spawn(vec![pspec("claude", None, 8)], "".into(), 0, None, None, EXTERNAL_SPAWN_MAX_PANES).is_ok());
+    }
+
+    #[test]
+    fn early_respawn_is_one_shot_per_pane_id() {
+        // The no-crash-loop invariant: the FIRST early death of a pane id may respawn;
+        // every later one must not (per app run). Distinct ids are independent.
+        let seen = Mutex::new(std::collections::HashSet::new());
+        assert!(early_respawn_first_use(&seen, "ws1-p0"), "first death → retry allowed");
+        assert!(!early_respawn_first_use(&seen, "ws1-p0"), "second death → NO second respawn");
+        assert!(!early_respawn_first_use(&seen, "ws1-p0"), "still spent");
+        assert!(early_respawn_first_use(&seen, "ws1-p1"), "another pane gets its own retry");
+    }
+
+    #[test]
+    fn normalize_external_spawn_honors_the_operator_configured_cap() {
+        // The cap is a PARAMETER (resolved from mcp-config's external_spawn_max_panes via
+        // external_spawn_cap): a raised cap admits what the default refuses...
+        assert!(normalize_external_spawn(vec![pspec("claude", None, 12)], "".into(), 0, None, None, 12).is_ok());
+        let e = normalize_external_spawn(vec![pspec("claude", None, 12)], "".into(), 0, None, None, EXTERNAL_SPAWN_MAX_PANES);
+        assert!(matches!(e, Err((_, d)) if d.contains("out of range")));
+        // ...and a lowered cap tightens the surface. The refusal names the EFFECTIVE cap
+        // so the operator knows which knob to turn.
+        let e = normalize_external_spawn(vec![pspec("claude", None, 3)], "".into(), 0, None, None, 2);
+        assert!(matches!(e, Err((_, d)) if d.contains("1..=2") && d.contains("external_spawn_max_panes")));
+    }
+
+    #[test]
+    fn external_orchestrator_op_subset_excludes_delegate_and_lifecycle() {
+        use agent_teams_core::op_external_orchestrator_allowed as ext_ok;
+        // visible-pane control IS allowed
+        assert!(ext_ok(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(ext_ok(&SocketRequest::Broadcast { text: "y".into() }));
+        assert!(ext_ok(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
+        assert!(ext_ok(&SocketRequest::Focus { id: "w".into() }));
+        // autonomous / lifecycle / multi-hop stay coordinator-only (NOT external)
+        assert!(!ext_ok(&SocketRequest::Delegate {
+            parent_id: "p".into(),
+            goal: "g".into(),
+            max_workers: 1,
+            depth: 1,
+        }));
+        assert!(!ext_ok(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
+        assert!(!ext_ok(&SocketRequest::Handoff {
+            from: "a".into(),
+            to: "b".into(),
+            instruction: "i".into(),
+        }));
+        assert!(!ext_ok(&SocketRequest::ListLive));
+    }
+
+    #[test]
     fn delegate_precheck_enforces_every_gate_in_order() {
         use agent_teams_core::response_code;
         // autonomy ceiling L0 (default) ⇒ refuse FIRST, before any other check.
@@ -17025,6 +17891,9 @@ mod socket_seam_tests {
             reason: None,
             needs_human: false,
             since: 0,
+            role: None,
+            tag: None,
+            workspace: None,
         };
         // a=idle(free) b=done(free) c=working(occupied) d=absent/state-blind(occupied) → 2 occupied
         let q = vec![row("a", "idle"), row("b", "done"), row("c", "working")];
@@ -17145,7 +18014,7 @@ mod socket_seam_tests {
         // it sets the read/write timeout to op_timeout(&req). Only Orchestrate (the
         // synthesis op) gets the >120s window; the fast ops stay bounded so a wedged
         // peer on a fast op is never unbounded.
-        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false });
+        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None });
         assert!(long.as_secs() > 120);
         // 06-18 #1: Synthesize gets the WIDER 3-pass window (synthesis → independent adversary
         // → decide), so a conflict-bearing fan-in is never aborted by the socket read-wait.
@@ -17187,9 +18056,11 @@ mod socket_seam_tests {
         let cfg = SocketGateCfg {
             allow_mutations: cfg_file.allow_mutations,
             send_input_enabled: cfg_file.send_input_enabled,
+            allow_external_orchestrator: cfg_file.allow_external_orchestrator,
+            allow_external_spawn: cfg_file.allow_external_spawn,
         };
         let gated = [
-            SocketRequest::Orchestrate { goal: "g".into(), dispatch: false },
+            SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None },
             SocketRequest::Broadcast { text: "x".into() },
             SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "go".into() },
             SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() },
@@ -17199,7 +18070,7 @@ mod socket_seam_tests {
         for req in &gated {
             // Even a Coordinator caller is denied when mutations are off — the capability
             // gate comes FIRST, the role gate second.
-            let deny = gate_socket_request(cfg, Some(roles::AgentRole::Coordinator), req)
+            let deny = gate_socket_request(cfg, Some(roles::AgentRole::Coordinator), false, req)
                 .expect_err("mutations-off must deny");
             assert_eq!(deny.code, response_code::MUTATIONS_DISABLED, "{req:?}");
         }
@@ -17208,6 +18079,7 @@ mod socket_seam_tests {
         let deny = gate_socket_request(
             cfg,
             Some(roles::AgentRole::Coordinator),
+            false,
             &SocketRequest::SendInput { id: "w".into(), text: "y".into() },
         )
         .expect_err("send-input-off must deny");
@@ -17225,7 +18097,7 @@ mod socket_seam_tests {
             vec![
                 SocketRequest::SendInput { id: "w".into(), text: "y".into() },
                 SocketRequest::Focus { id: "w".into() },
-                SocketRequest::Orchestrate { goal: "g".into(), dispatch: false },
+                SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None },
                 SocketRequest::Broadcast { text: "x".into() },
                 SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "go".into() },
                 SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() },
@@ -17249,6 +18121,26 @@ mod socket_seam_tests {
                     },
                 },
                 SocketRequest::Close { id: "w".into() },
+                // gap-7: live-scrollback READ — exempt from allow_mutations, but its OWN
+                // content-exfil admission (coordinator OR external orchestrator) applies.
+                SocketRequest::ReadOutput { id: "w".into(), max_bytes: None },
+                // #262 ext: the external-spawn ops — mutating (op_requires_mutations) and on
+                // their OWN external axis (allow_external_spawn, never the control opt-in).
+                SocketRequest::CreateWorkspace {
+                    repo: "/r".into(),
+                    harness: "claude".into(),
+                    count: 1,
+                    role: None,
+                    model: None,
+                    panes: vec![],
+                    tag: None,
+                },
+                SocketRequest::AddPane {
+                    harness: None,
+                    role: None,
+                    model: None,
+                    target_workspace: None,
+                },
             ]
         }
         // Exhaustiveness guard: a NEW SocketRequest variant that isn't added to `every_op()` (and
@@ -17267,10 +18159,13 @@ mod socket_seam_tests {
                 | SocketRequest::Attach { .. }
                 | SocketRequest::Detach { .. }
                 | SocketRequest::Spawn { .. }
-                | SocketRequest::Close { .. } => {}
+                | SocketRequest::Close { .. }
+                | SocketRequest::ReadOutput { .. }
+                | SocketRequest::CreateWorkspace { .. }
+                | SocketRequest::AddPane { .. } => {}
             }
         }
-        assert_eq!(every_op().len(), 12, "every_op() must enumerate every SocketRequest variant");
+        assert_eq!(every_op().len(), 15, "every_op() must enumerate every SocketRequest variant");
         let roles_matrix: [Option<roles::AgentRole>; 3] = [
             None,                                 // unresolved caller (external client)
             Some(roles::AgentRole::Builder),      // a tracked but non-coordinator pane
@@ -17278,15 +18173,24 @@ mod socket_seam_tests {
         ];
         for send_on in [false, true] {
             for mut_on in [false, true] {
-                let cfg = SocketGateCfg { allow_mutations: mut_on, send_input_enabled: send_on };
+                // External axes OFF + ancestry false here — the pane-caller matrix. The
+                // #262 external-admit combos get their own focused table below.
+                let cfg = SocketGateCfg {
+                    allow_mutations: mut_on,
+                    send_input_enabled: send_on,
+                    allow_external_orchestrator: false,
+                    allow_external_spawn: false,
+                };
                 for role in roles_matrix {
                     for req in every_op() {
                         let is_send = matches!(req, SocketRequest::SendInput { .. });
+                        let is_read = matches!(req, SocketRequest::ReadOutput { .. });
                         let is_coord = matches!(role, Some(roles::AgentRole::Coordinator));
                         // The SSOT expectation, derived from the pinned gate order:
-                        // (1) SendInput → send_input_enabled axis; every other op →
-                        //     allow_mutations axis; (2) op_requires_mutations set →
-                        //     coordinator-only; read ops role-ungated.
+                        // (1) SendInput → send_input_enabled axis; ReadOutput → exempt
+                        //     from the mutation gate; every other op → allow_mutations
+                        //     axis; (2) op_requires_mutations set → coordinator-only;
+                        //     (3) ReadOutput → its own coordinator-or-external admission.
                         let expect: Option<&str> = if is_send {
                             if !send_on {
                                 Some(response_code::SEND_INPUT_DISABLED)
@@ -17295,6 +18199,8 @@ mod socket_seam_tests {
                             } else {
                                 None
                             }
+                        } else if is_read {
+                            if !is_coord { Some(response_code::FORBIDDEN) } else { None }
                         } else if !mut_on {
                             Some(response_code::MUTATIONS_DISABLED)
                         } else if op_requires_mutations(&req) && !is_coord {
@@ -17302,7 +18208,7 @@ mod socket_seam_tests {
                         } else {
                             None
                         };
-                        let got = gate_socket_request(cfg, role, &req);
+                        let got = gate_socket_request(cfg, role, false, &req);
                         match expect {
                             None => assert!(
                                 got.is_ok(),
@@ -17321,6 +18227,60 @@ mod socket_seam_tests {
                         }
                     }
                 }
+            }
+        }
+        // #262 external-admit table: a NON-pane caller (role None) with kernel-verified
+        // ancestry. Axis separation is the load-bearing property: spawn ops admit ONLY via
+        // allow_external_spawn, control ops ONLY via allow_external_orchestrator — and an
+        // external admit reports Ok(true) so the caller audits it.
+        let base = SocketGateCfg {
+            allow_mutations: true,
+            send_input_enabled: true,
+            allow_external_orchestrator: false,
+            allow_external_spawn: false,
+        };
+        for req in every_op() {
+            let ext_ctl = op_external_orchestrator_allowed(&req);
+            let ext_spawn = op_external_spawn_allowed(&req);
+            // Control axis armed only:
+            let ctl_cfg = SocketGateCfg { allow_external_orchestrator: true, ..base };
+            let got = gate_socket_request(ctl_cfg, None, true, &req);
+            if op_requires_mutations(&req) {
+                if ext_ctl {
+                    assert_eq!(got, Ok(true), "control-allowlisted op admits externally: {req:?}");
+                } else {
+                    assert_eq!(
+                        got.expect_err(&format!("non-allowlisted op stays refused: {req:?}")).code,
+                        response_code::FORBIDDEN,
+                        "{req:?}"
+                    );
+                }
+            } else if matches!(req, SocketRequest::ReadOutput { .. }) {
+                assert_eq!(got, Ok(false), "external read admits WITHOUT the mutation audit: {req:?}");
+            }
+            // Spawn axis armed only — spawn ops admit; control ops must NOT ride it:
+            let spawn_cfg = SocketGateCfg { allow_external_spawn: true, ..base };
+            let got = gate_socket_request(spawn_cfg, None, true, &req);
+            if ext_spawn {
+                assert_eq!(got, Ok(true), "spawn-allowlisted op admits externally: {req:?}");
+            } else if op_requires_mutations(&req) {
+                assert_eq!(
+                    got.expect_err(&format!("control op can't ride the spawn axis: {req:?}")).code,
+                    response_code::FORBIDDEN,
+                    "{req:?}"
+                );
+            }
+            // No ancestry ⇒ never admitted externally, both axes armed:
+            let both = SocketGateCfg {
+                allow_external_orchestrator: true,
+                allow_external_spawn: true,
+                ..base
+            };
+            if op_requires_mutations(&req) || matches!(req, SocketRequest::ReadOutput { .. }) {
+                assert!(
+                    gate_socket_request(both, None, false, &req).is_err(),
+                    "no pid-ancestry match ⇒ refused: {req:?}"
+                );
             }
         }
     }
@@ -17403,6 +18363,52 @@ mod socket_seam_tests {
             resolve_caller_role_via_ancestry(&near_roles, |p| long.get(&p).copied(), 1000),
             Some(roles::AgentRole::Coordinator)
         );
+    }
+
+    #[test]
+    fn scope_panes_to_workspace_filters_by_ws_prefix_and_refuses_ambiguous_fanout() {
+        // B4: the pure pane-scoping decision behind socket_orchestrate.
+        fn pane(id: &str) -> PaneCtx {
+            PaneCtx { id: id.into(), harness: "claude".into(), focus: None, role: None }
+        }
+        let ids = |v: &[PaneCtx]| v.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+
+        // ws_prefix_of extracts the wsId from `${wsId}-p${idx}` (and `-p12`, not just `-p1`).
+        assert_eq!(ws_prefix_of("ws76101x0-p0"), "ws76101x0");
+        assert_eq!(ws_prefix_of("ws76101x0-p12"), "ws76101x0");
+        assert_eq!(ws_prefix_of("noPtail"), "noPtail");
+
+        // Two live workspaces: ws A (p0,p1) + ws B (p0).
+        let two = vec![
+            pane("ws76101x0-p0"),
+            pane("ws76101x0-p1"),
+            pane("ws88888x0-p0"),
+        ];
+
+        // target=Some(A) keeps ONLY A's panes (B's `-p0` is not `wsA-p…`).
+        let kept = scope_panes_to_workspace(two.clone(), Some("ws76101x0")).expect("A has panes");
+        assert_eq!(ids(&kept), vec!["ws76101x0-p0", "ws76101x0-p1"]);
+
+        // A prefix collision is impossible: "ws8" must not match "ws88888x0-p0" (needs `-p`).
+        let miss = scope_panes_to_workspace(two.clone(), Some("ws8"));
+        assert!(matches!(miss, Err((code, _)) if code == response_code::UNKNOWN_WORKSPACE));
+
+        // target=None with >1 distinct workspace ⇒ REFUSE (never blast every workspace).
+        let refused = scope_panes_to_workspace(two.clone(), None);
+        assert!(
+            matches!(&refused, Err((code, msg))
+                if *code == response_code::BAD_REQUEST && msg.contains("target_workspace")),
+            "ambiguous fan-out must refuse with BAD_REQUEST, got {refused:?}"
+        );
+
+        // target=None with EXACTLY one live workspace ⇒ proceed on all of it (unambiguous).
+        let one = vec![pane("ws76101x0-p0"), pane("ws76101x0-p1")];
+        let all = scope_panes_to_workspace(one.clone(), None).expect("single ws is unambiguous");
+        assert_eq!(ids(&all), vec!["ws76101x0-p0", "ws76101x0-p1"]);
+
+        // Naming an absent workspace ⇒ UNKNOWN_WORKSPACE (structured, not a silent empty run).
+        let absent = scope_panes_to_workspace(one, Some("ws00000x0"));
+        assert!(matches!(absent, Err((code, _)) if code == response_code::UNKNOWN_WORKSPACE));
     }
 
     #[test]
@@ -17828,6 +18834,9 @@ mod notification_tests {
             reason: Some("approval".into()),
             needs_human: true,
             since: 0,
+            role: None,
+            tag: None,
+            workspace: None,
         }
     }
 
@@ -18757,6 +19766,7 @@ mod daemon_spawn_routing_tests {
             session_id: Some("sess-1".to_string()),
             resume: false,
             role: Some("builder".to_string()),
+            tag: None,
             enqueued_at: 0,
             fresh_from_main: false,
             force_fresh: false,
@@ -18860,6 +19870,8 @@ mod daemon_spawn_routing_tests {
                 sups: DaemonSups::new(),
                 meta: Mutex::new(HashMap::new()),
                 claude_primed: Mutex::new(std::collections::HashSet::new()),
+                early_respawned: Mutex::new(std::collections::HashSet::new()),
+                app_handle: std::sync::OnceLock::new(), // unseeded — no watcher in tests
                 hooks_dir: self.dir.join("hooks"),
                 sidecar_bin: self.dir.join("sidecar"),
                 coordinator_sidecar_bin: self.dir.join("sidecar-coordinator"),

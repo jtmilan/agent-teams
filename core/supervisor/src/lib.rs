@@ -42,6 +42,13 @@ pub mod subscribers;
 /// with ENOENT — the binaries live in Homebrew / `~/.local/bin`. Build a real
 /// PATH once: ask the user's login shell for its PATH (sources their profile →
 /// Homebrew, etc.) and always prepend the common dev bin dirs as a guarantee.
+///
+/// The guaranteed prepends matter because the shell probe is `-lc` (login,
+/// NON-interactive): it sources `.zprofile`/`.zshenv` but NOT `.zshrc` — and
+/// several installers export their bin dir only from `.zshrc` (bun does; pnpm
+/// often too). `opencode` installed via bun lives in `~/.bun/bin` and was
+/// invisible to the probe → "Spawn failed: … not found in PATH". So `~/.bun/bin`
+/// and `~/Library/pnpm` are pinned in the prepend list, not left to the probe.
 pub fn harness_path() -> &'static str {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -62,7 +69,10 @@ pub fn harness_path() -> &'static str {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
-        format!("/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:{home}/.cargo/bin:{from_shell}")
+        format!(
+            "/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:{home}/.cargo/bin:\
+             {home}/.bun/bin:{home}/Library/pnpm:{from_shell}"
+        )
     })
 }
 
@@ -70,7 +80,10 @@ pub fn harness_path() -> &'static str {
 pub struct WorkspaceSpec {
     pub id: String,
     pub harness: Harness,
-    /// directory to run in (a git worktree, created via [`add_worktree`])
+    /// directory to run in (a git worktree, created via [`add_worktree`]; or the
+    /// caller's deliberate repo-dir fallback for a non-git folder). At spawn this is
+    /// re-resolved through [`resolve_spawn_cwd`] — a missing dir degrades to HOME,
+    /// and the filesystem root is never accepted (gap #6: no accidental `/` cwd).
     pub worktree: PathBuf,
     /// stable conversation id for the harness (claude `--session-id` on create,
     /// `--resume <id>` on reopen). `None` → let the harness pick (cursor has no
@@ -484,6 +497,39 @@ pub fn remove_worktree(repo: &Path, id: &str, path: &Path) -> std::io::Result<()
         .args(["branch", "-D", &branch])
         .output()?;
     Ok(())
+}
+
+/// Resolve the DELIBERATE working directory for a harness spawn (gap #6 — the
+/// accidental-`/` cwd). Preference order:
+///   1. `worktree` — the pane's per-pane worktree dir (the intended run dir),
+///      when it EXISTS on disk;
+///   2. `repo` — the selected repo/folder, when IT exists (a worktree that
+///      vanished between mint and spawn degrades to the repo, never a random dir);
+///   3. `$HOME` (else the OS temp dir) — a neutral, REAL directory.
+///
+/// The filesystem ROOT is never accepted at any step: a GUI app launched via
+/// `open`/launchd inherits cwd `/`, and a harness process that starts there slugs
+/// its `~/.claude/projects/<encoded-cwd>` dir to a bare `-` — colliding transcripts
+/// across unrelated panes (the Phase-19 session-id locator compensates on the read
+/// side; this helper fixes the cause at spawn). Root is also never a legitimate
+/// pane dir, so rejecting it loses nothing. Deterministic given the dirs on disk
+/// → unit-tested (worktree-exists → worktree; missing → repo; both missing → HOME).
+pub fn resolve_spawn_cwd(worktree: Option<&Path>, repo: Option<&Path>) -> PathBuf {
+    // A usable deliberate cwd: an existing directory that is NOT the filesystem
+    // root (`/` is the only unix path with no parent).
+    fn usable(p: &Path) -> bool {
+        p.is_dir() && p.parent().is_some()
+    }
+    if let Some(w) = worktree.filter(|p| usable(p)) {
+        return w.to_path_buf();
+    }
+    if let Some(r) = repo.filter(|p| usable(p)) {
+        return r.to_path_buf();
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| usable(h))
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 /// Derive the WORKSPACE key shared by a team's panes from a pane id (enablement
@@ -1224,7 +1270,17 @@ impl Supervisor {
         ) {
             cmd.arg(arg);
         }
-        cmd.cwd(&spec.worktree);
+        // Gap #6 (accidental-`/` cwd): resolve the child's cwd DELIBERATELY — the
+        // intended worktree dir when it exists, else HOME — never an inherited `/`.
+        // Without this, a missing `spec.worktree` made portable-pty fall back to
+        // HOME *silently*, and a caller-supplied `/` (a GUI app launched via
+        // `open`/launchd starts at `/`, so an un-resolved repo path can BE `/`)
+        // passed the `is_dir` check and became the pane's real cwd — slugging the
+        // claude transcript dir to a bare `-` shared across unrelated panes. The
+        // worktree→repo fallback is applied by the callers that know the repo
+        // (app `do_spawn` / daemon `RealSpawnExec::spawn`); this is the final
+        // belt-and-suspenders for EVERY harness spawned through a PTY.
+        cmd.cwd(resolve_spawn_cwd(Some(&spec.worktree), None));
         cmd.env("AGENT_TEAMS_STATE_DIR", state_root);
         // Pane provenance (threat-model C2/C7): the sidecar's memory/task WRITE tools
         // stamp Actor::Pane from this — server-set here at spawn, NEVER an agent-supplied
@@ -2205,6 +2261,59 @@ mod tests {
         // cursor/bash/codex/commandcode have no CLI system-prompt channel → no flag, no nudge.
         assert!(append_system_prompt_args(false, Some(roles::AgentRole::Scout), false).is_empty());
         assert!(append_system_prompt_args(false, None, false).is_empty());
+    }
+
+    // Gap #6 — resolve_spawn_cwd: the deliberate-cwd seam every harness spawn goes
+    // through. worktree-exists → worktree; missing → repo; both missing → HOME;
+    // the filesystem root is NEVER accepted (the accidental `open`/launchd cwd).
+    #[test]
+    fn resolve_spawn_cwd_prefers_existing_worktree() {
+        let wt = std::env::temp_dir().join(format!("at-cwd-wt-{}", test_nonce()));
+        let repo = std::env::temp_dir().join(format!("at-cwd-repo-{}", test_nonce()));
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert_eq!(resolve_spawn_cwd(Some(&wt), Some(&repo)), wt);
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn resolve_spawn_cwd_missing_worktree_falls_to_repo() {
+        let missing = std::env::temp_dir().join(format!("at-cwd-miss-{}", test_nonce()));
+        let repo = std::env::temp_dir().join(format!("at-cwd-repo2-{}", test_nonce()));
+        std::fs::create_dir_all(&repo).unwrap();
+        assert_eq!(resolve_spawn_cwd(Some(&missing), Some(&repo)), repo);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn resolve_spawn_cwd_both_missing_falls_to_home_never_root() {
+        let m1 = std::env::temp_dir().join(format!("at-cwd-m1-{}", test_nonce()));
+        let m2 = std::env::temp_dir().join(format!("at-cwd-m2-{}", test_nonce()));
+        let got = resolve_spawn_cwd(Some(&m1), Some(&m2));
+        assert!(got.is_dir(), "fallback must be a REAL dir: {}", got.display());
+        assert!(got.parent().is_some(), "fallback must never be `/`: {}", got.display());
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(h) = home.filter(|h| h.is_dir()) {
+            assert_eq!(got, h, "HOME wins when set + real");
+        }
+    }
+
+    #[test]
+    fn resolve_spawn_cwd_rejects_filesystem_root() {
+        // `/` EXISTS and is a dir — the exact trap (a GUI app inherits cwd `/` and an
+        // unresolved repo path can be `/`). It must be rejected at every step.
+        let root = Path::new("/");
+        let got = resolve_spawn_cwd(Some(root), Some(root));
+        assert_ne!(got, PathBuf::from("/"), "root is never a spawn cwd");
+        assert!(got.is_dir(), "still lands on a real dir: {}", got.display());
+    }
+
+    #[test]
+    fn resolve_spawn_cwd_no_candidates_is_home() {
+        let got = resolve_spawn_cwd(None, None);
+        assert!(got.is_dir());
+        assert!(got.parent().is_some(), "never `/`: {}", got.display());
     }
 
     fn git(dir: &Path, args: &[&str]) -> std::process::Output {

@@ -38,6 +38,16 @@ function invoke(cmd, args) {
   return f ? f(cmd, args) : Promise.reject(new Error("Tauri API unavailable"));
 }
 
+// Record the active workspace into the live registry so external tooling (GlikaAgents)
+// can name "the workspace we're on". Best-effort, fire-and-forget; debounced by identity.
+let _lastPersistedActiveWs;
+function persistActiveWs() {
+  if (typeof activeWs === "undefined") return;
+  if (activeWs === _lastPersistedActiveWs) return;
+  _lastPersistedActiveWs = activeWs;
+  try { invoke("set_active_workspace", { id: activeWs || null }).catch(() => {}); } catch (_) {}
+}
+
 // svgIcon (inline Lucide <svg class="icon"><use href="#id"/></svg> builder) lives in
 // ./svg-icon-core.js (imported above) so it can be DOM-tested in isolation.
 
@@ -854,6 +864,7 @@ function setActive(id) {
   }
   resetQueueSig();  // belt+braces: active row highlight repaints next tick even if a path forgot
   pollRevealNow();  // the focused pane may have been in the hidden poll lane — catch it up instantly
+  persistActiveWs();
 }
 
 // Lay out the terminal host for the ACTIVE workspace only: grid (its panes
@@ -2254,6 +2265,33 @@ function syncBoardToggle() {
 let graphOpen = false;
 let _graphLoading = false;
 
+// Live handle (`{ dispose }` — nothing else) to the Three.js lightning renderer
+// (memory-lightning.js) when the WebGL path is active; null while the SVG fallback
+// (or no view) is showing. Resizes go through a full re-render, not the handle. ONE
+// handle at a time — every re-render/hide disposes first, so a resize storm can
+// never stack live WebGL contexts (same WKWebView context-budget concern as the
+// terminal renderers above).
+let lightningHandle = null;
+// Monotonic render generation. renderGraph awaits a dynamic import, so a newer
+// render can start while an older one is parked on the await; the stale render
+// re-checks its generation after the await and backs off instead of attaching a
+// context the newer render would never dispose (mirrors attachWebgl's re-checks).
+let _graphRenderGen = 0;
+// Warn ONCE (not per re-render) when the lightning module is missing or broken.
+let _lightningWarned = false;
+
+// Tear down the live lightning renderer, if any. Called before every re-render,
+// before the SVG fallback paints, and whenever the overlay hides — the WebGL
+// context must die with the view, never linger behind a detached canvas.
+function disposeLightning() {
+  if (!lightningHandle) return;
+  try { lightningHandle.dispose(); } catch (_) {}
+  lightningHandle = null;
+  // The hover card belongs to the lightning view — never leave it showing after
+  // the renderer dies (overlay close, re-render, SVG fallback all land here).
+  hideMemoryCard();
+}
+
 const GRAPH_SVG_NS = "http://www.w3.org/2000/svg";
 
 // Build the graph overlay once (absolute over #main; the Queue rail stays visible →
@@ -2276,11 +2314,13 @@ function ensureGraphOverlay() {
   lLink.className = "graph-legend-item";
   const lLinkSwatch = document.createElement("i");
   lLinkSwatch.className = "graph-legend-swatch graph-legend-link";
+  lLinkSwatch.setAttribute("aria-hidden", "true"); // decorative — the text label carries the meaning
   lLink.append(lLinkSwatch, document.createTextNode("link"));
   const lSug = document.createElement("span");
   lSug.className = "graph-legend-item";
   const lSugSwatch = document.createElement("i");
   lSugSwatch.className = "graph-legend-swatch graph-legend-suggested";
+  lSugSwatch.setAttribute("aria-hidden", "true");
   lSug.append(lSugSwatch, document.createTextNode("suggested"));
   legend.append(lLink, lSug);
   const close = document.createElement("button");
@@ -2302,16 +2342,30 @@ function ensureGraphOverlay() {
 function openGraph() {
   // One overlay shows at a time — opening Graph closes the Board (and vice versa).
   if (boardOpen) closeBoard();
-  ensureGraphOverlay().classList.remove("hidden");
+  const overlay = ensureGraphOverlay();
+  overlay.classList.remove("hidden");
   graphOpen = true;
   syncGraphToggle();
+  // Land keyboard focus inside the overlay (its only control). Read-only view with
+  // Escape-to-close — no full focus trap needed.
+  const close = overlay.querySelector(".graph-close");
+  if (close) close.focus();
   loadGraph();
 }
 function closeGraph() {
   const o = document.getElementById("graph-overlay");
+  // Capture BEFORE hiding — display:none drops focus to <body>, losing the signal.
+  const focusWasInside = !!(o && o.contains(document.activeElement));
   if (o) o.classList.add("hidden");
   graphOpen = false;
+  disposeLightning(); // every hide path (close button, Queue/Board toggles) lands here
   syncGraphToggle();
+  // Hand focus back to the Graph segment ONLY when the overlay held it (close button,
+  // Escape) — never steal from a Queue/Board segment the user just clicked.
+  if (focusWasInside) {
+    const g = document.getElementById("view-graph");
+    if (g) g.focus();
+  }
 }
 
 // Queue / Graph segmented-toggle sync. Queue is active whenever NEITHER overlay is
@@ -2333,27 +2387,40 @@ function loadGraph() {
   const body = document.getElementById("graph-body");
   if (!body) return;
   _graphLoading = true;
+  disposeLightning(); // the loading message replaces the canvas — free its context too
   renderGraphMessage(body, "Loading graph…");
   invoke("memory_graph")
-    .then((g) => { _graphLoading = false; if (graphOpen) renderGraph(g || { nodes: [], edges: [] }); })
+    // renderGraph is async (lazy renderer import) — return its promise so an
+    // unexpected rejection lands in the catch below, never as an unhandled one.
+    .then((g) => { _graphLoading = false; if (graphOpen) return renderGraph(g || { nodes: [], edges: [] }); })
     .catch((e) => { _graphLoading = false; if (graphOpen) renderGraphMessage(body, "Graph unavailable — " + String(e && e.message ? e.message : e)); });
 }
 
 // Centered status / empty message inside the graph body (textContent only).
 function renderGraphMessage(body, msg) {
   body.replaceChildren();
+  // The body is a message region now, not a graph image — drop the stale name
+  // renderGraph stamped; the wrap announces politely (loading / empty / error).
+  body.removeAttribute("role");
+  body.removeAttribute("aria-label");
   const wrap = document.createElement("div");
   wrap.className = "graph-empty";
+  wrap.setAttribute("role", "status");
   wrap.textContent = msg;
   body.appendChild(wrap);
 }
 
-// Render the SVG node-link view from the `{nodes,edges}` projection. Edges first
-// (under the nodes), then node dots + labels. Solid for "link", dashed for the
-// "suggested" heuristic. Empty store → empty state (handled before layout).
-function renderGraph(graph) {
+// Render the `{nodes,edges}` projection: the Three.js lightning view when WebGL is
+// allowed and the renderer module loads, else the SVG node-link fallback (below,
+// unchanged). Empty store → empty state (handled before layout). async only for
+// the renderer's lazy dynamic import — the sole caller (loadGraph) chains it.
+async function renderGraph(graph) {
   const body = document.getElementById("graph-body");
   if (!body) return;
+  // Bump the generation FIRST — before the empty branch — so a stale in-flight
+  // lightning render parked on its await can never clobber a newer empty state.
+  const gen = ++_graphRenderGen;
+  disposeLightning(); // never re-render over a live WebGL context
   if (isEmptyGraph(graph)) {
     renderGraphMessage(body, "No notes yet — the memory graph is empty.");
     return;
@@ -2365,6 +2432,161 @@ function renderGraph(graph) {
   const height = Math.max(280, Math.round(rect.height) || 600);
   const laid = layoutGraph(graph, { width, height, pad: 56 });
 
+  const handled = await tryRenderLightning(body, laid, width, height, gen);
+  // Superseded or closed mid-await — the newer render (or nobody) owns the body now.
+  if (!graphOpen || gen !== _graphRenderGen) return;
+  if (!handled) renderGraphSvg(body, laid, width, height);
+  // Accessible name for the graph surface (WebGL and SVG paths alike): announce the
+  // graph's size; refreshed on every render, cleared by renderGraphMessage.
+  body.setAttribute("role", "img");
+  body.setAttribute("aria-label", `Memory graph: ${graph.nodes.length} notes, ${graph.edges.length} links`);
+}
+
+// WebGL lightning branch. Dynamically imports the Three.js renderer (mirrors the
+// lazy addon-webgl import in loadWebglCtor — the bundle is parsed only on first
+// use; the SVG path never pays for it). Honors the SAME webglDisabled policy as
+// the terminals (at_no_webgl kill-switch + the WebGL2-absent latch). Returns true
+// when the caller must NOT paint the SVG fallback: either the lightning view took
+// the body, or this render went stale mid-await (overlay closed / a newer render
+// superseded it and now owns the body). Returns false → paint the SVG. Never
+// throws — any failure warns once and falls back.
+async function tryRenderLightning(body, layout, width, height, gen) {
+  if (webglDisabled) return false;
+  let mod;
+  try {
+    mod = await import("/memory-lightning.js");
+  } catch (e) {
+    warnLightningOnce(e);
+    return false;
+  }
+  // The world may have moved during the await — re-check before touching the DOM.
+  if (!graphOpen || gen !== _graphRenderGen) return true;
+  try {
+    body.replaceChildren(); // the renderer appends its own canvas + label layer
+    const handle = mod.createLightningGraph({ container: body, layout, width, height, onHover: onGraphNodeHover });
+    if (!handle) return false; // renderer declined (e.g. no WebGL context) → SVG
+    lightningHandle = handle;
+    return true;
+  } catch (e) {
+    warnLightningOnce(e);
+    disposeLightning(); // defensive: nothing should be live after a throw
+    return false;
+  }
+}
+
+function warnLightningOnce(e) {
+  if (_lightningWarned) return;
+  _lightningWarned = true;
+  console.warn("memory-lightning unavailable — falling back to the SVG graph:", e);
+}
+
+// ── Memory hover card (lightning/WebGL path ONLY — the SVG fallback keeps its
+// native <title> tooltips). ONE reusable element inside #graph-body, fed by the
+// renderer's onHover(node, anchor) callback: `node` is the LAID node (carries the
+// tags/snippet/origin/updated_at passthrough from layoutGraph), `anchor` is {x,y}
+// in #graph-body-local px. Populated with textContent only — never innerHTML.
+//
+// Lifecycle: #graph-body is replaceChildren()'d on every re-render, which silently
+// DETACHES the card — so ensureMemoryCard re-creates it whenever the module-level
+// ref no longer sits inside the current body. Hiding goes through disposeLightning
+// (every close/re-render/fallback path), so the card can never outlive its renderer.
+let _memoryCard = null;
+
+function ensureMemoryCard(body) {
+  if (_memoryCard && _memoryCard.parentElement === body) return _memoryCard;
+  const card = document.createElement("div");
+  card.className = "memory-card";
+  card.setAttribute("role", "tooltip");
+  card.setAttribute("aria-hidden", "true");
+  body.appendChild(card);
+  _memoryCard = card;
+  return card;
+}
+
+// Hide = visually fade (opacity via .show) + aria-hidden. The node stays in the DOM
+// (pointer-events:none) so the next hover reuses it without a re-append.
+function hideMemoryCard() {
+  if (!_memoryCard) return;
+  _memoryCard.classList.remove("show");
+  _memoryCard.setAttribute("aria-hidden", "true");
+}
+
+// onHover callback handed to createLightningGraph. Fires with (node, anchor) on
+// hover change and (null) on clear.
+function onGraphNodeHover(node, anchor) {
+  if (!node || !anchor) { hideMemoryCard(); return; }
+  const body = document.getElementById("graph-body");
+  if (!body) return;
+  const card = ensureMemoryCard(body);
+  card.replaceChildren();
+
+  // Title row.
+  const title = document.createElement("div");
+  title.className = "memory-card-title";
+  title.textContent = node.title;
+  card.appendChild(title);
+
+  // Tag chips (+ origin pill, when the note carries one).
+  const tags = Array.isArray(node.tags) ? node.tags : [];
+  if (tags.length || node.origin) {
+    const row = document.createElement("div");
+    row.className = "memory-card-tags";
+    for (const t of tags) {
+      const chip = document.createElement("span");
+      chip.className = "memory-card-tag";
+      chip.textContent = String(t);
+      row.appendChild(chip);
+    }
+    if (node.origin) {
+      const o = document.createElement("span");
+      o.className = "memory-card-origin";
+      o.textContent = String(node.origin);
+      row.appendChild(o);
+    }
+    card.appendChild(row);
+  }
+
+  // Snippet paragraph — skipped entirely when empty.
+  if (node.snippet) {
+    const p = document.createElement("p");
+    p.className = "memory-card-snippet";
+    p.textContent = node.snippet;
+    card.appendChild(p);
+  }
+
+  // Meta row: "N links · updated <relative>". dgRelTime (delegation-log-core) is the
+  // repo's relative-time helper — "" for a missing timestamp drops the updated half.
+  const meta = document.createElement("div");
+  meta.className = "memory-card-meta";
+  const deg = node.degree || 0;
+  const rel = dgRelTime(node.updated_at);
+  meta.textContent = `${deg} link${deg === 1 ? "" : "s"}` + (rel ? ` · updated ${rel}` : "");
+  card.appendChild(meta);
+
+  // Show FIRST (the hidden state is opacity-only, so offsetWidth/Height are live
+  // either way), then measure the populated card and place it +14px right/down of
+  // the anchor — flipping to the left/above when that side would overflow, and
+  // clamping to the body box as the final guard (tiny bodies, huge cards).
+  card.setAttribute("aria-hidden", "false");
+  card.classList.add("show");
+  const bw = body.clientWidth;
+  const bh = body.clientHeight;
+  const cw = card.offsetWidth;
+  const ch = card.offsetHeight;
+  const OFF = 14, PAD = 8;
+  let x = anchor.x + OFF;
+  let y = anchor.y + OFF;
+  if (x + cw > bw - PAD) x = anchor.x - OFF - cw; // overflow right → flip left
+  if (y + ch > bh - PAD) y = anchor.y - OFF - ch; // overflow bottom → flip above
+  x = Math.max(PAD, Math.min(x, bw - cw - PAD));
+  y = Math.max(PAD, Math.min(y, bh - ch - PAD));
+  card.style.left = `${Math.round(x)}px`;
+  card.style.top = `${Math.round(y)}px`;
+}
+
+// SVG node-link fallback. Edges first (under the nodes), then node dots + labels.
+// Solid for "link", dashed for the "suggested" heuristic.
+function renderGraphSvg(body, laid, width, height) {
   const svg = document.createElementNS(GRAPH_SVG_NS, "svg");
   svg.setAttribute("class", "graph-svg");
   svg.setAttribute("width", String(width));
@@ -2426,6 +2648,8 @@ function renderGraph(graph) {
   const seg = document.querySelector(".view-toggle");
   if (!seg) return;
   if (document.getElementById("view-graph")) return;
+  // The group grows a third segment here — keep its accessible name truthful.
+  seg.setAttribute("aria-label", "Queue, Board, or Graph view");
   const g = document.createElement("button");
   g.id = "view-graph";
   g.className = "view-seg";
@@ -2933,6 +3157,10 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
     // keeps all existing call sites byte-identical: Tauri treats a missing optional as
     // its default, which is `None` → `false` in the backend).
     const spawnArgs = { id, harness, repo: ws.repo, sessionId, resume, role, model };
+    // Gap #4 (identity-on-rows): stamp the workspace's create-time tag on every pane
+    // spawn (reopens included — ws.tag persists in localStorage) so the backend records
+    // it into the live registry and queue rows carry it. Omitted when untagged.
+    if (ws.tag) spawnArgs.tag = String(ws.tag);
     if (freshFromMain) spawnArgs.freshFromMain = true;
     try { res = await invoke("spawn_workspace", spawnArgs); }
     catch (e) {
@@ -3001,7 +3229,7 @@ async function spawnPane(wsId, prompt, harnessOverride, resume = false, roleOver
 // L4b: freshFromMain is an optional opt-in (default undefined = omit). Only the Bridge
 // auto-spawn path passes it (when the "Fresh from main" toggle is on); all other create
 // paths are unaffected (the arg is absent → spawnPane omits it → backend gets default false).
-async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models, freshFromMain }) {
+async function createWorkspace({ name, color, repo, harness, count, prompt, role, harnesses, roles, models, freshFromMain, tag }) {
   const perPane = (Array.isArray(harnesses) && harnesses.length === count) ? harnesses : Array(count).fill(harness);
   // 17-01: per-pane roles (wizard) take precedence; map "none"/"" → undefined
   // (homogeneous). Fall back to the single `role` (add-agent) for every pane.
@@ -3014,7 +3242,7 @@ async function createWorkspace({ name, color, repo, harness, count, prompt, role
     ? models.map((m) => m || undefined)
     : Array(count).fill(undefined);
   const wsId = newWsId();
-  workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, paneIds: [], sessionIds: [], harnesses: [], roles: [], models: [], counter: 0, count, dormant: false };
+  workspaces[wsId] = { name, color, repo, harness: perPane[0] || harness, tag: tag || undefined, paneIds: [], sessionIds: [], harnesses: [], roles: [], models: [], counter: 0, count, dormant: false };
   // Per-pane harness (wizard presets) + per-pane role compose: harness from perPane[i],
   // role from perRole[i]. spawnPane persists each into ws.harnesses[]/ws.roles[].
   // L4b: freshFromMain is threaded per-pane — each Bridge worker gets the reset flag.
@@ -3095,6 +3323,7 @@ function setActiveWs(wsId) {
   }
   resetQueueSig();  // workspace switch: force the next queue tick to repaint
   pollRevealNow();  // its panes were in the hidden ~750ms lane — read them NOW so reveal is instant
+  persistActiveWs();
 }
 
 // ---- Workspace DISPLAY-name rename (2026-06-18) — mutates ws.name (a display field, NEVER
@@ -7676,6 +7905,159 @@ if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("focus-workspace", (e) => {
     const id = e && e.payload;
     if (id) setActive(id);
+  });
+}
+
+// One-shot early-death auto-respawn (backend arm_early_death_respawn): a harness that
+// crashed within seconds of spawn (sporadic opencode/Bun startup segfault,
+// anomalyco/opencode#31607) was respawned ONCE at the same pane id — a brand-new PTY,
+// so this pane's read cursor must restart from 0 and its corpse UI state must clear
+// (dead dot / typing short-circuit). A failed respawn is surfaced honestly instead.
+if (tauriEvent && tauriEvent.listen) {
+  tauriEvent.listen("pane-early-respawn", (e) => {
+    const p = (e && e.payload) || {};
+    const id = p.id;
+    if (!id) return;
+    if (p.ok) {
+      const s = sessions[id];
+      if (s) {
+        s.consumed = 0; // fresh PTY buffer — restart the delta cursor
+        try { s.term.reset(); } catch (_) {}
+      }
+      deadPanes.delete(id);
+      _deadHintShown.delete(id);
+      showToast(`${p.harness || "harness"} crashed at startup — respawned ${id} automatically (one retry)`);
+    } else {
+      showToast(`${id} crashed at startup and the auto-respawn failed: ${p.error || "unknown error"}`);
+    }
+  });
+}
+
+// #262 ext: EXTERNAL visible-grid spawn. The socket handler already gated WHO (pid-pin to
+// the authorized GlikaAgents binary) + WHAT (trusted-repo allowlist, harness allowlist [no
+// bash], count cap). This listener adds the load-bearing HUMAN CONFIRM the pid-pin cannot
+// provide (a prompt-injected brain IS the binary), then runs the SAME createWorkspace /
+// addAgentsToWorkspace the in-app launcher uses — so panes render in the grid.
+// Plain-DOM confirm overlay (window.confirm is a no-op in wry/WKWebView — see the
+// other call sites that avoid it). Returns a Promise<bool>. Allow defaults to focus.
+function externalSpawnConfirm(title, lines) {
+  return new Promise((resolve) => {
+    const ov = document.createElement("div");
+    ov.style.cssText = "position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.55);";
+    const card = document.createElement("div");
+    card.style.cssText = "max-width:440px;width:90%;background:var(--bg,#1c1c1c);color:var(--fg,#eaeaea);border:1px solid var(--line,#444);border-radius:10px;padding:18px 20px;font:13px/1.5 ui-monospace,monospace;box-shadow:0 8px 40px rgba(0,0,0,.5);";
+    const h = document.createElement("div");
+    h.textContent = title;
+    h.style.cssText = "font-weight:600;margin-bottom:10px;";
+    const body = document.createElement("div");
+    body.textContent = lines;
+    body.style.cssText = "white-space:pre-wrap;opacity:.9;margin-bottom:16px;";
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:10px;justify-content:flex-end;";
+    const cancel = document.createElement("button");
+    cancel.textContent = "Cancel";
+    cancel.style.cssText = "padding:7px 14px;border-radius:7px;border:1px solid var(--line,#555);background:transparent;color:inherit;cursor:pointer;";
+    const allow = document.createElement("button");
+    allow.textContent = "Allow";
+    allow.style.cssText = "padding:7px 14px;border-radius:7px;border:1px solid #c33;background:#a22;color:#fff;cursor:pointer;font-weight:600;";
+    const done = (v) => { try { document.body.removeChild(ov); } catch (_) {} resolve(v); };
+    cancel.onclick = () => done(false);
+    allow.onclick = () => done(true);
+    row.appendChild(cancel); row.appendChild(allow);
+    card.appendChild(h); card.appendChild(body); card.appendChild(row);
+    ov.appendChild(card); document.body.appendChild(ov);
+    setTimeout(() => allow.focus(), 0);
+  });
+}
+
+// Resolve an external add_pane target: match a live workspace by id (key) OR by the
+// `tag` stamped at create time. Returns the wsId or null (caller declines on null when a
+// target was explicitly named — never silently lands on the wrong/active workspace).
+function resolveExternalTarget(target) {
+  if (!target) return null;
+  const t = String(target).trim();
+  // Exact wsId match wins (ids are unique).
+  if (workspaces[t] && !workspaces[t].dormant) return t;
+  // Else match by tag — but DECLINE if the tag is ambiguous (≥2 live workspaces share
+  // it), rather than silently picking the first enumerated one.
+  const byTag = Object.keys(workspaces).filter((wsId) => {
+    const ws = workspaces[wsId];
+    return ws && !ws.dormant && ws.tag && String(ws.tag) === t;
+  });
+  return byTag.length === 1 ? byTag[0] : null;
+}
+
+// Max panes an EXTERNAL caller may grow a single workspace to (via add_pane) + the
+// per-create clamp. The brain is the binary (prompt-injection class); cap unbounded growth
+// that the in-app human path doesn't need to fear. Keep in sync with core EXTERNAL_SPAWN_MAX_PANES.
+const EXTERNAL_SPAWN_MAX_PANES_FE = 8;
+const EXTERNAL_WS_PANE_CEILING = 8;
+
+if (tauriEvent && tauriEvent.listen) {
+  tauriEvent.listen("external-spawn", async (e) => {
+    const p = (e && e.payload) || {};
+    try {
+      if (p.op === "create_workspace") {
+        const repo = String(p.repo || "").trim();
+        if (!repo) return;
+        // Expand the per-pane spec list → flat parallel arrays createWorkspace consumes.
+        // Back-compat: a scalar payload (no `panes`) becomes a single homogeneous group.
+        const groups = (Array.isArray(p.panes) && p.panes.length)
+          ? p.panes
+          : [{ harness: p.harness || "claude", role: p.role, model: p.model, count: p.count || 1 }];
+        const harnesses = [], roles = [], models = [];
+        for (const g of groups) {
+          const n = Math.max(1, Number(g.count) || 1);
+          for (let i = 0; i < n && harnesses.length < EXTERNAL_SPAWN_MAX_PANES_FE; i++) {
+            harnesses.push(g.harness || "claude");
+            roles.push(g.role || "none");
+            models.push(g.model || undefined);
+          }
+        }
+        const count = harnesses.length;
+        if (count === 0) return;
+        const planLines = groups.map((g) => {
+          const n = Math.max(1, Number(g.count) || 1);
+          return "   – " + n + "× " + (g.harness || "claude") + (g.role ? " (" + g.role + ")" : "");
+        }).join("\n");
+        const ok = p.no_confirm ? true : await externalSpawnConfirm(
+          "GlikaAgents wants to OPEN a new workspace",
+          "• repo: " + repo + "\n• panes:\n" + planLines +
+          "\n\nThis spawns " + count + " live agent session(s)."
+        );
+        if (!ok) { try { showToast("External spawn declined"); } catch (_) {} return; }
+        const name = (p.tag ? p.tag + " · " : "") + (repo.split("/").filter(Boolean).pop() || "workspace");
+        const color = WS_PALETTE[Object.keys(workspaces).length % WS_PALETTE.length];
+        await createWorkspace({ name, color, repo, count, harnesses, roles, models, tag: p.tag || undefined });
+        try { showToast("Spawned " + count + " pane(s) on " + name); } catch (_) {}
+      } else if (p.op === "add_pane") {
+        // Target by id/tag when named; fall back to active only if nothing was named.
+        let wsId;
+        if (p.target_workspace) {
+          wsId = resolveExternalTarget(p.target_workspace);
+          if (!wsId) { try { showToast("External add-pane: workspace '" + p.target_workspace + "' not found"); } catch (_) {} return; }
+        } else {
+          wsId = activeWs;
+          if (!wsId) { try { showToast("External add-pane: no active workspace (name a target)"); } catch (_) {} return; }
+        }
+        const ws = workspaces[wsId];
+        if (ws && Array.isArray(ws.paneIds) && ws.paneIds.length >= EXTERNAL_WS_PANE_CEILING) {
+          try { showToast("External add-pane: workspace already at pane ceiling (" + EXTERNAL_WS_PANE_CEILING + ")"); } catch (_) {} return;
+        }
+        const harness = p.harness || (ws && ws.harness) || "claude";
+        const wsName = (ws && ws.name) || wsId;
+        const ok = p.no_confirm ? true : await externalSpawnConfirm(
+          "GlikaAgents wants to ADD a pane",
+          "• workspace: " + wsName + " (" + wsId + ")\n• harness: " + harness +
+          (p.role ? "\n• role: " + p.role : "")
+        );
+        if (!ok) { try { showToast("External add-pane declined"); } catch (_) {} return; }
+        await addAgentsToWorkspace(wsId, { harness, count: 1, role: p.role || undefined });
+        try { showToast("Added a pane to " + wsName); } catch (_) {}
+      }
+    } catch (err) {
+      try { showToast("External spawn failed: " + err); } catch (_) {}
+    }
   });
 }
 

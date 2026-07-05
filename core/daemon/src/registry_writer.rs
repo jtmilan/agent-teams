@@ -36,6 +36,11 @@ pub fn build_registry(daemon_pid: u32, workspace_pids: &HashMap<String, u32>) ->
             pid: Some(*child_pid),
             harness: None,
             repo: None,
+            // The daemon's pid map carries no spawn identity — role/tag stay None
+            // (the GUI writer records them; serde-additive so both writers coexist).
+            role: None,
+            tag: None,
+            session_id: None,
             spawned_at: None,
         })
         .collect();
@@ -46,6 +51,7 @@ pub fn build_registry(daemon_pid: u32, workspace_pids: &HashMap<String, u32>) ->
         schema: LIVE_REGISTRY_SCHEMA,
         app_pid: Some(daemon_pid),
         updated_at: Some(now_millis()),
+        active: None, // the daemon lane does not track the frontend's active workspace
         workspaces,
     }
 }
@@ -76,6 +82,7 @@ pub fn clear_live_registry(state_root: &Path) {
         schema: LIVE_REGISTRY_SCHEMA,
         app_pid: None,
         updated_at: Some(now_millis()),
+        active: None,
         workspaces: Vec::new(),
     };
     if let Ok(json) = serde_json::to_string(&registry) {

@@ -42,6 +42,13 @@ use std::path::{Path, PathBuf};
 /// one of `approval` / `question` / `turn_end` / `rate_limit` (the corrected,
 /// underscore wire form). `since` is unix-millis when the state began and drives
 /// the wait-time tie-break.
+///
+/// Identity fields (gap #4 — "which pane is the coordinator?"): `role`, `tag`,
+/// and `workspace` are OPTIONAL + serde-additive so rows for panes spawned
+/// before they existed still parse/serialize (absent ⇒ omitted from the wire).
+/// `workspace` is derivable from `id` (the `wsNNNNNxK` prefix) but is emitted
+/// explicitly so no client has to re-derive it; `role`/`tag` are joined from the
+/// live registry ([`enrich_queue`]) — the app records them at spawn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct QueueRow {
@@ -51,6 +58,31 @@ pub struct QueueRow {
     pub reason: Option<String>,
     pub needs_human: bool,
     pub since: u64,
+    /// The typed persona assigned at spawn (wire form: "coordinator"/"builder"/
+    /// "scout"/…), from the live registry. `None` = homogeneous pane / registry
+    /// absent / spawned before roles were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The create-time tag (external `create_workspace {tag}` → stamped on every
+    /// pane of that workspace), from the live registry. `None` = untagged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// The workspace prefix of `id` (`wsNNNNNxK` from `wsNNNNNxK-pN`). Derivable,
+    /// but included so an external orchestrator never re-derives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// The workspace id embedded in a pane id: `${wsId}-p${idx}` → `${wsId}` (a wsId
+/// like `ws76101x0` carries no interior `-p`, so a right-split on `-p` is
+/// unambiguous). When the id has no `-p<idx>` tail (an unexpected shape) the
+/// WHOLE id is returned so it still groups as its own distinct workspace —
+/// never silently merged. Mirrors the app's `ws_prefix_of` (`app/src-tauri`).
+pub fn ws_prefix(id: &str) -> &str {
+    match id.rsplit_once("-p") {
+        Some((ws, _)) => ws,
+        None => id,
+    }
 }
 
 /// `Harness` → wire string (`adapter.rs:134-139`).
@@ -89,7 +121,11 @@ fn reason_str(r: Option<WaitingReason>) -> Option<&'static str> {
 }
 
 /// Project one normalized `(id, harness, AgentState)` triple into a [`QueueRow`].
+/// `workspace` is stamped here (pure id derivation — every row carries it, even
+/// for panes spawned before the identity fields existed); `role`/`tag` start
+/// `None` and are joined from the live registry by [`enrich_queue`].
 fn project(id: String, harness: Harness, st: AgentState) -> QueueRow {
+    let workspace = Some(ws_prefix(&id).to_string());
     QueueRow {
         id,
         harness: harness_str(harness).to_string(),
@@ -97,6 +133,9 @@ fn project(id: String, harness: Harness, st: AgentState) -> QueueRow {
         reason: reason_str(st.waiting_reason).map(str::to_string),
         needs_human: st.needs_human,
         since: st.since,
+        role: None,
+        tag: None,
+        workspace,
     }
 }
 
@@ -129,6 +168,36 @@ pub fn get_workspace(state_dir: &Path, id: &str) -> Option<QueueRow> {
     compute_queue(state_dir, None)
         .into_iter()
         .find(|row| row.id == id)
+}
+
+/// Join spawn-time identity onto queue rows from the live registry: for every row
+/// whose id has a registry entry, copy that entry's `role` + `tag` (recorded by the
+/// app's `do_spawn`). Rows with no entry (app-down superset / panes spawned before
+/// role/tag were recorded) keep `None` — the serde-additive contract. `workspace`
+/// is untouched here (already stamped by `project` from the id itself).
+pub fn enrich_queue(rows: &mut [QueueRow], registry: &LiveRegistry) {
+    for row in rows.iter_mut() {
+        if let Some(w) = registry.workspaces.iter().find(|w| w.id == row.id) {
+            row.role = w.role.clone();
+            row.tag = w.tag.clone();
+        }
+    }
+}
+
+/// [`compute_queue`] + identity, in one call — THE row source for the MCP sidecar
+/// (gap #4). `registry` present ⇒ app-up: filter to its live set AND join each
+/// row's `role`/`tag` from it. `registry` absent ⇒ app-down: the discovered
+/// superset (FR-7), rows carrying only the id-derived `workspace`.
+pub fn compute_queue_identified(
+    state_dir: &Path,
+    registry: Option<&LiveRegistry>,
+) -> Vec<QueueRow> {
+    let live = registry.map(LiveRegistry::live_ids);
+    let mut rows = compute_queue(state_dir, live.as_ref());
+    if let Some(reg) = registry {
+        enrich_queue(&mut rows, reg);
+    }
+    rows
 }
 
 // ───────────────────────────── live registry (Phase A→B seam) ──────────────────
@@ -172,6 +241,25 @@ pub struct LiveWorkspace {
     /// Absolute repo/worktree path backing this workspace, if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// The typed persona assigned at spawn, wire form ("coordinator"/"builder"/…),
+    /// if the writer records it. This is what lets an external orchestrator answer
+    /// "which pane is the coordinator" from the queue rows (gap #4 — joined onto
+    /// [`QueueRow::role`] by [`enrich_queue`]). `None` for homogeneous panes /
+    /// older writers. Additive (serde-lenient), same pattern as `session_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The create-time tag (external `create_workspace {tag}`), stamped on every
+    /// pane of that workspace so an external brain can find "its" panes without
+    /// guessing ids. `None` for untagged / older writers. Additive (serde-lenient).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// The stable claude conversation/session id passed at spawn (`--session-id`/`--resume`),
+    /// if recorded. This is the transcript FILENAME (`~/.claude/projects/*/<session_id>.jsonl`),
+    /// so a reader can locate the transcript by session id regardless of the launch-cwd encoding
+    /// of the project dir (a pane launched at cwd `/` slugs its dir to a bare `-`, which the
+    /// dir-suffix match misses). `None` for cursor / older writers. Additive (serde-lenient).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Spawn time (unix millis), if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_at: Option<u64>,
@@ -192,6 +280,11 @@ pub struct LiveRegistry {
     /// When the registry was last rewritten (unix millis), if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<u64>,
+    /// The frontend's currently-active workspace prefix (`wsNNNNNxK`), if any. Written
+    /// by the app on `setActive`; read by external tooling (GlikaAgents) to name "the
+    /// workspace we're on". Serde-additive (older readers ignore it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
     /// The currently-live workspaces.
     #[serde(default)]
     pub workspaces: Vec<LiveWorkspace>,
@@ -315,7 +408,18 @@ pub enum SocketRequest {
     /// [`SocketData::Mapping`] WITHOUT writing to any pane (D23). `dispatch:true`
     /// loops the mapping through the gated `write_to_pane` (each one line + trailing
     /// `\n`, dead panes skipped). A `parse_dispatch` Err ⇒ dispatch NOTHING.
-    Orchestrate { goal: String, dispatch: bool },
+    ///
+    /// `target_workspace` (B4) SCOPES the fan-out to ONE workspace. Pane ids embed the
+    /// workspace (`${wsId}-p${idx}`), so the app keeps only `${target}-p…` panes. When
+    /// ABSENT the app proceeds only if EXACTLY ONE workspace is live; with >1 live it
+    /// REFUSES (`BAD_REQUEST`) rather than blasting every workspace. Additive/serde-
+    /// lenient: an omitted field deserializes to `None` and is not re-serialized.
+    Orchestrate {
+        goal: String,
+        dispatch: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_workspace: Option<String>,
+    },
     /// Context Router (06-03): send `text` to EVERY live pane through the same gate
     /// as `SendInput` (is_alive/D30, one line + `\n`, Model-A — never auto-answers
     /// an approval). Returns [`SocketData::Broadcast`] `{sent, skipped}`.
@@ -387,6 +491,93 @@ pub enum SocketRequest {
     /// (kernel-tied, PID-reuse-safe), remove the worktree, rewrite the live registry, and
     /// audit-log. Idempotent-OK for an absent id (like [`SocketRequest::Detach`]).
     Close { id: String },
+
+    // ───────── #262 ext: EXTERNAL visible-grid spawn (app-served, event→frontend) ─────────
+    /// Open a NEW VISIBLE workspace in the running app's grid. Served by the APP (not the
+    /// daemon): the handler validates + emits a Tauri event the FRONTEND consumes to mint
+    /// the wsId, spawn `count` panes, render + persist (the only path that makes panes
+    /// appear). Gated by `allow_external_spawn` + pid-pin + WHAT-validation (trusted repo,
+    /// harness allowlist [no bash], count cap). Fire-and-ack: the reply is `SpawnRequested`
+    /// (the wsId is minted async by the webview, unknown at reply time).
+    CreateWorkspace {
+        repo: String,
+        harness: String,
+        count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// #262 ext ATOMIC: a per-pane spec list. When NON-EMPTY it OVERRIDES the scalar
+        /// `harness`/`count`/`role`/`model` above, so a single op opens ONE workspace with a
+        /// mixed-harness / mixed-role team (e.g. 2 claude builders + 1 codex reviewer). The
+        /// app sums every spec's `count` against [`EXTERNAL_SPAWN_MAX_PANES`] and validates
+        /// EACH spec's harness + role before emitting (all-or-nothing — never partial-spawn).
+        /// Empty (the default) preserves the legacy scalar behaviour byte-for-byte on the wire.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        panes: Vec<PaneSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
+    /// Add ONE pane to a TARGET workspace (same app-served event model). `target_workspace`
+    /// names the destination by wsId OR by the `tag` stamped at create time; when absent the
+    /// app falls back to the frontend's ACTIVE workspace (legacy behaviour). Naming the target
+    /// removes the activeWs race that scattered panes across workspaces.
+    AddPane {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_workspace: Option<String>,
+    },
+
+    // ───────────── #21 gap-7: live-scrollback read (app-served READ op) ─────────────
+    /// Read a LIVE tail of pane `id`'s in-memory PTY scrollback from the RUNNING app —
+    /// the read primitive for STATE-BLIND harnesses (commandcode/codex/opencode/cline)
+    /// that persist no on-disk transcript, so every sidecar disk locator misses and
+    /// `team_read_output` could only answer an honest `source:"none"`. READ-ONLY: the
+    /// app copies the pane's retained output buffer (`PaneBuffer` / the daemon
+    /// attach-stream buffer) and NEVER mutates pane state.
+    ///
+    /// `max_bytes` is clamped server-side ([`read_output_cap`]: absent ⇒
+    /// [`READ_OUTPUT_DEFAULT_MAX_BYTES`], hard cap [`READ_OUTPUT_HARD_MAX_BYTES`] —
+    /// mirroring the sidecar's `read_output.rs` tail contract); the NEWEST tail comes
+    /// back in [`SocketData::Output`]. Admission mirrors the external-orchestrator gate
+    /// (a Coordinator pane OR `allow_external_orchestrator` + kernel-pid-pin — the op is
+    /// in [`op_external_orchestrator_allowed`] as its one READ member); the id is
+    /// validated app-side with [`validate_spawn_id`] (an id, NEVER a caller path).
+    /// Serde-additive/backward-compatible: an OLD app deserializes this unknown `op` as
+    /// a malformed request (structured `BAD_REQUEST`, never a panic), and an omitted
+    /// `max_bytes` deserializes to `None` and is not re-serialized.
+    ReadOutput {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+}
+
+/// One pane group in an atomic multi-pane [`SocketRequest::CreateWorkspace`] (#262 ext).
+/// `count` replicates this exact `(harness, role, model)` triple N times, so a mixed team is
+/// a short list — `[{claude, builder, x2}, {codex, reviewer, x1}]`. Every field is
+/// app-side re-validated (harness + role allowlists); `count` contributes to the SUMMED cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PaneSpec {
+    /// Harness wire string. App rejects anything outside [`external_spawn_harness_allowed`].
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Replication count for THIS spec. Default 1. The SUM across specs must be ≤ the cap.
+    #[serde(default = "pane_spec_count_default")]
+    pub count: u32,
+}
+
+fn pane_spec_count_default() -> u32 {
+    1
 }
 
 /// The wire SSOT for a Q4 [`SocketRequest::Spawn`] — constrained fields ONLY, never
@@ -614,7 +805,12 @@ pub fn op_requires_mutations(req: &SocketRequest) -> bool {
     match req {
         SocketRequest::ListLive
         | SocketRequest::Attach { .. }
-        | SocketRequest::Detach { .. } => false,
+        | SocketRequest::Detach { .. }
+        // gap-7: live-scrollback read — a READ op (the app only copies the pane's
+        // retained output buffer; no pane state mutates). NOT euid-only like ListLive
+        // though: because it exfiltrates pane CONTENT, the app layers the coordinator/
+        // external-orchestrator admission on it in `handle_socket_request`.
+        | SocketRequest::ReadOutput { .. } => false,
         SocketRequest::SendInput { .. }
         | SocketRequest::Focus { .. }
         | SocketRequest::Orchestrate { .. }
@@ -626,8 +822,135 @@ pub fn op_requires_mutations(req: &SocketRequest) -> bool {
         // `allow_mutations` (a default install refuses them). The daemon ALSO checks the
         // separate `daemon_spawn_enabled` gate inside `handle_spawn` — both default OFF.
         | SocketRequest::Spawn { .. }
-        | SocketRequest::Close { .. } => true,
+        | SocketRequest::Close { .. }
+        // #262 ext: external visible-grid spawn — mutates the grid (creates panes).
+        | SocketRequest::CreateWorkspace { .. }
+        | SocketRequest::AddPane { .. } => true,
     }
+}
+
+/// External-orchestrator op allowlist (pure → unit-tested). The NARROW subset of ops a
+/// trusted EXTERNAL caller (e.g. GlikaAgents, opt-in + pid-pinned) may drive against
+/// the VISIBLE pane grid: prompt one pane, broadcast to all, orchestrate a goal (preview
+/// or dispatch), focus a pane, and (gap-7) READ a pane's live scrollback tail
+/// (`ReadOutput` — the one non-mutating member: the external brain must be able to read
+/// what a state-blind pane produced, and the read is gated exactly like the control ops).
+/// DELIBERATELY EXCLUDES `Handoff` / `Synthesize` / `Delegate` / `Spawn` / `Close` —
+/// those keep requiring a real Coordinator pane (Delegate also stays behind
+/// autonomy_ceiling + the delegate-live build). Scoping by OP, never by granting the
+/// Coordinator role, is what keeps the autonomous/lifecycle surface closed to externals.
+pub fn op_external_orchestrator_allowed(req: &SocketRequest) -> bool {
+    matches!(
+        req,
+        SocketRequest::SendInput { .. }
+            | SocketRequest::Broadcast { .. }
+            | SocketRequest::Orchestrate { .. }
+            | SocketRequest::Focus { .. }
+            | SocketRequest::ReadOutput { .. }
+    )
+}
+
+/// External-SPAWN op allowlist (pure → unit-tested). The NARROW subset a pid-pinned
+/// external caller may use to OPEN visible panes (`CreateWorkspace` / `AddPane`) when
+/// `allow_external_spawn` is armed. A SEPARATE axis from `op_external_orchestrator_allowed`
+/// (creation vs. control) so spawning — strictly more powerful — is independently opt-in.
+/// Excludes everything else, including `Spawn`/`Close`/`Delegate` (daemon/autonomous).
+pub fn op_external_spawn_allowed(req: &SocketRequest) -> bool {
+    matches!(
+        req,
+        SocketRequest::CreateWorkspace { .. } | SocketRequest::AddPane { .. }
+    )
+}
+
+/// External-spawn harness allowlist (pure → unit-tested). An external caller may spawn ONLY
+/// agent harnesses whose own permission models gate shell exec — NEVER `bash`/raw shells
+/// (a shell PTY + the already-granted SendInput = arbitrary command execution). Case/space
+/// tolerant; unknown → false (fail closed).
+pub fn external_spawn_harness_allowed(harness: &str) -> bool {
+    matches!(
+        harness.trim().to_ascii_lowercase().as_str(),
+        "claude" | "cursor" | "codex" | "opencode" | "commandcode" | "cline"
+    )
+}
+
+/// External-spawn ROLE allowlist (pure → unit-tested). A role string sets a pane's persona
+/// AND (for `coordinator`) the privileged sidecar that passes the #262 coordinator gate — so
+/// an UNPARSEABLE role must be REJECTED, never silently dropped to "no role". This is the
+/// allowlist of the KNOWN [`core/roles`] variants (kept in sync with `AgentRole`); the
+/// operator has opted to permit `coordinator` on this path (their machine; pid-pin + audit +
+/// confirm are the backstops), so it is included. Case/space tolerant; unknown → false
+/// (fail closed). `None`/omitted role is fine — that means a plain pane with no persona.
+pub fn external_spawn_role_allowed(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "coordinator"
+            | "builder"
+            | "coder"
+            | "scout"
+            | "reviewer"
+            | "tester"
+            | "performance"
+            | "perf"
+            | "security"
+            | "db-migration"
+            | "dbmigration"
+            | "migration"
+    )
+}
+
+/// DEFAULT per-request cap on panes an external `CreateWorkspace` may open (refuse above it —
+/// never enqueue a flood). Bounded on purpose; the operator confirms each spawn anyway.
+/// 8 fits a realistic mixed team (e.g. 2 builders + 2 reviewers + a coordinator + spares).
+/// Operator-overridable per install via `McpConfig.external_spawn_max_panes` — resolve the
+/// EFFECTIVE cap through [`external_spawn_cap`], never this const directly.
+pub const EXTERNAL_SPAWN_MAX_PANES: u32 = 8;
+
+/// The EFFECTIVE external-spawn pane cap for this install: the operator's
+/// `external_spawn_max_panes` (mcp-config.json) if set, else [`EXTERNAL_SPAWN_MAX_PANES`];
+/// clamped to 1..=16 (16 = the daemon's `MAX_DAEMON_PANES` live ceiling — a bigger
+/// per-request cap could never spawn anyway). Pure → unit-tested.
+pub fn external_spawn_cap(cfg: &McpConfig) -> u32 {
+    cfg.external_spawn_max_panes.unwrap_or(EXTERNAL_SPAWN_MAX_PANES).clamp(1, 16)
+}
+
+/// The EFFECTIVE pinned external-orchestrator executable set: the singular
+/// `external_orchestrator_path` plus every `external_orchestrator_paths` entry — trimmed,
+/// empties dropped, deduped (order-preserving). The pid-ancestry gate admits a caller
+/// matching ANY of these. Empty ⇒ no external caller is ever admitted (fail closed).
+/// Pure → unit-tested.
+pub fn external_orchestrator_pins(cfg: &McpConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let singular = cfg.external_orchestrator_path.as_deref().unwrap_or("");
+    for p in
+        std::iter::once(singular).chain(cfg.external_orchestrator_paths.iter().map(String::as_str))
+    {
+        let t = p.trim();
+        if !t.is_empty() && !out.iter().any(|e| e == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Default returned-bytes cap for a [`SocketRequest::ReadOutput`] live-scrollback tail.
+/// MIRRORS the sidecar's `agent-teams-mcp/src/read_output.rs` disk-read default so the
+/// two read surfaces (disk artifact vs live buffer) obey ONE tail contract.
+pub const READ_OUTPUT_DEFAULT_MAX_BYTES: usize = 65_536;
+
+/// Hard server-side cap for [`SocketRequest::ReadOutput`] (mirrors `read_output.rs`).
+/// A caller asking for more gets exactly this much of the newest tail.
+pub const READ_OUTPUT_HARD_MAX_BYTES: usize = 262_144;
+
+/// Clamp a caller-supplied `max_bytes` to the sanctioned tail window (pure →
+/// unit-tested): absent ⇒ [`READ_OUTPUT_DEFAULT_MAX_BYTES`]; anything above
+/// [`READ_OUTPUT_HARD_MAX_BYTES`] (including a u64 that overflows usize) ⇒ the hard
+/// cap. An explicit `0` is honored (a liveness probe that returns an empty tail) —
+/// the same arithmetic the sidecar's disk reader applies.
+pub fn read_output_cap(max_bytes: Option<u64>) -> usize {
+    max_bytes
+        .map(|m| usize::try_from(m).unwrap_or(READ_OUTPUT_HARD_MAX_BYTES))
+        .unwrap_or(READ_OUTPUT_DEFAULT_MAX_BYTES)
+        .min(READ_OUTPUT_HARD_MAX_BYTES)
 }
 
 /// MF-D ROUTING classifier (pure → unit-tested). `true` for the synthesis/orchestration
@@ -649,7 +972,15 @@ pub fn op_served_by_app(req: &SocketRequest) -> bool {
         | SocketRequest::Broadcast { .. }
         | SocketRequest::Handoff { .. }
         | SocketRequest::Synthesize { .. }
-        | SocketRequest::Delegate { .. } => true,
+        | SocketRequest::Delegate { .. }
+        // #262 ext: external spawn is APP-served — only the app's webview owns the grid +
+        // `createWorkspace`. The daemon answers SERVED_BY_APP so the GUI reroutes to the app.
+        | SocketRequest::CreateWorkspace { .. }
+        | SocketRequest::AddPane { .. }
+        // gap-7: the live-scrollback read is APP-served — the app owns BOTH live buffer
+        // seams (the in-process `PaneBuffer` registry AND the attach-stream buffers it
+        // keeps for daemon-owned panes), so the daemon reroutes rather than half-serving.
+        | SocketRequest::ReadOutput { .. } => true,
         SocketRequest::ListLive
         | SocketRequest::SendInput { .. }
         | SocketRequest::Focus { .. }
@@ -776,6 +1107,27 @@ pub struct PaneVerdictWire {
     pub dead: bool,
 }
 
+/// One pane's contribution to a `team_synthesize{pane_ids}` consolidation (Phase 21) —
+/// the wire form of the sidecar's `team_read_output` resolution for that pane. Sibling
+/// of [`PaneVerdictWire`] (which reconciles a MANIFEST-dispatched run); a `pane_ids`
+/// consolidation has no manifest, so each row reports the resolved on-disk SOURCE
+/// instead of a dispatch verdict. A pane with nothing on disk appears as
+/// `source:"none"` — reported, never silently dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PaneSourceWire {
+    /// Pane id as requested (matches `QueueRow.id` / the live registry).
+    pub id: String,
+    /// Where the content came from: `orchestrate_report` | `claude_transcript` |
+    /// `cursor_transcript` | `none` (nothing on disk for this pane).
+    pub source: String,
+    /// Bytes of content folded into the consolidated document (0 when `source:"none"`).
+    pub bytes: u64,
+    /// True when the pane's artifact exceeded the per-pane cap and only its newest
+    /// tail was folded in.
+    pub truncated: bool,
+}
+
 /// Structured payload a [`SocketResponse`] may carry (06-03). The 06-02 responses
 /// are flat `{ok,code,detail}` and carry NO `data`; this is the typed channel for
 /// the Context Router ops that must return DATA (a preview mapping, a broadcast
@@ -800,6 +1152,14 @@ pub enum SocketData {
     /// `Delegate` accepted: the controller is running detached. `run_id` is the bridge
     /// run dir name; `workers` is the admitted worker count after the fairness clamp.
     Delegate { run_id: String, workers: u32 },
+    /// `CreateWorkspace`/`AddPane` accepted (#262 ext): the spawn was REQUESTED of the
+    /// frontend. The wsId is minted async by the webview, so it is NOT known at reply time;
+    /// `tag` echoes the caller's correlation tag for `list_workspaces` disambiguation.
+    SpawnRequested {
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+    },
     /// `Orchestrate{dispatch:true}` with fan-in (06-07): tasks were dispatched AND a run dir
     /// was stamped — its `manifest.json` holds the dispatched ids and each pane was told to
     /// write `<run_dir>/<id>.md` (ending `## BOUNDARIES`). Pass `run_dir` straight to
@@ -815,10 +1175,23 @@ pub enum SocketData {
     /// verdicts. `report_path` is the absolute `final.md`; `run_id` is the run dir name;
     /// `verdicts` is the `verify_dispatched` engine's answer to "did every dispatched
     /// harness produce a usable report" (so the host sees what was/wasn't consolidated).
-    Synthesis {
+    Synthesis { report_path: String, run_id: String, verdicts: Vec<PaneVerdictWire> },
+    /// `team_synthesize{pane_ids}` SIDECAR-LOCAL fan-in result (Phase 21): the
+    /// consolidated markdown assembled from each requested pane's on-disk output (the
+    /// same report/transcript resolution as `team_read_output` — no orchestrate run
+    /// dir needed). Unlike [`Self::Synthesis`] (app-side, path-only), `content`
+    /// carries the document ITSELF: this mode works with the app closed, so the host
+    /// must not need a second read to get the result. `report_path` is where the
+    /// sidecar ALSO wrote it (a server-chosen synth dir, never a caller path);
+    /// `panes` lists every requested pane's resolved source — `source:"none"` panes
+    /// are reported, never dropped. Everything is CLAIMED (assembled from pane
+    /// outputs, not verified). ADDITIVE: the app never emits this variant; only the
+    /// sidecar constructs it locally.
+    PaneSynthesis {
         report_path: String,
         run_id: String,
-        verdicts: Vec<PaneVerdictWire>,
+        content: String,
+        panes: Vec<PaneSourceWire>,
     },
     /// `ListLive` reply (08 Sub-build 3, §3.2): the live workspace ids + optional
     /// metadata. Mirrors `LiveRegistry.workspaces`. `workspaces` may be omitted (serde
@@ -829,6 +1202,12 @@ pub enum SocketData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspaces: Option<Vec<LiveWorkspace>>,
     },
+    /// [`SocketRequest::ReadOutput`] reply (gap-7): a LIVE tail of the pane's in-memory
+    /// PTY scrollback. `content` is lossy-UTF-8 (raw PTY bytes carry ANSI escapes and
+    /// may split codepoints) and at most the clamped `max_bytes`; `truncated` is true
+    /// when older retained scrollback was cut to fit the cap. UNVERIFIED live data —
+    /// the pane may be mid-stream; there is no report contract on this channel.
+    Output { content: String, truncated: bool },
 }
 
 /// The app's structured reply to a [`SocketRequest`] (one line of JSON). NEVER
@@ -999,6 +1378,50 @@ pub struct McpConfig {
     /// all? Default `false` — fail SAFE, never fail open.
     #[serde(default)]
     pub allow_mutations: bool,
+    /// EXTERNAL-ORCHESTRATOR gate (#262 unblock): when `true`, a trusted external caller
+    /// (not a Coordinator pane) may drive the NARROW visible-pane op subset
+    /// (`op_external_orchestrator_allowed`) over the UDS socket — ADDITIVE to the existing
+    /// coordinator path, never replacing it. Default `false` (fail safe). Meaningful ONLY
+    /// when the caller's pid ancestry resolves to `external_orchestrator_path` AND
+    /// `allow_mutations`/`send_input_enabled` are armed. Never opens Delegate/Spawn/lifecycle.
+    #[serde(default)]
+    pub allow_external_orchestrator: bool,
+    /// EXTERNAL-SPAWN gate (#262 ext): when `true`, a pid-pinned external caller (same
+    /// `external_orchestrator_path`) may request VISIBLE workspace/pane spawns
+    /// (`CreateWorkspace`/`AddPane`). Its OWN opt-in axis, ORTHOGONAL to
+    /// `allow_external_orchestrator` (control) — spawning is strictly more powerful (it
+    /// opens panes/processes), so it gets its own deliberate flag. Default `false`. Even
+    /// when on, the harness allowlist (no bash), trusted-repo check, count cap, and the
+    /// frontend human-confirm still apply. File-only; not LLM-settable.
+    #[serde(default)]
+    pub allow_external_spawn: bool,
+    /// EXTERNAL-SPAWN confirm bypass (#262 ext): default `false` ⇒ the Agent Teams app pops a
+    /// human Allow/Cancel before creating panes (the out-of-band intent gate the pid-pin can't
+    /// give). Set `true` to spawn STRAIGHT THROUGH once `allow_external_spawn` is armed — the
+    /// other guards (trusted-repo allowlist, no-bash harness allowlist, count cap, pid-pin,
+    /// audit, + the brain's own in-chat confirm) still apply. File-only opt-out.
+    #[serde(default)]
+    pub external_spawn_no_confirm: bool,
+    /// EXTERNAL-SPAWN per-request pane cap (#262 ext): how many panes ONE external
+    /// `CreateWorkspace` may open (summed across its specs). Absent → the built-in default
+    /// [`EXTERNAL_SPAWN_MAX_PANES`] (8). Read through [`external_spawn_cap`], which CLAMPS
+    /// to 1..=16 (16 = the daemon's live-pane ceiling) so a typo can neither zero the spawn
+    /// surface nor unbound it. File-only; not LLM-settable.
+    #[serde(default)]
+    pub external_spawn_max_panes: Option<u32>,
+    /// Absolute executable path of the authorized external orchestrator app (e.g. the
+    /// GlikaAgents binary). The UDS gate admits an external caller ONLY if the connecting
+    /// process's parent-pid ancestry includes a process whose executable path equals this
+    /// (kernel-reported, unforgeable). `None`/empty ⇒ no external caller is ever admitted.
+    #[serde(default)]
+    pub external_orchestrator_path: Option<String>,
+    /// ADDITIONAL authorized external orchestrator executables — the same trust class as
+    /// `external_orchestrator_path` (e.g. pin BOTH the GlikaAgents Dev and main app
+    /// binaries). The gate admits a caller whose pid ancestry matches ANY pinned path;
+    /// resolve the merged, deduped set via [`external_orchestrator_pins`], never read the
+    /// two fields separately. File-only; not LLM-settable.
+    #[serde(default)]
+    pub external_orchestrator_paths: Vec<String>,
     /// Transport gate: should the app BIND the opt-in loopback-HTTP listener
     /// (127.0.0.1 only, ephemeral port, Bearer + Origin/Host gated)? Default
     /// `false` — no listener, nothing reachable over TCP. Independent of
@@ -1170,6 +1593,12 @@ impl Default for McpConfig {
     fn default() -> Self {
         Self {
             allow_mutations: false,
+            allow_external_orchestrator: false,
+            allow_external_spawn: false,
+            external_spawn_no_confirm: false,
+            external_spawn_max_panes: None,
+            external_orchestrator_path: None,
+            external_orchestrator_paths: Vec::new(),
             http_enabled: false,
             autonomy_ceiling: 0,
             flywheel_apply: false,
@@ -1660,6 +2089,119 @@ mod tests {
         assert_eq!(rows[0].id, "alive");
     }
 
+    // ───────────── identity-on-rows (gap #4): role / tag / workspace ─────────────
+
+    #[test]
+    fn ws_prefix_extracts_workspace_id_and_passes_through_odd_shapes() {
+        assert_eq!(ws_prefix("ws76101x0-p0"), "ws76101x0");
+        assert_eq!(ws_prefix("ws76101x0-p12"), "ws76101x0");
+        assert_eq!(ws_prefix("noPtail"), "noPtail");
+    }
+
+    #[test]
+    fn rows_carry_workspace_prefix_and_omit_unset_role_tag_on_the_wire() {
+        // AC (serde-additive): a pane spawned BEFORE role/tag existed produces a row
+        // whose JSON has `workspace` (derived from the id) but NO `role`/`tag` keys.
+        let s = Scratch::new("identity-derive");
+        s.workspace(
+            "ws50144x0-p4",
+            r#"{"harness":"claude","event":"SessionStart","ts":1}"#,
+        );
+        let rows = compute_queue(s.path(), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].workspace.as_deref(), Some("ws50144x0"));
+        assert!(rows[0].role.is_none());
+        assert!(rows[0].tag.is_none());
+        let json = serde_json::to_string(&rows[0]).unwrap();
+        assert!(json.contains(r#""workspace":"ws50144x0""#));
+        assert!(!json.contains(r#""role""#), "unset role must be OMITTED, not null");
+        assert!(!json.contains(r#""tag""#), "unset tag must be OMITTED, not null");
+    }
+
+    #[test]
+    fn row_serializes_role_tag_workspace_when_set() {
+        let row = QueueRow {
+            id: "ws1x0-p0".into(),
+            harness: "claude".into(),
+            state: "working".into(),
+            reason: None,
+            needs_human: false,
+            since: 7,
+            role: Some("coordinator".into()),
+            tag: Some("team-a".into()),
+            workspace: Some("ws1x0".into()),
+        };
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(json.contains(r#""role":"coordinator""#));
+        assert!(json.contains(r#""tag":"team-a""#));
+        assert!(json.contains(r#""workspace":"ws1x0""#));
+    }
+
+    #[test]
+    fn compute_queue_identified_joins_role_tag_from_registry() {
+        // p0 has role+tag in the registry (recorded at spawn); p1 is a LEGACY entry
+        // (id only — the pre-identity writer shape) → its row keeps None/None. Both
+        // rows still carry the id-derived `workspace`.
+        let s = Scratch::new("identity-join");
+        s.workspace("ws1x0-p0", r#"{"harness":"claude","event":"SessionStart","ts":1}"#);
+        s.workspace("ws1x0-p1", r#"{"harness":"claude","event":"SessionStart","ts":2}"#);
+        s.workspace("ws9x9-p0", r#"{"harness":"claude","event":"SessionStart","ts":3}"#);
+        s.write_registry(
+            r#"{"schema":1,"workspaces":[
+                {"id":"ws1x0-p0","role":"coordinator","tag":"team-a"},
+                {"id":"ws1x0-p1"}
+            ]}"#,
+        );
+        let reg = read_registry(s.path()).expect("registry parses");
+        let rows = compute_queue_identified(s.path(), Some(&reg));
+        // registry present ⇒ live filter: the un-registered ws9x9-p0 is dropped.
+        assert_eq!(rows.len(), 2);
+        let p0 = rows.iter().find(|r| r.id == "ws1x0-p0").expect("p0 row");
+        assert_eq!(p0.role.as_deref(), Some("coordinator"));
+        assert_eq!(p0.tag.as_deref(), Some("team-a"));
+        assert_eq!(p0.workspace.as_deref(), Some("ws1x0"));
+        let p1 = rows.iter().find(|r| r.id == "ws1x0-p1").expect("p1 row");
+        assert!(p1.role.is_none(), "legacy registry entry → role stays None");
+        assert!(p1.tag.is_none(), "legacy registry entry → tag stays None");
+        assert_eq!(p1.workspace.as_deref(), Some("ws1x0"));
+        // registry absent (app-down) ⇒ superset, identity limited to `workspace`.
+        let all = compute_queue_identified(s.path(), None);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|r| r.role.is_none() && r.tag.is_none()));
+    }
+
+    #[test]
+    fn live_workspace_role_tag_roundtrip_and_legacy_registry_still_parses() {
+        // Roundtrip WITH the new fields.
+        let w = LiveWorkspace {
+            id: "ws1x0-p0".into(),
+            pid: None,
+            harness: Some("claude".into()),
+            repo: None,
+            role: Some("scout".into()),
+            tag: Some("audit-run".into()),
+            session_id: None,
+            spawned_at: None,
+        };
+        let json = serde_json::to_string(&w).unwrap();
+        assert!(json.contains(r#""role":"scout""#));
+        assert!(json.contains(r#""tag":"audit-run""#));
+        let back: LiveWorkspace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, w);
+        // A PRE-identity registry line (no role/tag keys) parses with None defaults —
+        // the serde-additive requirement for panes spawned before this change.
+        let legacy: LiveWorkspace =
+            serde_json::from_str(r#"{"id":"old-pane","pid":7,"harness":"cursor"}"#).unwrap();
+        assert_eq!(legacy.id, "old-pane");
+        assert!(legacy.role.is_none());
+        assert!(legacy.tag.is_none());
+        // ...and a None role/tag entry serializes WITHOUT the keys (wire unchanged
+        // for older panes).
+        let none_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!none_json.contains(r#""role""#));
+        assert!(!none_json.contains(r#""tag""#));
+    }
+
     #[test]
     fn list_workspaces_is_sorted_and_get_unknown_is_none() {
         let s = Scratch::new("list");
@@ -1747,6 +2289,23 @@ mod tests {
         assert!(read_registry(s.path()).is_none());
     }
 
+    #[test]
+    fn registry_active_field_roundtrips_and_is_omitted_when_none() {
+        // The frontend's active-workspace prefix parses + round-trips (the contract
+        // GlikaAgents' live block + Team-Grid depend on).
+        let with_active: LiveRegistry = serde_json::from_str(
+            r#"{"schema":1,"active":"ws50144x0","workspaces":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_active.active.as_deref(), Some("ws50144x0"));
+        let back: LiveRegistry = serde_json::from_str(&serde_json::to_string(&with_active).unwrap()).unwrap();
+        assert_eq!(back, with_active);
+        // Absent → None; and None is skipped on serialize (no `"active":null` noise).
+        let no_active: LiveRegistry = serde_json::from_str(r#"{"schema":1,"workspaces":[]}"#).unwrap();
+        assert!(no_active.active.is_none());
+        assert!(!serde_json::to_string(&no_active).unwrap().contains("active"));
+    }
+
     // ───────────────── Phase-B mutation seam shared types (06-02) ───────────────
 
     #[test]
@@ -1800,17 +2359,17 @@ mod tests {
         let o = serde_json::to_string(&SocketRequest::Orchestrate {
             goal: "ship the login page".into(),
             dispatch: false,
+            target_workspace: None,
         })
         .unwrap();
-        assert_eq!(
-            o,
-            r#"{"op":"orchestrate","goal":"ship the login page","dispatch":false}"#
-        );
+        // target_workspace: None is skip_serializing_if → the wire stays byte-identical.
+        assert_eq!(o, r#"{"op":"orchestrate","goal":"ship the login page","dispatch":false}"#);
         assert_eq!(
             serde_json::from_str::<SocketRequest>(&o).unwrap(),
             SocketRequest::Orchestrate {
                 goal: "ship the login page".into(),
-                dispatch: false
+                dispatch: false,
+                target_workspace: None,
             }
         );
         // broadcast → {"op":"broadcast","text":..}
@@ -1895,6 +2454,9 @@ mod tests {
                 pid: Some(42),
                 harness: Some("claude".into()),
                 repo: None,
+                role: None,
+                tag: None,
+                session_id: None,
                 spawned_at: None,
             }]),
         });
@@ -1920,76 +2482,191 @@ mod tests {
     fn op_requires_mutations_false_for_read_ops_true_for_mutations() {
         // Read ops (MF-D): euid-gated only, no allow_mutations gate.
         assert!(!op_requires_mutations(&SocketRequest::ListLive));
-        assert!(!op_requires_mutations(&SocketRequest::Attach {
-            id: "w".into()
-        }));
-        assert!(!op_requires_mutations(&SocketRequest::Detach {
-            id: "w".into()
-        }));
+        assert!(!op_requires_mutations(&SocketRequest::Attach { id: "w".into() }));
+        assert!(!op_requires_mutations(&SocketRequest::Detach { id: "w".into() }));
+        // gap-7: the live-scrollback read is a READ op (never behind allow_mutations);
+        // its content-exfil admission is layered app-side (coordinator OR external gate).
+        assert!(!op_requires_mutations(&SocketRequest::ReadOutput { id: "w".into(), max_bytes: None }));
         // Mutating ops: behind allow_mutations.
-        assert!(op_requires_mutations(&SocketRequest::SendInput {
-            id: "w".into(),
-            text: "y".into()
-        }));
-        assert!(op_requires_mutations(&SocketRequest::Focus {
-            id: "w".into()
-        }));
-        assert!(op_requires_mutations(&SocketRequest::Orchestrate {
-            goal: "g".into(),
-            dispatch: false
-        }));
-        assert!(op_requires_mutations(&SocketRequest::Broadcast {
-            text: "t".into()
-        }));
+        assert!(op_requires_mutations(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(op_requires_mutations(&SocketRequest::Focus { id: "w".into() }));
+        assert!(op_requires_mutations(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
+        assert!(op_requires_mutations(&SocketRequest::Broadcast { text: "t".into() }));
         assert!(op_requires_mutations(&SocketRequest::Handoff {
-            from: "a".into(),
-            to: "b".into(),
-            instruction: "i".into()
+            from: "a".into(), to: "b".into(), instruction: "i".into()
         }));
-        assert!(op_requires_mutations(&SocketRequest::Synthesize {
-            dir: "d".into(),
-            goal: "g".into()
-        }));
+        assert!(op_requires_mutations(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
         assert!(op_requires_mutations(&SocketRequest::Delegate {
-            parent_id: "p".into(),
-            goal: "g".into(),
-            max_workers: 1,
-            depth: 1
+            parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1
         }));
+    }
+
+    #[test]
+    fn op_external_orchestrator_allowed_is_visible_pane_subset_only() {
+        // The trusted-external subset: prompt one pane / broadcast / orchestrate / focus.
+        assert!(op_external_orchestrator_allowed(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Broadcast { text: "t".into() }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true, target_workspace: None }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Focus { id: "w".into() }));
+        // gap-7: the live-scrollback READ is in the subset — the external brain must be
+        // able to read what a state-blind pane produced, gated exactly like the control ops.
+        assert!(op_external_orchestrator_allowed(&SocketRequest::ReadOutput { id: "w".into(), max_bytes: None }));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::ReadOutput { id: "w".into(), max_bytes: Some(1024) }));
+        // Autonomous / multi-hop / lifecycle are EXCLUDED — they stay coordinator-only.
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "i".into() }));
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 }));
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::ListLive));
+    }
+
+    #[test]
+    fn read_output_wire_shape_is_additive_and_backward_compatible() {
+        // Omitted max_bytes ⇒ None and NOT re-serialized (the serde-additive contract
+        // every optional field in this enum follows).
+        let req: SocketRequest = serde_json::from_str(r#"{"op":"read_output","id":"ws9-p4"}"#).unwrap();
+        assert_eq!(req, SocketRequest::ReadOutput { id: "ws9-p4".into(), max_bytes: None });
+        assert_eq!(serde_json::to_string(&req).unwrap(), r#"{"op":"read_output","id":"ws9-p4"}"#);
+        // Present max_bytes round-trips.
+        let req = SocketRequest::ReadOutput { id: "ws9-p4".into(), max_bytes: Some(4096) };
+        let s = serde_json::to_string(&req).unwrap();
+        assert_eq!(s, r#"{"op":"read_output","id":"ws9-p4","max_bytes":4096}"#);
+        assert_eq!(serde_json::from_str::<SocketRequest>(&s).unwrap(), req);
+        // The new app still parses every OLD request (spot-check the 06-02 shapes)…
+        assert!(serde_json::from_str::<SocketRequest>(r#"{"op":"focus","id":"w"}"#).is_ok());
+        assert!(serde_json::from_str::<SocketRequest>(
+            r#"{"op":"send_input","id":"w","text":"y"}"#
+        )
+        .is_ok());
+        // …and an UNKNOWN op (what an old app sees from a newer peer) is a clean serde
+        // Err — the server maps it to a structured BAD_REQUEST, never a panic.
+        assert!(serde_json::from_str::<SocketRequest>(r#"{"op":"read_output_v2","id":"w"}"#).is_err());
+        // The Output payload round-trips through SocketResponse.data.
+        let resp = SocketResponse::ok("live tail")
+            .with_data(SocketData::Output { content: "hello".into(), truncated: true });
+        let s = serde_json::to_string(&resp).unwrap();
+        let back: SocketResponse = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, resp);
+    }
+
+    #[test]
+    fn read_output_cap_defaults_and_hard_caps() {
+        // Absent ⇒ default 64 KiB.
+        assert_eq!(read_output_cap(None), READ_OUTPUT_DEFAULT_MAX_BYTES);
+        // In-range values pass through (including the exact boundaries).
+        assert_eq!(read_output_cap(Some(1)), 1);
+        assert_eq!(read_output_cap(Some(0)), 0); // explicit 0 honored (liveness probe)
+        assert_eq!(
+            read_output_cap(Some(READ_OUTPUT_HARD_MAX_BYTES as u64)),
+            READ_OUTPUT_HARD_MAX_BYTES
+        );
+        // One past the hard cap clamps; so does a u64::MAX ask.
+        assert_eq!(
+            read_output_cap(Some(READ_OUTPUT_HARD_MAX_BYTES as u64 + 1)),
+            READ_OUTPUT_HARD_MAX_BYTES
+        );
+        assert_eq!(read_output_cap(Some(u64::MAX)), READ_OUTPUT_HARD_MAX_BYTES);
+        // The default is itself within the hard cap (the constants can't drift inverted).
+        assert!(READ_OUTPUT_DEFAULT_MAX_BYTES <= READ_OUTPUT_HARD_MAX_BYTES);
+    }
+
+    #[test]
+    fn op_external_spawn_subset_and_disjoint_from_control() {
+        // Spawn subset = CreateWorkspace + AddPane ONLY.
+        assert!(op_external_spawn_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, panes: vec![], tag: None }));
+        assert!(op_external_spawn_allowed(&SocketRequest::AddPane { harness: None, role: None, model: None, target_workspace: None }));
+        // Control ops are NOT spawn ops (disjoint axes), and lifecycle/autonomous stay out.
+        assert!(!op_external_spawn_allowed(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(!op_external_spawn_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
+        assert!(!op_external_spawn_allowed(&SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 }));
+        // ...and the spawn ops are NOT in the control subset.
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, panes: vec![], tag: None }));
+    }
+
+    #[test]
+    fn external_spawn_harness_allowlist_forbids_bash() {
+        assert!(external_spawn_harness_allowed("claude"));
+        assert!(external_spawn_harness_allowed("Cursor")); // case-insensitive
+        assert!(external_spawn_harness_allowed("codex"));
+        // Raw shells are RCE primitives → never allowed for an external spawner.
+        assert!(!external_spawn_harness_allowed("bash"));
+        assert!(!external_spawn_harness_allowed("sh"));
+        assert!(!external_spawn_harness_allowed("zsh"));
+        assert!(!external_spawn_harness_allowed("")); // unknown → fail closed
+    }
+
+    #[test]
+    fn external_spawn_role_allowlist_known_roles_only() {
+        // All known core/roles variants (+ aliases) are accepted, case/space tolerant.
+        for r in [
+            "coordinator", "builder", "coder", "scout", "reviewer", "tester",
+            "performance", "perf", "security", "db-migration", "dbmigration", "migration",
+        ] {
+            assert!(external_spawn_role_allowed(r), "expected allowed: {r}");
+        }
+        assert!(external_spawn_role_allowed("  Coordinator  ")); // trim + case
+        // Operator opted to permit coordinator on this path (pid-pin + audit + confirm backstop).
+        assert!(external_spawn_role_allowed("coordinator"));
+        // Garbage / injection strings fail CLOSED — never silently dropped to "no role".
+        assert!(!external_spawn_role_allowed("root"));
+        assert!(!external_spawn_role_allowed("admin"));
+        assert!(!external_spawn_role_allowed("'; rm -rf /"));
+        assert!(!external_spawn_role_allowed(""));
+    }
+
+    #[test]
+    fn pane_spec_count_defaults_to_one() {
+        // A panes-spec without an explicit count deserializes to 1 (the replication default).
+        let p: PaneSpec = serde_json::from_str(r#"{"harness":"claude"}"#).unwrap();
+        assert_eq!(p.count, 1);
+        assert_eq!(p.harness, "claude");
+        assert!(p.role.is_none());
+    }
+
+    #[test]
+    fn create_workspace_panes_is_wire_additive() {
+        // A legacy scalar message (no `panes`) still round-trips, and `panes` defaults empty.
+        let legacy = r#"{"op":"create_workspace","repo":"/r","harness":"claude","count":2}"#;
+        let req: SocketRequest = serde_json::from_str(legacy).unwrap();
+        match req {
+            SocketRequest::CreateWorkspace { ref panes, count, .. } => {
+                assert!(panes.is_empty());
+                assert_eq!(count, 2);
+            }
+            _ => panic!("expected CreateWorkspace"),
+        }
+        // A panes message overrides the scalar shape.
+        let atomic = r#"{"op":"create_workspace","repo":"/r","harness":"claude","count":1,
+            "panes":[{"harness":"claude","role":"builder","count":2},
+                     {"harness":"codex","role":"reviewer"}]}"#;
+        let req: SocketRequest = serde_json::from_str(atomic).unwrap();
+        match req {
+            SocketRequest::CreateWorkspace { panes, .. } => {
+                assert_eq!(panes.len(), 2);
+                assert_eq!(panes[0].count, 2);
+                assert_eq!(panes[1].count, 1);
+                assert_eq!(panes[1].role.as_deref(), Some("reviewer"));
+            }
+            _ => panic!("expected CreateWorkspace"),
+        }
     }
 
     #[test]
     fn op_served_by_app_true_only_for_synthesis_ops() {
         // MF-D routing: the synthesis/orchestration ops are SERVED_BY_APP regardless of
         // the mutation gate (a routing fact, not a capability grant).
-        assert!(op_served_by_app(&SocketRequest::Orchestrate {
-            goal: "g".into(),
-            dispatch: false
-        }));
-        assert!(op_served_by_app(&SocketRequest::Broadcast {
-            text: "t".into()
-        }));
+        assert!(op_served_by_app(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
+        assert!(op_served_by_app(&SocketRequest::Broadcast { text: "t".into() }));
         assert!(op_served_by_app(&SocketRequest::Handoff {
-            from: "a".into(),
-            to: "b".into(),
-            instruction: "i".into()
+            from: "a".into(), to: "b".into(), instruction: "i".into()
         }));
-        assert!(op_served_by_app(&SocketRequest::Synthesize {
-            dir: "d".into(),
-            goal: "g".into()
-        }));
+        assert!(op_served_by_app(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
         assert!(op_served_by_app(&SocketRequest::Delegate {
-            parent_id: "p".into(),
-            goal: "g".into(),
-            max_workers: 1,
-            depth: 1
+            parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1
         }));
         // Daemon-local / read ops are NOT served by the app.
         assert!(!op_served_by_app(&SocketRequest::ListLive));
-        assert!(!op_served_by_app(&SocketRequest::SendInput {
-            id: "w".into(),
-            text: "y".into()
-        }));
+        assert!(!op_served_by_app(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
         assert!(!op_served_by_app(&SocketRequest::Focus { id: "w".into() }));
         assert!(!op_served_by_app(&SocketRequest::Attach { id: "w".into() }));
         assert!(!op_served_by_app(&SocketRequest::Detach { id: "w".into() }));
@@ -2406,6 +3083,39 @@ mod tests {
     }
 
     #[test]
+    fn pane_synthesis_socket_data_round_trips_with_kind_tag() {
+        // Phase 21: the sidecar-local pane_ids fan-in payload — content-carrying
+        // (unlike Synthesis, which is path-only) + per-pane resolved sources.
+        let resp = SocketResponse::ok("consolidated").with_data(SocketData::PaneSynthesis {
+            report_path: "/tmp/agent-teams-synth/synth-1/final.md".into(),
+            run_id: "synth-1".into(),
+            content: "# Consolidated pane outputs (CLAIMED)\n…".into(),
+            panes: vec![
+                PaneSourceWire {
+                    id: "ws9-p0".into(),
+                    source: "orchestrate_report".into(),
+                    bytes: 42,
+                    truncated: false,
+                },
+                PaneSourceWire { id: "ws9-p1".into(), source: "none".into(), bytes: 0, truncated: false },
+            ],
+        });
+        let s = serde_json::to_string(&resp).unwrap();
+        // `kind`-tagged enum is unambiguous on the wire.
+        assert!(s.contains(r#""kind":"pane_synthesis""#));
+        let back: SocketResponse = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, resp);
+        match back.data.unwrap() {
+            SocketData::PaneSynthesis { content, panes, .. } => {
+                assert!(content.contains("CLAIMED"));
+                assert_eq!(panes.len(), 2);
+                assert_eq!(panes[1].source, "none", "a no-output pane stays visible");
+            }
+            other => panic!("expected PaneSynthesis, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn response_data_is_backward_compatible_with_the_06_02_flat_shape() {
         // GAP 1: a payload-less response serializes EXACTLY as the 06-02 flat
         // {ok,code,detail} — skip_serializing_if drops `data`, so existing handlers
@@ -2424,10 +3134,7 @@ mod tests {
     fn op_timeout_is_long_only_for_orchestrate_fast_for_everything_else() {
         // GAP 2: only the synthesis-wrapping ops get the >120s window; the rest stay
         // bounded so a wedged peer on a fast op can't tie up the listener unbounded.
-        let long = op_timeout(&SocketRequest::Orchestrate {
-            goal: "g".into(),
-            dispatch: true,
-        });
+        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true, target_workspace: None });
         assert_eq!(long, ORCHESTRATE_TIMEOUT);
         assert!(
             long.as_secs() > 120,
@@ -2465,6 +3172,55 @@ mod tests {
             assert_eq!(op_timeout(&fast), FAST_OP_TIMEOUT);
         }
         assert_eq!(FAST_OP_TIMEOUT.as_secs(), 5);
+    }
+
+    #[test]
+    fn external_spawn_cap_defaults_and_clamps() {
+        // Absent ⇒ the built-in default.
+        let mut cfg = McpConfig::default();
+        assert_eq!(external_spawn_cap(&cfg), EXTERNAL_SPAWN_MAX_PANES);
+        // Operator raise within range honored.
+        cfg.external_spawn_max_panes = Some(12);
+        assert_eq!(external_spawn_cap(&cfg), 12);
+        // Clamped: 0 can't zero the surface; huge can't unbound it past the daemon ceiling.
+        cfg.external_spawn_max_panes = Some(0);
+        assert_eq!(external_spawn_cap(&cfg), 1);
+        cfg.external_spawn_max_panes = Some(999);
+        assert_eq!(external_spawn_cap(&cfg), 16);
+        // File round-trip: the knob is plain JSON in mcp-config.json.
+        let s = Scratch::new("mcp-config-spawncap");
+        let p = mcp_config_path(s.path()).unwrap();
+        fs::write(&p, r#"{"external_spawn_max_panes":6}"#).unwrap();
+        assert_eq!(external_spawn_cap(&read_mcp_config(s.path())), 6);
+    }
+
+    #[test]
+    fn external_orchestrator_pins_merges_dedupes_and_fails_closed() {
+        // Default: no pins → no external caller ever admitted.
+        let mut cfg = McpConfig::default();
+        assert!(external_orchestrator_pins(&cfg).is_empty());
+        // Singular only (today's installs) — unchanged behavior.
+        cfg.external_orchestrator_path = Some("/Applications/Dev.app/Contents/MacOS/x".into());
+        assert_eq!(external_orchestrator_pins(&cfg), vec!["/Applications/Dev.app/Contents/MacOS/x"]);
+        // Plural adds MORE authorized binaries (e.g. the main app too)…
+        cfg.external_orchestrator_paths =
+            vec!["/Applications/Main.app/Contents/MacOS/x".into(), "  ".into(), "/Applications/Dev.app/Contents/MacOS/x".into()];
+        // …trimmed, empties dropped, duplicates of the singular deduped, order-preserving.
+        assert_eq!(
+            external_orchestrator_pins(&cfg),
+            vec!["/Applications/Dev.app/Contents/MacOS/x", "/Applications/Main.app/Contents/MacOS/x"]
+        );
+        // Plural works without the singular too.
+        cfg.external_orchestrator_path = None;
+        assert_eq!(
+            external_orchestrator_pins(&cfg),
+            vec!["/Applications/Main.app/Contents/MacOS/x", "/Applications/Dev.app/Contents/MacOS/x"]
+        );
+        // File round-trip: both fields are plain JSON in mcp-config.json.
+        let s = Scratch::new("mcp-config-pins");
+        let p = mcp_config_path(s.path()).unwrap();
+        fs::write(&p, r#"{"external_orchestrator_path":"/a","external_orchestrator_paths":["/b","/a"]}"#).unwrap();
+        assert_eq!(external_orchestrator_pins(&read_mcp_config(s.path())), vec!["/a", "/b"]);
     }
 
     #[test]

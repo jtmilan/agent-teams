@@ -1842,7 +1842,9 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
 /* Edges: solid for hard "link", dashed for the "suggested" heuristic. */
 .graph-edge { stroke-width: 1.25px; }
 .graph-edge-link { stroke: var(--accent); opacity: 0.7; }
-.graph-edge-suggested { stroke: var(--muted); opacity: 0.5; stroke-dasharray: 4 4; }
+/* 0.75 (not 0.5) keeps the non-text contrast legible (WCAG 1.4.11); the dash
+   pattern stays the PRIMARY solid-vs-suggested distinction, not opacity alone. */
+.graph-edge-suggested { stroke: var(--muted); opacity: 0.75; stroke-dasharray: 4 4; }
 .graph-node-dot {
   fill: var(--panel); stroke: var(--line-strong); stroke-width: 1.5px;
   transition: fill var(--dur-fast) var(--ease-standard), stroke var(--dur-fast) var(--ease-standard);
@@ -1853,6 +1855,63 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
   pointer-events: none;
 }
 .graph-node:hover .graph-node-label { fill: var(--fg); }
+/* Lightning (WebGL) graph view — memory-lightning.js appends a canvas plus an HTML
+   label layer into .graph-body (position:relative above); the SVG fallback keeps the
+   .graph-svg rules. Labels get inline left/top in px from the renderer. */
+.graph-body canvas { position: absolute; inset: 0; display: block; }
+.lightning-labels { position: absolute; inset: 0; pointer-events: none; }
+.lightning-label {
+  position: absolute; transform: translate(-50%, calc(-50% - 18px));
+  font-family: var(--font-mono); font-size: 11px; color: var(--fg-secondary);
+  text-shadow: 0 0 6px var(--bg); /* halo tracks the skin (dark AND light) */
+  white-space: nowrap;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+/* Hover focus states toggled by the renderer: non-neighbors dim, the hovered
+   node's label goes hot. (Space Mono has no 600 — semibold token = 700.) */
+.lightning-label.dim { opacity: 0.25; }
+.lightning-label.hot { font-weight: var(--fw-semibold); opacity: 1; color: var(--fg); }
+
+/* Memory hover card (lightning view only) — ONE reusable tooltip inside .graph-body,
+   populated via textContent and positioned in body-local px by main.js (offset from
+   the hovered node, flipped + clamped to the body box). Hidden state is opacity-only
+   so main.js can measure the populated card before placing it. */
+.memory-card {
+  position: absolute; z-index: 3; /* above the canvas + .lightning-labels layer */
+  max-width: 260px; padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--line-strong); border-radius: var(--r-2);
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  opacity: 0; transform: translateY(4px);
+  transition: opacity var(--dur-fast) var(--ease-standard), transform var(--dur-fast) var(--ease-standard);
+}
+.memory-card.show { opacity: 1; transform: translateY(0); }
+.memory-card-title {
+  font-family: var(--font-mono); font-size: 11px; font-weight: var(--fw-semibold);
+  color: var(--fg); overflow-wrap: anywhere;
+}
+.memory-card-tags { display: flex; flex-wrap: wrap; gap: var(--s-1); margin-top: var(--s-1); }
+.memory-card-tag {
+  display: inline-block; padding: 1px var(--s-2); border-radius: var(--r-pill);
+  font-family: var(--font-mono); font-size: 9px; font-weight: var(--fw-medium);
+  text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--muted); background: var(--elevated); border: 1px solid var(--line);
+}
+.memory-card-origin {
+  display: inline-block; padding: 1px var(--s-2); border-radius: var(--r-pill);
+  font-family: var(--font-mono); font-size: 9px; font-weight: var(--fw-medium);
+  text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--accent); background: var(--accent-subtle);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.memory-card-snippet {
+  margin: var(--s-1) 0 0; font-size: 11px; line-height: 1.45; color: var(--fg-secondary);
+  display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
+}
+.memory-card-meta {
+  margin-top: var(--s-2); font-family: var(--font-mono); font-size: 10px; color: var(--muted);
+}
 
 /* Diff overlay — absolute over #main; read-only unified diff for the active pane. */
 #diff-overlay {
@@ -1900,7 +1959,9 @@ body.board-dragging, body.board-dragging * { user-select: none; -webkit-user-sel
 .diff-empty { padding: var(--s-6) var(--s-4); color: var(--muted); font-size: 13px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .view-seg, .board-card, .board-close, .diff-close, .diff-file-chip { transition: none; }
+  .view-seg, .board-card, .board-close, .diff-close, .diff-file-chip,
+  .graph-node-dot, .graph-node-label, .graph-close,
+  .memory-card, .lightning-label { transition: none; }
 }
 
 /* ============================================================================

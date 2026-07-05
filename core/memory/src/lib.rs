@@ -89,7 +89,8 @@ pub struct Note {
     /// Provenance: the pane id that CREATED this note (immutable — set once at
     /// create, never overwritten on update). `None` on legacy notes / when no
     /// writer was passed. Additive (`#[serde(default)]`) — Phase 11's `build_graph`
-    /// reads only id/title/links/updated_at, so this is projection-safe.
+    /// passes it through as [`GraphNode::origin`] (hover-card detail), defaulting
+    /// to `None`, so this stays projection-safe.
     #[serde(default)]
     pub origin: Option<String>,
     /// Provenance: the pane id of the MOST-RECENT writer (set on create AND every
@@ -570,6 +571,10 @@ pub fn suggest(notes: &[Note], target_id: &str, limit: usize) -> Vec<Suggestion>
 // that duplicates a hard edge (either direction) is dropped — the hard edge wins.
 
 /// One graph node = one note.
+///
+/// `tags` / `snippet` / `origin` are ADDITIVE hover-card fields (`#[serde(default)]`)
+/// — the struct serializes to BOTH the Tauri command and the MCP `get_memory_graph`
+/// tool, so old readers of either surface keep parsing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GraphNode {
@@ -578,6 +583,16 @@ pub struct GraphNode {
     /// Edge count touching this node (size/sort hint for the view).
     pub degree: u32,
     pub updated_at: u64,
+    /// The note's tags (hover-card detail).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// First ~[`SNIPPET_MAX_CHARS`] chars of the note body, whitespace-collapsed
+    /// to single spaces, `…`-suffixed when truncated. See [`snippet_of`].
+    #[serde(default)]
+    pub snippet: String,
+    /// Provenance passthrough: [`Note::origin`] (pane id that CREATED the note).
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// One graph edge. `kind` is `"link"` (hard, author-made, directed) or
@@ -611,6 +626,25 @@ const SUGGEST_EDGES_PER_NODE: usize = 3;
 /// node; only the soft-edge heuristic is bounded. A graph, not a `Result`: this
 /// degrades gracefully (fewer edges), it does not reject.
 pub const MAX_GRAPH_NODES: usize = 2_000;
+
+/// Char budget for a [`GraphNode::snippet`] (chars, NOT bytes — multibyte-safe).
+pub const SNIPPET_MAX_CHARS: usize = 180;
+
+/// Hover-card snippet of a note body: whitespace runs (spaces/newlines/tabs)
+/// collapsed to single spaces and trimmed, then truncated to
+/// [`SNIPPET_MAX_CHARS`] *chars* — counted per `char`, so truncation always
+/// lands on a char boundary and can never panic on multibyte text — with `…`
+/// appended only when truncation happened. Pure.
+pub fn snippet_of(body: &str) -> String {
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(SNIPPET_MAX_CHARS).collect();
+    if chars.next().is_none() {
+        head // fit within the budget (including exactly-at) → no ellipsis
+    } else {
+        format!("{head}…")
+    }
+}
 
 /// Build the memory graph PROJECTION from a note set. Pure; owns no durable file.
 pub fn build_graph(notes: &[Note]) -> MemoryGraph {
@@ -675,6 +709,9 @@ pub fn build_graph(notes: &[Note]) -> MemoryGraph {
             title: n.title.clone(),
             degree: *degree.get(n.id.as_str()).unwrap_or(&0),
             updated_at: n.updated_at,
+            tags: n.tags.clone(),
+            snippet: snippet_of(&n.body),
+            origin: n.origin.clone(),
         })
         .collect();
 
@@ -919,13 +956,20 @@ mod tests {
             "rust pty file watch".into(),
             vec!["arch".into()],
             vec![b.id.clone()],
-            None,
+            Some("ws-graph".into()),
         )
         .unwrap();
         let notes = list_notes(&dir);
         let g = build_graph(&notes);
         assert_eq!(g.nodes.len(), 2);
-        // Exactly one hard "link" edge A->B.
+        // Hover-card fields: tags cloned, snippet = collapsed body, origin passthrough.
+        let na = g.nodes.iter().find(|n| n.id == a.id).unwrap();
+        assert_eq!(na.tags, vec!["arch".to_string()]);
+        assert_eq!(na.snippet, "rust pty file watch"); // short body → verbatim, no "…"
+        assert_eq!(na.origin.as_deref(), Some("ws-graph"));
+        let nb = g.nodes.iter().find(|n| n.id == b.id).unwrap();
+        assert_eq!(nb.origin, None); // created without a writer
+                                     // Exactly one hard "link" edge A->B.
         let links: Vec<_> = g.edges.iter().filter(|e| e.kind == "link").collect();
         assert_eq!(links.len(), 1);
         assert_eq!(
@@ -961,6 +1005,50 @@ mod tests {
                                                            // Empty store → empty graph.
         let empty = build_graph(&[]);
         assert!(empty.nodes.is_empty() && empty.edges.is_empty());
+    }
+
+    // ── snippet_of: the hover-card body projection (pure helper) ──
+
+    #[test]
+    fn snippet_of_empty_body_is_empty() {
+        assert_eq!(snippet_of(""), "");
+        assert_eq!(snippet_of("   \n\t  "), ""); // whitespace-only collapses away
+    }
+
+    #[test]
+    fn snippet_of_exactly_at_cap_is_verbatim_no_ellipsis() {
+        let body = "a".repeat(SNIPPET_MAX_CHARS);
+        assert_eq!(snippet_of(&body), body);
+        // One past the cap DOES truncate: cap chars kept + the ellipsis.
+        let over = "a".repeat(SNIPPET_MAX_CHARS + 1);
+        let s = snippet_of(&over);
+        assert!(s.ends_with('…'));
+        assert_eq!(s.chars().count(), SNIPPET_MAX_CHARS + 1);
+    }
+
+    #[test]
+    fn snippet_of_multibyte_at_boundary_no_panic() {
+        // Every char is multibyte; truncation must count CHARS (not bytes),
+        // land on a char boundary, and never panic.
+        let body = "é".repeat(SNIPPET_MAX_CHARS + 5);
+        let s = snippet_of(&body);
+        assert!(s.ends_with('…'));
+        assert_eq!(s.chars().count(), SNIPPET_MAX_CHARS + 1); // 180 kept + '…'
+        assert!(s.starts_with('é'));
+        // Exactly-at-cap multibyte → untouched.
+        let fit = "é".repeat(SNIPPET_MAX_CHARS);
+        assert_eq!(snippet_of(&fit), fit);
+    }
+
+    #[test]
+    fn snippet_of_collapses_whitespace_runs() {
+        assert_eq!(snippet_of("  a\n\nb\tc \r\n d  "), "a b c d");
+        // Collapse happens BEFORE the char budget: a whitespace-padded body
+        // that fits once collapsed is NOT truncated.
+        let padded = format!("{}   \n\n   {}", "a".repeat(90), "b".repeat(89));
+        let s = snippet_of(&padded);
+        assert_eq!(s.chars().count(), 180);
+        assert!(!s.ends_with('…'));
     }
 
     // ── Real-thread concurrency hardening (this store is written CONCURRENTLY by

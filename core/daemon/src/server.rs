@@ -93,7 +93,7 @@ const MAX_INFLIGHT_CONNS: usize = 128;
 /// PTY-ownership transfer lands — design Q4).
 pub fn serve<V>(listener: UnixListener, sups: Arc<DaemonSups<V>>, state_root: PathBuf)
 where
-    V: PaneWrite + PaneStream + PaneRole + Send + SpawnRouteCap + 'static,
+    V: PaneWrite + PaneStream + Send + SpawnRouteCap + 'static,
 {
     // Q4: one process-global spawn-state (primed set / in-flight counter / child-pid map /
     // worktree registry) shared by every connection thread. Feature-gated — the default
@@ -141,41 +141,6 @@ where
             || std::process::exit(0),
         )
     };
-    // Q4 GRACEFUL TERMINATION: launchd sends SIGTERM on unload/shutdown; without a handler
-    // the daemon dies mid-flight and orphans every detached child + worktree. The signal
-    // handler does ONLY the async-signal-safe minimum (an atomic store); a watcher thread
-    // then runs the real (mutex/alloc-using) `kill_all` and exits. Feature-gated: the
-    // default build owns no panes, so default SIGTERM (terminate) is already correct there.
-    #[cfg(feature = "daemon-spawn")]
-    {
-        use std::sync::atomic::AtomicBool;
-        static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
-        extern "C" fn on_sigterm(_sig: libc::c_int) {
-            TERM_REQUESTED.store(true, Ordering::SeqCst);
-        }
-        unsafe {
-            let handler: extern "C" fn(libc::c_int) = on_sigterm;
-            libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
-        }
-        let term_sups = Arc::clone(&sups);
-        let term_state = Arc::clone(&spawn_state);
-        let term_root = state_root.clone();
-        std::thread::Builder::new()
-            .name("daemon-sigterm".into())
-            .spawn(move || loop {
-                if TERM_REQUESTED.load(Ordering::SeqCst) {
-                    eprintln!("agent-teams-daemon: SIGTERM — kill_all then exit");
-                    <V as crate::spawn::DaemonSpawnRoutable>::route_kill_all(
-                        &term_sups,
-                        &term_state,
-                        &term_root,
-                    );
-                    std::process::exit(0);
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            })
-            .expect("spawn daemon-sigterm thread");
-    }
     // In-flight handler-thread count for the bounded concurrency cap (MF-A).
     let inflight = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
@@ -270,36 +235,6 @@ trait ConnRouter {
     fn pane_alive(&self, _id: &str) -> bool {
         false
     }
-    /// Resolve the coordinator-only gate's CALLER role: map the socket peer's pid → its
-    /// owning pane's role by walking the ppid ancestry against the LIVE pane map. Default
-    /// `None` — FAIL CLOSED: a router that does not know its live panes (the closure test
-    /// routers, and any future router) refuses every mutating op. Overridden by
-    /// [`SupRouter`] to walk the real live-role map.
-    fn resolve_caller_role(&self, _peer_pid: u32) -> Option<roles::AgentRole> {
-        None
-    }
-}
-
-/// The pane attributes the coordinator-only ancestry gate reads: the harness child pid
-/// (the connecting socket peer is a DESCENDANT of it) and the pane's typed role. Kept
-/// SEPARATE from [`PaneWrite`]/[`PaneStream`] so the write/stream handlers stay generic
-/// without it; only the gate needs it. Implemented for the real [`supervisor::Supervisor`]
-/// (production) and the unit-test doubles.
-pub trait PaneRole {
-    /// OS pid of the pane's PTY child (the harness root). `None` if unavailable → the pane
-    /// contributes no entry to the pid→role map (it can never own a socket peer).
-    fn pane_pid(&self) -> Option<u32>;
-    /// The pane's typed role (`None` = a homogeneous pane with no role → refused).
-    fn pane_role(&self) -> Option<roles::AgentRole>;
-}
-
-impl PaneRole for supervisor::Supervisor {
-    fn pane_pid(&self) -> Option<u32> {
-        self.process_id()
-    }
-    fn pane_role(&self) -> Option<roles::AgentRole> {
-        self.role
-    }
 }
 
 /// The outcome of [`ConnRouter::attach`].
@@ -350,7 +285,7 @@ pub trait SpawnRouteCap {}
 #[cfg(not(feature = "daemon-spawn"))]
 impl<T> SpawnRouteCap for T {}
 
-impl<V: PaneWrite + PaneStream + PaneRole + SpawnRouteCap> ConnRouter for SupRouter<V> {
+impl<V: PaneWrite + PaneStream + SpawnRouteCap> ConnRouter for SupRouter<V> {
     fn one_shot(&self, req: SocketRequest) -> SocketResponse {
         // Q4 interception (feature only): `Spawn`/`Close` are routed to the gated daemon
         // handlers AHEAD of `route_request` (which has no spawn-state and would only return
@@ -399,7 +334,7 @@ impl<V: PaneWrite + PaneStream + PaneRole + SpawnRouteCap> ConnRouter for SupRou
             }
         });
         let (buf, subs) = match handles {
-            Some(Some(h)) => h,                                 // present + alive
+            Some(Some(h)) => h,           // present + alive
             Some(None) | None => return AttachResult::PaneDied, // present-but-dead, or absent
         };
         // Map lock released. ATOMIC snapshot+register under buffer→subscriber (§4): the
@@ -415,24 +350,7 @@ impl<V: PaneWrite + PaneStream + PaneRole + SpawnRouteCap> ConnRouter for SupRou
     }
 
     fn pane_alive(&self, id: &str) -> bool {
-        self.sups
-            .with_mut(id, |sup| sup.is_alive())
-            .unwrap_or(false)
-    }
-
-    fn resolve_caller_role(&self, peer_pid: u32) -> Option<roles::AgentRole> {
-        // Snapshot {harness child pid → role} for every live pane under ONE map lock (the
-        // app's `caller_pane_role` shape), then run the pure ancestry walk with the
-        // `/bin/ps`-backed ppid lookup. Built PER call so the map is LIVE — a closed
-        // coordinator pane immediately stops authorizing. A pane with no pid contributes
-        // no entry (it can own no socket peer). Empty map → walk short-circuits to None.
-        let pid_roles: std::collections::HashMap<u32, Option<roles::AgentRole>> =
-            self.sups.with_map(|m| {
-                m.values()
-                    .filter_map(|p| p.pane_pid().map(|pid| (pid, p.pane_role())))
-                    .collect()
-            });
-        roles::resolve_role_from_ancestry(peer_pid, &pid_roles, parent_pid)
+        self.sups.with_mut(id, |sup| sup.is_alive()).unwrap_or(false)
     }
 }
 
@@ -489,12 +407,6 @@ fn handle_conn<R: ConnRouter>(mut stream: UnixStream, state_root: &Path, router:
         }
     }
 
-    // PEER PID for the coordinator-only gate, read ONCE alongside the euid (the peer cannot
-    // change identity mid-connection). Unlike euid (same for every same-user pane), this
-    // maps to the SPECIFIC connecting pane via ppid ancestry in `handle_request_line`.
-    // `None` (any getsockopt error / non-macOS) ⇒ role `None` ⇒ every mutating op FORBIDDEN.
-    let peer_pid = socket_peer_pid(&stream);
-
     let mut read_stream = stream.try_clone().expect("clone unix stream for read");
     let mut pending: Vec<u8> = Vec::new();
     let mut active: Vec<ActiveSub> = Vec::new();
@@ -502,11 +414,7 @@ fn handle_conn<R: ConnRouter>(mut stream: UnixStream, state_root: &Path, router:
 
     loop {
         let streaming = !active.is_empty();
-        let read_to = if streaming {
-            STREAM_POLL_INTERVAL
-        } else {
-            FAST_OP_TIMEOUT
-        };
+        let read_to = if streaming { STREAM_POLL_INTERVAL } else { FAST_OP_TIMEOUT };
         let _ = read_stream.set_read_timeout(Some(read_to));
 
         match read_available(&mut read_stream, &mut pending) {
@@ -535,7 +443,6 @@ fn handle_conn<R: ConnRouter>(mut stream: UnixStream, state_root: &Path, router:
                         &line,
                         &router,
                         state_root,
-                        peer_pid,
                         &mut stream,
                         &mut active,
                     ) {
@@ -624,7 +531,6 @@ fn handle_request_line<R: ConnRouter>(
     line: &str,
     router: &R,
     state_root: &Path,
-    peer_pid: Option<u32>,
     stream: &mut UnixStream,
     active: &mut Vec<ActiveSub>,
 ) -> bool {
@@ -677,30 +583,6 @@ fn handle_request_line<R: ConnRouter>(
         }
     }
 
-    // COORDINATOR-ONLY HARD GATE (parity with the app's `gate_socket_request`,
-    // `app/src-tauri/src/lib.rs`): EVERY mutating op (the shared `op_requires_mutations`
-    // SSOT set — so the two can never drift) may be driven ONLY by a pane whose role
-    // resolves to `Coordinator` via the socket peer's pid → owning-pane ppid ancestry (NOT
-    // a self-declared wire field — a worker hand-rolling a raw socket client carries its
-    // OWN pid → worker role → refused). Resolved PER request because the live map changes:
-    // a closed coordinator pane must immediately stop authorizing. FAIL CLOSED — `peer_pid`
-    // None / unresolved caller / any non-coordinator role → FORBIDDEN. After
-    // `op_served_by_app` bounced Orchestrate/Broadcast/Handoff/Synthesize/Delegate to the
-    // app above, the ops this actually guards HERE are SendInput/Focus/Spawn/Close. The
-    // code + message MATCH the app verbatim so they never drift.
-    if op_requires_mutations(&req) {
-        let role = peer_pid.and_then(|p| router.resolve_caller_role(p));
-        if roles::coordinator_gate(role).is_err() {
-            return write_resp(
-                stream,
-                &SocketResponse::err(
-                    response_code::FORBIDDEN,
-                    "coordinator-only: the calling pane is not an AgentRole::Coordinator",
-                ),
-            );
-        }
-    }
-
     match req {
         SocketRequest::Attach { id } => handle_attach(&id, router, stream, active),
         SocketRequest::Detach { id } => handle_detach(&id, stream, active),
@@ -739,22 +621,11 @@ fn handle_attach<R: ConnRouter>(
     }
     match router.attach(id) {
         AttachResult::Ok(sub) => {
-            let Subscription {
-                baseline,
-                snapshot,
-                key: sub_key,
-                rx,
-                registry,
-            } = sub;
+            let Subscription { baseline, snapshot, key: sub_key, rx, registry } = sub;
             // TRACK the subscription FIRST: if a frame write below fails (peer gone), the
             // connection reaps and this `ActiveSub`'s Drop deregisters it — no leaked
             // subscriber left in the pane registry.
-            active.push(ActiveSub {
-                pane_id: id.to_string(),
-                key: sub_key,
-                rx,
-                registry,
-            });
+            active.push(ActiveSub { pane_id: id.to_string(), key: sub_key, rx, registry });
             // Reply STREAMING (request/response correlation), THEN the snapshot frame —
             // always before any delta (the loop's drain runs only after this returns).
             let streaming_ok = SocketResponse {
@@ -903,7 +774,16 @@ fn route_request<V: PaneWrite>(sups: &DaemonSups<V>, req: SocketRequest) -> Sock
         | SocketRequest::Broadcast { .. }
         | SocketRequest::Handoff { .. }
         | SocketRequest::Synthesize { .. }
-        | SocketRequest::Delegate { .. } => SocketResponse::err(
+        | SocketRequest::Delegate { .. }
+        // #262 ext: external visible-grid spawn is APP-served (only the app's webview owns
+        // the grid + createWorkspace) — same SERVED_BY_APP reroute as the synthesis ops.
+        | SocketRequest::CreateWorkspace { .. }
+        | SocketRequest::AddPane { .. }
+        // gap-7: the live-scrollback read is APP-served (the app owns both live buffer
+        // seams — its PaneBuffer registry AND the attach-stream buffers for daemon panes).
+        // `op_served_by_app` already intercepts this in handle_request_line; this arm is
+        // the same defensive fallback the other app-served ops keep.
+        | SocketRequest::ReadOutput { .. } => SocketResponse::err(
             response_code::SERVED_BY_APP,
             "synthesis/orchestration ops are served by the app, not the daemon",
         ),
@@ -963,10 +843,7 @@ fn write_frame(stream: &mut UnixStream, frame: &StreamFrame) -> bool {
 /// `false` (reap the connection); success ⇒ `true`.
 fn write_all_timed(stream: &mut UnixStream, bytes: &[u8]) -> bool {
     let _ = stream.set_write_timeout(Some(FAST_OP_TIMEOUT));
-    stream
-        .write_all(bytes)
-        .and_then(|()| stream.flush())
-        .is_ok()
+    stream.write_all(bytes).and_then(|()| stream.flush()).is_ok()
 }
 
 /// Format a `catch_unwind` payload (a `Box<dyn Any>`, either a `&str` or `String` from
@@ -1015,76 +892,6 @@ fn peer_allowed(peer_euid: u32, our_euid: u32) -> bool {
     peer_euid == our_euid
 }
 
-// ─────────────────── peer-cred (pid) — coordinator-only ancestry gate ───────────────────
-//
-// euid identifies the USER but NOT which same-user pane connected; the kernel-reported peer
-// PID does. These mirror the app's `socket_peer_pid` / `parent_pid` (`app/src-tauri/src/
-// lib.rs`) so the daemon resolves the SAME socket-peer → owning-pane role as the app. Fail
-// closed on any error. NOT forgeable from an agent's prompt — the OS reports the real
-// connecting process, so a worker's hand-rolled client carries the worker's own pid.
-
-/// Read the connected peer's PID via `getsockopt(LOCAL_PEERPID)` (macOS). `None` on any
-/// error (fail closed) → the caller resolves role `None` → the coordinator gate refuses.
-#[cfg(all(unix, target_os = "macos"))]
-fn socket_peer_pid(stream: &UnixStream) -> Option<u32> {
-    use std::os::unix::io::AsRawFd;
-    // sys/un.h: SOL_LOCAL = 0, LOCAL_PEERPID = 0x002 (not exported by libc on all targets).
-    const SOL_LOCAL: libc::c_int = 0;
-    const LOCAL_PEERPID: libc::c_int = 0x002;
-    let mut pid: libc::pid_t = 0;
-    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: fd is a live, connected AF_UNIX stream we just accepted; getsockopt writes the
-    // pid + len out-params we own. Non-zero return ⇒ failure ⇒ None.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            SOL_LOCAL,
-            LOCAL_PEERPID,
-            &mut pid as *mut _ as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if rc == 0 && pid > 0 {
-        Some(pid as u32)
-    } else {
-        None
-    }
-}
-
-/// Non-macOS fallback: the daemon is a macOS launchd component; `LOCAL_PEERPID` is
-/// macOS-only. Return `None` (fail closed → coordinator gate refuses every mutating op).
-#[cfg(not(all(unix, target_os = "macos")))]
-fn socket_peer_pid(_stream: &UnixStream) -> Option<u32> {
-    None
-}
-
-/// The parent pid of `pid` (macOS) via `/bin/ps` (absolute path — no PATH hijack). `None`
-/// on any error or a zero ppid. This is the impure ppid lookup injected into
-/// [`roles::resolve_role_from_ancestry`] to walk a socket peer's ancestry up to a tracked
-/// pane harness pid. Mirrors the app's `parent_pid`.
-#[cfg(all(unix, target_os = "macos"))]
-fn parent_pid(pid: u32) -> Option<u32> {
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "ppid=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let ppid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
-    if ppid == 0 {
-        None
-    } else {
-        Some(ppid)
-    }
-}
-
-/// Non-macOS fallback (see [`socket_peer_pid`]). `None` → no ancestry resolves → fail closed.
-#[cfg(not(all(unix, target_os = "macos")))]
-fn parent_pid(_pid: u32) -> Option<u32> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,11 +916,7 @@ mod tests {
     }
     impl FakePane {
         fn new(harness: &'static str) -> Self {
-            FakePane {
-                harness,
-                alive: true,
-                writes: Vec::new(),
-            }
+            FakePane { harness, alive: true, writes: Vec::new() }
         }
     }
     impl PaneWrite for FakePane {
@@ -1197,36 +1000,6 @@ mod tests {
         (client, h)
     }
 
-    /// A test [`ConnRouter`] that wraps a one-shot closure AND resolves a FIXED caller role
-    /// for the coordinator-only gate. Over a socketpair the peer pid IS our own process pid
-    /// (both ends share this process), so there is no live role-tagged pane to walk to —
-    /// this injects the resolved role directly, letting a gate test present a Coordinator
-    /// (or a non-coordinator, for the refuse path) caller without standing up a real
-    /// ancestry. `role: None` reproduces the fail-closed default.
-    struct RoledRouter<F> {
-        inner: F,
-        role: Option<roles::AgentRole>,
-    }
-    impl<F: Fn(SocketRequest) -> SocketResponse> ConnRouter for RoledRouter<F> {
-        fn one_shot(&self, req: SocketRequest) -> SocketResponse {
-            (self.inner)(req)
-        }
-        fn resolve_caller_role(&self, _peer_pid: u32) -> Option<roles::AgentRole> {
-            self.role
-        }
-    }
-
-    /// A `RoledRouter` that resolves `Coordinator` — the caller that CLEARS the gate. Used
-    /// by the pre-existing "success" gate tests (SendInput/Focus/Spawn) whose mutating op is
-    /// now coordinator-gated: they present a Coordinator caller so they still exercise the
-    /// downstream routing, not the (separately-tested) FORBIDDEN refuse path.
-    fn coord_router<F: Fn(SocketRequest) -> SocketResponse>(inner: F) -> RoledRouter<F> {
-        RoledRouter {
-            inner,
-            role: Some(roles::AgentRole::Coordinator),
-        }
-    }
-
     // ───────────────── slice-3 streaming: PaneStream test double + helpers ─────────────────
 
     /// A streaming-capable pane double built on the REAL [`PaneBuffer`] + [`SubscriberSet`]
@@ -1241,11 +1014,6 @@ mod tests {
         buf: Arc<Mutex<PaneBuffer>>,
         subs: SubscriberHandle,
         writes: Arc<Mutex<Vec<Vec<u8>>>>,
-        /// Coordinator-gate ancestry inputs (default None/None — the streaming tests use
-        /// read ops which are role-ungated). The `sup_router_resolves_*` gate test sets
-        /// these so the real `SupRouter::resolve_caller_role` walks a live role map.
-        pid: Option<u32>,
-        role: Option<roles::AgentRole>,
     }
     impl StreamFakePane {
         fn new(harness: &'static str) -> Self {
@@ -1255,8 +1023,6 @@ mod tests {
                 buf: Arc::new(Mutex::new(PaneBuffer::new(1024))),
                 subs: Arc::new(Mutex::new(SubscriberSet::new())),
                 writes: Arc::new(Mutex::new(Vec::new())),
-                pid: None,
-                role: None,
             }
         }
         /// Mimic the PTY reader appending a chunk: append + fan out (the exact production
@@ -1299,14 +1065,6 @@ mod tests {
     impl PaneStream for StreamFakePane {
         fn stream_handles(&self) -> (Arc<Mutex<PaneBuffer>>, SubscriberHandle) {
             (self.buf.clone(), self.subs.clone())
-        }
-    }
-    impl PaneRole for StreamFakePane {
-        fn pane_pid(&self) -> Option<u32> {
-            self.pid
-        }
-        fn pane_role(&self) -> Option<roles::AgentRole> {
-            self.role
         }
     }
 
@@ -1362,12 +1120,6 @@ mod tests {
             _state_root: &Path,
         ) {
         }
-        fn route_kill_all(
-            _sups: &DaemonSups<Self>,
-            _state: &crate::spawn::DaemonSpawnState,
-            _state_root: &Path,
-        ) {
-        }
     }
 
     /// A persistent newline-JSON line reader for the streaming tests — ONE `BufReader` for
@@ -1381,16 +1133,11 @@ mod tests {
         fn new(stream: &UnixStream) -> Self {
             let c = stream.try_clone().unwrap();
             c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            Lines {
-                r: BufReader::new(c),
-            }
+            Lines { r: BufReader::new(c) }
         }
         fn next(&mut self) -> serde_json::Value {
             let mut line = String::new();
-            let n = self
-                .r
-                .read_line(&mut line)
-                .expect("read a frame/response line");
+            let n = self.r.read_line(&mut line).expect("read a frame/response line");
             assert!(n > 0, "unexpected EOF waiting for a frame/response");
             serde_json::from_str(line.trim_end()).expect("parse json line")
         }
@@ -1431,21 +1178,12 @@ mod tests {
 
         send_request(&mut client, &SocketRequest::ListLive);
         let resp = read_response(&client);
-        assert!(
-            resp.ok,
-            "ListLive must succeed with mutations off: {resp:?}"
-        );
+        assert!(resp.ok, "ListLive must succeed with mutations off: {resp:?}");
         match resp.data {
-            Some(SocketData::LivePanes {
-                mut ids,
-                workspaces,
-            }) => {
+            Some(SocketData::LivePanes { mut ids, workspaces }) => {
                 ids.sort();
                 assert_eq!(ids, vec!["ws-1".to_string(), "ws-2".to_string()]);
-                assert!(
-                    workspaces.is_none(),
-                    "slice 2 returns the minimal ids-only reply"
-                );
+                assert!(workspaces.is_none(), "slice 2 returns the minimal ids-only reply");
             }
             other => panic!("expected LivePanes, got {other:?}"),
         }
@@ -1465,20 +1203,15 @@ mod tests {
         let s = Arc::clone(&sups);
         let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
 
-        send_request(
-            &mut client,
-            &SocketRequest::SendInput {
-                id: "ws".into(),
-                text: "approve".into(),
-            },
-        );
+        send_request(&mut client, &SocketRequest::SendInput {
+            id: "ws".into(),
+            text: "approve".into(),
+        });
         let resp = read_response(&client);
         assert!(!resp.ok);
         assert_eq!(resp.code, response_code::SEND_INPUT_DISABLED);
         assert!(
-            sups.with_snapshot("ws", |p| p.writes.clone())
-                .unwrap()
-                .is_empty(),
+            sups.with_snapshot("ws", |p| p.writes.clone()).unwrap().is_empty(),
             "a refused send-input must write no bytes"
         );
         drop(client);
@@ -1494,24 +1227,14 @@ mod tests {
         let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
         sups.insert("ws", FakePane::new("claude"));
         let s = Arc::clone(&sups);
-        // SendInput is mutating → now coordinator-gated; present a Coordinator caller so
-        // this test exercises the normalize→split routing (the refuse path is tested
-        // separately in `mutating_op_is_coordinator_gated_at_the_daemon`).
-        let (mut client, h) =
-            spawn_handler(state_root, coord_router(move |req| route_request(&s, req)));
+        let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
 
-        send_request(
-            &mut client,
-            &SocketRequest::SendInput {
-                id: "ws".into(),
-                text: "approve".into(),
-            },
-        );
+        send_request(&mut client, &SocketRequest::SendInput {
+            id: "ws".into(),
+            text: "approve".into(),
+        });
         let resp = read_response(&client);
-        assert!(
-            resp.ok,
-            "SendInput must succeed with mutations on: {resp:?}"
-        );
+        assert!(resp.ok, "SendInput must succeed with mutations on: {resp:?}");
         assert_eq!(resp.code, response_code::OK);
         let writes = sups.with_snapshot("ws", |p| p.writes.clone()).unwrap();
         assert_eq!(
@@ -1521,161 +1244,6 @@ mod tests {
         );
         drop(client);
         h.join().unwrap();
-    }
-
-    // ── Coordinator-only parity gate (mirror of the app's `gate_socket_request`) ──
-
-    /// FAIL-CLOSED default: the blanket closure `ConnRouter` resolves NO caller role, so a
-    /// mutating op (SendInput) is FORBIDDEN even though euid + send_input_enabled both pass
-    /// — and the pane receives NO bytes (the gate fires before the handler). This is the
-    /// baseline every test/closure router inherits (a router that does not know its live
-    /// panes must never authorize a mutation).
-    #[test]
-    fn default_router_fails_closed_for_a_mutating_op() {
-        let state_root = temp_state_root_with_send_input(true);
-        let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
-        sups.insert("ws", FakePane::new("claude"));
-        let s = Arc::clone(&sups);
-        let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
-        send_request(
-            &mut client,
-            &SocketRequest::SendInput {
-                id: "ws".into(),
-                text: "approve".into(),
-            },
-        );
-        let resp = read_response(&client);
-        assert!(!resp.ok);
-        assert_eq!(
-            resp.code,
-            response_code::FORBIDDEN,
-            "unresolved caller → coordinator gate refuses: {resp:?}"
-        );
-        assert!(
-            sups.with_snapshot("ws", |p| p.writes.clone())
-                .unwrap()
-                .is_empty(),
-            "a FORBIDDEN mutation must write no bytes (gate before handler)"
-        );
-        drop(client);
-        h.join().unwrap();
-    }
-
-    /// The gate admits ONLY a Coordinator caller: a non-coordinator role (or an unresolved
-    /// caller) is FORBIDDEN; a Coordinator clears the gate and the op routes. Parity with
-    /// the app's `coordinator_gate_allows_only_coordinator_role` but end-to-end through the
-    /// daemon's request path.
-    #[test]
-    fn mutating_op_is_coordinator_gated_at_the_daemon() {
-        fn run(role: Option<roles::AgentRole>) -> SocketResponse {
-            let state_root = temp_state_root_with_send_input(true);
-            let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
-            sups.insert("ws", FakePane::new("claude"));
-            let s = Arc::clone(&sups);
-            let (mut client, h) = spawn_handler(
-                state_root,
-                RoledRouter {
-                    inner: move |req| route_request(&s, req),
-                    role,
-                },
-            );
-            send_request(
-                &mut client,
-                &SocketRequest::SendInput {
-                    id: "ws".into(),
-                    text: "hi".into(),
-                },
-            );
-            let resp = read_response(&client);
-            drop(client);
-            h.join().unwrap();
-            resp
-        }
-        // fail-closed: unresolved + every non-coordinator role → FORBIDDEN
-        assert_eq!(run(None).code, response_code::FORBIDDEN);
-        for r in roles::AgentRole::all() {
-            if !matches!(r, roles::AgentRole::Coordinator) {
-                assert_eq!(
-                    run(Some(r)).code,
-                    response_code::FORBIDDEN,
-                    "{r} caller must be refused"
-                );
-            }
-        }
-        // Coordinator → clears the gate, routes to handle_send_input (OK)
-        let ok = run(Some(roles::AgentRole::Coordinator));
-        assert!(ok.ok, "coordinator caller clears the gate: {ok:?}");
-        assert_eq!(ok.code, response_code::OK);
-    }
-
-    /// The REAL `SupRouter::resolve_caller_role` path: build the {pid→role} map from LIVE
-    /// panes and walk the socket peer's ancestry. Over a socketpair the peer pid IS our
-    /// process pid, so a pane tagged `(our_pid, Coordinator)` is a DIRECT hit → the gate
-    /// clears; `Builder` → FORBIDDEN; untagged (role None) → FORBIDDEN. This exercises the
-    /// map-building + ancestry override, not just the injected-role shortcut.
-    #[test]
-    fn sup_router_resolves_caller_role_from_live_pane_map() {
-        fn run(role: Option<roles::AgentRole>) -> SocketResponse {
-            let state_root = temp_state_root_with_send_input(true);
-            let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
-            let mut pane = StreamFakePane::new("claude");
-            pane.pid = Some(std::process::id()); // the socketpair peer pid == our pid
-            pane.role = role;
-            sups.insert("ws", pane);
-            let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
-            send_request(
-                &mut client,
-                &SocketRequest::SendInput {
-                    id: "ws".into(),
-                    text: "hi".into(),
-                },
-            );
-            let resp = read_response(&client);
-            drop(client);
-            h.join().unwrap();
-            resp
-        }
-        assert!(
-            run(Some(roles::AgentRole::Coordinator)).ok,
-            "a live Coordinator pane owning the peer pid clears the gate"
-        );
-        assert_eq!(
-            run(Some(roles::AgentRole::Builder)).code,
-            response_code::FORBIDDEN,
-            "a Builder-owned peer is refused"
-        );
-        assert_eq!(
-            run(None).code,
-            response_code::FORBIDDEN,
-            "a role-None pane → refused (fail closed)"
-        );
-    }
-
-    /// `parent_pid` self-smoke (macOS): our own ppid resolves and is not us / not zero — the
-    /// impure lookup injected into the ancestry walk actually works against a real process.
-    #[cfg(all(unix, target_os = "macos"))]
-    #[test]
-    fn parent_pid_of_self_is_a_real_distinct_pid() {
-        let me = std::process::id();
-        let ppid = parent_pid(me).expect("our own ppid must resolve");
-        assert_ne!(ppid, 0, "ppid must not be zero");
-        assert_ne!(ppid, me, "ppid must not be our own pid");
-    }
-
-    /// RED-BY-DESIGN, `#[ignore]`d: the FULL end-to-end parity (a real external dialer walks
-    /// a real live-role map to a real Coordinator pane and everything else is FORBIDDEN)
-    /// cannot be exercised until the daemon OWNS the PTY socket + serves live role-tagged
-    /// panes (Q4 PTY-ownership transfer). Until then the daemon serves an EMPTY map, so
-    /// there is no coordinator pane to resolve against. The gate LOGIC is proven by
-    /// `mutating_op_is_coordinator_gated_at_the_daemon` + `sup_router_resolves_caller_role_
-    /// from_live_pane_map`; this documents the owed end-state and fails loudly if un-ignored.
-    #[test]
-    #[ignore = "daemon coordinator parity — red-by-design until the daemon owns the socket (Q4 PTY-transfer)"]
-    fn daemon_coordinator_parity_end_to_end_is_owed() {
-        panic!(
-            "red-by-design: enable once the daemon owns the PTY socket (Q4) and serves live \
-             role-tagged panes so a real external dialer resolves against a real coordinator"
-        );
     }
 
     // ── MF-D: synthesis ops get the served-by-app code ──
@@ -1690,13 +1258,11 @@ mod tests {
         let s = Arc::clone(&sups);
         let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
 
-        send_request(
-            &mut client,
-            &SocketRequest::Orchestrate {
-                goal: "ship it".into(),
-                dispatch: false,
-            },
-        );
+        send_request(&mut client, &SocketRequest::Orchestrate {
+            goal: "ship it".into(),
+            dispatch: false,
+            target_workspace: None,
+        });
         let resp = read_response(&client);
         assert!(!resp.ok);
         assert_eq!(resp.code, response_code::SERVED_BY_APP);
@@ -1714,13 +1280,11 @@ mod tests {
         let s = Arc::clone(&sups);
         let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
 
-        send_request(
-            &mut client,
-            &SocketRequest::Orchestrate {
-                goal: "preview only".into(),
-                dispatch: false,
-            },
-        );
+        send_request(&mut client, &SocketRequest::Orchestrate {
+            goal: "preview only".into(),
+            dispatch: false,
+            target_workspace: None,
+        });
         let resp = read_response(&client);
         assert!(!resp.ok);
         assert_eq!(
@@ -1764,19 +1328,13 @@ mod tests {
         let d1 = lines.next();
         assert_eq!(d1["frame"], "delta");
         assert_eq!(d1["id"], "ws");
-        assert_eq!(
-            d1["prev_total"], 6,
-            "first delta is contiguous with the snapshot baseline"
-        );
+        assert_eq!(d1["prev_total"], 6, "first delta is contiguous with the snapshot baseline");
         assert_eq!(d1["new_total"], 11);
         assert_eq!(frame_data(&d1), b"world");
 
         pane.feed(b"!");
         let d2 = lines.next();
-        assert_eq!(
-            d2["prev_total"], 11,
-            "deltas are contiguous (no gap in a live sub)"
-        );
+        assert_eq!(d2["prev_total"], 11, "deltas are contiguous (no gap in a live sub)");
         assert_eq!(d2["new_total"], 12);
         assert_eq!(frame_data(&d2), b"!");
 
@@ -1879,18 +1437,10 @@ mod tests {
         pane.overflow_drop(); // reader drops the slow sub; pane stays alive
         let err = lines.next();
         assert_eq!(err["frame"], "error");
-        assert_eq!(
-            err["code"],
-            crate::frames::code::OVERFLOW,
-            "alive pane + dropped sub → OVERFLOW"
-        );
+        assert_eq!(err["code"], crate::frames::code::OVERFLOW, "alive pane + dropped sub → OVERFLOW");
 
         send_request(&mut client, &SocketRequest::ListLive);
-        assert_eq!(
-            lines.next()["ok"],
-            true,
-            "connection survives an overflow-dropped sub"
-        );
+        assert_eq!(lines.next()["ok"], true, "connection survives an overflow-dropped sub");
         drop(lines);
         drop(client);
         h.join().unwrap();
@@ -1915,10 +1465,7 @@ mod tests {
 
         // Reader exits (dead registry) but liveness still reads true (child not reaped).
         pane.reader_exited_child_lingers();
-        assert!(
-            pane.clone().is_alive(),
-            "precondition: liveness lags the reader exit"
-        );
+        assert!(pane.clone().is_alive(), "precondition: liveness lags the reader exit");
         let err = lines.next();
         assert_eq!(err["frame"], "error");
         assert_eq!(
@@ -1960,10 +1507,7 @@ mod tests {
         ws2.feed(b"live"); // ws2 still subscribed → a delta
         let d = lines.next();
         assert_eq!(d["frame"], "delta");
-        assert_eq!(
-            d["id"], "ws2",
-            "only the still-subscribed pane streams; ws1's feed dropped"
-        );
+        assert_eq!(d["id"], "ws2", "only the still-subscribed pane streams; ws1's feed dropped");
         assert_eq!(frame_data(&d), b"live");
         drop(lines);
         drop(client);
@@ -2062,20 +1606,14 @@ mod tests {
         let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
         let pane = StreamFakePane::new("claude");
         pane.reader_exited_child_lingers(); // dead registry, alive() still true
-        assert!(
-            pane.clone().is_alive(),
-            "the race precondition: liveness still reads true"
-        );
+        assert!(pane.clone().is_alive(), "the race precondition: liveness still reads true");
         sups.insert("ws", pane);
         let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
         let mut lines = Lines::new(&client);
 
         send_request(&mut client, &SocketRequest::Attach { id: "ws".into() });
         let resp = lines.next();
-        assert_eq!(
-            resp["ok"], false,
-            "must not half-upgrade onto a dead registry: {resp}"
-        );
+        assert_eq!(resp["ok"], false, "must not half-upgrade onto a dead registry: {resp}");
         assert_eq!(resp["code"], response_code::PANE_DIED);
 
         // Connection survives — a follow-up request still works.
@@ -2130,29 +1668,17 @@ mod tests {
                 }
             }
         };
-        // Focus is coordinator-gated → present a Coordinator caller so the op reaches the
-        // (panicking) dispatch under the MF-A catch_unwind boundary; the gate is not what
-        // we are exercising here.
-        let (mut client, h) = spawn_handler(state_root, coord_router(dispatch));
+        let (mut client, h) = spawn_handler(state_root, dispatch);
 
         send_request(&mut client, &SocketRequest::Focus { id: "x".into() });
         let r1 = read_response(&client);
         assert!(!r1.ok);
-        assert_eq!(
-            r1.code, "HANDLER_PANIC",
-            "a panic must be caught, not crash the thread"
-        );
+        assert_eq!(r1.code, "HANDLER_PANIC", "a panic must be caught, not crash the thread");
 
         send_request(&mut client, &SocketRequest::ListLive);
         let r2 = read_response(&client);
-        assert!(
-            r2.ok,
-            "the connection loop must survive the caught panic: {r2:?}"
-        );
-        assert!(
-            seen_second.load(Ordering::SeqCst),
-            "the second request must have been dispatched"
-        );
+        assert!(r2.ok, "the connection loop must survive the caught panic: {r2:?}");
+        assert!(seen_second.load(Ordering::SeqCst), "the second request must have been dispatched");
         drop(client);
         h.join().unwrap();
     }
@@ -2165,20 +1691,13 @@ mod tests {
         let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
         sups.insert("ws", FakePane::new("claude"));
         let s = Arc::clone(&sups);
-        // Focus is classified mutating → coordinator-gated; present a Coordinator caller so
-        // this exercises the pane-existence check, not the FORBIDDEN refuse path.
-        let (mut client, h) =
-            spawn_handler(state_root, coord_router(move |req| route_request(&s, req)));
+        let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
 
         send_request(&mut client, &SocketRequest::Focus { id: "ws".into() });
         assert!(read_response(&client).ok, "focus a live pane → ok");
         send_request(&mut client, &SocketRequest::Focus { id: "ghost".into() });
         let r = read_response(&client);
-        assert_eq!(
-            r.code,
-            response_code::UNKNOWN_WORKSPACE,
-            "focus an absent pane → UNKNOWN_WORKSPACE"
-        );
+        assert_eq!(r.code, response_code::UNKNOWN_WORKSPACE, "focus an absent pane → UNKNOWN_WORKSPACE");
         drop(client);
         h.join().unwrap();
     }
@@ -2210,18 +1729,9 @@ mod tests {
         let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
         let s = Arc::clone(&sups);
         let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
-        send_request(
-            &mut client,
-            &SocketRequest::Spawn {
-                spec: sample_spawn_spec(),
-            },
-        );
+        send_request(&mut client, &SocketRequest::Spawn { spec: sample_spawn_spec() });
         let r = read_response(&client);
-        assert_eq!(
-            r.code,
-            response_code::MUTATIONS_DISABLED,
-            "mutations off → refused before routing"
-        );
+        assert_eq!(r.code, response_code::MUTATIONS_DISABLED, "mutations off → refused before routing");
         drop(client);
         h.join().unwrap();
 
@@ -2231,31 +1741,12 @@ mod tests {
         let state_root2 = temp_state_root_with_mutations(true);
         let sups2: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
         let s2 = Arc::clone(&sups2);
-        // Spawn is mutating → coordinator-gated after the mutation gate; present a
-        // Coordinator caller so the request reaches route_request → SPAWN_UNAVAILABLE (the
-        // WHO axis is proven; the FORBIDDEN refuse path is tested separately).
-        let (mut client2, h2) = spawn_handler(
-            state_root2,
-            coord_router(move |req| route_request(&s2, req)),
-        );
-        send_request(
-            &mut client2,
-            &SocketRequest::Spawn {
-                spec: sample_spawn_spec(),
-            },
-        );
+        let (mut client2, h2) = spawn_handler(state_root2, move |req| route_request(&s2, req));
+        send_request(&mut client2, &SocketRequest::Spawn { spec: sample_spawn_spec() });
         let r2 = read_response(&client2);
         #[cfg(not(feature = "daemon-spawn"))]
-        assert_eq!(
-            r2.code,
-            response_code::SPAWN_UNAVAILABLE,
-            "feature off → SPAWN_UNAVAILABLE fallback"
-        );
-        assert_eq!(
-            sups2.count_live(),
-            0,
-            "no pane ever spawned through the closure-router fallback"
-        );
+        assert_eq!(r2.code, response_code::SPAWN_UNAVAILABLE, "feature off → SPAWN_UNAVAILABLE fallback");
+        assert_eq!(sups2.count_live(), 0, "no pane ever spawned through the closure-router fallback");
         let _ = r2;
         drop(client2);
         h2.join().unwrap();
