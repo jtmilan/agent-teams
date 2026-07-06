@@ -9,6 +9,11 @@ import {
   pathPointCount,
   segmentFloats,
   packSegments,
+  categoryColor,
+  hexToRgb01,
+  CATEGORY_META,
+  categoryShape,
+  SHAPE_NAMES,
 } from "./lightning-core.js";
 
 // Cycling deterministic rng stub: walks `values` forever. Values must be [0,1).
@@ -204,5 +209,51 @@ describe("packSegments", () => {
     const path = jaggedPath(0, 0, 10, 10, { generations: 2, rng: cyclingRng([0.5]) });
     const tooSmall = new Float32Array(segmentFloats(1, 2) - 1);
     expect(() => packSegments([path], tooSmall)).toThrow(RangeError);
+  });
+});
+
+describe("categoryColor / hexToRgb01 (orb + edge colors)", () => {
+  it("resolves a known category to its palette color", () => {
+    const idea = CATEGORY_META.find((c) => c.key === "idea");
+    expect(categoryColor({ category: "Idea" })).toBe(idea.color); // case-insensitive
+    expect(categoryColor({ category: "idea" })).toBe(idea.color);
+  });
+
+  it("is deterministic for uncategorized nodes and stable across the fallback seeds", () => {
+    const a = categoryColor({ id: "n1", tags: ["ml"] });
+    const b = categoryColor({ id: "n1", tags: ["ml"] });
+    expect(a).toBe(b); // same input → same hue (no per-call flicker)
+    expect(typeof a).toBe("number");
+    // falls back through tags → origin → id without throwing on sparse nodes
+    expect(typeof categoryColor({})).toBe("number");
+    expect(typeof categoryColor({ origin: "personal" })).toBe("number");
+  });
+
+  it("unknown category strings still hash to a color (never undefined)", () => {
+    expect(typeof categoryColor({ category: "totally-made-up" })).toBe("number");
+  });
+
+  it("hexToRgb01 splits a hex int into 0..1 rgb", () => {
+    expect(hexToRgb01(0xff8000)).toEqual([1, 128 / 255, 0]);
+    expect(hexToRgb01(0x000000)).toEqual([0, 0, 0]);
+    expect(hexToRgb01(0xffffff)).toEqual([1, 1, 1]);
+  });
+});
+
+describe("categoryShape (silhouette encodes context)", () => {
+  it("maps known categories to fixed, distinct shape indices", () => {
+    const idx = CATEGORY_META.map((c) => categoryShape({ category: c.key }));
+    expect(new Set(idx).size).toBe(CATEGORY_META.length); // all distinct
+    for (const i of idx) {
+      expect(i).toBeGreaterThanOrEqual(0);
+      expect(i).toBeLessThan(SHAPE_NAMES.length);
+    }
+    expect(categoryShape({ category: "Idea" })).toBe(categoryShape({ category: "idea" })); // case-insensitive
+  });
+
+  it("is deterministic for unknown/uncategorized nodes (never undefined)", () => {
+    const a = categoryShape({ id: "n1", tags: ["ml"] });
+    expect(a).toBe(categoryShape({ id: "n1", tags: ["ml"] }));
+    expect(typeof categoryShape({})).toBe("number");
   });
 });

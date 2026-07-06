@@ -69,6 +69,9 @@ export function layoutGraph(graph, opts = {}) {
       tags: (node && Array.isArray(node.tags)) ? node.tags : [],
       snippet: (node && typeof node.snippet === "string") ? node.snippet : "",
       origin: (node && node.origin != null) ? String(node.origin) : null,
+      // Category (additive Rust field, Note.category) — drives orb/edge color and
+      // the edit dropdown. Null when absent (legacy notes) → renderer hashes a color.
+      category: (node && node.category != null) ? String(node.category) : null,
       updated_at: (node && node.updated_at) || 0,
       x,
       y,

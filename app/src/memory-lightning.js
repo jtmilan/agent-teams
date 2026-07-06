@@ -1,217 +1,280 @@
-// Memory-graph "lightning" WebGL view — glowing node discs linked by flickering
-// electric arcs, rendered with the vendored three.js fat-line bundle. This module
-// is the RENDERER only: it takes graph-core layoutGraph output (pixel coords,
-// y-down) and owns a canvas + a DOM label layer inside #graph-body. The pure jag
-// math lives in lightning-core.js; integration (when to create/dispose, CSS for
-// the label classes) lives in main.js. Data-in only — no fetch, no invoke.
+// Memory-graph "Second Brain" WebGL view — grown from a port of the Base44
+// "Synapse" reference app's canvas renderer (constants extracted verbatim from
+// its bundle — see .claude/context/2026-07-05-force-directed-brain-graph.md and
+// the scratchpad base44/SPEC.md): pulsing category-colored gradient orbs on a
+// #08080f field with a faint 60px grid, connections drawn as smooth OSCILLATOR
+// waves (per-edge traveling sinusoids, endpoints pinned — replaced the
+// reference's 150ms jitter re-snap by operator request), synced alpha
+// breathing, sparse spawn-and-travel particles along the straight chords, and a
+// relaxation physics layout (repulsion r120 / springs rest200 / damping .92)
+// that settles to a calm equilibrium — the scene's "life" is pulse + waves +
+// particles, not positional drift. Only REAL links draw: the memory engine's
+// heuristic "suggested" edges are dropped entirely (no line, no spring).
 //
-// createLightningGraph({ container, layout, width, height, onHover }) returns
-// { dispose() }, or null when a WebGL context cannot be created or the build
+// Carrier is Three.js (vendored fat-line bundle), NOT canvas 2D — same visuals
+// via the SPEC §H mapping (gradients/shadowBlur → sprite shaders + soft
+// passes; lines additive ON PURPOSE — per-edge dim/clear works by scaling
+// vertex colors toward black, invisible only under additive). Other named
+// deviations, all deliberate: dt-capped physics (no 120Hz double-speed), plain
+// labels with FULL titles, hover isolation + click-vs-drag slop + zoom-scaled
+// hit pads (absent in the original), our category keys under the original's
+// hex palette, tightened node halos (2.5× sprite, weaker glow) for dense stores.
+//
+// This module is the RENDERER + local interactions only: layoutGraph output
+// (pixel coords, y-down) seeds the sim; it owns a canvas + a DOM label layer
+// inside #graph-body. Pure color math lives in lightning-core.js, the sim in
+// force-core.js; integration (create/dispose, edit panel, persistence) lives in
+// main.js. Data-in only — no fetch, no invoke.
+//
+// createLightningGraph({ container, layout, width, height, onHover, onSelect,
+// onCreateAt, seedPositions }) returns { dispose(), setSelected(id|null),
+// getPositions() }, or null when a WebGL context cannot be created or the build
 // fails — the caller falls back to the static SVG view. There is no resize
 // handle: a viewport change invalidates the layout, so the caller re-layouts
-// and re-creates. WKWebView caps live WebGL contexts per page (see MAX_WEBGL
-// in main.js), so dispose() really releases the context (renderer.dispose() +
-// forceContextLoss()), never just detaches DOM.
+// and re-creates (positions survive via getPositions → seedPositions). WKWebView
+// caps live WebGL contexts per page (see MAX_WEBGL in main.js), so dispose()
+// really releases the context (renderer.dispose() + forceContextLoss()), never
+// just detaches DOM.
 //
 // onHover (optional): fired ONLY when the hovered node CHANGES — onHover(node,
-// { x, y }) with the laid node object passed through verbatim (whatever fields
-// layoutGraph put on it: id, title, degree, tags, snippet, origin, …) and its
-// layout-pixel anchor; onHover(null) when the pointer leaves every node's hit
+// { x, y }) with the laid node object passed through verbatim and its SCREEN
+// anchor (world × view); onHover(null) when the pointer leaves every node's hit
 // circle (or the canvas). Never fired per frame, never debounced.
 import * as THREE from "/vendor/three-lightning.mjs";
-import { jaggedPath, segmentFloats, packSegments } from "./lightning-core.js";
+import { categoryColor, hexToRgb01 } from "./lightning-core.js";
+import { createForceSim, stepForceSim, pinNode, releaseNode, settleForceSim } from "./force-core.js";
 
-// ---- tuning consts: colors, widths, timings, jag depth (all in one place) ----
-const GENERATIONS = 3; // jaggedPath depth → 2^3 = 8 segments per arc
-const MAX_JAG_PX = 26; // cap bolt wander on long edges so arcs hug their link line
-const PIXEL_RATIO_CAP = 2; // retina is plenty; >2 just burns fill rate
-const CLEAR_COLOR = 0x070b14; // deep-space backdrop (intentionally dark in both themes)
+// ---- reference constants (SPEC.md §A–§F; verbatim unless marked) -------------
+const PIXEL_RATIO_CAP = 2; // ours: retina is plenty; >2 just burns fill rate
+const CLEAR_COLOR = 0x08080f; // the reference field color
 const CAMERA_Z = 10;
 
-const LINK_COLOR = 0x8be9ff; // hard "link" edges: bright electric cyan
-const LINK_WIDTH_PX = 2.2;
-const LINK_OPACITY = 0.9;
-const SUGGESTED_COLOR = 0x8a7bd8; // "suggested" edges: dim violet
-const SUGGESTED_WIDTH_PX = 1.4;
-const SUGGESTED_OPACITY = 0.45;
+// Connections: OSCILLATOR waves (operator request — replaced the reference's
+// 150ms random-jitter re-snap). Each link is a smooth traveling sinusoid along
+// the chord: perpendicular offset = sin(spatial phase + time·speed) · amplitude,
+// enveloped by sin(π·t) so both endpoints stay pinned to their nodes. Per-edge
+// phase/speed variance keeps the web from waving in lockstep.
+const BOLT_SEGMENTS = 16; // stations = 17 — smooth curve for the fat-line pass
+const BOLT_STATIONS = BOLT_SEGMENTS + 1;
+const WAVE_CYCLES = 2.1; // spatial periods along the chord
+const WAVE_AMP_RATIO = 0.045; // amplitude as a fraction of edge length …
+const WAVE_AMP_MAX_PX = 9; // … capped so long edges don't swing wide
+const WAVE_SPEED = 2.4; // rad/s temporal drift — the oscillation
+const LINK_WIDTH_PX = 1.2; // idle stroke
+const SEL_WIDTH_PX = 2.5; // bolts touching the selected node
+const SEL_OPACITY = 0.8;
+const SEL_MAX = 24; // selected-bolt overlay slot capacity
+// Idle alpha breathes 0.15–0.35 in sync across ALL bolts: 0.25 + sin(time*3)*0.1
+const BOLT_ALPHA_BASE = 0.25;
+const BOLT_ALPHA_AMP = 0.1;
+const BOLT_ALPHA_SPEED = 3; // rad/s
+// Suggested edges are OURS (no reference sibling): same algorithm, half breath.
+const SUGGESTED_OPACITY_BASE = 0.12;
+const SUGGESTED_OPACITY_AMP = 0.05;
+const SUGGESTED_WIDTH_PX = 1;
 
-// Halo: one extra wide/faint additive pass UNDER the link arcs for glow depth.
-// It shares the links' position Float32Array (morphs for free) but owns its own
-// LineSegmentsGeometry, so BOTH interleaved buffers get needsUpdate per frame.
-const HALO_COLOR = 0x3db8e8; // slightly deeper cyan than LINK_COLOR
-const HALO_WIDTH_PX = 6;
-const HALO_OPACITY = 0.1;
+// Halo pass ≈ the reference's shadowBlur 10 line glow: a wider, faint copy
+// UNDER the crisp bolts, sharing their position/color buffers.
+const HALO_WIDTH_PX = 5;
+const HALO_OPACITY = 0.05;
 
-// Morph: each edge continuously eases between two jag targets (from → to) over
-// a fixed per-edge 340–520ms period (hash of its index, so arcs never sync).
-// At phase 1 the target is promoted and a fresh jag is rolled — arcs flow
-// instead of popping. The fast crackle read comes from the flicker instead.
-const MORPH_MIN_MS = 340;
-const MORPH_MAX_MS = 520;
+// Nodes — reference-exact soft circles (the shaped-silhouette experiment was
+// rolled back by operator request): radius = (selected ? 28 : 20) + pulse*4,
+// pulse = sin(time*2+phase)*.3+.7; 3× halo (alpha .06/.15 sel → 0); body
+// radial gradient from an offset (-0.3r) center lightened(+80)@0.9 → base@0.6;
+// white 0.8 ring at r+3 when selected.
+const NODE_R_BASE = 20;
+const NODE_R_SEL_BONUS = 8; // selected: 20 → 28
+const NODE_PULSE_PX = 4;
+// 2.5× sprite (was the reference's 3×): shorter halo reach + weaker glow —
+// dense stores were washing into a fog of overlapping halos (operator: "more
+// polish, clearer, not too glowing").
+const NODE_SPRITE_SCALE = 2.5;
 
-const PULSE_COLOR = 0xd8faff; // white-hot single-edge flash
-const PULSE_WIDTH_PX = 3.5;
-const PULSE_OPACITY = 0.9; // fades 0.9 → 0 over PULSE_FADE_MS
-const PULSE_FADE_MS = 250;
-const PULSE_GAP_MIN_MS = 1200; // next flash 1.2–1.8s after the previous one fired
-const PULSE_GAP_MAX_MS = 1800;
+// Particles: calm middle ground — the reference streams ~17 concurrent (too
+// busy per operator), fully-single felt dead against the reference stills.
+// ~half the reference density: a handful of dots drifting the web.
+const PARTICLE_SPAWN_MS = 320;
+const PARTICLE_MAX = 10;
+const PARTICLE_SPEED_MIN = 0.005; // progress per 60Hz frame (reference law)
+const PARTICLE_SPEED_VAR = 0.01;
+const PARTICLE_R_MIN = 1.5;
+const PARTICLE_R_VAR = 2;
 
-const NODE_CORE_COLOR = 0xbfe9ff; // disc core → cyan halo falloff
-const NODE_HALO_COLOR = 0x8be9ff;
-const NODE_SIZE_BASE_PX = 8; // gl_PointSize = clamp(8 + degree*3, 8, 26) * pixelRatio
-const NODE_SIZE_PER_DEGREE = 3;
-const NODE_SIZE_MAX_PX = 26;
-const NODE_PULSE_SPEED = 0.0018; // subtle per-node breathing (shader, uTime-driven)
-const NODE_PULSE_DEPTH = 0.08;
+// Background grid: 60 world-px cells, rgba(255,255,255,0.015).
+const GRID_STEP = 60;
+const GRID_OPACITY = 0.015;
+const GRID_EXTENT = 6000; // static world coverage (pan/zoom stay inside at 0.2×)
 
-// Hover isolation: hit radius = the node's disc radius + pad; non-adjacent
-// edges/nodes dim, adjacency precomputed at build by matching edge endpoints
-// to node positions within EPS pixels (layout emits exact-equal coords; the
-// tolerance is drift insurance, not a spatial query).
+// View: wheel-zoom clamp [0.2, 3] (reference).
+const ZOOM_MIN = 0.2;
+const ZOOM_MAX = 3;
+
+// Hover isolation (OURS — the reference has no hover effects; kept because the
+// operator approved it): non-adjacent edges/nodes dim while a node is hovered.
 const HOVER_HIT_PAD_PX = 8;
 const HOVER_EPS_PX = 0.5;
-const HOVER_EDGE_DIM = 0.12; // non-adjacent edges → 12% brightness
-const HOVER_NODE_ADJ = 0.85; // adjacent node discs
-const HOVER_NODE_REST = 0.2; // everything else
+const HOVER_EDGE_DIM = 0.12;
+const HOVER_NODE_ADJ = 0.85;
+const HOVER_NODE_REST = 0.2;
 
-// Flicker: material-opacity modulation per frame — two detuned sines plus a
-// stepped hash "noise" term (re-rolled every FLICKER_NOISE_STEP_MS) so arcs read
-// as electricity, not a metronome. Links flicker harder than suggested edges.
-// Depths are ~30% softer than the pre-morph build: the slow morph carries the
-// motion now, flicker is only a subtle fast shimmer on top.
-const FLICKER_NOISE_STEP_MS = 60;
-const LINK_FLICKER_DEPTH = 0.1;
-const SUGGESTED_FLICKER_DEPTH = 0.05;
-
-// Radial-falloff glowing disc. ShaderMaterial injects position/matrices; only the
-// custom per-vertex attributes need declaring. vPulse carries the breathing term
-// into the fragment stage so brightness and size pulse together; vDim carries the
-// hover-isolation factor (1.0 idle — mutated in place on hover change only).
+// ---- node sprite shaders (SPEC §B layered look in one point sprite) ----------
+// uTime is SECONDS (the reference's frame-locked "time" ≈ seconds at 60Hz).
+// The sprite spans the 3r halo; rr = 0 at center → 1 at sprite edge; the body
+// occupies rr ≤ 1/3. vRing carries the r+3 ring position in rr units (radius-
+// dependent). aSel sizes 20→28 and brightens the halo; vDim = hover isolation.
 const NODE_VERT = `
-  attribute float aSize;
   attribute float aPhase;
   attribute float aDim;
+  attribute vec3 aColor;
+  attribute float aSel;
   uniform float uTime;
   uniform float uSize;
-  varying float vPulse;
+  uniform float uZoom;
   varying float vDim;
+  varying vec3 vColor;
+  varying float vSel;
+  varying float vRing;
   void main() {
-    float pulse = 1.0 - ${NODE_PULSE_DEPTH} + ${NODE_PULSE_DEPTH} * sin(uTime * ${NODE_PULSE_SPEED} + aPhase * 6.2831853);
-    vPulse = pulse;
+    float pulse = sin(uTime * 2.0 + aPhase) * 0.3 + 0.7;
+    float radius = ${NODE_R_BASE.toFixed(1)} + aSel * ${NODE_R_SEL_BONUS.toFixed(1)} + pulse * ${NODE_PULSE_PX.toFixed(1)};
     vDim = aDim;
+    vColor = aColor;
+    vSel = aSel;
+    vRing = (radius + 3.0) / (radius * ${NODE_SPRITE_SCALE.toFixed(1)}); // r+3 ring in rr units
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = aSize * uSize * pulse;
+    gl_PointSize = radius * 2.0 * ${NODE_SPRITE_SCALE.toFixed(1)} * uSize * uZoom;
     gl_Position = projectionMatrix * mv;
   }
 `;
-// Falloff edges pushed past the sprite rim (1.12) and the halo mix widened
-// (0.8): a slightly larger, softer glow tail at the same gl_PointSize — alpha
-// at the rim is ~0.001 so the square sprite edge stays invisible.
 const NODE_FRAG = `
-  uniform vec3 uCore;
-  uniform vec3 uHalo;
-  varying float vPulse;
   varying float vDim;
+  varying vec3 vColor;
+  varying float vSel;
+  varying float vRing;
   void main() {
-    vec2 d = gl_PointCoord - vec2(0.5);
-    float r = length(d) * 2.0; // 0 at the disc center → 1 at the sprite edge
-    float alpha = 1.0 - smoothstep(0.0, 1.12, r);
-    alpha *= alpha; // sharpen: hot core, soft halo tail
-    vec3 col = mix(uCore, uHalo, smoothstep(0.0, 0.8, r));
-    gl_FragColor = vec4(col * vPulse * vDim, alpha * vPulse * vDim);
+    vec2 pc = gl_PointCoord;
+    float rr = length(pc - vec2(0.5)) * 2.0;    // 0 center → 1 sprite edge (= 3r)
+    float bodyR = 1.0 / ${NODE_SPRITE_SCALE.toFixed(1)};
+    float inside = 1.0 - smoothstep(bodyR - 0.02, bodyR, rr);
+    // Body: radial gradient from an offset (-0.3r) inner center — lightened
+    // (+80/255) 0.9-alpha core to base-color 0.6-alpha edge (reference law).
+    float dOff = length(pc - vec2(0.5 - 0.05)) * 2.0;
+    float tG = clamp(dOff / bodyR, 0.0, 1.0);
+    vec3 lightened = min(vColor + vec3(80.0 / 255.0), vec3(1.0));
+    vec3 bodyCol = mix(lightened, vColor, tG);
+    // More solid than the reference's 0.9→0.6 (operator: "clearer") — the body
+    // reads as a crisp disc, not a glow blob.
+    float bodyA = mix(0.95, 0.85, tG);
+    // Halo: tightened — weaker base (0.03/0.10 sel) and a short skirt, so
+    // overlapping nodes in dense stores stay distinct instead of fogging.
+    float haloA = mix(0.03, 0.10, vSel) * max(0.0, 1.0 - rr);
+    haloA += 0.10 * (1.0 - smoothstep(bodyR, bodyR * 1.6, rr));
+    haloA *= (1.0 - inside);
+    // Selected/connecting ring: white 0.8, ~2px band at r+3.
+    float ring = vSel * (1.0 - smoothstep(0.012, 0.03, abs(rr - vRing))) * 0.8;
+    vec3 col = bodyCol * inside + vColor * (1.0 - inside);
+    col = mix(col, vec3(1.0), ring);
+    float alpha = max(inside * bodyA, haloA);
+    alpha = max(alpha, ring);
+    gl_FragColor = vec4(col * vDim, alpha * vDim);
   }
 `;
 
-// Cheap deterministic 0..1 hash (the classic fract(sin(x)*K) trick) — used for
-// per-edge morph periods, stagger offsets, node phases, and flicker noise.
+// ---- particle sprite shaders (soft glowing dot, alpha-over) -------------------
+const PARTICLE_VERT = `
+  attribute float aPSize;
+  attribute vec3 aPColor;
+  attribute float aPAlpha;
+  uniform float uSize;
+  uniform float uZoom;
+  varying vec3 vPColor;
+  varying float vPAlpha;
+  void main() {
+    vPColor = aPColor;
+    vPAlpha = aPAlpha;
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = aPSize * 2.0 * 1.8 * uSize * uZoom; // ×1.8: soft blur-8 skirt
+    gl_Position = projectionMatrix * mv;
+  }
+`;
+const PARTICLE_FRAG = `
+  varying vec3 vPColor;
+  varying float vPAlpha;
+  void main() {
+    float r = length(gl_PointCoord - vec2(0.5)) * 2.0;
+    float a = (1.0 - smoothstep(0.35, 1.0, r)) * vPAlpha;
+    gl_FragColor = vec4(vPColor, a);
+  }
+`;
+
+// Cheap deterministic 0..1 hash — placement jitter staggers only (bolt jitter
+// is Math.random per regen, like the reference).
 function hash01(x) {
   const s = Math.sin(x * 127.1 + 311.7) * 43758.5453123;
   return s - Math.floor(s);
 }
 
-// Standard quadratic ease-in-out for the jag morph — zero velocity at both jag
-// targets so promotions never show a kink.
-function easeInOutQuad(x) {
-  return x < 0.5 ? 2 * x * x : 1 - ((-2 * x + 2) ** 2) / 2;
-}
-
-// Build one batched fat-line system: ONE preallocated Float32Array holding every
-// edge's jagged polyline as consecutive segment pairs, ONE LineSegmentsGeometry,
-// ONE LineMaterial. setPositions runs exactly ONCE, at build time: the vendored
-// LineSegmentsGeometry wraps a Float32Array directly (no copy) in a single
-// InstancedInterleavedBuffer shared by instanceStart/instanceEnd, so each edge's
-// fixed subarray slot aliases GPU-source memory. Per frame the morph rewrites
-// slots in place and flips that one buffer's needsUpdate — no attribute re-wrap,
-// no bounds recompute (frustumCulled=false everywhere; bounds are never read).
+// Build one batched connection system: ONE preallocated Float32Array of segment
+// pairs (BOLT_SEGMENTS per edge), ONE LineSegmentsGeometry, ONE LineMaterial.
+// setPositions/setColors run exactly ONCE (the vendored geometry WRAPS a
+// Float32Array — no copy — in an InstancedInterleavedBuffer shared by its
+// start/end attributes), so per-edge subarray slots alias GPU-source memory:
+// step(ts) rewrites them in place and flips ONE needsUpdate per frame.
 //
-// Morph state: TWO more preallocated arrays (from/to jag targets) with the same
-// per-edge slot layout. Each frame writes lerp(from, to, easeInOutQuad(phase))
-// into the live GPU slot; at phase 1 the from/to SUBARRAY REFS swap (zero copy)
-// and a fresh jag rolls into `to`. Zero per-frame allocation.
-//
-// Colors: setColors also runs exactly ONCE — verified against the vendored
-// bundle: for a Float32Array input it does `e = t` (wraps, does NOT copy) into
-// `new InstancedInterleavedBuffer(e, 6, 1)` shared by instanceColorStart/
-// instanceColorEnd — so `colors` IS the buffer's .array. It starts all-ones
-// (vertexColors multiply the material color, so appearance is unchanged) and
-// hover isolation mutates per-edge slots in place + flips ITS buffer's
-// needsUpdate, on hover CHANGE only — never per frame.
-// `track` collects the geometry/material for mid-build failure cleanup.
-function buildArcSystem(edges, colorHex, widthPx, opacity, viewW, viewH, track) {
-  const count = edges.length;
-  const totalFloats = segmentFloats(count, GENERATIONS);
-  const floatsPerEdge = segmentFloats(1, GENERATIONS);
-  const positions = new Float32Array(totalFloats);
-  const fromArr = new Float32Array(totalFloats);
-  const toArr = new Float32Array(totalFloats);
-  const colors = new Float32Array(totalFloats).fill(1);
+// Wave model: each edge is a continuous OSCILLATOR — perpendicular offset
+//   sin(t_j·2π·WAVE_CYCLES + ts·speed_i + phase_i) · amp · sin(π·t_j)
+// from the live chord; the sin(π·t) envelope pins both endpoints to their
+// nodes. phase_i/speed_i are per-edge hashes so the web shimmers, never marches.
+function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, track, edgeColors) {
+  const count = aIdx.length;
+  const floatsPerEdge = BOLT_SEGMENTS * 6;
+  const positions = new Float32Array(count * floatsPerEdge);
+  const colors = new Float32Array(count * floatsPerEdge).fill(1);
+  const baseColors = new Float32Array(count * floatsPerEdge).fill(1);
+  const phase = new Float32Array(count);
+  const speed = new Float32Array(count);
   const slots = [];
-  const fromSlots = [];
-  const toSlots = [];
   const colorSlots = [];
-  const period = new Float64Array(count);
-  const startAt = new Float64Array(count);
-  const onePath = [null]; // reusable holder so packSegments never forces an array per jag
-
-  const jagInto = (i, dst) => {
-    const e = edges[i];
-    onePath[0] = jaggedPath(e.x1, e.y1, e.x2, e.y2, { generations: GENERATIONS, maxOffset: MAX_JAG_PX });
-    packSegments(onePath, dst);
-    onePath[0] = null;
-  };
+  const baseColorSlots = [];
 
   for (let i = 0; i < count; i++) {
     slots.push(positions.subarray(i * floatsPerEdge, (i + 1) * floatsPerEdge));
-    fromSlots.push(fromArr.subarray(i * floatsPerEdge, (i + 1) * floatsPerEdge));
-    toSlots.push(toArr.subarray(i * floatsPerEdge, (i + 1) * floatsPerEdge));
-    colorSlots.push(colors.subarray(i * floatsPerEdge, (i + 1) * floatsPerEdge));
-    period[i] = MORPH_MIN_MS + hash01(i * 7.13 + widthPx) * (MORPH_MAX_MS - MORPH_MIN_MS);
-    startAt[i] = -1; // stamped from the loop clock on the first tick (staggered by index)
-    jagInto(i, fromSlots[i]);
-    jagInto(i, toSlots[i]);
-    slots[i].set(fromSlots[i]); // phase-0 frame (also THE frame in reduced motion)
+    const cs = colors.subarray(i * floatsPerEdge, (i + 1) * floatsPerEdge);
+    colorSlots.push(cs);
+    baseColorSlots.push(baseColors.subarray(i * floatsPerEdge, (i + 1) * floatsPerEdge));
+    phase[i] = hash01(i * 7.13) * Math.PI * 2;
+    speed[i] = WAVE_SPEED * (0.8 + hash01(i * 3.7) * 0.4); // ±20% detune
+    // Bake the FROM-node color into this edge's segments. Live + base both
+    // start here; hover dimming scales base → live.
+    if (edgeColors && edgeColors[i] != null) {
+      const [r, g, b] = hexToRgb01(edgeColors[i]);
+      for (let j = 0; j < floatsPerEdge; j += 3) {
+        cs[j] = r; cs[j + 1] = g; cs[j + 2] = b;
+      }
+      baseColorSlots[i].set(cs);
+    }
   }
 
   const geometry = new THREE.LineSegmentsGeometry();
   track.geometries.push(geometry);
-  // ONE-TIME uploads. Verified against the vendored bundle: for Float32Array
-  // input BOTH setPositions and setColors wrap (`e = t`, no copy) into an
-  // InstancedInterleavedBuffer — so `positions`/`colors` ARE the buffers'
-  // .array and the per-edge slots stay live. Never call either again.
   if (count > 0) {
     geometry.setPositions(positions);
     geometry.setColors(colors);
   }
-  // instanceStart/instanceEnd share ONE interleaved buffer (colors likewise);
-  // flagging a buffer dirty re-uploads both of its attributes.
   const instanceBuffer = count > 0 ? geometry.attributes.instanceStart.data : null;
   const colorBuffer = count > 0 ? geometry.attributes.instanceColorStart.data : null;
   const material = new THREE.LineMaterial({
-    color: colorHex,
+    color: 0xffffff, // vertex colors carry the per-edge from-node hue
     linewidth: widthPx,
     transparent: true,
     opacity,
-    vertexColors: true, // per-segment hover dimming multiplies the base color
+    vertexColors: true,
+    // ADDITIVE, deliberately: per-edge dimming (hover isolation) and unused-slot
+    // clearing both work by scaling vertex COLORS toward black — under additive
+    // black = invisible; under alpha-over black = dark paint (the phantom-rope
+    // bug). On the near-black field additive at these low alphas reads the same
+    // as the reference's alpha-over.
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     depthTest: false,
@@ -225,43 +288,51 @@ function buildArcSystem(edges, colorHex, widthPx, opacity, viewW, viewH, track) 
   mesh.frustumCulled = false; // ortho camera always covers the layout box
   mesh.visible = count > 0;
 
-  // Per-frame morph: every edge's live slot gets an in-place eased lerp between
-  // its two jag targets — a few hundred float writes, ONE buffer-dirty flag.
-  // Promotions (phase ≥ 1) swap the from/to subarray refs and re-roll `to`.
-  // `startAt = t` on promotion (not += period): after a hidden-tab clock jump
-  // the edge starts ONE fresh morph instead of fast-forwarding through missed
-  // ones; per-edge periods differ, so promotions never re-sync.
-  const step = (t) => {
+  // Per-frame rebuild from LIVE endpoints: stations along the chord displaced
+  // by the traveling wave along the unit perpendicular. Zero per-frame alloc.
+  const step = (ts) => {
     if (count === 0) return;
+    const TWO_PI_CYCLES = Math.PI * 2 * WAVE_CYCLES;
     for (let i = 0; i < count; i++) {
-      if (startAt[i] < 0) startAt[i] = t - hash01(i * 3.7) * period[i]; // stagger initial phases
-      let phase = (t - startAt[i]) / period[i];
-      if (phase >= 1) {
-        const tmp = fromSlots[i];
-        fromSlots[i] = toSlots[i];
-        toSlots[i] = tmp;
-        jagInto(i, toSlots[i]);
-        startAt[i] = t;
-        phase = 0;
-      }
-      const k = easeInOutQuad(phase);
-      const from = fromSlots[i];
-      const to = toSlots[i];
+      const A = nodesRef[aIdx[i]];
+      const B = nodesRef[bIdx[i]];
       const live = slots[i];
-      for (let j = 0; j < floatsPerEdge; j++) live[j] = from[j] + (to[j] - from[j]) * k;
+      if (!A || !B) { live.fill(0); continue; }
+      const dx = B.x - A.x;
+      const dy = B.y - A.y;
+      const len = Math.hypot(dx, dy);
+      const nx = len === 0 ? 0 : -dy / len;
+      const ny = len === 0 ? 0 : dx / len;
+      const amp = Math.min(len * WAVE_AMP_RATIO, WAVE_AMP_MAX_PX);
+      const drift = ts * speed[i] + phase[i];
+      let w = 0;
+      let px = A.x;
+      let py = A.y;
+      for (let j = 1; j <= BOLT_SEGMENTS; j++) {
+        const tj = j / BOLT_SEGMENTS;
+        const off = j === BOLT_SEGMENTS
+          ? 0
+          : Math.sin(tj * TWO_PI_CYCLES + drift) * amp * Math.sin(Math.PI * tj);
+        const sx = A.x + dx * tj + nx * off;
+        const sy = A.y + dy * tj + ny * off;
+        live[w++] = px; live[w++] = py; live[w++] = 0;
+        live[w++] = sx; live[w++] = sy; live[w++] = 0;
+        px = sx; py = sy;
+      }
     }
     instanceBuffer.needsUpdate = true;
   };
+  step(0);
 
-  return { count, positions, slots, colors, colorSlots, colorBuffer, geometry, material, mesh, step, baseOpacity: opacity };
+  return { count, positions, slots, colors, colorSlots, baseColors, baseColorSlots, colorBuffer, geometry, material, mesh, step, baseOpacity: opacity };
 }
 
-// Create the lightning view inside `container` (#graph-body — position:relative,
-// overflow:hidden). `layout` is graph-core layoutGraph output; width/height are
-// the container's CSS-pixel size (world coords == layout pixel coords, y-down).
-// `onHover` is the optional hover callback documented at the top of the file.
-// Returns { dispose } or null if WebGL is unavailable or the build throws.
-export function createLightningGraph({ container, layout, width, height, onHover }) {
+// Create the graph view inside `container` (#graph-body — position:relative,
+// overflow:hidden). `layout` seeds the force sim; width/height are the
+// container's CSS-pixel size (world coords == layout pixel coords, y-down).
+// Returns { dispose, setSelected, getPositions } or null (WebGL unavailable /
+// build threw) — the caller falls back to SVG.
+export function createLightningGraph({ container, layout, width, height, onHover, onSelect, onCreateAt, seedPositions }) {
   if (!container || !layout) return null;
   const nodes = Array.isArray(layout.nodes) ? layout.nodes : [];
   const allEdges = Array.isArray(layout.edges) ? layout.edges : [];
@@ -321,20 +392,77 @@ export function createLightningGraph({ container, layout, width, height, onHover
 
     const scene = new THREE.Scene();
 
-    // Arcs: two batched systems (bright links over dim suggested) plus a halo
-    // underlay for the links, plus a tiny system holding ONE edge for the
-    // white-hot pulse flash. Draw calls: suggested + halo + links + pulse +
-    // node points = 5 (≤ 6 budget).
-    const linkEdges = allEdges.filter((e) => !e.suggested);
-    const suggEdges = allEdges.filter((e) => e.suggested);
-    const linkSys = buildArcSystem(linkEdges, LINK_COLOR, LINK_WIDTH_PX, LINK_OPACITY, viewW, viewH, track);
-    const suggSys = buildArcSystem(suggEdges, SUGGESTED_COLOR, SUGGESTED_WIDTH_PX, SUGGESTED_OPACITY, viewW, viewH, track);
+    // Background grid — 60px world cells, whisper-faint, static geometry over a
+    // generous extent so pan/zoom never runs off its edge.
+    const gridPts = [];
+    for (let x = -GRID_EXTENT; x <= GRID_EXTENT; x += GRID_STEP) {
+      gridPts.push(x, -GRID_EXTENT, 0, x, GRID_EXTENT, 0);
+    }
+    for (let y = -GRID_EXTENT; y <= GRID_EXTENT; y += GRID_STEP) {
+      gridPts.push(-GRID_EXTENT, y, 0, GRID_EXTENT, y, 0);
+    }
+    const gridGeometry = new THREE.BufferGeometry();
+    track.geometries.push(gridGeometry);
+    gridGeometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(gridPts), 3));
+    const gridMaterial = new THREE.LineBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: GRID_OPACITY,
+      depthWrite: false,
+      depthTest: false,
+    });
+    track.materials.push(gridMaterial);
+    const gridMesh = new THREE.LineSegments(gridGeometry, gridMaterial);
+    gridMesh.frustumCulled = false;
+    gridMesh.renderOrder = -1;
+    scene.add(gridMesh);
 
-    // Halo pass: SHARES linkSys.positions and linkSys.colors. Each setPositions/
-    // setColors call wraps its own InstancedInterleavedBuffer around the array
-    // you pass, so this geometry holds a SECOND buffer view over the SAME
-    // storage — morph and hover-dim data are written once, but BOTH views'
-    // needsUpdate flags must flip for the GPU copies to follow.
+    // Per-node category color (hex) — orbs AND each bolt's tint (FROM node).
+    const nodeColors = nodes.map((n) => categoryColor(n));
+
+    // Resolve every edge endpoint to a node INDEX now, while node coords are
+    // still pristine layoutGraph output (the force sim jitters and then moves
+    // them — coordinate matching would break the moment it starts). O(E·N) once.
+    const nodeIndexAtCoord = (x, y) => {
+      for (let i = 0; i < nodes.length; i++) {
+        if (Math.abs(nodes[i].x - x) <= HOVER_EPS_PX && Math.abs(nodes[i].y - y) <= HOVER_EPS_PX) return i;
+      }
+      return -1;
+    };
+    // ONLY real links draw (operator request): the memory engine also emits
+    // heuristic "suggested" edges (shared-tag similarity, kind:"suggested") —
+    // those looked like connections between notes that are NOT linked. They are
+    // dropped entirely: no line, no spring, no adjacency.
+    const linkEdges = allEdges.filter((e) => !e.suggested);
+    const suggEdges = [];
+    const resolveIdx = (edges) => {
+      const a = new Int32Array(edges.length);
+      const b = new Int32Array(edges.length);
+      for (let i = 0; i < edges.length; i++) {
+        a[i] = nodeIndexAtCoord(edges[i].x1, edges[i].y1);
+        b[i] = nodeIndexAtCoord(edges[i].x2, edges[i].y2);
+      }
+      return [a, b];
+    };
+    const [linkA, linkB] = resolveIdx(linkEdges);
+    const [suggA, suggB] = resolveIdx(suggEdges);
+    const edgeSourceColors = (aIdx) => Array.from(aIdx, (i) => (i >= 0 ? nodeColors[i] : null));
+
+    // The relaxation sim: springs over ALL edges (link + suggested), seeded from
+    // the previous session's positions when provided. It mutates node.x/y in
+    // place; bolts, particles, labels, hit-tests, and the node buffer read live.
+    const simA = new Int32Array(linkA.length + suggA.length);
+    const simB = new Int32Array(linkA.length + suggA.length);
+    simA.set(linkA); simA.set(suggA, linkA.length);
+    simB.set(linkB); simB.set(suggB, linkB.length);
+    const sim = createForceSim(nodes, simA, simB, { width: viewW, height: viewH, seedPositions });
+
+    const linkSys = buildArcSystem(linkA, linkB, nodes, LINK_WIDTH_PX, BOLT_ALPHA_BASE, viewW, viewH, track, edgeSourceColors(linkA));
+    const suggSys = buildArcSystem(suggA, suggB, nodes, SUGGESTED_WIDTH_PX, SUGGESTED_OPACITY_BASE, viewW, viewH, track, edgeSourceColors(suggA));
+
+    // Halo pass ≈ bolt shadowBlur: SHARES linkSys.positions and linkSys.colors —
+    // a SECOND InstancedInterleavedBuffer view over the SAME storage, so the
+    // floats are written once but BOTH views' needsUpdate flags must flip.
     const haloGeometry = new THREE.LineSegmentsGeometry();
     track.geometries.push(haloGeometry);
     if (linkSys.count > 0) {
@@ -344,12 +472,12 @@ export function createLightningGraph({ container, layout, width, height, onHover
     const haloBuffer = linkSys.count > 0 ? haloGeometry.attributes.instanceStart.data : null;
     const haloColorBuffer = linkSys.count > 0 ? haloGeometry.attributes.instanceColorStart.data : null;
     const haloMaterial = new THREE.LineMaterial({
-      color: HALO_COLOR,
+      color: 0xffffff,
       linewidth: HALO_WIDTH_PX,
       transparent: true,
       opacity: HALO_OPACITY,
-      vertexColors: true, // dims per segment with the links (shared color array)
-      blending: THREE.AdditiveBlending,
+      vertexColors: true,
+      blending: THREE.AdditiveBlending, // dim-by-color safe (see buildArcSystem note)
       depthWrite: false,
       depthTest: false,
     });
@@ -361,88 +489,184 @@ export function createLightningGraph({ container, layout, width, height, onHover
     haloMesh.frustumCulled = false;
     haloMesh.visible = linkSys.count > 0;
 
-    const pulsePositions = new Float32Array(segmentFloats(1, GENERATIONS));
-    const pulseGeometry = new THREE.LineSegmentsGeometry();
-    track.geometries.push(pulseGeometry);
-    // Same one-time-wrap deal as buildArcSystem: pulsePositions IS the GPU-source
-    // array from here on; per-pulse updates rewrite it and flip needsUpdate.
-    pulseGeometry.setPositions(pulsePositions);
-    const pulseBuffer = pulseGeometry.attributes.instanceStart.data;
-    const pulseMaterial = new THREE.LineMaterial({
-      color: PULSE_COLOR,
-      linewidth: PULSE_WIDTH_PX,
+    // Selected-bolt overlay (SPEC: bolts touching the selected node draw at
+    // alpha 0.8 / 2.5px / blur 20): SEL_MAX slots; each frame the selected
+    // node's link bolts are copied in at full from-color; unused slots stay
+    // black (invisible — vertex colors multiply on a transparent line).
+    const floatsPerEdge = BOLT_SEGMENTS * 6;
+    const selPositions = new Float32Array(SEL_MAX * floatsPerEdge);
+    const selColors = new Float32Array(SEL_MAX * floatsPerEdge);
+    const selGeometry = new THREE.LineSegmentsGeometry();
+    track.geometries.push(selGeometry);
+    selGeometry.setPositions(selPositions);
+    selGeometry.setColors(selColors);
+    selGeometry.instanceCount = 0; // nothing selected yet — draw no instances
+    const selBuffer = selGeometry.attributes.instanceStart.data;
+    const selColorBuffer = selGeometry.attributes.instanceColorStart.data;
+    const selMaterial = new THREE.LineMaterial({
+      color: 0xffffff,
+      linewidth: SEL_WIDTH_PX,
       transparent: true,
-      opacity: 0,
-      blending: THREE.AdditiveBlending,
+      opacity: SEL_OPACITY,
+      vertexColors: true,
+      blending: THREE.AdditiveBlending, // black unused slots stay invisible
       depthWrite: false,
       depthTest: false,
     });
-    track.materials.push(pulseMaterial);
-    pulseMaterial.worldUnits = false;
-    pulseMaterial.side = THREE.DoubleSide;
-    pulseMaterial.resolution.set(viewW, viewH);
-    const pulseMesh = new THREE.LineSegments2(pulseGeometry, pulseMaterial);
-    pulseMesh.frustumCulled = false;
-    pulseMesh.visible = false;
+    track.materials.push(selMaterial);
+    selMaterial.worldUnits = false;
+    selMaterial.side = THREE.DoubleSide;
+    selMaterial.resolution.set(viewW, viewH);
+    const selMesh = new THREE.LineSegments2(selGeometry, selMaterial);
+    selMesh.frustumCulled = false;
+    selMesh.visible = false;
 
-    suggSys.mesh.renderOrder = 0; // dim arcs under
-    haloMesh.renderOrder = 1; // wide faint glow under the bright links
-    linkSys.mesh.renderOrder = 2; // bright arcs over
-    pulseMesh.renderOrder = 3; // flash over both
+    // Particles: pooled spawn-and-travel dots (SPEC §C) — one spawns every 80ms
+    // on a random link connection, travels the straight chord from→to between
+    // LIVE node positions, fading 1.0 → 0.5, then dies.
+    const partPos = new Float32Array(PARTICLE_MAX * 3);
+    const partSize = new Float32Array(PARTICLE_MAX);
+    const partColor = new Float32Array(PARTICLE_MAX * 3);
+    const partAlpha = new Float32Array(PARTICLE_MAX);
+    const partEdge = new Int32Array(PARTICLE_MAX).fill(-1);
+    const partProgress = new Float32Array(PARTICLE_MAX);
+    const partSpeed = new Float32Array(PARTICLE_MAX);
+    const partGeometry = new THREE.BufferGeometry();
+    track.geometries.push(partGeometry);
+    const partPosAttr = new THREE.BufferAttribute(partPos, 3);
+    const partAlphaAttr = new THREE.BufferAttribute(partAlpha, 1);
+    partGeometry.setAttribute("position", partPosAttr);
+    partGeometry.setAttribute("aPSize", new THREE.BufferAttribute(partSize, 1));
+    partGeometry.setAttribute("aPColor", new THREE.BufferAttribute(partColor, 3));
+    partGeometry.setAttribute("aPAlpha", partAlphaAttr);
+    const partMaterial = new THREE.ShaderMaterial({
+      uniforms: { uSize: { value: pixelRatio }, uZoom: { value: 1 } },
+      vertexShader: PARTICLE_VERT,
+      fragmentShader: PARTICLE_FRAG,
+      transparent: true,
+      blending: THREE.AdditiveBlending, // glowing dots; dead slots (alpha 0) invisible
+      depthWrite: false,
+      depthTest: false,
+    });
+    track.materials.push(partMaterial);
+    const partMesh = new THREE.Points(partGeometry, partMaterial);
+    partMesh.frustumCulled = false;
+    partMesh.visible = linkSys.count > 0;
+
+    let partSpawnAcc = 0;
+    const spawnParticle = () => {
+      if (linkSys.count === 0) return;
+      let slot = -1;
+      for (let p = 0; p < PARTICLE_MAX; p++) { if (partEdge[p] < 0) { slot = p; break; } }
+      if (slot < 0) return; // pool saturated — skip (reference is unbounded, ~28 live)
+      // While hovering, spawn only on the hovered node's edges (our isolation).
+      const pool = hoveredIdx >= 0 ? linkAdj[hoveredIdx] : null;
+      const e = pool
+        ? (pool.length ? pool[Math.floor(Math.random() * pool.length)] : -1)
+        : Math.floor(Math.random() * linkSys.count);
+      if (e < 0) return;
+      partEdge[slot] = e;
+      partProgress[slot] = 0;
+      partSpeed[slot] = PARTICLE_SPEED_MIN + Math.random() * PARTICLE_SPEED_VAR;
+      partSize[slot] = PARTICLE_R_MIN + Math.random() * PARTICLE_R_VAR;
+      const si = linkA[e];
+      const [r, g, b] = hexToRgb01(si >= 0 ? nodeColors[si] : 0xffffff);
+      partColor[slot * 3] = r; partColor[slot * 3 + 1] = g; partColor[slot * 3 + 2] = b;
+      partGeometry.attributes.aPSize.needsUpdate = true;
+      partGeometry.attributes.aPColor.needsUpdate = true;
+    };
+    const updateParticles = (dtMs) => {
+      if (linkSys.count === 0) return;
+      partSpawnAcc += dtMs;
+      while (partSpawnAcc >= PARTICLE_SPAWN_MS) {
+        partSpawnAcc -= PARTICLE_SPAWN_MS;
+        spawnParticle();
+      }
+      const f = Math.min(dtMs, 50) / (50 / 3); // frames' worth (speed is per-frame)
+      for (let p = 0; p < PARTICLE_MAX; p++) {
+        const e = partEdge[p];
+        if (e < 0) { partAlpha[p] = 0; continue; }
+        partProgress[p] += partSpeed[p] * f;
+        const ai = linkA[e];
+        const bi = linkB[e];
+        if (partProgress[p] >= 1 || ai < 0 || bi < 0) {
+          partEdge[p] = -1;
+          partAlpha[p] = 0;
+          continue;
+        }
+        const A = nodes[ai];
+        const B = nodes[bi];
+        const t = partProgress[p];
+        partPos[p * 3] = A.x + (B.x - A.x) * t;
+        partPos[p * 3 + 1] = A.y + (B.y - A.y) * t;
+        partAlpha[p] = 1 - t * 0.5;
+      }
+      partPosAttr.needsUpdate = true;
+      partAlphaAttr.needsUpdate = true;
+    };
+
+    suggSys.mesh.renderOrder = 0;
+    haloMesh.renderOrder = 1;
+    linkSys.mesh.renderOrder = 2;
+    selMesh.renderOrder = 3;
+    partMesh.renderOrder = 4;
     scene.add(suggSys.mesh);
     scene.add(haloMesh);
     scene.add(linkSys.mesh);
-    scene.add(pulseMesh);
+    scene.add(selMesh);
+    scene.add(partMesh);
 
-    // Nodes: ONE THREE.Points — radial-falloff glowing discs, per-vertex size from
-    // degree, per-vertex random phase for the subtle shader breathing, per-vertex
-    // dim factor for hover isolation (all 1.0 until a hover happens).
+    // Nodes: ONE THREE.Points — layered gradient orbs per the reference (halo,
+    // offset-center body, selection ring), per-vertex color/phase/dim/selection.
     const nodeCount = nodes.length;
     const nodePos = new Float32Array(nodeCount * 3);
-    const nodeSize = new Float32Array(nodeCount);
     const nodePhase = new Float32Array(nodeCount);
     const nodeDim = new Float32Array(nodeCount).fill(1);
+    const nodeColorAttrArr = new Float32Array(nodeCount * 3);
+    const nodeSel = new Float32Array(nodeCount); // 0/1 selection flag
     for (let i = 0; i < nodeCount; i++) {
       const nd = nodes[i];
       nodePos[i * 3] = nd.x;
       nodePos[i * 3 + 1] = nd.y;
       nodePos[i * 3 + 2] = 0;
-      const px = NODE_SIZE_BASE_PX + ((nd.degree || 0) * NODE_SIZE_PER_DEGREE);
-      nodeSize[i] = Math.min(NODE_SIZE_MAX_PX, Math.max(NODE_SIZE_BASE_PX, px));
-      nodePhase[i] = hash01(i * 12.9898 + 4.1414);
+      nodePhase[i] = hash01(i * 12.9898 + 4.1414) * Math.PI * 2;
+      const [r, g, b] = hexToRgb01(nodeColors[i]);
+      nodeColorAttrArr[i * 3] = r;
+      nodeColorAttrArr[i * 3 + 1] = g;
+      nodeColorAttrArr[i * 3 + 2] = b;
     }
     const nodeGeometry = new THREE.BufferGeometry();
     track.geometries.push(nodeGeometry);
-    nodeGeometry.setAttribute("position", new THREE.BufferAttribute(nodePos, 3));
-    nodeGeometry.setAttribute("aSize", new THREE.BufferAttribute(nodeSize, 1));
+    const nodePosAttr = new THREE.BufferAttribute(nodePos, 3);
+    nodeGeometry.setAttribute("position", nodePosAttr);
     nodeGeometry.setAttribute("aPhase", new THREE.BufferAttribute(nodePhase, 1));
     const nodeDimAttr = new THREE.BufferAttribute(nodeDim, 1);
     nodeGeometry.setAttribute("aDim", nodeDimAttr);
+    nodeGeometry.setAttribute("aColor", new THREE.BufferAttribute(nodeColorAttrArr, 3));
+    const nodeSelAttr = new THREE.BufferAttribute(nodeSel, 1);
+    nodeGeometry.setAttribute("aSel", nodeSelAttr);
     const nodeMaterial = new THREE.ShaderMaterial({
       uniforms: {
-        uTime: { value: 0 },
+        uTime: { value: 0 }, // SECONDS
         uSize: { value: pixelRatio },
-        uCore: { value: new THREE.Color(NODE_CORE_COLOR) },
-        uHalo: { value: new THREE.Color(NODE_HALO_COLOR) },
+        uZoom: { value: 1 },
       },
       vertexShader: NODE_VERT,
       fragmentShader: NODE_FRAG,
       transparent: true,
-      blending: THREE.AdditiveBlending,
+      blending: THREE.NormalBlending, // reference is alpha-over
       depthWrite: false,
       depthTest: false,
     });
     track.materials.push(nodeMaterial);
     const nodePoints = new THREE.Points(nodeGeometry, nodeMaterial);
     nodePoints.frustumCulled = false;
-    nodePoints.renderOrder = 4;
+    nodePoints.renderOrder = 5;
     nodePoints.visible = nodeCount > 0;
     scene.add(nodePoints);
 
-    // Labels: DOM, not WebGL. Structure only — the integration lane styles
-    // .lightning-labels / .lightning-label (transform/offset live in CSS);
-    // per-node left/top stay inline because they're data, not style. Hover
-    // isolation only toggles the "dim"/"hot" classes on these elements.
+    // Labels: DOM, not WebGL — chips styled in styles.css (.lightning-label);
+    // per-node left/top stay inline because they're data, not style.
     labelLayer = document.createElement("div");
     labelLayer.className = "lightning-labels";
     const labelEls = [];
@@ -459,16 +683,40 @@ export function createLightningGraph({ container, layout, width, height, onHover
     container.appendChild(canvas); // canvas first …
     container.appendChild(labelLayer); // … labels above it
 
-    // Adjacency, precomputed at build: match each edge endpoint back to a node
-    // index (layout emits edge coords copied from node coords, so this is an
-    // exact match with HOVER_EPS_PX drift insurance). O(E·N) once — memory
-    // graphs are tens-to-hundreds of nodes; not worth a spatial index.
-    const nodeIndexAt = (x, y) => {
+    // Per-frame position sync: the sim mutated node.x/y — mirror into the GPU
+    // point buffer and the DOM label layer. Tens of nodes → cheap on both paths.
+    const syncNodesAndLabels = () => {
       for (let i = 0; i < nodeCount; i++) {
-        if (Math.abs(nodes[i].x - x) <= HOVER_EPS_PX && Math.abs(nodes[i].y - y) <= HOVER_EPS_PX) return i;
+        nodePos[i * 3] = nodes[i].x;
+        nodePos[i * 3 + 1] = nodes[i].y;
+        labelEls[i].style.left = nodes[i].x + "px";
+        labelEls[i].style.top = nodes[i].y + "px";
       }
-      return -1;
+      nodePosAttr.needsUpdate = true;
     };
+
+    // ---- view (zoom + pan) ---------------------------------------------------
+    // World coords stay = layout/sim px; the VIEW maps them to screen:
+    // screen = world * zoom + pan. The ortho frustum, the orb/particle point
+    // sizes (uZoom), and the DOM label layer (CSS transform) all follow the same
+    // three numbers, so every surface stays pixel-aligned at any zoom.
+    let zoom = 1;
+    let panX = 0;
+    let panY = 0;
+    const applyView = () => {
+      camera.left = -panX / zoom;
+      camera.right = (viewW - panX) / zoom;
+      camera.top = -panY / zoom;
+      camera.bottom = (viewH - panY) / zoom;
+      camera.updateProjectionMatrix();
+      nodeMaterial.uniforms.uZoom.value = zoom;
+      partMaterial.uniforms.uZoom.value = zoom;
+      labelLayer.style.transformOrigin = "0 0";
+      labelLayer.style.transform = "translate(" + panX + "px, " + panY + "px) scale(" + zoom + ")";
+      if (reducedMotion) renderer.render(scene, camera); // no loop → repaint now
+    };
+
+    // Adjacency, straight from the index arrays resolved at build.
     const linkAdj = []; // node index → link-system edge indices
     const suggAdj = []; // node index → suggested-system edge indices
     const adjNodes = []; // node index → Set of adjacent node indices
@@ -477,10 +725,10 @@ export function createLightningGraph({ container, layout, width, height, onHover
       suggAdj.push([]);
       adjNodes.push(new Set());
     }
-    const indexEdges = (edges, adj) => {
-      for (let i = 0; i < edges.length; i++) {
-        const a = nodeIndexAt(edges[i].x1, edges[i].y1);
-        const b = nodeIndexAt(edges[i].x2, edges[i].y2);
+    const indexEdges = (aIdx, bIdx, adj) => {
+      for (let i = 0; i < aIdx.length; i++) {
+        const a = aIdx[i];
+        const b = bIdx[i];
         if (a >= 0) adj[a].push(i);
         if (b >= 0 && b !== a) adj[b].push(i);
         if (a >= 0 && b >= 0 && a !== b) {
@@ -489,33 +737,22 @@ export function createLightningGraph({ container, layout, width, height, onHover
         }
       }
     };
-    indexEdges(linkEdges, linkAdj);
-    indexEdges(suggEdges, suggAdj);
+    indexEdges(linkA, linkB, linkAdj);
+    indexEdges(suggA, suggB, suggAdj);
 
-    // Pulse state: every 1.2–1.8s flash one random link arc white-hot, fading over
-    // PULSE_FADE_MS. While the pulse is live, the arc's CURRENT slot is re-copied
-    // into the pulse buffer every frame — the source arc morphs continuously, and
-    // the flash must track it instead of visibly detaching. While a node is
-    // hovered, only its adjacent link edges are eligible (pulse pauses entirely
-    // on a node with no link edges).
-    let nextPulseAt = -1;
-    let pulseStartedAt = -1;
-    let pulseIdx = -1;
-    const pulseGap = () => PULSE_GAP_MIN_MS + Math.random() * (PULSE_GAP_MAX_MS - PULSE_GAP_MIN_MS);
-
-    // ---- hover isolation ----------------------------------------------------
-    // Colors/attributes are rewritten ONLY here (on hover change), never per
-    // frame — so the isolated look survives every morph tick untouched, and the
-    // per-frame cost of hovering is zero.
+    // ---- hover isolation (ours) ----------------------------------------------
+    // Colors/attributes are rewritten ONLY on hover change, never per frame.
     let hoveredIdx = -1;
 
+    // Restore true source colors when idle; when hovering, dim EVERY edge to
+    // base*HOVER_EDGE_DIM then restore the adjacent edges to full base color.
     const fillEdgeColors = (sys, adjList) => {
       if (sys.count === 0) return;
       if (!adjList) {
-        sys.colors.fill(1);
+        sys.colors.set(sys.baseColors);
       } else {
-        sys.colors.fill(HOVER_EDGE_DIM);
-        for (const i of adjList) sys.colorSlots[i].fill(1);
+        for (let j = 0; j < sys.colors.length; j++) sys.colors[j] = sys.baseColors[j] * HOVER_EDGE_DIM;
+        for (const i of adjList) sys.colorSlots[i].set(sys.baseColorSlots[i]);
       }
       sys.colorBuffer.needsUpdate = true;
     };
@@ -536,14 +773,6 @@ export function createLightningGraph({ container, layout, width, height, onHover
         if (hovering && i === idx) cl.add("hot");
         else cl.remove("hot");
       }
-      // A mid-fade flash on a now-dimmed edge breaks the isolation — kill it and
-      // let the next tick re-arm (restricted to adjacent edges while hovering).
-      if (pulseStartedAt >= 0 && hovering && !linkAdj[idx].includes(pulseIdx)) {
-        pulseMesh.visible = false;
-        pulseMaterial.opacity = 0;
-        pulseStartedAt = -1;
-        nextPulseAt = -1;
-      }
       // Reduced motion has no animation loop: paint the new state right away.
       if (reducedMotion) renderer.render(scene, camera);
     };
@@ -555,106 +784,241 @@ export function createLightningGraph({ container, layout, width, height, onHover
       if (typeof onHover === "function") {
         try {
           if (idx < 0) onHover(null);
-          else onHover(nodes[idx], { x: nodes[idx].x, y: nodes[idx].y });
+          // Anchor in SCREEN px (world × view) — the hover card positions itself
+          // in #graph-body pixels and must land beside the orb at any zoom/pan.
+          else onHover(nodes[idx], { x: nodes[idx].x * zoom + panX, y: nodes[idx].y * zoom + panY });
         } catch (_) {} // a broken callback must never take down the render loop
       }
     };
 
-    // Hit-test in 2D pixel space (canvas CSS px == layout px): nearest node
-    // whose hit circle (disc radius + pad) contains the pointer.
-    const onPointerMove = (ev) => {
+    // Screen→world helpers (canvas CSS px → sim/layout coords through the view).
+    const clientXY = (ev) => {
       const rect = canvas.getBoundingClientRect();
-      const px = ev.clientX - rect.left;
-      const py = ev.clientY - rect.top;
+      return [ev.clientX - rect.left, ev.clientY - rect.top];
+    };
+    const toWorld = (ev) => {
+      const [sx, sy] = clientXY(ev);
+      return [(sx - panX) / zoom, (sy - panY) / zoom];
+    };
+
+    // Hit-test in WORLD space: reference uses a fixed 30px circle; we add a
+    // zoom-corrected pad so the finger target stays sane zoomed out. Nearest wins.
+    const nodeAtClient = (ev) => {
+      const [wx, wy] = toWorld(ev);
+      const hitR = Math.max(30, NODE_R_BASE + NODE_R_SEL_BONUS + NODE_PULSE_PX) + HOVER_HIT_PAD_PX / zoom;
       let best = -1;
       let bestD = Infinity;
       for (let i = 0; i < nodeCount; i++) {
-        const d = Math.hypot(nodes[i].x - px, nodes[i].y - py);
-        if (d <= nodeSize[i] / 2 + HOVER_HIT_PAD_PX && d < bestD) {
+        const d = Math.hypot(nodes[i].x - wx, nodes[i].y - wy);
+        if (d <= hitR && d < bestD) {
           bestD = d;
           best = i;
         }
       }
-      setHovered(best);
-    };
-    const onPointerLeave = () => setHovered(-1);
-    canvas.addEventListener("pointermove", onPointerMove);
-    canvas.addEventListener("pointerleave", onPointerLeave);
-
-    const flicker = (t, base, depth) => {
-      const s = (Math.sin(t * 0.0045) + Math.sin(t * 0.0113 + 1.7)) * 0.5; // ~-1..1, detuned
-      const n = hash01(Math.floor(t / FLICKER_NOISE_STEP_MS) * 0.6180339) - 0.5; // stepped noise
-      const v = base * (1 - depth + depth * (0.5 + 0.5 * s) + depth * n);
-      return Math.min(1, Math.max(0, v));
+      return best;
     };
 
-    function tick(t) {
-      linkSys.step(t);
-      suggSys.step(t);
-      // The halo's buffer is a second view over linkSys.positions — the floats
-      // are already morphed; only this view's dirty flag still needs flipping.
-      if (haloBuffer) haloBuffer.needsUpdate = true;
+    // ---- drag / pan / zoom ---------------------------------------------------
+    // pointerdown on an orb starts a NODE DRAG (pins to the pointer — the sim
+    // keeps reacting around it; release un-pins, matching the reference). On
+    // empty canvas the same gesture PANS. Motion past the slop threshold
+    // suppresses the click that follows. Node drag is disabled under reduced
+    // motion (no loop to repaint the sim); pan/zoom repaint themselves.
+    const DRAG_SLOP_PX = 4;
+    let dragIdx = -1;
+    let dragMoved = false;
+    let panning = false;
+    let downX = 0;
+    let downY = 0;
+    let lastSX = 0;
+    let lastSY = 0;
+    let clickSuppressed = false;
 
-      linkSys.material.opacity = flicker(t, linkSys.baseOpacity, LINK_FLICKER_DEPTH);
-      suggSys.material.opacity = flicker(t + 977, suggSys.baseOpacity, SUGGESTED_FLICKER_DEPTH);
-      // Halo shimmers in lockstep with the links, scaled to its own base level.
-      haloMaterial.opacity = HALO_OPACITY * (linkSys.material.opacity / LINK_OPACITY);
-      nodeMaterial.uniforms.uTime.value = t;
-
-      if (linkSys.count > 0) {
-        if (nextPulseAt < 0) {
-          nextPulseAt = t + pulseGap();
-        } else if (pulseStartedAt < 0 && t >= nextPulseAt) {
-          if (hoveredIdx >= 0) {
-            const cand = linkAdj[hoveredIdx];
-            if (cand.length === 0) {
-              nextPulseAt = t + pulseGap(); // hovered node has no link edges: pulse pauses
-            } else {
-              pulseIdx = cand[Math.min(cand.length - 1, Math.floor(Math.random() * cand.length))];
-              pulseStartedAt = t;
-              pulseMesh.visible = true;
-            }
-          } else {
-            pulseIdx = Math.min(linkSys.count - 1, Math.floor(Math.random() * linkSys.count));
-            pulseStartedAt = t;
-            pulseMesh.visible = true;
-          }
-        }
-        if (pulseStartedAt >= 0) {
-          const k = (t - pulseStartedAt) / PULSE_FADE_MS;
-          if (k >= 1) {
-            pulseMesh.visible = false;
-            pulseStartedAt = -1;
-            nextPulseAt = t + pulseGap();
-          } else {
-            // after step(t) above, slots[pulseIdx] holds this frame's morphed jag
-            pulsePositions.set(linkSys.slots[pulseIdx]);
-            pulseBuffer.needsUpdate = true;
-            pulseMaterial.opacity = PULSE_OPACITY * (1 - k);
-          }
-        }
+    const onPointerDown = (ev) => {
+      const idx = reducedMotion ? -1 : nodeAtClient(ev);
+      [downX, downY] = clientXY(ev);
+      lastSX = downX;
+      lastSY = downY;
+      dragMoved = false;
+      if (idx >= 0) {
+        dragIdx = idx;
+      } else {
+        panning = true;
       }
+      try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+    };
+    const onPointerMove = (ev) => {
+      if (dragIdx >= 0) {
+        const [sx, sy] = clientXY(ev);
+        if (!dragMoved && Math.hypot(sx - downX, sy - downY) > DRAG_SLOP_PX) {
+          dragMoved = true;
+          canvas.style.cursor = "grabbing";
+        }
+        if (dragMoved) {
+          const [wx, wy] = toWorld(ev);
+          pinNode(sim, dragIdx, wx, wy);
+        }
+        return; // hover state stays parked on the dragged node
+      }
+      if (panning) {
+        const [sx, sy] = clientXY(ev);
+        if (!dragMoved && Math.hypot(sx - downX, sy - downY) > DRAG_SLOP_PX) {
+          dragMoved = true;
+          canvas.style.cursor = "grabbing";
+        }
+        if (dragMoved) {
+          panX += sx - lastSX;
+          panY += sy - lastSY;
+          applyView();
+        }
+        lastSX = sx;
+        lastSY = sy;
+        return;
+      }
+      const idx = nodeAtClient(ev);
+      canvas.style.cursor = idx >= 0 ? "grab" : "";
+      setHovered(idx);
+    };
+    const onPointerUp = (ev) => {
+      if (dragIdx < 0 && !panning) return;
+      try { canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
+      if (dragIdx >= 0) releaseNode(sim, dragIdx);
+      if (dragMoved) clickSuppressed = true; // the click after a drag/pan is not a select
+      dragIdx = -1;
+      panning = false;
+      dragMoved = false;
+      canvas.style.cursor = "";
+    };
+    const onPointerLeave = () => { if (dragIdx < 0 && !panning) setHovered(-1); };
+
+    // Wheel-zoom about the cursor (reference: ×1.08/×0.92, clamp [0.2, 3]).
+    const onWheel = (ev) => {
+      ev.preventDefault();
+      const [sx, sy] = clientXY(ev);
+      const wx = (sx - panX) / zoom;
+      const wy = (sy - panY) / zoom;
+      zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, zoom * (ev.deltaY > 0 ? 0.92 : 1.08)));
+      panX = sx - wx * zoom;
+      panY = sy - wy * zoom;
+      applyView();
+    };
+
+    // ---- selection ----------------------------------------------------------
+    // Click a node → select (ring + bigger radius + bright bolts) and fire
+    // onSelect(node). Click empty space → clear. setSelected(id) drives it from
+    // the edit panel. selEdges caches the selected node's link-edge list for the
+    // per-frame overlay copy.
+    let selectedIdx = -1;
+    let selEdges = [];
+    const setSelectedIdx = (idx) => {
+      if (idx === selectedIdx) return;
+      if (selectedIdx >= 0) nodeSel[selectedIdx] = 0;
+      selectedIdx = idx;
+      if (selectedIdx >= 0) nodeSel[selectedIdx] = 1;
+      nodeSelAttr.needsUpdate = true;
+      selEdges = selectedIdx >= 0 ? linkAdj[selectedIdx].slice(0, SEL_MAX) : [];
+      selMesh.visible = selEdges.length > 0;
+      // Stale slots must go FULLY dark AND degenerate — a black line under
+      // alpha-over (or a future blending change) must never resurrect the
+      // phantom-connection bug. instanceCount clips the draw to live slots.
+      selColors.fill(0);
+      selPositions.fill(0);
+      selGeometry.instanceCount = selEdges.length * BOLT_SEGMENTS;
+      selColorBuffer.needsUpdate = true;
+      selBuffer.needsUpdate = true;
+      if (reducedMotion) {
+        updateSelOverlay();
+        renderer.render(scene, camera);
+      }
+    };
+    // Copy the selected node's live bolts into the overlay at full brightness.
+    // Unused slots were zeroed + clipped out (instanceCount) on selection change.
+    const updateSelOverlay = () => {
+      if (selEdges.length === 0) return;
+      for (let s = 0; s < selEdges.length; s++) {
+        const e = selEdges[s];
+        selPositions.set(linkSys.slots[e], s * floatsPerEdge);
+        selColors.set(linkSys.baseColorSlots[e], s * floatsPerEdge);
+      }
+      selBuffer.needsUpdate = true;
+      selColorBuffer.needsUpdate = true;
+    };
+    const onClick = (ev) => {
+      if (clickSuppressed) { clickSuppressed = false; return; }
+      const idx = nodeAtClient(ev);
+      setSelectedIdx(idx);
+      if (typeof onSelect === "function") {
+        try { onSelect(idx >= 0 ? nodes[idx] : null); } catch (_) {}
+      }
+    };
+    // Double-click on EMPTY canvas → "plant a thought here" (create flow).
+    // WORLD coords — that's the sim/persistence space the integration works in.
+    const onDblClick = (ev) => {
+      if (nodeAtClient(ev) >= 0) return;
+      if (typeof onCreateAt !== "function") return;
+      const [wx, wy] = toWorld(ev);
+      try { onCreateAt({ x: wx, y: wy }); } catch (_) {}
+    };
+    canvas.addEventListener("pointerdown", onPointerDown);
+    canvas.addEventListener("pointermove", onPointerMove);
+    canvas.addEventListener("pointerup", onPointerUp);
+    canvas.addEventListener("pointerleave", onPointerLeave);
+    canvas.addEventListener("click", onClick);
+    canvas.addEventListener("dblclick", onDblClick);
+    canvas.addEventListener("wheel", onWheel, { passive: false }); // preventDefault must work
+
+    // ---- frame loop -----------------------------------------------------------
+    // Physics once per frame (dt-capped inside), 150ms all-bolt regeneration,
+    // synced alpha breathing, particle spawn/advance, per-frame endpoint pin.
+    let lastT = -1;
+    function tick(t) {
+      const dt = lastT < 0 ? 50 / 3 : t - lastT;
+      lastT = t;
+      const ts = t / 1000; // seconds — the reference's time unit
+      stepForceSim(sim, t, dt);
+      syncNodesAndLabels();
+
+      linkSys.step(ts); // continuous oscillator — no regen cadence
+      suggSys.step(ts);
+      if (haloBuffer) haloBuffer.needsUpdate = true; // second view over linkSys.positions
+      updateSelOverlay();
+      updateParticles(dt);
+
+      // Synchronized breathing (reference: 0.25 + sin(time*3)*0.1, global).
+      const breathe = Math.sin(ts * BOLT_ALPHA_SPEED);
+      linkSys.material.opacity = BOLT_ALPHA_BASE + breathe * BOLT_ALPHA_AMP;
+      suggSys.material.opacity = SUGGESTED_OPACITY_BASE + breathe * SUGGESTED_OPACITY_AMP;
+      haloMaterial.opacity = HALO_OPACITY * (linkSys.material.opacity / BOLT_ALPHA_BASE);
+      nodeMaterial.uniforms.uTime.value = ts;
 
       renderer.render(scene, camera);
     }
 
-    // prefers-reduced-motion → ONE static frame: jagged arcs, no loop, no morph,
-    // no flicker, no pulse. Hover isolation still works — applyHover re-renders
-    // a single frame manually on each hover change. Otherwise setAnimationLoop,
-    // paused while the page is hidden.
+    // prefers-reduced-motion → ONE static frame: settled layout, one bolt roll,
+    // no loop, no breathing, no particles. Hover/selection still repaint
+    // manually. Otherwise setAnimationLoop, paused while the page is hidden.
     const reducedMotion = (() => {
       try { return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches); } catch (_) { return false; }
     })();
 
     let disposed = false;
     if (reducedMotion) {
+      settleForceSim(sim, 240);
+      syncNodesAndLabels();
+      linkSys.step(0);
+      suggSys.step(0);
+      if (haloBuffer) haloBuffer.needsUpdate = true;
       renderer.render(scene, camera);
     } else {
       renderer.setAnimationLoop(tick);
       onVisibility = () => {
         if (disposed) return;
-        if (document.hidden) renderer.setAnimationLoop(null);
-        else renderer.setAnimationLoop(tick);
+        if (document.hidden) {
+          renderer.setAnimationLoop(null);
+        } else {
+          lastT = -1; // resume with a fresh dt — no catch-up integration
+          renderer.setAnimationLoop(tick);
+        }
       };
       document.addEventListener("visibilitychange", onVisibility);
     }
@@ -667,16 +1031,25 @@ export function createLightningGraph({ container, layout, width, height, onHover
       disposed = true;
       renderer.setAnimationLoop(null);
       if (onVisibility) document.removeEventListener("visibilitychange", onVisibility);
+      canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("pointerup", onPointerUp);
       canvas.removeEventListener("pointerleave", onPointerLeave);
+      canvas.removeEventListener("click", onClick);
+      canvas.removeEventListener("dblclick", onDblClick);
+      canvas.removeEventListener("wheel", onWheel);
       linkSys.geometry.dispose();
       linkSys.material.dispose();
       suggSys.geometry.dispose();
       suggSys.material.dispose();
       haloGeometry.dispose();
       haloMaterial.dispose();
-      pulseGeometry.dispose();
-      pulseMaterial.dispose();
+      selGeometry.dispose();
+      selMaterial.dispose();
+      partGeometry.dispose();
+      partMaterial.dispose();
+      gridGeometry.dispose();
+      gridMaterial.dispose();
       nodeGeometry.dispose();
       nodeMaterial.dispose();
       renderer.dispose();
@@ -685,7 +1058,27 @@ export function createLightningGraph({ container, layout, width, height, onHover
       labelLayer.remove();
     }
 
-    return { dispose };
+    // Drive selection from outside (edit panel ↔ graph sync). Maps note id → index.
+    function setSelected(id) {
+      let idx = -1;
+      if (id != null) {
+        for (let i = 0; i < nodeCount; i++) { if (nodes[i].id === id) { idx = i; break; } }
+      }
+      setSelectedIdx(idx);
+    }
+
+    // Snapshot the live sim positions by note id — the integration caches this
+    // across re-renders (save/reload) and passes it back as `seedPositions`, so
+    // the map keeps its shape instead of re-scrambling.
+    function getPositions() {
+      const out = {};
+      for (let i = 0; i < nodeCount; i++) {
+        if (nodes[i].id != null) out[nodes[i].id] = { x: nodes[i].x, y: nodes[i].y };
+      }
+      return out;
+    }
+
+    return { dispose, setSelected, getPositions };
   } catch (_) {
     failBuild();
     return null;
