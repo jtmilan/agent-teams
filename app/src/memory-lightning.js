@@ -49,17 +49,12 @@ const PIXEL_RATIO_CAP = 2; // ours: retina is plenty; >2 just burns fill rate
 const CLEAR_COLOR = 0x08080f; // the reference field color
 const CAMERA_Z = 10;
 
-// Connections: OSCILLATOR waves (operator request — replaced the reference's
-// 150ms random-jitter re-snap). Each link is a smooth traveling sinusoid along
-// the chord: perpendicular offset = sin(spatial phase + time·speed) · amplitude,
-// enveloped by sin(π·t) so both endpoints stay pinned to their nodes. Per-edge
-// phase/speed variance keeps the web from waving in lockstep.
-const BOLT_SEGMENTS = 16; // stations = 17 — smooth curve for the fat-line pass
-const BOLT_STATIONS = BOLT_SEGMENTS + 1;
-const WAVE_CYCLES = 2.1; // spatial periods along the chord
-const WAVE_AMP_RATIO = 0.045; // amplitude as a fraction of edge length …
-const WAVE_AMP_MAX_PX = 9; // … capped so long edges don't swing wide
-const WAVE_SPEED = 2.4; // rad/s temporal drift — the oscillation
+// Connections: PLAIN straight lines (ambient jag/oscillator removed by operator
+// request) — calm, minimal, tracking the live node positions. ALL the
+// electricity now lives in the occasional THUNDER STRIKES, which flash a link
+// from time to time to emphasize the flow.
+const BOLT_SEGMENTS = 16; // still segmented: the sel/strike overlays share this
+const BOLT_STATIONS = BOLT_SEGMENTS + 1; // slab layout (strike jag stations)
 const LINK_WIDTH_PX = 1.2; // idle stroke
 const SEL_WIDTH_PX = 2.5; // bolts touching the selected node
 const SEL_OPACITY = 0.8;
@@ -69,10 +64,10 @@ const SEL_MAX = 24; // selected-bolt overlay slot capacity
 // jagged white-hot bolt snaps across it instantly, re-strikes twice (each
 // re-strike rolls a fresh jag shape — the flicker), then fades out like
 // afterglow. Lives on its own additive overlay above the calm oscillator waves.
-const STRIKE_MAX = 3; // concurrent strikes
+const STRIKE_MAX = 5; // concurrent strikes — thunder hits OFTEN (operator request)
 const STRIKE_DUR_MS = 950; // flash → flicker → afterglow, total
-const STRIKE_GAP_MIN_MS = 1200;
-const STRIKE_GAP_VAR_MS = 1500;
+const STRIKE_GAP_MIN_MS = 450;
+const STRIKE_GAP_VAR_MS = 850;
 const STRIKE_WIDTH_PX = 3;
 const STRIKE_JAG_RATIO = 0.12; // jag amplitude vs edge length …
 const STRIKE_JAG_MAX_PX = 30; // … capped
@@ -106,11 +101,10 @@ const NODE_PULSE_PX = 4;
 // polish, clearer, not too glowing").
 const NODE_SPRITE_SCALE = 2.5;
 
-// Particles: calm middle ground — the reference streams ~17 concurrent (too
-// busy per operator), fully-single felt dead against the reference stills.
-// ~half the reference density: a handful of dots drifting the web.
+// Particles: OFF (operator request — no dots riding the lines; the thunder
+// strikes alone carry the flow). Pool machinery kept, spawn disabled.
 const PARTICLE_SPAWN_MS = 320;
-const PARTICLE_MAX = 10;
+const PARTICLE_MAX = 0;
 const PARTICLE_SPEED_MIN = 0.005; // progress per 60Hz frame (reference law)
 const PARTICLE_SPEED_VAR = 0.01;
 const PARTICLE_R_MIN = 1.5;
@@ -247,8 +241,6 @@ function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, tr
   const positions = new Float32Array(count * floatsPerEdge);
   const colors = new Float32Array(count * floatsPerEdge).fill(1);
   const baseColors = new Float32Array(count * floatsPerEdge).fill(1);
-  const phase = new Float32Array(count);
-  const speed = new Float32Array(count);
   const slots = [];
   const colorSlots = [];
   const baseColorSlots = [];
@@ -258,8 +250,6 @@ function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, tr
     const cs = colors.subarray(i * floatsPerEdge, (i + 1) * floatsPerEdge);
     colorSlots.push(cs);
     baseColorSlots.push(baseColors.subarray(i * floatsPerEdge, (i + 1) * floatsPerEdge));
-    phase[i] = hash01(i * 7.13) * Math.PI * 2;
-    speed[i] = WAVE_SPEED * (0.8 + hash01(i * 3.7) * 0.4); // ±20% detune
     // Bake the FROM-node color into this edge's segments. Live + base both
     // start here; hover dimming scales base → live.
     if (edgeColors && edgeColors[i] != null) {
@@ -270,6 +260,7 @@ function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, tr
       baseColorSlots[i].set(cs);
     }
   }
+
 
   const geometry = new THREE.LineSegmentsGeometry();
   track.geometries.push(geometry);
@@ -303,11 +294,11 @@ function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, tr
   mesh.frustumCulled = false; // ortho camera always covers the layout box
   mesh.visible = count > 0;
 
-  // Per-frame rebuild from LIVE endpoints: stations along the chord displaced
-  // by the traveling wave along the unit perpendicular. Zero per-frame alloc.
-  const step = (ts) => {
+  // Per-frame rebuild from LIVE endpoints: a straight run of collinear
+  // segments along the chord (segmented only so the sel overlay can reuse the
+  // same slot layout). Zero per-frame allocation.
+  const step = () => {
     if (count === 0) return;
-    const TWO_PI_CYCLES = Math.PI * 2 * WAVE_CYCLES;
     for (let i = 0; i < count; i++) {
       const A = nodesRef[aIdx[i]];
       const B = nodesRef[bIdx[i]];
@@ -315,21 +306,13 @@ function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, tr
       if (!A || !B) { live.fill(0); continue; }
       const dx = B.x - A.x;
       const dy = B.y - A.y;
-      const len = Math.hypot(dx, dy);
-      const nx = len === 0 ? 0 : -dy / len;
-      const ny = len === 0 ? 0 : dx / len;
-      const amp = Math.min(len * WAVE_AMP_RATIO, WAVE_AMP_MAX_PX);
-      const drift = ts * speed[i] + phase[i];
       let w = 0;
       let px = A.x;
       let py = A.y;
       for (let j = 1; j <= BOLT_SEGMENTS; j++) {
         const tj = j / BOLT_SEGMENTS;
-        const off = j === BOLT_SEGMENTS
-          ? 0
-          : Math.sin(tj * TWO_PI_CYCLES + drift) * amp * Math.sin(Math.PI * tj);
-        const sx = A.x + dx * tj + nx * off;
-        const sy = A.y + dy * tj + ny * off;
+        const sx = A.x + dx * tj;
+        const sy = A.y + dy * tj;
         live[w++] = px; live[w++] = py; live[w++] = 0;
         live[w++] = sx; live[w++] = sy; live[w++] = 0;
         px = sx; py = sy;
@@ -337,7 +320,7 @@ function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, tr
     }
     instanceBuffer.needsUpdate = true;
   };
-  step(0);
+  step();
 
   return { count, positions, slots, colors, colorSlots, baseColors, baseColorSlots, colorBuffer, geometry, material, mesh, step, baseOpacity: opacity };
 }
@@ -690,7 +673,7 @@ export function createLightningGraph({ container, layout, width, height, onHover
     track.materials.push(partMaterial);
     const partMesh = new THREE.Points(partGeometry, partMaterial);
     partMesh.frustumCulled = false;
-    partMesh.visible = linkSys.count > 0;
+    partMesh.visible = linkSys.count > 0 && PARTICLE_MAX > 0;
 
     let partSpawnAcc = 0;
     const spawnParticle = () => {
@@ -1119,8 +1102,8 @@ export function createLightningGraph({ container, layout, width, height, onHover
       stepForceSim(sim, t, dt);
       syncNodesAndLabels();
 
-      linkSys.step(ts); // continuous oscillator — no regen cadence
-      suggSys.step(ts);
+      linkSys.step();
+      suggSys.step();
       if (haloBuffer) haloBuffer.needsUpdate = true; // second view over linkSys.positions
       updateSelOverlay();
       updateStrikes(t); // thunder: snap → flicker → afterglow
@@ -1147,8 +1130,8 @@ export function createLightningGraph({ container, layout, width, height, onHover
     if (reducedMotion) {
       settleForceSim(sim, 240);
       syncNodesAndLabels();
-      linkSys.step(0);
-      suggSys.step(0);
+      linkSys.step();
+      suggSys.step();
       if (haloBuffer) haloBuffer.needsUpdate = true;
       renderer.render(scene, camera);
     } else {
