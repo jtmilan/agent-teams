@@ -533,6 +533,13 @@ export function createLightningGraph({ container, layout, width, height, onHover
     const strikePositions = new Float32Array(STRIKE_MAX * floatsPerEdge);
     const strikeColors = new Float32Array(STRIKE_MAX * floatsPerEdge);
     const strikeOff = new Float32Array(STRIKE_MAX * BOLT_STATIONS); // jag offsets per slot
+    // Preallocated per-slot views into strikeOff — built ONCE (never per frame /
+    // per roll) so the strike path allocates nothing in the render loop, same
+    // discipline as buildArcSystem's `slots`.
+    const strikeOffSlots = [];
+    for (let s = 0; s < STRIKE_MAX; s++) {
+      strikeOffSlots.push(strikeOff.subarray(s * BOLT_STATIONS, (s + 1) * BOLT_STATIONS));
+    }
     const strikeGeometry = new THREE.LineSegmentsGeometry();
     track.geometries.push(strikeGeometry);
     strikeGeometry.setPositions(strikePositions);
@@ -562,11 +569,20 @@ export function createLightningGraph({ container, layout, width, height, onHover
     let nextStrikeAt = -1;
     const strikeGap = () => STRIKE_GAP_MIN_MS + Math.random() * STRIKE_GAP_VAR_MS;
     const rollStrikeJag = (slot) => {
-      jagOffsets1D(4, strikeOff.subarray(slot * BOLT_STATIONS, (slot + 1) * BOLT_STATIONS));
+      jagOffsets1D(4, strikeOffSlots[slot]); // preallocated view — zero per-roll alloc
+    };
+    // In-place scans over the tiny (≤STRIKE_MAX) active list instead of building a
+    // `new Set(strikes.map(...))` per spawn — the spawn path allocates nothing.
+    const edgeBusy = (cand) => {
+      for (let i = 0; i < strikes.length; i++) if (strikes[i].edge === cand) return true;
+      return false;
+    };
+    const slotBusy = (s) => {
+      for (let i = 0; i < strikes.length; i++) if (strikes[i].slot === s) return true;
+      return false;
     };
     const spawnStrike = (t) => {
       if (linkSys.count === 0 || strikes.length >= STRIKE_MAX) return;
-      const busy = new Set(strikes.map((s) => s.edge));
       // While hovering, strike only the hovered node's edges (isolation holds).
       const pool = hoveredIdx >= 0 ? linkAdj[hoveredIdx] : null;
       let edge = -1;
@@ -574,12 +590,11 @@ export function createLightningGraph({ container, layout, width, height, onHover
         const cand = pool
           ? (pool.length ? pool[Math.floor(Math.random() * pool.length)] : -1)
           : Math.floor(Math.random() * linkSys.count);
-        if (cand >= 0 && !busy.has(cand)) { edge = cand; break; }
+        if (cand >= 0 && !edgeBusy(cand)) { edge = cand; break; }
       }
       if (edge < 0) return;
-      const used = new Set(strikes.map((s) => s.slot));
       let slot = -1;
-      for (let s = 0; s < STRIKE_MAX; s++) { if (!used.has(s)) { slot = s; break; } }
+      for (let s = 0; s < STRIKE_MAX; s++) { if (!slotBusy(s)) { slot = s; break; } }
       if (slot < 0) return;
       rollStrikeJag(slot);
       strikes.push({ edge, start: t, slot, rolled: 0 });
@@ -616,7 +631,7 @@ export function createLightningGraph({ container, layout, width, height, onHover
         const nx = len === 0 ? 0 : -dy / len;
         const ny = len === 0 ? 0 : dx / len;
         const S = Math.min(len * STRIKE_JAG_RATIO, STRIKE_JAG_MAX_PX);
-        const off = strikeOff.subarray(st.slot * BOLT_STATIONS, (st.slot + 1) * BOLT_STATIONS);
+        const off = strikeOffSlots[st.slot]; // preallocated view — zero per-frame alloc
         let w = base;
         let px = A.x;
         let py = A.y;
@@ -1154,8 +1169,8 @@ export function createLightningGraph({ container, layout, width, height, onHover
     function dispose() {
       if (disposed) return;
       disposed = true;
-      renderer.setAnimationLoop(null);
-      if (onVisibility) document.removeEventListener("visibilitychange", onVisibility);
+      try { renderer.setAnimationLoop(null); } catch (_) {}
+      if (onVisibility) { try { document.removeEventListener("visibilitychange", onVisibility); } catch (_) {} }
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerup", onPointerUp);
@@ -1163,26 +1178,19 @@ export function createLightningGraph({ container, layout, width, height, onHover
       canvas.removeEventListener("click", onClick);
       canvas.removeEventListener("dblclick", onDblClick);
       canvas.removeEventListener("wheel", onWheel);
-      linkSys.geometry.dispose();
-      linkSys.material.dispose();
-      suggSys.geometry.dispose();
-      suggSys.material.dispose();
-      haloGeometry.dispose();
-      haloMaterial.dispose();
-      selGeometry.dispose();
-      selMaterial.dispose();
-      strikeGeometry.dispose();
-      strikeMaterial.dispose();
-      partGeometry.dispose();
-      partMaterial.dispose();
-      gridGeometry.dispose();
-      gridMaterial.dispose();
-      nodeGeometry.dispose();
-      nodeMaterial.dispose();
-      renderer.dispose();
+      // Release every tracked GPU resource from the SINGLE source of truth `track`
+      // (the old hand-list could miss a geometry/material added later and silently
+      // leak it — failBuild already used `track`; dispose now matches). Each dispose
+      // is GUARDED so a throwing one (vendored fat-line internals) can never skip
+      // the context release below — releasing the context is the whole point of
+      // dispose(): WKWebView caps live contexts (~8, shared with the terminal
+      // panes), so a skipped forceContextLoss leaks one per open/close cycle.
+      for (const g of track.geometries) { try { g.dispose(); } catch (_) {} }
+      for (const m of track.materials) { try { m.dispose(); } catch (_) {} }
+      try { renderer.dispose(); } catch (_) {}
       try { renderer.forceContextLoss(); } catch (_) {}
-      canvas.remove();
-      labelLayer.remove();
+      try { canvas.remove(); } catch (_) {}
+      try { labelLayer.remove(); } catch (_) {}
     }
 
     // Drive selection from outside (edit panel ↔ graph sync). Maps note id → index.
