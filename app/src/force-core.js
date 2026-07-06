@@ -26,6 +26,11 @@ const REPULSE_K = 0.3;
 const SPRING_REST = 200;
 const SPRING_K = 0.01;
 const DAMPING_PER_FRAME = 0.92;
+// Category clustering (ours): each group gets an anchor on a ring around the
+// canvas center; members feel a weak linear pull toward it. Weak vs the springs
+// on purpose — link structure still dominates, categories bias the neighborhoods.
+const GROUP_PULL = 0.0045; // px/frame² per px toward the group anchor
+const GROUP_RING_RATIO = 0.3; // anchor ring radius = min(w,h) × this
 const FRAME_MS = 50 / 3; // 16.6667 — the 60Hz frame the reference constants assume
 
 // Deterministic 0..1 hash (same trick as memory-lightning's hash01) — used for
@@ -41,11 +46,15 @@ function hash01(x) {
 // layout so a re-render (save/reload) doesn't re-scramble the map; nodes not in
 // the seed keep their layoutGraph coords plus a deterministic jitter so
 // perfectly-stacked seeds separate.
+// `groups` (optional array, one int per node, -1 = ungrouped): members of the
+// same group share an anchor on a ring around the canvas center and drift into
+// a shared neighborhood (category clustering).
 export function createForceSim(nodes, edgeA, edgeB, opts = {}) {
   const n = nodes.length;
   const width = Math.max(1, opts.width || 800);
   const height = Math.max(1, opts.height || 600);
   const seed = opts.seedPositions || null;
+  const groups = Array.isArray(opts.groups) && opts.groups.length === n ? opts.groups : null;
 
   const vx = new Float64Array(n);
   const vy = new Float64Array(n);
@@ -60,13 +69,31 @@ export function createForceSim(nodes, edgeA, edgeB, opts = {}) {
       nodes[i].y += (hash01(i * 3.77 + 9.1) - 0.5) * 48;
     }
   }
-  return { nodes, edgeA, edgeB, n, width, height, vx, vy, pinned };
+
+  // Group anchors: evenly spaced on a ring, starting at the top. One anchor per
+  // distinct group index (0..maxGroup); ungrouped (-1) nodes feel no pull.
+  let anchorX = null;
+  let anchorY = null;
+  if (groups) {
+    const g = Math.max(...groups) + 1;
+    if (g > 0) {
+      anchorX = new Float64Array(g);
+      anchorY = new Float64Array(g);
+      const R = Math.min(width, height) * GROUP_RING_RATIO;
+      for (let k = 0; k < g; k++) {
+        const a = -Math.PI / 2 + (Math.PI * 2 * k) / g;
+        anchorX[k] = width / 2 + R * Math.cos(a);
+        anchorY[k] = height / 2 + R * Math.sin(a);
+      }
+    }
+  }
+  return { nodes, edgeA, edgeB, n, width, height, vx, vy, pinned, groups, anchorX, anchorY };
 }
 
 // Advance the sim by `dtMs` (t kept in the signature for API stability; the
 // reference model is time-free — pure relaxation). Call once per frame.
 export function stepForceSim(state, t, dtMs) {
-  const { nodes, edgeA, edgeB, n, vx, vy, pinned } = state;
+  const { nodes, edgeA, edgeB, n, vx, vy, pinned, groups, anchorX, anchorY } = state;
   if (n === 0) return;
   // At most ONE frame's worth per call — the reference steps once per rAF with
   // no catch-up (a hidden tab resumes with a single normal frame, never a
@@ -109,6 +136,16 @@ export function stepForceSim(state, t, dtMs) {
     vy[a] += dy * pull;
     vx[b] -= dx * pull;
     vy[b] -= dy * pull;
+  }
+
+  // Category clustering: weak linear pull toward the group anchor.
+  if (groups && anchorX) {
+    for (let i = 0; i < n; i++) {
+      const g = groups[i];
+      if (g < 0) continue;
+      vx[i] += (anchorX[g] - nodes[i].x) * GROUP_PULL * f;
+      vy[i] += (anchorY[g] - nodes[i].y) * GROUP_PULL * f;
+    }
   }
 
   // Damping + Euler integration. Pinned (dragged) nodes are pointer-driven.

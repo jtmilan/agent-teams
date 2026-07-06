@@ -41,7 +41,7 @@
 // anchor (world × view); onHover(null) when the pointer leaves every node's hit
 // circle (or the canvas). Never fired per frame, never debounced.
 import * as THREE from "/vendor/three-lightning.mjs";
-import { categoryColor, hexToRgb01 } from "./lightning-core.js";
+import { categoryColor, hexToRgb01, jagOffsets1D } from "./lightning-core.js";
 import { createForceSim, stepForceSim, pinNode, releaseNode, settleForceSim } from "./force-core.js";
 
 // ---- reference constants (SPEC.md §A–§F; verbatim unless marked) -------------
@@ -64,6 +64,21 @@ const LINK_WIDTH_PX = 1.2; // idle stroke
 const SEL_WIDTH_PX = 2.5; // bolts touching the selected node
 const SEL_OPACITY = 0.8;
 const SEL_MAX = 24; // selected-bolt overlay slot capacity
+
+// THUNDER STRIKES — the drama layer. Every 1.2–2.7s one random link FIRES: a
+// jagged white-hot bolt snaps across it instantly, re-strikes twice (each
+// re-strike rolls a fresh jag shape — the flicker), then fades out like
+// afterglow. Lives on its own additive overlay above the calm oscillator waves.
+const STRIKE_MAX = 3; // concurrent strikes
+const STRIKE_DUR_MS = 950; // flash → flicker → afterglow, total
+const STRIKE_GAP_MIN_MS = 1200;
+const STRIKE_GAP_VAR_MS = 1500;
+const STRIKE_WIDTH_PX = 3;
+const STRIKE_JAG_RATIO = 0.12; // jag amplitude vs edge length …
+const STRIKE_JAG_MAX_PX = 30; // … capped
+const STRIKE_HOLD = 0.1; // fraction of the duration at full blaze before decay
+const STRIKE_REROLLS = [0.1, 0.22]; // re-strike moments (fresh jag + brightness pop)
+const STRIKE_DECAY = 4.2; // exponential afterglow rate
 // Idle alpha breathes 0.15–0.35 in sync across ALL bolts: 0.25 + sin(time*3)*0.1
 const BOLT_ALPHA_BASE = 0.25;
 const BOLT_ALPHA_AMP = 0.1;
@@ -455,7 +470,13 @@ export function createLightningGraph({ container, layout, width, height, onHover
     const simB = new Int32Array(linkA.length + suggA.length);
     simA.set(linkA); simA.set(suggA, linkA.length);
     simB.set(linkB); simB.set(suggB, linkB.length);
-    const sim = createForceSim(nodes, simA, simB, { width: viewW, height: viewH, seedPositions });
+    // Category clustering: nodes sharing a category share a group anchor in the
+    // sim (alphabetical key order — stable across re-renders so clusters don't
+    // shuffle on save/reload). Uncategorized notes cluster together too.
+    const catKeys = [...new Set(nodes.map((n) => ((n.category || "").trim().toLowerCase()) || "~none"))].sort();
+    const catIndex = new Map(catKeys.map((k, i) => [k, i]));
+    const groups = nodes.map((n) => catIndex.get(((n.category || "").trim().toLowerCase()) || "~none"));
+    const sim = createForceSim(nodes, simA, simB, { width: viewW, height: viewH, seedPositions, groups });
 
     const linkSys = buildArcSystem(linkA, linkB, nodes, LINK_WIDTH_PX, BOLT_ALPHA_BASE, viewW, viewH, track, edgeSourceColors(linkA));
     const suggSys = buildArcSystem(suggA, suggB, nodes, SUGGESTED_WIDTH_PX, SUGGESTED_OPACITY_BASE, viewW, viewH, track, edgeSourceColors(suggA));
@@ -520,6 +541,124 @@ export function createLightningGraph({ container, layout, width, height, onHover
     const selMesh = new THREE.LineSegments2(selGeometry, selMaterial);
     selMesh.frustumCulled = false;
     selMesh.visible = false;
+
+    // Thunder-strike overlay: STRIKE_MAX slots of jagged segment pairs. Slot
+    // geometry is a midpoint-displacement bolt (jagOffsets1D — 2^4+1 stations
+    // matches BOLT_SEGMENTS=16) re-rolled at each re-strike; per-slot vertex
+    // colors carry the blaze/afterglow intensity. Additive → zeroed colors are
+    // truly invisible, so retired slots can keep stale positions safely.
+    const strikePositions = new Float32Array(STRIKE_MAX * floatsPerEdge);
+    const strikeColors = new Float32Array(STRIKE_MAX * floatsPerEdge);
+    const strikeOff = new Float32Array(STRIKE_MAX * BOLT_STATIONS); // jag offsets per slot
+    const strikeGeometry = new THREE.LineSegmentsGeometry();
+    track.geometries.push(strikeGeometry);
+    strikeGeometry.setPositions(strikePositions);
+    strikeGeometry.setColors(strikeColors);
+    const strikeBuffer = strikeGeometry.attributes.instanceStart.data;
+    const strikeColorBuffer = strikeGeometry.attributes.instanceColorStart.data;
+    const strikeMaterial = new THREE.LineMaterial({
+      color: 0xffffff,
+      linewidth: STRIKE_WIDTH_PX,
+      transparent: true,
+      opacity: 1, // intensity lives in the vertex colors
+      vertexColors: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false,
+    });
+    track.materials.push(strikeMaterial);
+    strikeMaterial.worldUnits = false;
+    strikeMaterial.side = THREE.DoubleSide;
+    strikeMaterial.resolution.set(viewW, viewH);
+    const strikeMesh = new THREE.LineSegments2(strikeGeometry, strikeMaterial);
+    strikeMesh.frustumCulled = false;
+    strikeMesh.visible = linkSys.count > 0;
+
+    // Active strikes: { edge, start, slot, rolled } (rolled = re-strike stage).
+    const strikes = [];
+    let nextStrikeAt = -1;
+    const strikeGap = () => STRIKE_GAP_MIN_MS + Math.random() * STRIKE_GAP_VAR_MS;
+    const rollStrikeJag = (slot) => {
+      jagOffsets1D(4, strikeOff.subarray(slot * BOLT_STATIONS, (slot + 1) * BOLT_STATIONS));
+    };
+    const spawnStrike = (t) => {
+      if (linkSys.count === 0 || strikes.length >= STRIKE_MAX) return;
+      const busy = new Set(strikes.map((s) => s.edge));
+      // While hovering, strike only the hovered node's edges (isolation holds).
+      const pool = hoveredIdx >= 0 ? linkAdj[hoveredIdx] : null;
+      let edge = -1;
+      for (let tries = 0; tries < 6; tries++) {
+        const cand = pool
+          ? (pool.length ? pool[Math.floor(Math.random() * pool.length)] : -1)
+          : Math.floor(Math.random() * linkSys.count);
+        if (cand >= 0 && !busy.has(cand)) { edge = cand; break; }
+      }
+      if (edge < 0) return;
+      const used = new Set(strikes.map((s) => s.slot));
+      let slot = -1;
+      for (let s = 0; s < STRIKE_MAX; s++) { if (!used.has(s)) { slot = s; break; } }
+      if (slot < 0) return;
+      rollStrikeJag(slot);
+      strikes.push({ edge, start: t, slot, rolled: 0 });
+    };
+    const updateStrikes = (t) => {
+      if (linkSys.count === 0) return;
+      if (nextStrikeAt < 0) nextStrikeAt = t + strikeGap();
+      if (t >= nextStrikeAt) { spawnStrike(t); nextStrikeAt = t + strikeGap(); }
+      for (let s = strikes.length - 1; s >= 0; s--) {
+        const st = strikes[s];
+        const k = (t - st.start) / STRIKE_DUR_MS;
+        const base = st.slot * floatsPerEdge;
+        if (k >= 1) {
+          strikeColors.fill(0, base, base + floatsPerEdge);
+          strikes.splice(s, 1);
+          continue;
+        }
+        // Re-strikes: fresh jag shape + brightness pop at each roll moment.
+        while (st.rolled < STRIKE_REROLLS.length && k >= STRIKE_REROLLS[st.rolled]) {
+          rollStrikeJag(st.slot);
+          st.rolled++;
+        }
+        // Blaze envelope: full for the hold, then exponential afterglow with a
+        // stepped shimmer (thunder never dies smoothly).
+        let I = k < STRIKE_HOLD ? 1 : Math.exp(-(k - STRIKE_HOLD) * STRIKE_DECAY);
+        I *= 0.78 + 0.22 * hash01(Math.floor(t / 45) * 0.618 + st.edge);
+        // Geometry: jagged bolt over the LIVE chord.
+        const A = nodes[linkA[st.edge]];
+        const B = nodes[linkB[st.edge]];
+        if (!A || !B) { strikeColors.fill(0, base, base + floatsPerEdge); strikes.splice(s, 1); continue; }
+        const dx = B.x - A.x;
+        const dy = B.y - A.y;
+        const len = Math.hypot(dx, dy);
+        const nx = len === 0 ? 0 : -dy / len;
+        const ny = len === 0 ? 0 : dx / len;
+        const S = Math.min(len * STRIKE_JAG_RATIO, STRIKE_JAG_MAX_PX);
+        const off = strikeOff.subarray(st.slot * BOLT_STATIONS, (st.slot + 1) * BOLT_STATIONS);
+        let w = base;
+        let px = A.x;
+        let py = A.y;
+        for (let j = 1; j <= BOLT_SEGMENTS; j++) {
+          const tj = j / BOLT_SEGMENTS;
+          const o = off[j] * S;
+          const sx = A.x + dx * tj + nx * o;
+          const sy = A.y + dy * tj + ny * o;
+          strikePositions[w] = px; strikePositions[w + 1] = py; strikePositions[w + 2] = 0;
+          strikePositions[w + 3] = sx; strikePositions[w + 4] = sy; strikePositions[w + 5] = 0;
+          w += 6;
+          px = sx; py = sy;
+        }
+        // White-hot core tinted by the from-node color, scaled by the envelope.
+        const cs = linkSys.baseColorSlots[st.edge];
+        for (let j = 0; j < floatsPerEdge; j += 3) {
+          for (let c = 0; c < 3; c++) {
+            const src = cs[j + c];
+            strikeColors[base + j + c] = (src + (1 - src) * 0.85) * I;
+          }
+        }
+      }
+      strikeBuffer.needsUpdate = true;
+      strikeColorBuffer.needsUpdate = true;
+    };
 
     // Particles: pooled spawn-and-travel dots (SPEC §C) — one spawns every 80ms
     // on a random link connection, travels the straight chord from→to between
@@ -614,6 +753,8 @@ export function createLightningGraph({ container, layout, width, height, onHover
     scene.add(haloMesh);
     scene.add(linkSys.mesh);
     scene.add(selMesh);
+    strikeMesh.renderOrder = 3.5; // above the selected bolts, under particles
+    scene.add(strikeMesh);
     scene.add(partMesh);
 
     // Nodes: ONE THREE.Points — layered gradient orbs per the reference (halo,
@@ -982,6 +1123,7 @@ export function createLightningGraph({ container, layout, width, height, onHover
       suggSys.step(ts);
       if (haloBuffer) haloBuffer.needsUpdate = true; // second view over linkSys.positions
       updateSelOverlay();
+      updateStrikes(t); // thunder: snap → flicker → afterglow
       updateParticles(dt);
 
       // Synchronized breathing (reference: 0.25 + sin(time*3)*0.1, global).
@@ -1046,6 +1188,8 @@ export function createLightningGraph({ container, layout, width, height, onHover
       haloMaterial.dispose();
       selGeometry.dispose();
       selMaterial.dispose();
+      strikeGeometry.dispose();
+      strikeMaterial.dispose();
       partGeometry.dispose();
       partMaterial.dispose();
       gridGeometry.dispose();

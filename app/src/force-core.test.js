@@ -95,6 +95,21 @@ describe("stepForceSim (reference model)", () => {
     const sim = createForceSim([], [], [], { width: 800, height: 600 });
     expect(() => stepForceSim(sim, 0, 16)).not.toThrow();
   });
+
+  it("groups cluster: same-group nodes end nearer each other than cross-group", () => {
+    // Two groups of 3, no edges, scattered start. After settling, mean
+    // intra-group distance must be well under mean inter-group distance.
+    const nodes = mkNodes([[100, 100], [700, 500], [400, 300], [150, 500], [650, 120], [420, 320]]);
+    const groups = [0, 0, 0, 1, 1, 1];
+    const sim = createForceSim(nodes, [], [], { width: 800, height: 600, groups });
+    settleForceSim(sim, 900);
+    const d = (a, b) => Math.hypot(nodes[a].x - nodes[b].x, nodes[a].y - nodes[b].y);
+    const intra = (d(0, 1) + d(0, 2) + d(1, 2) + d(3, 4) + d(3, 5) + d(4, 5)) / 6;
+    let inter = 0;
+    for (const a of [0, 1, 2]) for (const b of [3, 4, 5]) inter += d(a, b);
+    inter /= 9;
+    expect(intra).toBeLessThan(inter * 0.75);
+  });
 });
 
 describe("jagOffsets1D (parametric bolt offsets)", () => {
