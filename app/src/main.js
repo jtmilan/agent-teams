@@ -17,6 +17,7 @@ import { initialChat, chatReduce, classifyInput, formatRoleBadge } from "./bridg
 import { applyDelta, paneDue, queueSignature, POLL_TICK_MS } from "./poll-core.js";
 import { isPaneSettled } from "./bridge-settle.js";
 import { layoutGraph, isEmptyGraph } from "./graph-core.js";
+import { CATEGORY_META } from "./lightning-core.js"; // category palette — SSOT shared with the renderer's orbs
 import { svgIcon } from "./svg-icon-core.js";
 import { diffLineClass, renderUnifiedDiff } from "./diff-view-core.js";
 import { mcpEffectiveCol, displayColToWire, buildCreatePayload, buildUpdatePayload } from "./kanban-core.js";
@@ -2249,12 +2250,16 @@ function syncBoardToggle() {
   rail.insertBefore(strip, queue);
 })();
 
-// ──────────────────── Phase 11 (L6) memory-graph view (read-only) ────────────────
+// ──────────────────── Phase 11 (L6) memory-graph view — Second Brain ─────────────
 //
-// A third "Graph" segment in the Queue/Board toggle strip opens a read-only overlay
-// over #main rendering the memory note-link graph (the `memory_graph` Tauri command
+// A third "Graph" segment in the Queue/Board toggle strip opens an overlay over
+// #main rendering the memory note-link graph (the `memory_graph` Tauri command
 // → core/memory's build_graph projection). Mirrors the Board overlay pattern: built
 // once (lazily), toggled hidden, Queue stays the DEFAULT view (graph is opt-in).
+// No longer read-only: the Second Brain editor (further below) layers create /
+// edit / delete / connect flows over the same projection — every mutation goes
+// through the memory_* Tauri commands and re-pulls the graph, so the canvas is
+// always the store's truth, never an optimistic local copy.
 //
 // The projection is `{ nodes:[{id,title,degree,updated_at}], edges:[{from,to,kind}] }`
 // where edge `kind` is "link" (hard backlink, drawn SOLID) or "suggested" (heuristic,
@@ -2280,11 +2285,39 @@ let _graphRenderGen = 0;
 // Warn ONCE (not per re-render) when the lightning module is missing or broken.
 let _lightningWarned = false;
 
+// ── Second Brain editor state ─────────────────────────────────────────────────
+// The graph is an editor now, not just a viewer: clicking a node opens it in the
+// right-side panel, double-clicking empty canvas creates, and a connect flow links
+// two thoughts. State is module-level (like the board/diff overlays) because the
+// panel element survives inside .graph-stage across renders.
+let brainPanelOpen = false;
+let _brainMode = null; // "create" | "edit" while the panel is open, else null
+let _brainNote = null; // the FULL note (memory_get_note shape) backing EDIT mode — carries body/links
+let _brainConnectMode = false; // armed by "Connect to another thought": the NEXT node click links, not opens
+let _brainDeleteArmed = false; // two-click delete arm (window.confirm is a WKWebView no-op — same as ensureRepoArmed)
+let _brainDeleteTimer = null;
+// id → projection node from the last renderGraph — resolves link ids to titles in
+// the connections list without a per-row fetch. Refreshed on EVERY render.
+let _brainNodesById = new Map();
+// Last known force-sim coordinates ({ [noteId]: {x,y} }), banked by disposeLightning
+// and seeded into the next createLightningGraph — a save/reload keeps the
+// constellation where the user left it instead of re-rolling the layout.
+let _brainPositions = null;
+
 // Tear down the live lightning renderer, if any. Called before every re-render,
 // before the SVG fallback paints, and whenever the overlay hides — the WebGL
 // context must die with the view, never linger behind a detached canvas.
 function disposeLightning() {
   if (!lightningHandle) return;
+  // Bank the sim's live coordinates BEFORE the teardown — nodes move continuously,
+  // so this snapshot (not layoutGraph's fresh roll) is what the next render seeds
+  // from. Guarded: the handle may predate the getPositions contract.
+  try {
+    if (typeof lightningHandle.getPositions === "function") {
+      const pos = lightningHandle.getPositions();
+      if (pos && typeof pos === "object") _brainPositions = pos;
+    }
+  } catch (_) {}
   try { lightningHandle.dispose(); } catch (_) {}
   lightningHandle = null;
   // The hover card belongs to the lightning view — never leave it showing after
@@ -2296,6 +2329,10 @@ const GRAPH_SVG_NS = "http://www.w3.org/2000/svg";
 
 // Build the graph overlay once (absolute over #main; the Queue rail stays visible →
 // Queue remains primary). Lazily created so it costs nothing until first opened.
+// The head is the Second Brain toolbar (brand · live tally · legend · Add Thought ·
+// close); the canvas sits inside .graph-stage so the editor panel can float over it
+// WITHOUT living in #graph-body — every render replaceChildren()s the body, and the
+// panel must survive re-renders with a half-typed note intact.
 function ensureGraphOverlay() {
   let overlay = document.getElementById("graph-overlay");
   if (overlay) return overlay;
@@ -2306,7 +2343,13 @@ function ensureGraphOverlay() {
   head.className = "graph-head";
   const title = document.createElement("span");
   title.className = "graph-title";
-  title.textContent = "Memory graph — notes & links (read-only)";
+  title.textContent = "🧠 Second Brain";
+  // Live "N nodes · M links" tally — renderGraph rewrites it on every render
+  // (including the empty state), so it always mirrors what's on the canvas.
+  const count = document.createElement("span");
+  count.className = "graph-count";
+  count.id = "graph-count";
+  count.textContent = "…";
   // Legend so the solid/dashed distinction is legible without hovering.
   const legend = document.createElement("span");
   legend.className = "graph-legend";
@@ -2323,17 +2366,29 @@ function ensureGraphOverlay() {
   lSugSwatch.setAttribute("aria-hidden", "true");
   lSug.append(lSugSwatch, document.createTextNode("suggested"));
   legend.append(lLink, lSug);
+  // Primary create entry — the empty-canvas double-click is the power-user path;
+  // this button is the discoverable one (and the ONLY one while the store is empty,
+  // since an empty graph renders no canvas to double-click).
+  const add = document.createElement("button");
+  add.className = "graph-add";
+  add.id = "graph-add";
+  add.textContent = "+ Add Thought";
+  add.setAttribute("aria-label", "Add a new thought");
+  add.onclick = () => openBrainPanel("create");
   const close = document.createElement("button");
   close.className = "graph-close";
   close.title = "Back to Queue";
   close.setAttribute("aria-label", "Close graph");
   close.appendChild(svgIcon("i-x"));
   close.onclick = () => closeGraph();
-  head.append(title, legend, close);
+  head.append(title, count, legend, add, close);
+  const stage = document.createElement("div");
+  stage.className = "graph-stage"; // relative box the editor panel floats over
   const body = document.createElement("div");
   body.className = "graph-body";
   body.id = "graph-body";
-  overlay.append(head, body);
+  stage.appendChild(body);
+  overlay.append(head, stage);
   const main = document.getElementById("main");
   if (main) main.appendChild(overlay);
   return overlay;
@@ -2346,8 +2401,9 @@ function openGraph() {
   overlay.classList.remove("hidden");
   graphOpen = true;
   syncGraphToggle();
-  // Land keyboard focus inside the overlay (its only control). Read-only view with
-  // Escape-to-close — no full focus trap needed.
+  // Land keyboard focus inside the overlay. Light dialog semantics — layered
+  // Escape (connect flow → panel → overlay) instead of a full focus trap; the
+  // editor panel moves focus to its title field when it opens.
   const close = overlay.querySelector(".graph-close");
   if (close) close.focus();
   loadGraph();
@@ -2359,6 +2415,10 @@ function closeGraph() {
   if (o) o.classList.add("hidden");
   graphOpen = false;
   disposeLightning(); // every hide path (close button, Queue/Board toggles) lands here
+  // Reset the editor with the overlay (connect mode, delete arm, note ref) so a
+  // reopen starts clean. graphOpen is already false → closeBrainPanel skips its
+  // focus hand-off, and the focusWasInside restore below still wins.
+  if (brainPanelOpen) closeBrainPanel();
   syncGraphToggle();
   // Hand focus back to the Graph segment ONLY when the overlay held it (close button,
   // Escape) — never steal from a Queue/Board segment the user just clicked.
@@ -2382,14 +2442,17 @@ function syncGraphToggle() {
 }
 
 // Pull the projection and (re)render. Tolerant of a missing Tauri API (dev webview)
-// and of the empty-graph result, which is a valid non-error state.
+// and of the empty-graph result, which is a valid non-error state. RETURNS the
+// chain's promise (resolving after renderGraph completes) so mutation flows —
+// save / connect / delete — can sequence "after the re-render lands" work, e.g.
+// re-selecting the edited node's orb via setSelected.
 function loadGraph() {
   const body = document.getElementById("graph-body");
-  if (!body) return;
+  if (!body) return Promise.resolve();
   _graphLoading = true;
   disposeLightning(); // the loading message replaces the canvas — free its context too
   renderGraphMessage(body, "Loading graph…");
-  invoke("memory_graph")
+  return invoke("memory_graph")
     // renderGraph is async (lazy renderer import) — return its promise so an
     // unexpected rejection lands in the catch below, never as an unhandled one.
     .then((g) => { _graphLoading = false; if (graphOpen) return renderGraph(g || { nodes: [], edges: [] }); })
@@ -2421,8 +2484,15 @@ async function renderGraph(graph) {
   // lightning render parked on its await can never clobber a newer empty state.
   const gen = ++_graphRenderGen;
   disposeLightning(); // never re-render over a live WebGL context
+  // Toolbar tally + the id→title map the editor's connections list resolves
+  // against — refreshed on EVERY render (including empty) so neither goes stale.
+  const nodes = Array.isArray(graph.nodes) ? graph.nodes : [];
+  const edges = Array.isArray(graph.edges) ? graph.edges : [];
+  _brainNodesById = new Map(nodes.map((n) => [n.id, n]));
+  const countEl = document.getElementById("graph-count");
+  if (countEl) countEl.textContent = `${nodes.length} node${nodes.length === 1 ? "" : "s"} · ${edges.length} link${edges.length === 1 ? "" : "s"}`;
   if (isEmptyGraph(graph)) {
-    renderGraphMessage(body, "No notes yet — the memory graph is empty.");
+    renderGraphMessage(body, "No thoughts yet — press “+ Add Thought” to plant the first one.");
     return;
   }
 
@@ -2463,7 +2533,17 @@ async function tryRenderLightning(body, layout, width, height, gen) {
   if (!graphOpen || gen !== _graphRenderGen) return true;
   try {
     body.replaceChildren(); // the renderer appends its own canvas + label layer
-    const handle = mod.createLightningGraph({ container: body, layout, width, height, onHover: onGraphNodeHover });
+    const handle = mod.createLightningGraph({
+      container: body, layout, width, height,
+      onHover: onGraphNodeHover,
+      // Second Brain editor wiring: node click → edit panel / empty-space click →
+      // dismiss (or link, in connect mode); empty-canvas double-click → create.
+      onSelect: onGraphNodeSelect,
+      onCreateAt: onGraphCreateAt,
+      // Seed the force sim with the previous run's banked coordinates (see
+      // disposeLightning) so a save/reload keeps the constellation in place.
+      seedPositions: _brainPositions,
+    });
     if (!handle) return false; // renderer declined (e.g. no WebGL context) → SVG
     lightningHandle = handle;
     return true;
@@ -2584,6 +2664,397 @@ function onGraphNodeHover(node, anchor) {
   card.style.top = `${Math.round(y)}px`;
 }
 
+// ──────────────────── Second Brain editor (graph mutations) ─────────────────────
+//
+// Right-side panel over the graph canvas: click a node to edit it, double-click
+// empty canvas (or "+ Add Thought") to create, "Connect to another thought" arms a
+// one-shot click-to-link flow. The panel lives in .graph-stage — NOT #graph-body,
+// which every render replaceChildren()s away — so a half-typed note survives the
+// re-render each mutation triggers. Populated with textContent only — never
+// innerHTML. Save sends title/body/category ONLY; links belong exclusively to the
+// connect/remove flows, so a stale form can never clobber a fresh link write.
+
+// Build the panel once (lazily, like ensureGraphOverlay) and park it hidden.
+function ensureBrainPanel() {
+  let panel = document.getElementById("brain-panel");
+  if (panel) return panel;
+  const overlay = ensureGraphOverlay();
+  const stage = overlay.querySelector(".graph-stage");
+  panel = document.createElement("div");
+  panel.id = "brain-panel";
+  panel.className = "brain-panel hidden";
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-label", "Thought editor");
+
+  const head = document.createElement("div");
+  head.className = "brain-panel-head";
+  const title = document.createElement("span");
+  title.id = "brain-panel-title";
+  title.textContent = "Edit Thought";
+  const close = document.createElement("button");
+  close.className = "brain-panel-close";
+  close.title = "Close editor";
+  close.setAttribute("aria-label", "Close thought editor");
+  close.appendChild(svgIcon("i-x"));
+  close.onclick = () => closeBrainPanel();
+  head.append(title, close);
+
+  const bodyWrap = document.createElement("div");
+  bodyWrap.className = "brain-panel-body";
+
+  const titleLabel = document.createElement("label");
+  titleLabel.className = "brain-label";
+  titleLabel.htmlFor = "brain-title";
+  titleLabel.textContent = "Title";
+  const titleInput = document.createElement("input");
+  titleInput.type = "text";
+  titleInput.id = "brain-title";
+  titleInput.placeholder = "What's the thought?";
+
+  // One option per CATEGORY_META entry (the SSOT shared with the renderer's orb
+  // palette — lightning-core.js) plus a leading "uncategorized" blank. Option text
+  // is data-driven but written via textContent, same as everything else here.
+  const catLabel = document.createElement("label");
+  catLabel.className = "brain-label";
+  catLabel.htmlFor = "brain-category";
+  catLabel.textContent = "Category";
+  const catSel = document.createElement("select");
+  catSel.id = "brain-category";
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "— uncategorized —";
+  catSel.appendChild(none);
+  for (const c of CATEGORY_META) {
+    const opt = document.createElement("option");
+    opt.value = c.key;
+    opt.textContent = `${c.emoji} ${c.label}`;
+    catSel.appendChild(opt);
+  }
+
+  const bodyLabel = document.createElement("label");
+  bodyLabel.className = "brain-label";
+  bodyLabel.htmlFor = "brain-content";
+  bodyLabel.textContent = "Content";
+  const bodyTa = document.createElement("textarea");
+  bodyTa.id = "brain-content";
+  bodyTa.placeholder = "Write the note body…";
+
+  // Connections section — EDIT mode only (a new note has no id to link from yet);
+  // openBrainPanel toggles it via the global .hidden utility.
+  const connWrap = document.createElement("div");
+  connWrap.id = "brain-connections";
+  connWrap.className = "brain-connections";
+  const connLabel = document.createElement("div");
+  connLabel.className = "brain-label";
+  connLabel.textContent = "Connections";
+  const links = document.createElement("div");
+  links.id = "brain-links";
+  const connectBtn = document.createElement("button");
+  connectBtn.id = "brain-connect";
+  connectBtn.className = "brain-connect";
+  connectBtn.textContent = "🔗 Connect to another thought";
+  connectBtn.onclick = () => brainSetConnectMode(!_brainConnectMode);
+  const hint = document.createElement("div");
+  hint.id = "brain-connect-hint";
+  hint.className = "brain-connect-hint hidden";
+  hint.setAttribute("role", "status"); // announce the armed flow to AT, politely
+  hint.textContent = "Click a node in the graph to link it.";
+  connWrap.append(connLabel, links, connectBtn, hint);
+
+  // Inline error line (mirrors #dl-error) — mutation failures land here, in the
+  // panel the user is looking at, not in a toast behind it.
+  const err = document.createElement("div");
+  err.id = "brain-error";
+  err.className = "brain-error";
+  err.setAttribute("role", "alert");
+
+  bodyWrap.append(titleLabel, titleInput, catLabel, catSel, bodyLabel, bodyTa, connWrap, err);
+
+  const foot = document.createElement("div");
+  foot.className = "brain-panel-actions";
+  const del = document.createElement("button");
+  del.id = "brain-delete";
+  del.className = "brain-delete";
+  del.textContent = "Delete";
+  del.setAttribute("aria-label", "Delete this thought");
+  del.onclick = () => brainDelete();
+  const save = document.createElement("button");
+  save.id = "brain-save";
+  save.className = "brain-save";
+  save.textContent = "Save";
+  save.setAttribute("aria-label", "Save thought");
+  save.onclick = () => brainSave();
+  foot.append(del, save);
+
+  panel.append(head, bodyWrap, foot);
+  if (stage) stage.appendChild(panel);
+  return panel;
+}
+
+// Open the panel in "create" (blank fields) or "edit" (populated from the FULL
+// note — memory_get_note's shape, incl. body/links/category). Re-entrant: opening
+// over an already-open panel just repopulates it (clicking node B while editing
+// node A switches to B; unsaved edits to A are dropped, same as empty-space click).
+function openBrainPanel(mode, note) {
+  const panel = ensureBrainPanel();
+  brainSetConnectMode(false);
+  brainDisarmDelete();
+  _brainMode = mode;
+  _brainNote = mode === "edit" && note ? note : null;
+  brainPanelOpen = true;
+  const err = document.getElementById("brain-error");
+  if (err) err.textContent = "";
+  const head = document.getElementById("brain-panel-title");
+  if (head) head.textContent = mode === "edit" ? "Edit Thought" : "New Thought";
+  const titleInput = document.getElementById("brain-title");
+  const catSel = document.getElementById("brain-category");
+  const bodyTa = document.getElementById("brain-content");
+  if (titleInput) titleInput.value = _brainNote ? String(_brainNote.title || "") : "";
+  if (catSel) {
+    // Unknown/legacy category values fall back to "uncategorized" — assigning a
+    // select a value with no matching option silently no-ops (stale selection).
+    const cat = _brainNote && typeof _brainNote.category === "string" ? _brainNote.category : "";
+    catSel.value = CATEGORY_META.some((c) => c.key === cat) ? cat : "";
+  }
+  if (bodyTa) bodyTa.value = _brainNote ? String(_brainNote.body || "") : "";
+  const conn = document.getElementById("brain-connections");
+  if (conn) conn.classList.toggle("hidden", mode !== "edit");
+  const del = document.getElementById("brain-delete");
+  if (del) del.classList.toggle("hidden", mode !== "edit");
+  if (mode === "edit") renderBrainLinks();
+  panel.classList.remove("hidden");
+  if (titleInput) titleInput.focus(); // dialog focus lands on the first field
+}
+
+// Close + fully reset the editor (connect mode, delete arm, note ref). Hands focus
+// back to the toolbar's Add button ONLY while the overlay itself stays open —
+// closeGraph flips graphOpen off before calling here, so an overlay close never
+// has its focus stolen back into a hidden toolbar.
+function closeBrainPanel() {
+  brainSetConnectMode(false);
+  brainDisarmDelete();
+  const panel = document.getElementById("brain-panel");
+  const hadFocus = !!(panel && panel.contains(document.activeElement));
+  if (panel) panel.classList.add("hidden");
+  brainPanelOpen = false;
+  _brainMode = null;
+  _brainNote = null;
+  brainSetSelected(null); // the renderer's selection highlight dies with the panel
+  if (hadFocus && graphOpen) {
+    const add = document.getElementById("graph-add");
+    if (add) add.focus();
+  }
+}
+
+// Best-effort renderer selection sync (the visual ring on the selected orb). The
+// handle is null on the SVG fallback and setSelected is part of the newer renderer
+// contract — guard both, never throw.
+function brainSetSelected(id) {
+  if (lightningHandle && typeof lightningHandle.setSelected === "function") {
+    try { lightningHandle.setSelected(id); } catch (_) {}
+  }
+}
+
+// CONNECT MODE: while armed, the next node click links source→target instead of
+// opening the target; the panel stays on the source note the whole time. Exits on
+// link-add, Escape, panel close, or clicking the (now "Cancel") button again.
+function brainSetConnectMode(on) {
+  _brainConnectMode = !!on;
+  const btn = document.getElementById("brain-connect");
+  const hint = document.getElementById("brain-connect-hint");
+  if (btn) {
+    btn.classList.toggle("active", _brainConnectMode);
+    btn.textContent = _brainConnectMode ? "Cancel connecting" : "🔗 Connect to another thought";
+  }
+  if (hint) hint.classList.toggle("hidden", !_brainConnectMode);
+}
+
+// Rebuild the outbound-links list from the backing note. Titles resolve through
+// the last projection's node map (no per-row fetch); an id missing from the map
+// (e.g. a link to a since-deleted note) falls back to the raw id.
+function renderBrainLinks() {
+  const list = document.getElementById("brain-links");
+  if (!list) return;
+  list.replaceChildren();
+  const links = _brainNote && Array.isArray(_brainNote.links) ? _brainNote.links : [];
+  if (!links.length) {
+    const empty = document.createElement("div");
+    empty.className = "brain-links-empty";
+    empty.textContent = "No connections yet.";
+    list.appendChild(empty);
+    return;
+  }
+  for (const id of links) {
+    const row = document.createElement("div");
+    row.className = "brain-link-row";
+    const t = document.createElement("span");
+    t.className = "brain-link-title";
+    const node = _brainNodesById.get(id);
+    const label = node && node.title ? String(node.title) : String(id);
+    t.textContent = label;
+    t.title = label; // rows ellipsize — the full title survives on hover
+    const rm = document.createElement("button");
+    rm.className = "brain-link-remove";
+    rm.setAttribute("aria-label", `Remove link to ${label}`);
+    rm.appendChild(svgIcon("i-x"));
+    rm.onclick = () => brainRemoveLink(id);
+    row.append(t, rm);
+    list.appendChild(row);
+  }
+}
+
+// Drop ONE outbound link (the row's ✕).
+async function brainRemoveLink(linkId) {
+  if (!_brainNote || !hasTauri()) return;
+  const links = (Array.isArray(_brainNote.links) ? _brainNote.links : []).filter((l) => l !== linkId);
+  await brainWriteLinks(links);
+}
+
+// CONNECT MODE tail: append the clicked target to the source's links. Dedupe +
+// no self-link; a self-click keeps the mode armed (mis-click, pick again), an
+// already-linked target just disarms (the edge already exists).
+async function brainAddLink(targetId) {
+  if (!_brainNote || !hasTauri()) { brainSetConnectMode(false); return; }
+  if (targetId === _brainNote.id) return;
+  const links = Array.isArray(_brainNote.links) ? _brainNote.links.slice() : [];
+  if (links.includes(targetId)) { brainSetConnectMode(false); return; }
+  links.push(targetId);
+  brainSetConnectMode(false);
+  await brainWriteLinks(links);
+}
+
+// Shared links write: persist (links ONLY — title/body/category omitted mean
+// "leave unchanged"), resync the backing note, re-render the list, re-pull the
+// graph so the edge change shows, and re-select the source orb after the render.
+async function brainWriteLinks(links) {
+  const err = document.getElementById("brain-error");
+  if (err) err.textContent = "";
+  const id = _brainNote.id;
+  try {
+    const updated = await invoke("memory_update_note", { id, links });
+    if (updated) _brainNote = updated; else _brainNote.links = links;
+    renderBrainLinks();
+    await loadGraph();
+    brainSetSelected(id);
+  } catch (e) {
+    if (err) err.textContent = "Couldn't update links — " + String(e && e.message ? e.message : e);
+  }
+}
+
+// Save = CREATE (memory_create_note) or EDIT (memory_update_note; title/body/
+// category only — links are the connect/remove flows' job). A create flips the
+// panel into EDIT mode on the fresh note and selects its orb once the re-render
+// lands, so "add → connect" is one continuous flow with no reopen between.
+async function brainSave() {
+  const err = document.getElementById("brain-error");
+  if (err) err.textContent = "";
+  if (!hasTauri()) { if (err) err.textContent = "Tauri API unavailable."; return; }
+  const titleInput = document.getElementById("brain-title");
+  const title = ((titleInput && titleInput.value) || "").trim();
+  if (!title) {
+    if (err) err.textContent = "Give the thought a title first.";
+    if (titleInput) titleInput.focus();
+    return;
+  }
+  const body = document.getElementById("brain-content")?.value || "";
+  // "" (uncategorized) is sent AS-IS on edit — null means "leave unchanged" to
+  // memory_update_note, so the empty string is the only way to CLEAR a category.
+  const catVal = document.getElementById("brain-category")?.value || "";
+  const save = document.getElementById("brain-save");
+  if (save) { save.disabled = true; save.textContent = "Saving…"; }
+  try {
+    if (_brainMode === "create") {
+      const note = await invoke("memory_create_note", { title, body, category: catVal || null, tags: null, links: null });
+      _brainNote = note;
+      _brainMode = "edit";
+      const head = document.getElementById("brain-panel-title");
+      if (head) head.textContent = "Edit Thought";
+      const conn = document.getElementById("brain-connections");
+      if (conn) conn.classList.remove("hidden");
+      const del = document.getElementById("brain-delete");
+      if (del) del.classList.remove("hidden");
+      renderBrainLinks();
+      await loadGraph();
+      if (note && note.id) brainSetSelected(note.id);
+    } else if (_brainNote) {
+      const updated = await invoke("memory_update_note", { id: _brainNote.id, title, body, category: catVal });
+      if (updated) _brainNote = updated;
+      await loadGraph();
+      brainSetSelected(_brainNote.id);
+    }
+  } catch (e) {
+    if (err) err.textContent = "Couldn't save — " + String(e && e.message ? e.message : e);
+  } finally {
+    if (save) { save.disabled = false; save.textContent = "Save"; }
+  }
+}
+
+// Two-click delete arm (window.confirm is a WKWebView no-op — same pattern as
+// ensureRepoArmed / the spawn force path): the first click arms for 6s and
+// relabels the button; a second click inside the window deletes for real.
+function brainDisarmDelete() {
+  _brainDeleteArmed = false;
+  if (_brainDeleteTimer) { clearTimeout(_brainDeleteTimer); _brainDeleteTimer = null; }
+  const btn = document.getElementById("brain-delete");
+  if (btn) { btn.classList.remove("armed"); btn.textContent = "Delete"; }
+}
+
+async function brainDelete() {
+  if (!_brainNote || !hasTauri()) return;
+  const btn = document.getElementById("brain-delete");
+  if (!_brainDeleteArmed) {
+    _brainDeleteArmed = true;
+    if (btn) { btn.classList.add("armed"); btn.textContent = "Click again to delete"; }
+    _brainDeleteTimer = setTimeout(() => brainDisarmDelete(), 6000);
+    return;
+  }
+  const id = _brainNote.id;
+  brainDisarmDelete();
+  const err = document.getElementById("brain-error");
+  try {
+    await invoke("memory_delete_note", { id });
+    closeBrainPanel(); // the note is gone — nothing left to edit
+    await loadGraph();
+  } catch (e) {
+    if (err) err.textContent = "Couldn't delete — " + String(e && e.message ? e.message : e);
+  }
+}
+
+// onSelect callback handed to createLightningGraph: `node` is the LAID node
+// (projection fields + x/y), null = empty-space click. Routing: connect mode
+// consumes node clicks as link targets (empty space never cancels it — Escape
+// does); otherwise a node opens the editor and empty space dismisses it.
+function onGraphNodeSelect(node) {
+  if (_brainConnectMode) {
+    if (!node) return;
+    brainAddLink(node.id);
+    return;
+  }
+  if (!node) { if (brainPanelOpen) closeBrainPanel(); return; }
+  brainOpenNote(node.id);
+}
+
+// Laid nodes carry only the projection fields — fetch the FULL note (body, links,
+// category) before editing. No generation token: last click wins is correct here,
+// and openBrainPanel is re-entrant.
+async function brainOpenNote(id) {
+  if (!hasTauri()) return;
+  try {
+    const note = await invoke("memory_get_note", { id });
+    if (!graphOpen) return; // overlay closed mid-fetch — don't resurrect the panel
+    if (!note) { showToast("That thought no longer exists."); return; }
+    openBrainPanel("edit", note);
+  } catch (e) {
+    showToast("Couldn't load note — " + String(e && e.message ? e.message : e));
+  }
+}
+
+// onCreateAt callback (empty-canvas double-click). The click point is NOT
+// persisted — the force sim owns positions — so it just means "new thought".
+function onGraphCreateAt() {
+  openBrainPanel("create");
+}
+
 // SVG node-link fallback. Edges first (under the nodes), then node dots + labels.
 // Solid for "link", dashed for the "suggested" heuristic.
 function renderGraphSvg(body, laid, width, height) {
@@ -2654,7 +3125,7 @@ function renderGraphSvg(body, laid, width, height) {
   g.id = "view-graph";
   g.className = "view-seg";
   g.textContent = "Graph";
-  g.title = "Memory graph — notes & links (read-only)";
+  g.title = "Second Brain — memory graph (edit, connect, create)";
   g.setAttribute("aria-pressed", "false");
   g.onclick = () => { if (graphOpen) closeGraph(); else openGraph(); };
   seg.appendChild(g);
@@ -7828,7 +8299,11 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape" && boardOpen) {
     closeBoard();
   } else if (e.key === "Escape" && graphOpen) {
-    closeGraph();
+    // Layered dismissal, innermost surface first: an armed connect flow, then the
+    // Second Brain editor panel, then the overlay itself — one Escape per layer.
+    if (_brainConnectMode) brainSetConnectMode(false);
+    else if (brainPanelOpen) closeBrainPanel();
+    else closeGraph();
   } else if (e.key === "Escape" && settingsEl && !settingsEl.classList.contains("hidden")) {
     closeSettings();
   } else if (e.key === "Escape" && !speakEl.classList.contains("hidden")) {

@@ -67,6 +67,9 @@ struct CreateMemoryArgs {
     /// Outbound links, BY NOTE-ID.
     #[serde(default)]
     links: Vec<String>,
+    /// Optional free-form category / cluster label.
+    #[serde(default)]
+    category: Option<String>,
 }
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SearchMemoriesArgs {
@@ -96,6 +99,8 @@ struct UpdateMemoryArgs {
     body: Option<String>,
     tags: Option<Vec<String>>,
     links: Option<Vec<String>>,
+    /// Optional free-form category / cluster label. `null`/omitted = unchanged.
+    category: Option<String>,
 }
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DeleteMemoryArgs {
@@ -156,8 +161,16 @@ impl TeamServer {
         Parameters(a): Parameters<CreateMemoryArgs>,
     ) -> Result<Json<NoteResult>, ErrorData> {
         let dir = self.memory_dir()?;
-        let note = create_note(&dir, a.title, a.body, a.tags, a.links, writer_id())
-            .map_err(|e| ErrorData::invalid_params(format!("create_memory: {e}"), None))?;
+        let note = create_note(
+            &dir,
+            a.title,
+            a.body,
+            a.tags,
+            a.links,
+            a.category,
+            writer_id(),
+        )
+        .map_err(|e| ErrorData::invalid_params(format!("create_memory: {e}"), None))?;
         Ok(Json(NoteResult { note: Some(note) }))
     }
 
@@ -258,6 +271,7 @@ impl TeamServer {
             body: a.body,
             tags: a.tags,
             links: a.links,
+            category: a.category,
         };
         let note = update_note(&dir, &a.id, patch, writer_id())
             .map_err(|e| ErrorData::invalid_params(format!("update_memory: {e}"), None))?;

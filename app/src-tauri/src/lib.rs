@@ -13626,6 +13626,11 @@ pub fn run() {
             list_mcp_tasks,
             // Phase 11-T1: memory graph read command (Tauri side of get_memory_graph).
             memory_graph,
+            // Phase 11-T2: memory graph WRITE commands (in-app graph editor CRUD).
+            memory_create_note,
+            memory_update_note,
+            memory_delete_note,
+            memory_get_note,
             // Phase 14-T2: Tier B true-kanban — operator-owned Task CRUD over core/task.
             create_task_kanban,
             list_tasks_kanban,
@@ -14144,6 +14149,108 @@ fn memory_graph(state: tauri::State<AppState>) -> agent_teams_memory::MemoryGrap
     // Pure projection — degrades gracefully (fewer edges) when the store is large;
     // never fails on a missing or empty dir (list_notes returns [] there).
     build_graph(&list_notes(&dir))
+}
+
+// ───────────── Phase 11-T2: memory graph WRITE commands ────────────────────────
+//
+// Thin Tauri wrappers over `core/memory`'s create/update/delete so the in-app graph
+// editor can mutate the note store that `memory_graph` reads. Dir resolution is
+// IDENTICAL to `memory_graph` (see `memory_notes_dir`) so a note created here shows up
+// in the very next `memory_graph` call and in the MCP sidecar's view. These are
+// UNGATED (no `allow_mutations`): the memory store is off the PTY/agent-state axis, so
+// it carries the same ungated posture as the MCP memory tools (core/memory still
+// enforces its own C1 id-containment + C6 write caps). No pane id is available in the
+// app command context (unlike the MCP sidecar's `$AGENT_TEAMS_PANE_ID`), so `writer`
+// is `None` — operator-driven edits are not pane-attributed.
+
+/// Resolve the per-repo notes dir the way `memory_graph` does: `memory_root(state_root)`
+/// → `<state_root>/../<name>-memory`, then `repo_dir(root, key)` where `key` is the
+/// `AGENT_TEAMS_MEMORY_REPO_KEY` override else FNV-1a of the launch cwd. `Err` only when
+/// state_root has no parent (shouldn't happen in production).
+fn memory_notes_dir(state_root: &std::path::Path) -> Result<PathBuf, String> {
+    use agent_teams_memory::{memory_root, repo_dir, repo_key_for};
+    let root = memory_root(state_root).ok_or_else(|| {
+        "no parent for the state dir — cannot resolve the memory root".to_string()
+    })?;
+    let key = std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        repo_key_for(&cwd)
+    });
+    Ok(repo_dir(&root, &key))
+}
+
+/// Create a note from the in-app graph editor. `tags`/`links` default to empty.
+/// Returns the stored note (server-minted id + timestamps). Errors (cap breach / io)
+/// surface as a `String` for the frontend, matching the crate's command style.
+#[tauri::command(async)]
+fn memory_create_note(
+    state: tauri::State<AppState>,
+    title: String,
+    body: String,
+    category: Option<String>,
+    tags: Option<Vec<String>>,
+    links: Option<Vec<String>>,
+) -> Result<agent_teams_memory::Note, String> {
+    use agent_teams_memory::create_note;
+    let dir = memory_notes_dir(state.state_root.as_path())?;
+    create_note(
+        &dir,
+        title,
+        body,
+        tags.unwrap_or_default(),
+        links.unwrap_or_default(),
+        category,
+        None, // no pane id in the app context — operator edits are not pane-attributed
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Patch a note from the in-app graph editor. Every field is optional; `None` leaves
+/// that field unchanged (LWW atomic write in the crate). Returns the updated note, or
+/// `None` if the id is unknown.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+fn memory_update_note(
+    state: tauri::State<AppState>,
+    id: String,
+    title: Option<String>,
+    body: Option<String>,
+    category: Option<String>,
+    tags: Option<Vec<String>>,
+    links: Option<Vec<String>>,
+) -> Result<Option<agent_teams_memory::Note>, String> {
+    use agent_teams_memory::{update_note, NotePatch};
+    let dir = memory_notes_dir(state.state_root.as_path())?;
+    let patch = NotePatch {
+        title,
+        body,
+        tags,
+        links,
+        category,
+    };
+    update_note(&dir, &id, patch, None).map_err(|e| e.to_string())
+}
+
+/// Delete a note by id from the in-app graph editor. Returns `true` if it existed,
+/// `false` otherwise (also `false` for a malformed/traversal id — the crate contains it).
+#[tauri::command(async)]
+fn memory_delete_note(state: tauri::State<AppState>, id: String) -> Result<bool, String> {
+    use agent_teams_memory::delete_note;
+    let dir = memory_notes_dir(state.state_root.as_path())?;
+    delete_note(&dir, &id).map_err(|e| e.to_string())
+}
+
+/// Fetch ONE full note (body included) for the graph editor's edit panel — the
+/// `memory_graph` projection carries only a snippet. `None` for an unknown or
+/// malformed id (the crate's `get_note` contains traversal ids the same way).
+#[tauri::command(async)]
+fn memory_get_note(
+    state: tauri::State<AppState>,
+    id: String,
+) -> Result<Option<agent_teams_memory::Note>, String> {
+    use agent_teams_memory::get_note;
+    let dir = memory_notes_dir(state.state_root.as_path())?;
+    Ok(get_note(&dir, &id))
 }
 
 /// Numeric sort key for [`Column`] — Backlog(0) → Doing(1) → Review(2) → Done(3).

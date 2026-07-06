@@ -97,6 +97,12 @@ pub struct Note {
     /// update). `None` on legacy notes / when no writer was passed.
     #[serde(default)]
     pub last_writer: Option<String>,
+    /// Optional free-form category for the in-app graph editor (e.g. a cluster /
+    /// lane label). `None` on legacy notes / when unset. Additive
+    /// (`#[serde(default)]`) — legacy JSON without this field deserializes to
+    /// `None`, and `build_graph` passes it through as [`GraphNode::category`].
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 /// A partial update for [`update_note`]. `None` fields are left unchanged.
@@ -106,6 +112,7 @@ pub struct NotePatch {
     pub body: Option<String>,
     pub tags: Option<Vec<String>>,
     pub links: Option<Vec<String>>,
+    pub category: Option<String>,
 }
 
 /// A `suggest_connections` candidate + why it scored.
@@ -340,6 +347,7 @@ pub fn create_note(
     body: String,
     tags: Vec<String>,
     links: Vec<String>,
+    category: Option<String>,
     writer: Option<String>,
 ) -> io::Result<Note> {
     validate_write(&title, &body, &tags, &links)?;
@@ -360,6 +368,10 @@ pub fn create_note(
         updated_at: now,
         origin: writer.clone(),
         last_writer: writer,
+        // Blank/whitespace category normalizes to None — "" is the tool layer's
+        // "uncategorized" sentinel (an Option can't distinguish "clear" from
+        // "leave unchanged" on the update path, so the empty string carries it).
+        category: category.filter(|c| !c.trim().is_empty()),
     };
     write_note_atomic(dir, &note)?;
     Ok(note)
@@ -432,6 +444,12 @@ pub fn update_note(
     }
     if let Some(l) = patch.links {
         note.links = l;
+    }
+    if let Some(c) = patch.category {
+        // "" (or whitespace) CLEARS the category — the patch Option already means
+        // "leave unchanged" when None, so the empty string is the clear sentinel
+        // (the graph editor's "— uncategorized —" choice).
+        note.category = if c.trim().is_empty() { None } else { Some(c) };
     }
     // Validate the (possibly patched) fields against the C6 caps before writing.
     validate_write(&note.title, &note.body, &note.tags, &note.links)?;
@@ -593,6 +611,10 @@ pub struct GraphNode {
     /// Provenance passthrough: [`Note::origin`] (pane id that CREATED the note).
     #[serde(default)]
     pub origin: Option<String>,
+    /// Passthrough of [`Note::category`] — the optional graph-editor category
+    /// label (hover-card detail / cluster hint). Additive (`#[serde(default)]`).
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 /// One graph edge. `kind` is `"link"` (hard, author-made, directed) or
@@ -712,6 +734,7 @@ pub fn build_graph(notes: &[Note]) -> MemoryGraph {
             tags: n.tags.clone(),
             snippet: snippet_of(&n.body),
             origin: n.origin.clone(),
+            category: n.category.clone(),
         })
         .collect();
 
@@ -767,6 +790,7 @@ mod tests {
             vec!["arch".into()],
             vec![],
             None,
+            None,
         )
         .unwrap();
         let got = get_note(&dir, &n.id).unwrap();
@@ -778,7 +802,7 @@ mod tests {
     fn survives_state_root_wipe() {
         let s = Scratch::new("wipe");
         let (sr, dir) = dir_for(&s);
-        let n = create_note(&dir, "t".into(), "b".into(), vec![], vec![], None).unwrap();
+        let n = create_note(&dir, "t".into(), "b".into(), vec![], vec![], None, None).unwrap();
         // The D7 startup wipe nukes state_root...
         std::fs::remove_dir_all(&sr).unwrap();
         // ...but the memory sibling and the note survive.
@@ -790,8 +814,8 @@ mod tests {
     fn per_note_files_no_shared_jsonl() {
         let s = Scratch::new("pernote");
         let (_sr, dir) = dir_for(&s);
-        let a = create_note(&dir, "a".into(), "x".into(), vec![], vec![], None).unwrap();
-        let b = create_note(&dir, "b".into(), "y".into(), vec![], vec![], None).unwrap();
+        let a = create_note(&dir, "a".into(), "x".into(), vec![], vec![], None, None).unwrap();
+        let b = create_note(&dir, "b".into(), "y".into(), vec![], vec![], None, None).unwrap();
         // Each note is its own file; no single JSONL holds both.
         assert!(dir.join(format!("{}.json", a.id)).is_file());
         assert!(dir.join(format!("{}.json", b.id)).is_file());
@@ -806,7 +830,16 @@ mod tests {
     fn interrupted_write_temp_is_skipped_prior_intact() {
         let s = Scratch::new("interrupt");
         let (_sr, dir) = dir_for(&s);
-        let n = create_note(&dir, "good".into(), "body".into(), vec![], vec![], None).unwrap();
+        let n = create_note(
+            &dir,
+            "good".into(),
+            "body".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
         // Simulate an interrupted write: a temp file present, rename never done.
         std::fs::write(
             dir.join(format!(".{}.json.tmp.{}.999", n.id, std::process::id())),
@@ -823,8 +856,8 @@ mod tests {
     fn distinct_notes_both_survive() {
         let s = Scratch::new("distinct");
         let (_sr, dir) = dir_for(&s);
-        let a = create_note(&dir, "a".into(), "1".into(), vec![], vec![], None).unwrap();
-        let b = create_note(&dir, "b".into(), "2".into(), vec![], vec![], None).unwrap();
+        let a = create_note(&dir, "a".into(), "1".into(), vec![], vec![], None, None).unwrap();
+        let b = create_note(&dir, "b".into(), "2".into(), vec![], vec![], None, None).unwrap();
         assert!(get_note(&dir, &a.id).is_some());
         assert!(get_note(&dir, &b.id).is_some());
     }
@@ -833,7 +866,16 @@ mod tests {
     fn same_note_last_writer_wins_whole() {
         let s = Scratch::new("lww");
         let (_sr, dir) = dir_for(&s);
-        let n = create_note(&dir, "v1".into(), "first".into(), vec![], vec![], None).unwrap();
+        let n = create_note(
+            &dir,
+            "v1".into(),
+            "first".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
         // Two writers of the SAME id: the later rename wins WHOLESALE (not merged).
         let mut a = n.clone();
         a.body = "writer-A".into();
@@ -864,13 +906,23 @@ mod tests {
     fn backlinks_derived_links_by_id_stable_across_retitle() {
         let s = Scratch::new("backlinks");
         let (_sr, dir) = dir_for(&s);
-        let b = create_note(&dir, "B".into(), "target".into(), vec![], vec![], None).unwrap();
+        let b = create_note(
+            &dir,
+            "B".into(),
+            "target".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
         let a = create_note(
             &dir,
             "A".into(),
             "links to B".into(),
             vec![],
             vec![b.id.clone()],
+            None,
             None,
         )
         .unwrap();
@@ -907,6 +959,7 @@ mod tests {
             vec!["arch".into(), "tauri".into()],
             vec![],
             None,
+            None,
         )
         .unwrap();
         let near = create_note(
@@ -916,6 +969,7 @@ mod tests {
             vec!["arch".into()],
             vec![],
             None,
+            None,
         )
         .unwrap();
         let _far = create_note(
@@ -924,6 +978,7 @@ mod tests {
             "tacos".into(),
             vec!["food".into()],
             vec![],
+            None,
             None,
         )
         .unwrap();
@@ -947,6 +1002,7 @@ mod tests {
             vec!["arch".into()],
             vec![],
             None,
+            None,
         )
         .unwrap();
         // A links to B (hard edge) and shares tag+terms with C (soft edge candidate).
@@ -956,6 +1012,7 @@ mod tests {
             "rust pty file watch".into(),
             vec!["arch".into()],
             vec![b.id.clone()],
+            None,
             Some("ws-graph".into()),
         )
         .unwrap();
@@ -988,7 +1045,8 @@ mod tests {
         let s = Scratch::new("graph2");
         let (_sr, dir) = dir_for(&s);
         // Self-link + dangling link → no hard edges.
-        let only = create_note(&dir, "solo".into(), "x".into(), vec![], vec![], None).unwrap();
+        let only =
+            create_note(&dir, "solo".into(), "x".into(), vec![], vec![], None, None).unwrap();
         update_note(
             &dir,
             &only.id,
@@ -1072,6 +1130,7 @@ mod tests {
                         vec![],
                         vec![],
                         None,
+                        None,
                     )
                     .unwrap()
                     .id
@@ -1093,7 +1152,8 @@ mod tests {
         use std::sync::Arc;
         let s = Scratch::new("conc-same");
         let (_sr, dir) = dir_for(&s);
-        let base = create_note(&dir, "base".into(), "v0".into(), vec![], vec![], None).unwrap();
+        let base =
+            create_note(&dir, "base".into(), "v0".into(), vec![], vec![], None, None).unwrap();
         let dir = Arc::new(dir);
         let id = Arc::new(base.id.clone());
         let handles: Vec<_> = (0..16)
@@ -1200,7 +1260,7 @@ mod tests {
         let s = Scratch::new("oversize-body");
         let (_sr, dir) = dir_for(&s);
         let big = "x".repeat(MAX_BODY_BYTES + 1);
-        let err = create_note(&dir, "t".into(), big, vec![], vec![], None).unwrap_err();
+        let err = create_note(&dir, "t".into(), big, vec![], vec![], None, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         // NO note was written.
         assert_eq!(list_notes(&dir).len(), 0);
@@ -1211,7 +1271,7 @@ mod tests {
         let s = Scratch::new("oversize-title");
         let (_sr, dir) = dir_for(&s);
         let big_title = "t".repeat(MAX_TITLE_BYTES + 1);
-        let err = create_note(&dir, big_title, "b".into(), vec![], vec![], None).unwrap_err();
+        let err = create_note(&dir, big_title, "b".into(), vec![], vec![], None, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(list_notes(&dir).len(), 0);
     }
@@ -1222,14 +1282,14 @@ mod tests {
         let (_sr, dir) = dir_for(&s);
         let tags: Vec<String> = (0..MAX_TAGS + 1).map(|i| format!("t{i}")).collect();
         assert_eq!(
-            create_note(&dir, "t".into(), "b".into(), tags, vec![], None)
+            create_note(&dir, "t".into(), "b".into(), tags, vec![], None, None)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
         );
         let links: Vec<String> = (0..MAX_LINKS + 1).map(|i| format!("mem_{i}")).collect();
         assert_eq!(
-            create_note(&dir, "t".into(), "b".into(), vec![], links, None)
+            create_note(&dir, "t".into(), "b".into(), vec![], links, None, None)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
@@ -1245,16 +1305,32 @@ mod tests {
         let (_sr, dir) = dir_for(&s);
         let big_tag = "t".repeat(MAX_TAG_BYTES + 1);
         assert_eq!(
-            create_note(&dir, "t".into(), "b".into(), vec![big_tag], vec![], None)
-                .unwrap_err()
-                .kind(),
+            create_note(
+                &dir,
+                "t".into(),
+                "b".into(),
+                vec![big_tag],
+                vec![],
+                None,
+                None
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidInput
         );
         let big_link = "x".repeat(MAX_LINK_BYTES + 1);
         assert_eq!(
-            create_note(&dir, "t".into(), "b".into(), vec![], vec![big_link], None)
-                .unwrap_err()
-                .kind(),
+            create_note(
+                &dir,
+                "t".into(),
+                "b".into(),
+                vec![],
+                vec![big_link],
+                None,
+                None
+            )
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidInput
         );
         assert_eq!(list_notes(&dir).len(), 0);
@@ -1264,7 +1340,7 @@ mod tests {
     fn update_enforces_caps_on_patched_body() {
         let s = Scratch::new("update-cap");
         let (_sr, dir) = dir_for(&s);
-        let n = create_note(&dir, "t".into(), "small".into(), vec![], vec![], None).unwrap();
+        let n = create_note(&dir, "t".into(), "small".into(), vec![], vec![], None, None).unwrap();
         let big = "x".repeat(MAX_BODY_BYTES + 1);
         let err = update_note(
             &dir,
@@ -1292,6 +1368,7 @@ mod tests {
             "b".into(),
             vec![],
             vec![],
+            None,
             Some("ws-7".into()),
         )
         .unwrap();
@@ -1339,6 +1416,146 @@ mod tests {
         assert_eq!(got.title, "old");
     }
 
+    // ── category field (in-app graph editor) ──────────────────────────────────
+
+    #[test]
+    fn create_with_category_round_trips() {
+        let s = Scratch::new("cat-create");
+        let (_sr, dir) = dir_for(&s);
+        let n = create_note(
+            &dir,
+            "t".into(),
+            "b".into(),
+            vec![],
+            vec![],
+            Some("decisions".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(n.category.as_deref(), Some("decisions"));
+        // Survives a disk round-trip (serde persists the field).
+        let got = get_note(&dir, &n.id).expect("note exists");
+        assert_eq!(got.category.as_deref(), Some("decisions"));
+    }
+
+    #[test]
+    fn update_changes_category() {
+        let s = Scratch::new("cat-update");
+        let (_sr, dir) = dir_for(&s);
+        let n = create_note(&dir, "t".into(), "b".into(), vec![], vec![], None, None).unwrap();
+        assert_eq!(n.category, None);
+        let upd = update_note(
+            &dir,
+            &n.id,
+            NotePatch {
+                category: Some("arch".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(upd.category.as_deref(), Some("arch"));
+        assert_eq!(
+            get_note(&dir, &n.id).unwrap().category.as_deref(),
+            Some("arch")
+        );
+        // A patch with category: None leaves the existing category untouched
+        // (None means "no change", mirroring the other patch fields).
+        let upd2 = update_note(
+            &dir,
+            &n.id,
+            NotePatch {
+                title: Some("t2".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            upd2.category.as_deref(),
+            Some("arch"),
+            "None patch preserves"
+        );
+        // "" is the CLEAR sentinel (the editor's "— uncategorized —"): a patch
+        // Option can't say both "leave unchanged" (None) and "unset", so the
+        // empty string carries the unset. Whitespace normalizes the same way.
+        let upd3 = update_note(
+            &dir,
+            &n.id,
+            NotePatch {
+                category: Some("".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(upd3.category, None, "empty string clears");
+        assert_eq!(get_note(&dir, &n.id).unwrap().category, None);
+    }
+
+    #[test]
+    fn create_normalizes_blank_category_to_none() {
+        let s = Scratch::new("cat-blank");
+        let (_sr, dir) = dir_for(&s);
+        let n = create_note(
+            &dir,
+            "t".into(),
+            "b".into(),
+            vec![],
+            vec![],
+            Some("   ".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(n.category, None, "whitespace category never persists");
+    }
+
+    #[test]
+    fn build_graph_exposes_category() {
+        let s = Scratch::new("cat-graph");
+        let (_sr, dir) = dir_for(&s);
+        let n = create_note(
+            &dir,
+            "t".into(),
+            "b".into(),
+            vec![],
+            vec![],
+            Some("cluster-1".into()),
+            None,
+        )
+        .unwrap();
+        let g = build_graph(&list_notes(&dir));
+        let node = g
+            .nodes
+            .iter()
+            .find(|nd| nd.id == n.id)
+            .expect("node present");
+        assert_eq!(node.category.as_deref(), Some("cluster-1"));
+    }
+
+    #[test]
+    fn legacy_json_without_category_deserializes_to_none() {
+        let s = Scratch::new("cat-migration");
+        let (_sr, dir) = dir_for(&s);
+        // A note JSON written BEFORE the category field existed (no `category` key)
+        // must parse → None (the #[serde(default)] migration contract).
+        let id = "mem_1_2_3";
+        let legacy = format!(
+            r#"{{"id":"{id}","title":"old","body":"b","tags":[],"links":[],"created_at":1,"updated_at":1}}"#
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(note_path(&dir, id), legacy.as_bytes()).unwrap();
+        let got = get_note(&dir, id).expect("legacy note parses");
+        assert_eq!(got.category, None);
+        // And build_graph passes the None straight through.
+        let g = build_graph(&list_notes(&dir));
+        let node = g.nodes.iter().find(|nd| nd.id == id).expect("node present");
+        assert_eq!(node.category, None);
+    }
+
     #[test]
     #[allow(clippy::assertions_on_constants)] // the const bound IS the assertion target
     fn build_graph_bound_skips_suggested_keeps_hard_links() {
@@ -1378,7 +1595,7 @@ mod tests {
         let s = Scratch::new("bound-body");
         let (_sr, dir) = dir_for(&s);
         let exact = "x".repeat(MAX_BODY_BYTES); // EXACTLY the cap, not +1
-        let n = create_note(&dir, "t".into(), exact.clone(), vec![], vec![], None)
+        let n = create_note(&dir, "t".into(), exact.clone(), vec![], vec![], None, None)
             .expect("a body of exactly MAX_BODY_BYTES must be accepted");
         assert_eq!(n.body.len(), MAX_BODY_BYTES);
         assert_eq!(get_note(&dir, &n.id).unwrap().body.len(), MAX_BODY_BYTES);
@@ -1389,7 +1606,7 @@ mod tests {
         let s = Scratch::new("bound-title");
         let (_sr, dir) = dir_for(&s);
         let exact = "t".repeat(MAX_TITLE_BYTES);
-        let n = create_note(&dir, exact, "b".into(), vec![], vec![], None)
+        let n = create_note(&dir, exact, "b".into(), vec![], vec![], None, None)
             .expect("a title of exactly MAX_TITLE_BYTES must be accepted");
         assert_eq!(n.title.len(), MAX_TITLE_BYTES);
     }
@@ -1400,8 +1617,16 @@ mod tests {
         let (_sr, dir) = dir_for(&s);
         let tag = "t".repeat(MAX_TAG_BYTES); // exactly at the per-element byte cap
         let link = "l".repeat(MAX_LINK_BYTES);
-        let n = create_note(&dir, "t".into(), "b".into(), vec![tag], vec![link], None)
-            .expect("a tag/link of exactly its byte cap must be accepted");
+        let n = create_note(
+            &dir,
+            "t".into(),
+            "b".into(),
+            vec![tag],
+            vec![link],
+            None,
+            None,
+        )
+        .expect("a tag/link of exactly its byte cap must be accepted");
         assert_eq!(n.tags[0].len(), MAX_TAG_BYTES);
         assert_eq!(n.links[0].len(), MAX_LINK_BYTES);
     }
@@ -1414,7 +1639,7 @@ mod tests {
         // this proves the boundary count itself is legal — off-by-one guard).
         let tags: Vec<String> = (0..MAX_TAGS).map(|i| format!("t{i}")).collect();
         let links: Vec<String> = (0..MAX_LINKS).map(|i| format!("mem_{i}")).collect();
-        let n = create_note(&dir, "t".into(), "b".into(), tags, links, None)
+        let n = create_note(&dir, "t".into(), "b".into(), tags, links, None, None)
             .expect("exactly MAX_TAGS tags and MAX_LINKS links must be accepted");
         assert_eq!(n.tags.len(), MAX_TAGS);
         assert_eq!(n.links.len(), MAX_LINKS);
@@ -1426,7 +1651,7 @@ mod tests {
         // this is the boundary-accept side on the UPDATE path (same `validate_write`).
         let s = Scratch::new("bound-update");
         let (_sr, dir) = dir_for(&s);
-        let n = create_note(&dir, "t".into(), "small".into(), vec![], vec![], None).unwrap();
+        let n = create_note(&dir, "t".into(), "small".into(), vec![], vec![], None, None).unwrap();
         let exact = "x".repeat(MAX_BODY_BYTES);
         let upd = update_note(
             &dir,
@@ -1594,8 +1819,8 @@ mod tests {
     fn count_notes_skips_temps_and_non_json() {
         let s = Scratch::new("count-skip");
         let (_sr, dir) = dir_for(&s);
-        let a = create_note(&dir, "a".into(), "x".into(), vec![], vec![], None).unwrap();
-        let _b = create_note(&dir, "b".into(), "y".into(), vec![], vec![], None).unwrap();
+        let a = create_note(&dir, "a".into(), "x".into(), vec![], vec![], None, None).unwrap();
+        let _b = create_note(&dir, "b".into(), "y".into(), vec![], vec![], None, None).unwrap();
         // Litter the dir: an interrupted write temp, a dotfile, and a non-json file.
         std::fs::write(
             dir.join(format!(".{}.json.tmp.{}.7", a.id, std::process::id())),
