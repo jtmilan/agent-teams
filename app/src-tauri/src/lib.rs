@@ -558,6 +558,39 @@ fn update_available(self_mtime: u64, target_mtime: u64) -> bool {
     target_mtime > self_mtime.saturating_add(UPDATE_SKEW_SECS)
 }
 
+/// The install path `apply_update` knows how to replace. The updater is only
+/// eligible when the RUNNING app is exactly this install — the "Agent Teams Dev"
+/// sandbox (own bundle id, installed exclusively by scripts/install-app.sh
+/// --testing, which relaunches it itself) and bare target/ runs must never see
+/// the card: apply_update would ditto over PROD from inside the wrong app.
+const UPDATE_DEST: &str = "/Applications/Agent Teams.app";
+
+/// This build's flavor, baked at compile time. install-app.sh stamps the same
+/// string into every bundle it builds (Contents/Resources/at-flavor), so the
+/// updater can refuse to offer a delegate-live build to a default install (and
+/// vice versa) when both flavors share the one target/ build slot.
+const SELF_FLAVOR: &str = if cfg!(feature = "delegate-live") {
+    "delegate-live"
+} else {
+    "default"
+};
+
+/// Read a bundle's flavor marker. Missing/unreadable → "default" (bundles
+/// predating the marker were all default builds).
+fn bundle_flavor(bundle: &std::path::Path) -> String {
+    match std::fs::read_to_string(bundle.join("Contents/Resources/at-flavor")) {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => "default".to_string(),
+    }
+}
+
+/// Pure eligibility gate in front of BOTH the announce tick and apply_update:
+/// only the replaceable install, only a same-flavor target. Keeps the two call
+/// sites from drifting apart.
+fn update_eligible(exe: &std::path::Path, target_flavor: &str) -> bool {
+    exe.starts_with(UPDATE_DEST) && target_flavor == SELF_FLAVOR
+}
+
 /// Pointer file naming the dev **target bundle** to update from — a sibling of
 /// state_root (survives the startup wipe). Written by scripts/install-app.sh.
 /// Absent on a real install → the updater stays completely silent.
@@ -5879,7 +5912,20 @@ fn tray_icon_image() -> tauri::image::Image<'static> {
 #[tauri::command]
 fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
     let src = read_dev_source().ok_or_else(|| "no dev build available to apply".to_string())?;
-    let dest = "/Applications/Agent Teams.app";
+    // Same eligibility gate as the announce tick: refuse from any install this
+    // helper cannot correctly replace (the Dev sandbox — install-app.sh --testing
+    // owns its updates) and refuse a cross-flavor target (a delegate-live bundle
+    // must never be dittoed over the default install, or vice versa).
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    if !update_eligible(&exe, &bundle_flavor(&src)) {
+        return Err(
+            "update refused: this install is not the /Applications 'Agent Teams' copy, \
+             or the built bundle is a different flavor (dev sandbox updates via \
+             scripts/install-app.sh --testing)"
+                .to_string(),
+        );
+    }
+    let dest = UPDATE_DEST;
     let pid = std::process::id();
     // single-quote the paths (handles spaces); dev paths won't contain quotes.
     // Re-sign with the STABLE self-signed identity "Agent Teams Dev" when present
@@ -13665,7 +13711,14 @@ pub fn run() {
                     // + one OS notification. Never auto-applies; the user
                     // clicks "Update Now" → the `apply_update` command.
                     if let (Some(sm), Some(bundle)) = (self_mtime, read_dev_source()) {
-                        if let Some(tm) = bundle_binary_mtime(&bundle) {
+                        // Eligibility first: only the replaceable /Applications
+                        // install, only a same-flavor target. The Dev sandbox and
+                        // cross-flavor builds in the shared target/ slot must never
+                        // raise the card (apply_update dittos over PROD).
+                        let eligible = std::env::current_exe()
+                            .map(|exe| update_eligible(&exe, &bundle_flavor(&bundle)))
+                            .unwrap_or(false);
+                        if let (true, Some(tm)) = (eligible, bundle_binary_mtime(&bundle)) {
                             if update_available(sm, tm) && announced != Some(tm) {
                                 announced = Some(tm);
                                 let ver = bundle_version(&bundle).unwrap_or_else(|| "new".into());
@@ -15565,6 +15618,42 @@ mod updater_tests {
         assert!(update_available(1_000, 1_000 + UPDATE_SKEW_SECS + 1));
         // older target → never
         assert!(!update_available(2_000, 1_500));
+    }
+
+    #[test]
+    fn update_eligible_requires_prod_install_and_matching_flavor() {
+        use std::path::Path;
+        let prod_exe = Path::new("/Applications/Agent Teams.app/Contents/MacOS/app");
+        let dev_exe = Path::new("/Applications/Agent Teams Dev.app/Contents/MacOS/app");
+        let bare_exe = Path::new("/Users/x/repo/app/src-tauri/target/release/app");
+        // Only the replaceable install, only a same-flavor target.
+        assert!(update_eligible(prod_exe, SELF_FLAVOR));
+        // The Dev sandbox must NEVER see the card (apply_update dittos over PROD;
+        // its own updates come from install-app.sh --testing). This is the
+        // "Update Available after every prod rebuild" bug.
+        assert!(!update_eligible(dev_exe, SELF_FLAVOR));
+        // Bare target/ runs are not an install the helper can replace.
+        assert!(!update_eligible(bare_exe, SELF_FLAVOR));
+        // Cross-flavor target in the shared build slot → refuse.
+        let other = if SELF_FLAVOR == "default" { "delegate-live" } else { "default" };
+        assert!(!update_eligible(prod_exe, other));
+    }
+
+    #[test]
+    fn bundle_flavor_reads_marker_and_defaults() {
+        let base = std::env::temp_dir().join(format!("at-flavor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let res = base.join("Contents/Resources");
+        std::fs::create_dir_all(&res).unwrap();
+        // No marker (pre-marker bundles were all default builds) → "default".
+        assert_eq!(bundle_flavor(&base), "default");
+        // Marker present → trimmed contents.
+        std::fs::write(res.join("at-flavor"), "delegate-live\n").unwrap();
+        assert_eq!(bundle_flavor(&base), "delegate-live");
+        // Empty/whitespace marker → "default" (never an empty flavor string).
+        std::fs::write(res.join("at-flavor"), "  \n").unwrap();
+        assert_eq!(bundle_flavor(&base), "default");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

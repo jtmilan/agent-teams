@@ -76,11 +76,18 @@ if [[ "$DO_BUILD" == "1" ]]; then
   bash "$REPO/scripts/fetch-whisper-model.sh"
   if [[ "$LIVE" == "1" ]]; then
     echo "==> building WITH delegate-live (bun tauri build -f delegate-live)…"
-    ( cd "$REPO/app" && bun tauri build -f delegate-live )
+    ( cd "$REPO/app" && bun tauri build -f delegate-live --bundles app )
   else
     echo "==> building (bun tauri build)…"
-    ( cd "$REPO/app" && bun tauri build )
+    ( cd "$REPO/app" && bun tauri build --bundles app )
   fi
+  # Flavor marker (read by the in-app D34 updater): both flavors share this ONE
+  # build-output slot, so the updater must be able to tell what's sitting in it —
+  # a delegate-live bundle must never be offered to / dittoed over the default
+  # install, or vice versa. Stamped into $SRC so the ditto below carries it into
+  # /Applications and `codesign --deep` covers it.
+  mkdir -p "$SRC/Contents/Resources"
+  if [[ "$LIVE" == "1" ]]; then echo "delegate-live" > "$SRC/Contents/Resources/at-flavor"; else echo "default" > "$SRC/Contents/Resources/at-flavor"; fi
 fi
 
 if [[ ! -d "$SRC" ]]; then
