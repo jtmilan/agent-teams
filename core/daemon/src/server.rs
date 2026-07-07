@@ -334,7 +334,7 @@ impl<V: PaneWrite + PaneStream + SpawnRouteCap> ConnRouter for SupRouter<V> {
             }
         });
         let (buf, subs) = match handles {
-            Some(Some(h)) => h,           // present + alive
+            Some(Some(h)) => h,                                 // present + alive
             Some(None) | None => return AttachResult::PaneDied, // present-but-dead, or absent
         };
         // Map lock released. ATOMIC snapshot+register under buffer→subscriber (§4): the
@@ -350,7 +350,9 @@ impl<V: PaneWrite + PaneStream + SpawnRouteCap> ConnRouter for SupRouter<V> {
     }
 
     fn pane_alive(&self, id: &str) -> bool {
-        self.sups.with_mut(id, |sup| sup.is_alive()).unwrap_or(false)
+        self.sups
+            .with_mut(id, |sup| sup.is_alive())
+            .unwrap_or(false)
     }
 }
 
@@ -414,7 +416,11 @@ fn handle_conn<R: ConnRouter>(mut stream: UnixStream, state_root: &Path, router:
 
     loop {
         let streaming = !active.is_empty();
-        let read_to = if streaming { STREAM_POLL_INTERVAL } else { FAST_OP_TIMEOUT };
+        let read_to = if streaming {
+            STREAM_POLL_INTERVAL
+        } else {
+            FAST_OP_TIMEOUT
+        };
         let _ = read_stream.set_read_timeout(Some(read_to));
 
         match read_available(&mut read_stream, &mut pending) {
@@ -439,13 +445,7 @@ fn handle_conn<R: ConnRouter>(mut stream: UnixStream, state_root: &Path, router:
             ReadOutcome::Lines(lines) => {
                 for line in lines {
                     last_activity = Instant::now();
-                    if !handle_request_line(
-                        &line,
-                        &router,
-                        state_root,
-                        &mut stream,
-                        &mut active,
-                    ) {
+                    if !handle_request_line(&line, &router, state_root, &mut stream, &mut active) {
                         return; // a write failed (peer gone) → reap connection + all subs
                     }
                 }
@@ -621,11 +621,22 @@ fn handle_attach<R: ConnRouter>(
     }
     match router.attach(id) {
         AttachResult::Ok(sub) => {
-            let Subscription { baseline, snapshot, key: sub_key, rx, registry } = sub;
+            let Subscription {
+                baseline,
+                snapshot,
+                key: sub_key,
+                rx,
+                registry,
+            } = sub;
             // TRACK the subscription FIRST: if a frame write below fails (peer gone), the
             // connection reaps and this `ActiveSub`'s Drop deregisters it — no leaked
             // subscriber left in the pane registry.
-            active.push(ActiveSub { pane_id: id.to_string(), key: sub_key, rx, registry });
+            active.push(ActiveSub {
+                pane_id: id.to_string(),
+                key: sub_key,
+                rx,
+                registry,
+            });
             // Reply STREAMING (request/response correlation), THEN the snapshot frame —
             // always before any delta (the loop's drain runs only after this returns).
             let streaming_ok = SocketResponse {
@@ -843,7 +854,10 @@ fn write_frame(stream: &mut UnixStream, frame: &StreamFrame) -> bool {
 /// `false` (reap the connection); success ⇒ `true`.
 fn write_all_timed(stream: &mut UnixStream, bytes: &[u8]) -> bool {
     let _ = stream.set_write_timeout(Some(FAST_OP_TIMEOUT));
-    stream.write_all(bytes).and_then(|()| stream.flush()).is_ok()
+    stream
+        .write_all(bytes)
+        .and_then(|()| stream.flush())
+        .is_ok()
 }
 
 /// Format a `catch_unwind` payload (a `Box<dyn Any>`, either a `&str` or `String` from
@@ -916,7 +930,11 @@ mod tests {
     }
     impl FakePane {
         fn new(harness: &'static str) -> Self {
-            FakePane { harness, alive: true, writes: Vec::new() }
+            FakePane {
+                harness,
+                alive: true,
+                writes: Vec::new(),
+            }
         }
     }
     impl PaneWrite for FakePane {
@@ -1133,11 +1151,16 @@ mod tests {
         fn new(stream: &UnixStream) -> Self {
             let c = stream.try_clone().unwrap();
             c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            Lines { r: BufReader::new(c) }
+            Lines {
+                r: BufReader::new(c),
+            }
         }
         fn next(&mut self) -> serde_json::Value {
             let mut line = String::new();
-            let n = self.r.read_line(&mut line).expect("read a frame/response line");
+            let n = self
+                .r
+                .read_line(&mut line)
+                .expect("read a frame/response line");
             assert!(n > 0, "unexpected EOF waiting for a frame/response");
             serde_json::from_str(line.trim_end()).expect("parse json line")
         }
@@ -1178,12 +1201,21 @@ mod tests {
 
         send_request(&mut client, &SocketRequest::ListLive);
         let resp = read_response(&client);
-        assert!(resp.ok, "ListLive must succeed with mutations off: {resp:?}");
+        assert!(
+            resp.ok,
+            "ListLive must succeed with mutations off: {resp:?}"
+        );
         match resp.data {
-            Some(SocketData::LivePanes { mut ids, workspaces }) => {
+            Some(SocketData::LivePanes {
+                mut ids,
+                workspaces,
+            }) => {
                 ids.sort();
                 assert_eq!(ids, vec!["ws-1".to_string(), "ws-2".to_string()]);
-                assert!(workspaces.is_none(), "slice 2 returns the minimal ids-only reply");
+                assert!(
+                    workspaces.is_none(),
+                    "slice 2 returns the minimal ids-only reply"
+                );
             }
             other => panic!("expected LivePanes, got {other:?}"),
         }
@@ -1203,15 +1235,20 @@ mod tests {
         let s = Arc::clone(&sups);
         let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
 
-        send_request(&mut client, &SocketRequest::SendInput {
-            id: "ws".into(),
-            text: "approve".into(),
-        });
+        send_request(
+            &mut client,
+            &SocketRequest::SendInput {
+                id: "ws".into(),
+                text: "approve".into(),
+            },
+        );
         let resp = read_response(&client);
         assert!(!resp.ok);
         assert_eq!(resp.code, response_code::SEND_INPUT_DISABLED);
         assert!(
-            sups.with_snapshot("ws", |p| p.writes.clone()).unwrap().is_empty(),
+            sups.with_snapshot("ws", |p| p.writes.clone())
+                .unwrap()
+                .is_empty(),
             "a refused send-input must write no bytes"
         );
         drop(client);
@@ -1229,12 +1266,18 @@ mod tests {
         let s = Arc::clone(&sups);
         let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
 
-        send_request(&mut client, &SocketRequest::SendInput {
-            id: "ws".into(),
-            text: "approve".into(),
-        });
+        send_request(
+            &mut client,
+            &SocketRequest::SendInput {
+                id: "ws".into(),
+                text: "approve".into(),
+            },
+        );
         let resp = read_response(&client);
-        assert!(resp.ok, "SendInput must succeed with mutations on: {resp:?}");
+        assert!(
+            resp.ok,
+            "SendInput must succeed with mutations on: {resp:?}"
+        );
         assert_eq!(resp.code, response_code::OK);
         let writes = sups.with_snapshot("ws", |p| p.writes.clone()).unwrap();
         assert_eq!(
@@ -1258,11 +1301,14 @@ mod tests {
         let s = Arc::clone(&sups);
         let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
 
-        send_request(&mut client, &SocketRequest::Orchestrate {
-            goal: "ship it".into(),
-            dispatch: false,
-            target_workspace: None,
-        });
+        send_request(
+            &mut client,
+            &SocketRequest::Orchestrate {
+                goal: "ship it".into(),
+                dispatch: false,
+                target_workspace: None,
+            },
+        );
         let resp = read_response(&client);
         assert!(!resp.ok);
         assert_eq!(resp.code, response_code::SERVED_BY_APP);
@@ -1280,11 +1326,14 @@ mod tests {
         let s = Arc::clone(&sups);
         let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
 
-        send_request(&mut client, &SocketRequest::Orchestrate {
-            goal: "preview only".into(),
-            dispatch: false,
-            target_workspace: None,
-        });
+        send_request(
+            &mut client,
+            &SocketRequest::Orchestrate {
+                goal: "preview only".into(),
+                dispatch: false,
+                target_workspace: None,
+            },
+        );
         let resp = read_response(&client);
         assert!(!resp.ok);
         assert_eq!(
@@ -1328,13 +1377,19 @@ mod tests {
         let d1 = lines.next();
         assert_eq!(d1["frame"], "delta");
         assert_eq!(d1["id"], "ws");
-        assert_eq!(d1["prev_total"], 6, "first delta is contiguous with the snapshot baseline");
+        assert_eq!(
+            d1["prev_total"], 6,
+            "first delta is contiguous with the snapshot baseline"
+        );
         assert_eq!(d1["new_total"], 11);
         assert_eq!(frame_data(&d1), b"world");
 
         pane.feed(b"!");
         let d2 = lines.next();
-        assert_eq!(d2["prev_total"], 11, "deltas are contiguous (no gap in a live sub)");
+        assert_eq!(
+            d2["prev_total"], 11,
+            "deltas are contiguous (no gap in a live sub)"
+        );
         assert_eq!(d2["new_total"], 12);
         assert_eq!(frame_data(&d2), b"!");
 
@@ -1437,10 +1492,18 @@ mod tests {
         pane.overflow_drop(); // reader drops the slow sub; pane stays alive
         let err = lines.next();
         assert_eq!(err["frame"], "error");
-        assert_eq!(err["code"], crate::frames::code::OVERFLOW, "alive pane + dropped sub → OVERFLOW");
+        assert_eq!(
+            err["code"],
+            crate::frames::code::OVERFLOW,
+            "alive pane + dropped sub → OVERFLOW"
+        );
 
         send_request(&mut client, &SocketRequest::ListLive);
-        assert_eq!(lines.next()["ok"], true, "connection survives an overflow-dropped sub");
+        assert_eq!(
+            lines.next()["ok"],
+            true,
+            "connection survives an overflow-dropped sub"
+        );
         drop(lines);
         drop(client);
         h.join().unwrap();
@@ -1465,7 +1528,10 @@ mod tests {
 
         // Reader exits (dead registry) but liveness still reads true (child not reaped).
         pane.reader_exited_child_lingers();
-        assert!(pane.clone().is_alive(), "precondition: liveness lags the reader exit");
+        assert!(
+            pane.clone().is_alive(),
+            "precondition: liveness lags the reader exit"
+        );
         let err = lines.next();
         assert_eq!(err["frame"], "error");
         assert_eq!(
@@ -1507,7 +1573,10 @@ mod tests {
         ws2.feed(b"live"); // ws2 still subscribed → a delta
         let d = lines.next();
         assert_eq!(d["frame"], "delta");
-        assert_eq!(d["id"], "ws2", "only the still-subscribed pane streams; ws1's feed dropped");
+        assert_eq!(
+            d["id"], "ws2",
+            "only the still-subscribed pane streams; ws1's feed dropped"
+        );
         assert_eq!(frame_data(&d), b"live");
         drop(lines);
         drop(client);
@@ -1606,14 +1675,20 @@ mod tests {
         let sups: Arc<DaemonSups<StreamFakePane>> = Arc::new(DaemonSups::new());
         let pane = StreamFakePane::new("claude");
         pane.reader_exited_child_lingers(); // dead registry, alive() still true
-        assert!(pane.clone().is_alive(), "the race precondition: liveness still reads true");
+        assert!(
+            pane.clone().is_alive(),
+            "the race precondition: liveness still reads true"
+        );
         sups.insert("ws", pane);
         let (mut client, h) = spawn_stream_handler(state_root, Arc::clone(&sups));
         let mut lines = Lines::new(&client);
 
         send_request(&mut client, &SocketRequest::Attach { id: "ws".into() });
         let resp = lines.next();
-        assert_eq!(resp["ok"], false, "must not half-upgrade onto a dead registry: {resp}");
+        assert_eq!(
+            resp["ok"], false,
+            "must not half-upgrade onto a dead registry: {resp}"
+        );
         assert_eq!(resp["code"], response_code::PANE_DIED);
 
         // Connection survives — a follow-up request still works.
@@ -1673,12 +1748,21 @@ mod tests {
         send_request(&mut client, &SocketRequest::Focus { id: "x".into() });
         let r1 = read_response(&client);
         assert!(!r1.ok);
-        assert_eq!(r1.code, "HANDLER_PANIC", "a panic must be caught, not crash the thread");
+        assert_eq!(
+            r1.code, "HANDLER_PANIC",
+            "a panic must be caught, not crash the thread"
+        );
 
         send_request(&mut client, &SocketRequest::ListLive);
         let r2 = read_response(&client);
-        assert!(r2.ok, "the connection loop must survive the caught panic: {r2:?}");
-        assert!(seen_second.load(Ordering::SeqCst), "the second request must have been dispatched");
+        assert!(
+            r2.ok,
+            "the connection loop must survive the caught panic: {r2:?}"
+        );
+        assert!(
+            seen_second.load(Ordering::SeqCst),
+            "the second request must have been dispatched"
+        );
         drop(client);
         h.join().unwrap();
     }
@@ -1697,7 +1781,11 @@ mod tests {
         assert!(read_response(&client).ok, "focus a live pane → ok");
         send_request(&mut client, &SocketRequest::Focus { id: "ghost".into() });
         let r = read_response(&client);
-        assert_eq!(r.code, response_code::UNKNOWN_WORKSPACE, "focus an absent pane → UNKNOWN_WORKSPACE");
+        assert_eq!(
+            r.code,
+            response_code::UNKNOWN_WORKSPACE,
+            "focus an absent pane → UNKNOWN_WORKSPACE"
+        );
         drop(client);
         h.join().unwrap();
     }
@@ -1729,9 +1817,18 @@ mod tests {
         let sups: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
         let s = Arc::clone(&sups);
         let (mut client, h) = spawn_handler(state_root, move |req| route_request(&s, req));
-        send_request(&mut client, &SocketRequest::Spawn { spec: sample_spawn_spec() });
+        send_request(
+            &mut client,
+            &SocketRequest::Spawn {
+                spec: sample_spawn_spec(),
+            },
+        );
         let r = read_response(&client);
-        assert_eq!(r.code, response_code::MUTATIONS_DISABLED, "mutations off → refused before routing");
+        assert_eq!(
+            r.code,
+            response_code::MUTATIONS_DISABLED,
+            "mutations off → refused before routing"
+        );
         drop(client);
         h.join().unwrap();
 
@@ -1742,11 +1839,24 @@ mod tests {
         let sups2: Arc<DaemonSups<FakePane>> = Arc::new(DaemonSups::new());
         let s2 = Arc::clone(&sups2);
         let (mut client2, h2) = spawn_handler(state_root2, move |req| route_request(&s2, req));
-        send_request(&mut client2, &SocketRequest::Spawn { spec: sample_spawn_spec() });
+        send_request(
+            &mut client2,
+            &SocketRequest::Spawn {
+                spec: sample_spawn_spec(),
+            },
+        );
         let r2 = read_response(&client2);
         #[cfg(not(feature = "daemon-spawn"))]
-        assert_eq!(r2.code, response_code::SPAWN_UNAVAILABLE, "feature off → SPAWN_UNAVAILABLE fallback");
-        assert_eq!(sups2.count_live(), 0, "no pane ever spawned through the closure-router fallback");
+        assert_eq!(
+            r2.code,
+            response_code::SPAWN_UNAVAILABLE,
+            "feature off → SPAWN_UNAVAILABLE fallback"
+        );
+        assert_eq!(
+            sups2.count_live(),
+            0,
+            "no pane ever spawned through the closure-router fallback"
+        );
         let _ = r2;
         drop(client2);
         h2.join().unwrap();

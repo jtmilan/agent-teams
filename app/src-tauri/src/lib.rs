@@ -16,7 +16,6 @@ use agent_teams_core::{
     op_requires_mutations, op_timeout, read_mcp_config, read_mcp_config_checked, read_output_cap,
     response_code, socket_path, validate_spawn_id,
     DispatchEntry, PaneSpec, PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
-    EXTERNAL_SPAWN_MAX_PANES,
 };
 // 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
 // NO peer euid (macOS gives no clean TCP peer-cred), so the Bearer token + Host/Origin
@@ -557,6 +556,39 @@ const UPDATE_SKEW_SECS: u64 = 2;
 /// Pure decision: is the target build newer than the running binary?
 fn update_available(self_mtime: u64, target_mtime: u64) -> bool {
     target_mtime > self_mtime.saturating_add(UPDATE_SKEW_SECS)
+}
+
+/// The install path `apply_update` knows how to replace. The updater is only
+/// eligible when the RUNNING app is exactly this install — the "Agent Teams Dev"
+/// sandbox (own bundle id, installed exclusively by scripts/install-app.sh
+/// --testing, which relaunches it itself) and bare target/ runs must never see
+/// the card: apply_update would ditto over PROD from inside the wrong app.
+const UPDATE_DEST: &str = "/Applications/Agent Teams.app";
+
+/// This build's flavor, baked at compile time. install-app.sh stamps the same
+/// string into every bundle it builds (Contents/Resources/at-flavor), so the
+/// updater can refuse to offer a delegate-live build to a default install (and
+/// vice versa) when both flavors share the one target/ build slot.
+const SELF_FLAVOR: &str = if cfg!(feature = "delegate-live") {
+    "delegate-live"
+} else {
+    "default"
+};
+
+/// Read a bundle's flavor marker. Missing/unreadable → "default" (bundles
+/// predating the marker were all default builds).
+fn bundle_flavor(bundle: &std::path::Path) -> String {
+    match std::fs::read_to_string(bundle.join("Contents/Resources/at-flavor")) {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => "default".to_string(),
+    }
+}
+
+/// Pure eligibility gate in front of BOTH the announce tick and apply_update:
+/// only the replaceable install, only a same-flavor target. Keeps the two call
+/// sites from drifting apart.
+fn update_eligible(exe: &std::path::Path, target_flavor: &str) -> bool {
+    exe.starts_with(UPDATE_DEST) && target_flavor == SELF_FLAVOR
 }
 
 /// Pointer file naming the dev **target bundle** to update from — a sibling of
@@ -2831,7 +2863,16 @@ fn parse_dispatch(
 /// Fast model for the orchestrate split: the split needs goal-text + pane-focus only,
 /// not deep doc reading. Measured median ~12s (vs ~35s, p-max 95s on the default model);
 /// tools stay ON (disabling them makes the weak model fixate on the doc → no JSON).
-const ORCH_MODEL: &str = "claude-haiku-4-5";
+/// SSOT: the role→model matrix (`roles::model_for`, governance P7) — the haiku-timeout
+/// story lives on the matrix cell. The `match` is a COMPILE-TIME guard: if the matrix
+/// ever stops pinning the split-planner, this const fails to build rather than silently
+/// falling back to the known-broken account default.
+const ORCH_MODEL: &str = match roles::model_for(roles::ModelRole::SplitPlanner, true) {
+    roles::ModelChoice::Pin(m) => m,
+    roles::ModelChoice::Default => panic!(
+        "the orchestrate split-planner must stay pinned — the account-default (Opus) split timed out live"
+    ),
+};
 /// Kill-timeout margin (D43). With the 1P ORCH_MODEL the observed max is ~18s and 120s was pure
 /// safety — but on a BEDROCK repo the synthesizer maps to the repo's Bedrock haiku id
 /// ([`resolve_headless_model`]), which generates ~10× slower wall-time, and the prompt forces the
@@ -3065,6 +3106,19 @@ fn enforce_tests_first(panes: &[PaneCtx], mut assigns: Vec<PlanAssignment>) -> V
     assigns
 }
 
+/// Team Planner model/effort — the role→model matrix's `TeamPlanner` row (governance P7):
+/// Opus 4.8 @ xhigh, the mandated planning/adjudication tier. Same values the adjudicator
+/// runs at TODAY, but a separate matrix row so a future retier of one is not a silent
+/// retier of the other. Compile-time guards like `ORCH_MODEL`.
+const PLAN_MODEL: &str = match roles::model_for(roles::ModelRole::TeamPlanner, true) {
+    roles::ModelChoice::Pin(m) => m,
+    roles::ModelChoice::Default => panic!("the Team Planner is a pinned matrix row"),
+};
+const PLAN_EFFORT: &str = match roles::effort_for(roles::ModelRole::TeamPlanner, true) {
+    Some(e) => e,
+    None => panic!("the Team Planner pins an effort tier"),
+};
+
 /// Run the Team Planner: build the prompt → Opus 4.8 @ xhigh (the mandated planning/adjudication
 /// model) → parse → enforce tests-first. ONE call inside `PLAN_DEADLINE_SECS`.
 fn plan_team(
@@ -3078,13 +3132,7 @@ fn plan_team(
     let known: std::collections::HashSet<String> = panes.iter().map(|p| p.id.clone()).collect();
     let prompt = build_plan_prompt(goal, panes);
     let deadline = std::time::Duration::from_secs(PLAN_DEADLINE_SECS);
-    let raw = run_claude_capture(
-        &prompt,
-        deadline,
-        Some(SYNTH_ADJUDICATOR_MODEL),
-        repo,
-        Some(SYNTH_ADJUDICATOR_EFFORT),
-    )?;
+    let raw = run_claude_capture(&prompt, deadline, Some(PLAN_MODEL), repo, Some(PLAN_EFFORT))?;
     let assigns = parse_plan(&raw, &known)?;
     Ok(enforce_tests_first(panes, assigns))
 }
@@ -5036,16 +5084,24 @@ const SYNTH_DEADLINE_SECS: u64 = 240;
 /// adjudicate → self-adversary → final-pick each cross-pane conflict), so it is pinned to the
 /// mandated highest-reasoning model — Claude Opus 4.8 — rather than the account default, per the
 /// standing convention (selected via SWE-bench Verified 88.6% / LiveCodeBench). The user-facing
-/// fan-ins (bridge + MCP socket) use it; delegate keeps its own cost-tuned model.
-const SYNTH_ADJUDICATOR_MODEL: &str = "claude-opus-4-8";
+/// fan-ins (bridge + MCP socket) use it. SSOT: the role→model matrix's `Adjudicator` row
+/// (`roles::model_for`, governance P7); the `match` is the same compile-time guard as `ORCH_MODEL`.
+const SYNTH_ADJUDICATOR_MODEL: &str = match roles::model_for(roles::ModelRole::Adjudicator, true) {
+    roles::ModelChoice::Pin(m) => m,
+    roles::ModelChoice::Default => panic!("the fan-in adjudicator is a pinned matrix row"),
+};
 
 /// The fan-in/adjudicator also runs at EXTRA-HIGH reasoning effort. The user-facing intent
 /// "ultracode" maps here: the `claude` CLI exposes `--effort low|medium|high|xhigh|max` with NO
 /// `ultracode` value, and `xhigh` is the ceiling that stays safely under the per-pass kill timeout
 /// (`SYNTH_DEADLINE_SECS`) where `max` would risk overrunning it. Threaded ONLY to the Opus
 /// adjudicator calls (bridge + MCP fan-in + the two escalation passes); the latency-pinned Haiku
-/// paths (orchestrate split, delegate fan-in) pass `None`.
-const SYNTH_ADJUDICATOR_EFFORT: &str = "xhigh";
+/// split passes `None`. SSOT: the matrix's effort companion (`roles::effort_for`).
+const SYNTH_ADJUDICATOR_EFFORT: &str = match roles::effort_for(roles::ModelRole::Adjudicator, true)
+{
+    Some(e) => e,
+    None => panic!("the fan-in adjudicator pins an effort tier"),
+};
 
 /// Fan-in: read each pane's `<dir>/<pane>.md`, synthesize them (headless claude, same
 /// invocation discipline as `orchestrate`) into one final document, write `<dir>/final.md`,
@@ -5150,14 +5206,18 @@ async fn bridge_synthesize(
     #[cfg(feature = "delegate-live")]
     let (pane_ids_for_record, label_for_record, goal_for_record) =
         (pane_ids.clone(), run_label.clone(), goal.clone());
+    // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ inert): the harvest
+    // runs INSIDE the blocking closure (it has `docs` in hand), so clone the state_root out
+    // here (Send-safe, same pattern as the gate reads above).
+    let state_root_for_harvest = state.state_root.clone();
     // ONE spawn_blocking wrapping the WHOLE sync core (P1 §1.5 step 4 — collapse the prior THREE
     // spawn_blocking into one). Inside: gather machine git-truth per pane, do the synthesis-time
     // RE-FOLD (the late-commit-race fix — MUST stay, §1.6b), build `RepoTarget.refreshed_fold`, and
     // call `synthesize_core` (which owns test → verdict → critique → prompt → synth → escalate →
     // route → write). The core is sync; this adapter handles Send-safety + maps to Result. Returns
     // (write_path, verdict, usage) so the post-await tail can write the history record.
-    let (write_path, verdict, usage) = tauri::async_runtime::spawn_blocking(
-        move || -> Result<(PathBuf, BridgeVerdict, ClaudeUsage), String> {
+    let (write_path, verdict, usage, harvested) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(PathBuf, BridgeVerdict, ClaudeUsage, usize), String> {
         // Live progress: emit a phase + % at each synthesis milestone. The fan-in is the one long,
         // opaque step (Opus over every report) — without this the UI sat on a static "Building PRD…"
         // with no sign of life. EMIT-ONLY: never reads back, never affects the verdict.
@@ -5250,12 +5310,25 @@ async fn bridge_synthesize(
             },
             &dirp_for_core,
         )?;
+        // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0 ⇒ inert):
+        // final.md is written (synthesize_core owns the write), so extract the marked
+        // LESSON: lines from the pane reports now. The run GOAL drives the lineage
+        // links (this surface always has it). Never fails/blocks the run.
+        let harvested =
+            memory_harvest_reports(&state_root_for_harvest, &run_label, &docs, &goal_for_core);
         emit("Writing the PRD", 98);
-        Ok((out.write_path, out.verdict, out.usage))
+        Ok((out.write_path, out.verdict, out.usage, harvested))
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app.emit("bridge-synth-progress", serde_json::json!({ "phase": "PRD ready", "pct": 100 }));
+    // Surface the harvest honestly on the EXISTING progress surface — appended ONLY when
+    // N>0 (gate on + lessons written); otherwise the phase stays byte-identical "PRD ready".
+    let ready_phase = if harvested > 0 {
+        format!("PRD ready — harvested {harvested} lesson(s)")
+    } else {
+        "PRD ready".to_string()
+    };
+    let _ = app.emit("bridge-synth-progress", serde_json::json!({ "phase": ready_phase, "pct": 100 }));
     // Non-live build: the verdict/usage tuple members are otherwise unused (history is live-only).
     #[cfg(not(feature = "delegate-live"))]
     let _ = (&verdict, &usage);
@@ -5839,7 +5912,20 @@ fn tray_icon_image() -> tauri::image::Image<'static> {
 #[tauri::command]
 fn apply_update(app: tauri::AppHandle) -> Result<(), String> {
     let src = read_dev_source().ok_or_else(|| "no dev build available to apply".to_string())?;
-    let dest = "/Applications/Agent Teams.app";
+    // Same eligibility gate as the announce tick: refuse from any install this
+    // helper cannot correctly replace (the Dev sandbox — install-app.sh --testing
+    // owns its updates) and refuse a cross-flavor target (a delegate-live bundle
+    // must never be dittoed over the default install, or vice versa).
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    if !update_eligible(&exe, &bundle_flavor(&src)) {
+        return Err(
+            "update refused: this install is not the /Applications 'Agent Teams' copy, \
+             or the built bundle is a different flavor (dev sandbox updates via \
+             scripts/install-app.sh --testing)"
+                .to_string(),
+        );
+    }
+    let dest = UPDATE_DEST;
     let pid = std::process::id();
     // single-quote the paths (handles spaces); dev paths won't contain quotes.
     // Re-sign with the STABLE self-signed identity "Agent Teams Dev" when present
@@ -6567,17 +6653,26 @@ fn socket_orchestrate(
         return SocketResponse::err(response_code::BAD_REQUEST, format!("create run dir: {e}"));
     }
     let run_dir_str = run_dir.to_string_lossy().to_string();
-    // Append the report-path instruction to each task. Kept SINGLE-LINE so `normalize_input`
-    // accepts it (a multi-line base task would already be dropped by partition_normalizable).
+    // Append the role-prompt section block (core/roles library, ADE governance slice 2) to
+    // each task: injection-defense/freshness/escalation preamble + the pre-library report
+    // line (byte-identical inside `orchestrate_sections`) + the LESSON harvest hook. Kept
+    // SINGLE-LINE so `normalize_input` accepts it (a multi-line base task would already be
+    // dropped by partition_normalizable) — the library's sections are one-line consts by
+    // construction, riding flattened exactly like `memory_prime_line`. Memory prime (gate
+    // `memory_autoconsult`, default OFF → "" → byte-identical): searched on the RAW subtask
+    // (never the section boilerplate) and prepended BEFORE the whole wrapped line via the
+    // FLATTENED `memory_prime_line` — this path is normalize_input-gated, so the multi-line
+    // `recall_block` cannot ride here verbatim, and the flattening guarantees a sendable
+    // task stays sendable with the gate ON. Gate read fresh per dispatch.
     let with_report: Vec<Dispatch> = to_write
         .iter()
         .map(|d| Dispatch {
             id: d.id.clone(),
             task: format!(
-                "{} — When finished, write your COMPLETE report as Markdown to this EXACT absolute \
-                 path: {}/{}.md (create parent dirs; overwrite if it exists). The LAST line of the \
-                 file MUST be exactly \"## BOUNDARIES\".",
-                d.task, run_dir_str, d.id
+                "{}{}{}",
+                memory_prime_line(&st.state_root, &d.task),
+                d.task,
+                roles::orchestrate_sections(&run_dir_str, &d.id)
             ),
             ..Default::default()
         })
@@ -6705,6 +6800,10 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
             "no agent reports written yet in the run dir — let the panes finish writing their <id>.md",
         );
     }
+    // Keep the RAW caller goal for the harvest lineage below — the neutral placeholder
+    // substituted next is synthesis framing, not a real goal (its tokens would produce
+    // junk relevance links); an empty raw goal correctly skips lineage (mesh-only).
+    let raw_goal = goal;
     let goal = if goal.trim().is_empty() {
         "(no goal supplied — consolidate the team's reports into one coherent document)"
     } else {
@@ -6763,7 +6862,12 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "run".into());
-    let ok_msg = if escalated > 0 {
+    // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0): final.md is
+    // written, so extract the marked LESSON: lines from the pane reports. Lineage links
+    // use the RAW caller goal (empty ⇒ mesh-only, never the placeholder). Never fails
+    // the op; with the gate off the ack below stays byte-identical.
+    let harvested = memory_harvest_reports(&st.state_root, &run_id, &docs, raw_goal);
+    let mut ok_msg = if escalated > 0 {
         format!(
             "synthesized {} report(s) → final.md (+{escalated} conflict(s) re-adjudicated by an independent Opus 4.8 adversary)",
             docs.len()
@@ -6771,6 +6875,10 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
     } else {
         format!("synthesized {} report(s) → final.md", docs.len())
     };
+    // Surface the harvest honestly on the EXISTING ack detail — only when N>0.
+    if harvested > 0 {
+        ok_msg.push_str(&format!(" — harvested {harvested} lesson(s)"));
+    }
     SocketResponse::ok(ok_msg).with_data(SocketData::Synthesis {
         report_path: write_path.to_string_lossy().to_string(),
         run_id,
@@ -9315,14 +9423,19 @@ fn prepend_repo_map(block: &str, wrapped_task: &str) -> String {
     }
 }
 
-/// Wrap a worker's orchestrated subtask with the fan-in WRITE PROTOCOL — the SAME instruction
-/// the GUI Bridge appends in main.js (`buildTask`) at dispatch time. Tells the worker the EXACT
-/// absolute path to write its Markdown report to (`<run_dir>/<id>.md`) and the mandated H2
-/// sections ending in `## BOUNDARIES` (the completion sentinel `bridge_ready` polls for) — and
-/// the section set `gather_pane_truth`/`build_synthesis_prompt` ground-truth against. WITHOUT
-/// this, `orchestrate_sync` produces a bare task with no write target, so the worker never
-/// writes its report, `bridge_ready` never marks it complete, and the settle loop times out on
-/// EVERY run. Appended INLINE (no newline) so the whole prompt stays ONE line for the
+/// Wrap a worker's orchestrated subtask with the role-prompt SECTION BLOCK — the SAME
+/// composition the GUI Bridge appends in main.js (`buildTask`) at dispatch time, both now
+/// composed from the `core/roles` section library (ADE governance slice 2) so the prose
+/// governing worker behavior has ONE home. The block carries the injection-defense /
+/// freshness / escalation preamble plus the fan-in WRITE PROTOCOL: the EXACT absolute path
+/// to write the Markdown report to (`<run_dir>/<id>.md`) and the mandated H2 sections ending
+/// in `## BOUNDARIES` (the completion sentinel `bridge_ready` polls for) — the section set
+/// `gather_pane_truth`/`build_synthesis_prompt` ground-truth against — plus the `LESSON:`
+/// harvest hook (`memory_harvest_reports` reads what this sentence makes workers write).
+/// WITHOUT the write protocol, `orchestrate_sync` produces a bare task with no write target,
+/// so the worker never writes its report, `bridge_ready` never marks it complete, and the
+/// settle loop times out on EVERY run. Appended INLINE (no newline — the library's sections
+/// are single-line by construction) so the whole prompt stays ONE line for the
 /// `\n`-submits-TUI invariant. Pure → unit-tested in the DEFAULT build.
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
 fn delegate_wrap_task(task: &str, run_dir: &str, id: &str, write_mode: bool) -> String {
@@ -9346,17 +9459,61 @@ fn delegate_wrap_task(task: &str, run_dir: &str, id: &str, write_mode: bool) -> 
         String::new()
     };
     let when = if write_mode { " (do this LAST, AFTER you have committed)" } else { "" };
+    // `PromptRole::Verifier` is the BYTE-IDENTITY choice, not a wave statement: this
+    // wrapper's historical "## UNVERIFIED" wording carried no sibling-worktree example,
+    // which is the library's Verifier report flavor — composing Worker would change
+    // dispatched bytes (the near-inert landing rule; locked by the tests below). The
+    // write-mode note rides inside "When finished{note}," exactly as pre-library; the
+    // commit step stays site-owned (workflow, not governance) and PRECEDES the report
+    // protocol so "settled" still implies "committed".
     format!(
-        "{task}{commit_step}  —  When finished{when}, write your COMPLETE result as Markdown to this EXACT path \
-         (create parent dirs; overwrite; use EXACTLY this filename, invent no other): \
-         {run_dir}/{id}.md . It MUST contain these H2 sections IN ORDER — \
-         \"## BASE\": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`; \
-         \"## CHANGED\": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`; \
-         \"## VERIFIED\": for each check, the exact command and its verbatim tail output (never a result you did not run); \
-         \"## CONTRACT\": every public symbol/command/event/type signature other panes depend on, exact, one per line; \
-         \"## UNVERIFIED\": every claim you could NOT check and why; \
-         \"## BOUNDARIES\": the files you touched. An empty section is its heading plus \"none\"."
+        "{task}{commit_step}{}",
+        roles::dispatch_sections(roles::PromptRole::Verifier, run_dir, id, when)
     )
+}
+
+/// Serialized role-prompt section pack for ONE GUI dispatch batch (core/roles P1 section
+/// library). main.js (`buildTask`/`buildVerifyTask`) fetches this ONCE per dispatch batch —
+/// never per pane, never persisted (the sections change only with the app version) — and
+/// splices the per-pane report path between `report_head` and `report_tail`:
+///   task + preamble + report_head + `<runDir>/<paneId>.md` + report_tail
+/// == `roles::dispatch_sections(role, run_dir, pane_id, "")` byte-for-byte (locked by test).
+/// Field names are the wire contract with main.js.
+#[derive(Clone, serde::Serialize)]
+struct RolePromptSections {
+    /// "  —  " + InjectionDefense + Freshness + Escalation (additive NEW text).
+    preamble: String,
+    /// Byte-identical to the pre-library inline write head (ends "…invent no other): ").
+    report_head: String,
+    /// The H2 report contract + "## BOUNDARIES" line (byte-identical to the pre-library
+    /// tail, per role flavor) + the LESSON harvest hook (additive).
+    report_tail: String,
+}
+
+/// Section-library projection for the JS dispatch sites — main.js cannot import a Rust
+/// crate, so this ONE command carries the composed texts across. Pure (no state, no IO);
+/// `role` is `"worker"` (code wave) or `"verifier"` (verify wave). Unknown roles are a
+/// hard Err — dispatching a protocol-less task would silently never settle.
+#[tauri::command]
+fn role_prompt_sections(role: String) -> Result<RolePromptSections, String> {
+    let r: roles::PromptRole = role.parse().map_err(|_| {
+        format!("unknown prompt role: {role:?} (expected \"worker\" or \"verifier\")")
+    })?;
+    Ok(RolePromptSections {
+        preamble: roles::dispatch_preamble(r),
+        report_head: roles::REPORT_WRITE_HEAD.to_string(),
+        report_tail: format!(
+            "{} {}",
+            roles::compose_sections(
+                r,
+                &[
+                    roles::PromptSection::ReportFormat,
+                    roles::PromptSection::Boundaries
+                ]
+            ),
+            roles::LESSON_HOOK
+        ),
+    })
 }
 
 /// Per-worker work deadline: how long the controller waits for ALL dispatched workers'
@@ -10490,7 +10647,20 @@ fn delegate_controller(
             say_back("[delegate] cancelled during spawn");
             return;
         }
-        let wrapped = prepend_repo_map(&repo_map, &delegate_wrap_task(&d.task, &dir, &d.id, write_mode));
+        // Memory prime (gate `memory_autoconsult`, default OFF → "" → byte-identical):
+        // searched on the RAW subtask (never the wrapped boilerplate), prepended BEFORE the
+        // whole wrapped prompt (repo-map + write-protocol) so the recall block can never land
+        // inside the report-protocol section. Headless workers take the prompt via argv/stdin,
+        // so the multi-line block rides as-is (no normalize_input on this path). Read fresh per
+        // worker (`memory_prime` → `read_mcp_config`) — flipping the gate needs no restart.
+        let prime = {
+            let st = app.state::<AppState>();
+            memory_prime(&st.state_root, &d.task)
+        };
+        let wrapped = format!(
+            "{prime}{}",
+            prepend_repo_map(&repo_map, &delegate_wrap_task(&d.task, &dir, &d.id, write_mode))
+        );
         let log_path = PathBuf::from(&dir).join(format!("{}.log", d.id));
         // pgid capture for the orphan-reap (registry `pgid` field): RunContext spawns the worker
         // as its process-group LEADER (`process_group(0)` ⇒ pgid == pid) but exposes no pid
@@ -11853,9 +12023,22 @@ struct DelegateResult {
 /// model — Claude Opus 4.8 at `--effort xhigh` (threaded in `run_synthesis_one_pass`) — matching the
 /// GUI Bridge fan-in. The once-per-run synthesis cost is higher than the prior haiku pin, but the
 /// flywheel's PRD is the run's authoritative deliverable; the orchestrate SPLIT stays on haiku for
-/// latency. Was `claude-haiku-4-5`.
+/// latency. Was `claude-haiku-4-5`. SSOT: the role→model matrix's `DelegateSynthesizer` row —
+/// deliberately its OWN row (it was cost-tuned differently before 06-19 and may diverge again).
 #[cfg(feature = "delegate-live")]
-const SYNTH_MODEL: &str = "claude-opus-4-8";
+const SYNTH_MODEL: &str = match roles::model_for(roles::ModelRole::DelegateSynthesizer, true) {
+    roles::ModelChoice::Pin(m) => m,
+    roles::ModelChoice::Default => panic!("the delegate fan-in synthesizer is a pinned matrix row"),
+};
+
+/// The delegate fan-in's effort tier — the `DelegateSynthesizer` row's effort companion
+/// (same `xhigh` as the adjudicator TODAY, but read from its own row for the same
+/// divergence-is-a-matrix-edit reason as `SYNTH_MODEL`).
+#[cfg(feature = "delegate-live")]
+const SYNTH_EFFORT: &str = match roles::effort_for(roles::ModelRole::DelegateSynthesizer, true) {
+    Some(e) => e,
+    None => panic!("the delegate fan-in synthesizer pins an effort tier"),
+};
 
 
 /// Run the headless synthesizer ONCE on `prompt` and extract the `.result` document from its JSON
@@ -11869,7 +12052,7 @@ fn run_synthesis_one_pass(prompt: &str) -> Result<(String, ClaudeUsage), String>
         std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
         Some(SYNTH_MODEL),
         None,
-        Some(SYNTH_ADJUDICATOR_EFFORT), // 06-19: flywheel fan-in is now Opus@xhigh (operator intent)
+        Some(SYNTH_EFFORT), // 06-19: flywheel fan-in is Opus@xhigh (its own matrix row)
     )?;
     let v: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("bad envelope: {e}"))?;
@@ -11989,6 +12172,21 @@ fn delegate_synthesize(
         &run_synthesis_one_pass,
         dirp,
     )?;
+    // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0 ⇒ inert): the
+    // verdict doc is written (synthesize_core owns the write), so extract the marked
+    // LESSON: lines from the worker reports. The delegate GOAL drives the lineage links
+    // (this surface always has it). Console is this headless path's existing status
+    // surface — only a non-zero harvest logs; never fails/blocks the run.
+    {
+        let run_id = dirp
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "run".into());
+        let harvested = memory_harvest_reports(&state.state_root, &run_id, &docs, goal);
+        if harvested > 0 {
+            eprintln!("[delegate] run {run_id}: harvested {harvested} lesson(s) into the memory store");
+        }
+    }
     // Project CoreOutcome → DelegateResult, preserving every current field byte-for-byte. The
     // report-only advisory arm yields verdict=Pass + emit_conflict_manifest=false → wire "advisory".
     let (wire, label) = if !out.emit_conflict_manifest {
@@ -13513,7 +13711,14 @@ pub fn run() {
                     // + one OS notification. Never auto-applies; the user
                     // clicks "Update Now" → the `apply_update` command.
                     if let (Some(sm), Some(bundle)) = (self_mtime, read_dev_source()) {
-                        if let Some(tm) = bundle_binary_mtime(&bundle) {
+                        // Eligibility first: only the replaceable /Applications
+                        // install, only a same-flavor target. The Dev sandbox and
+                        // cross-flavor builds in the shared target/ slot must never
+                        // raise the card (apply_update dittos over PROD).
+                        let eligible = std::env::current_exe()
+                            .map(|exe| update_eligible(&exe, &bundle_flavor(&bundle)))
+                            .unwrap_or(false);
+                        if let (true, Some(tm)) = (eligible, bundle_binary_mtime(&bundle)) {
                             if update_available(sm, tm) && announced != Some(tm) {
                                 announced = Some(tm);
                                 let ver = bundle_version(&bundle).unwrap_or_else(|| "new".into());
@@ -13631,6 +13836,11 @@ pub fn run() {
             memory_update_note,
             memory_delete_note,
             memory_get_note,
+            // Memory auto-consult: deterministic prime for GUI dispatch (gated, default off).
+            memory_prime_task,
+            // ADE governance slice 2: core/roles section-library projection for the JS
+            // dispatch sites (buildTask/buildVerifyTask fetch once per dispatch batch).
+            role_prompt_sections,
             // Phase 14-T2: Tier B true-kanban — operator-owned Task CRUD over core/task.
             create_task_kanban,
             list_tasks_kanban,
@@ -14179,6 +14389,108 @@ fn memory_notes_dir(state_root: &std::path::Path) -> Result<PathBuf, String> {
     Ok(repo_dir(&root, &key))
 }
 
+// ───────────── Memory auto-consult: deterministic prime ────────────────────────
+//
+// When the `memory_autoconsult` gate is ON, the task text a pane is about to
+// receive (dispatch / orchestrate / delegate) is prefixed with the top notes the
+// store holds for that task — so the memory actually FEEDS the agent instead of
+// waiting for it to call a search tool. READ-ONLY: it only injects recalled text
+// into an outbound prompt; it never mutates state or another pane (its own axis,
+// not `allow_mutations`). Reuses the SAME dir resolution + ranking as the graph /
+// MCP, so a note visible in the graph is the note that gets primed.
+
+/// Top-N notes the prime injects — small so the recall block stays a couple KB
+/// (see [`agent_teams_memory::recall_block`]).
+const MEMORY_PRIME_LIMIT: usize = 5;
+
+/// Deterministic memory PRIME for a task: OFF (default) → `""` (callers send the
+/// task byte-identical to today); ON → the `recall_block` preamble to PREPEND to
+/// the task, or `""` when the store is empty / nothing matches. Read FRESH per
+/// call (`read_mcp_config`) so flipping the gate never needs a restart. Never
+/// fails: any resolution error degrades to `""`.
+fn memory_prime(state_root: &std::path::Path, task: &str) -> String {
+    if !read_mcp_config(state_root).memory_autoconsult {
+        return String::new();
+    }
+    let Ok(dir) = memory_notes_dir(state_root) else {
+        return String::new();
+    };
+    let notes = agent_teams_memory::list_notes(&dir);
+    agent_teams_memory::recall_block(&notes, task, MEMORY_PRIME_LIMIT).unwrap_or_default()
+}
+
+/// SINGLE-LINE variant of [`memory_prime`] for dispatch paths that must pass
+/// `normalize_input` (the socket-orchestrate fan-out sends each task as ONE literal
+/// line — interior newlines and every other control char are Model-A-rejected,
+/// security review A.4/D38). The recall block is multi-line markdown, so every
+/// control character (newlines included) is flattened to a space; the agent still
+/// reads "## Relevant memory … --- <task>" left-to-right. Ends with ONE separating
+/// space. INVARIANT: a task `normalize_input` accepted stays accepted with the gate
+/// ON (the flattened block carries no control bytes) — the prime may never make a
+/// sendable task unsendable — and gate OFF / no hits ⇒ `""` ⇒ the dispatched line
+/// is byte-identical to today.
+fn memory_prime_line(state_root: &std::path::Path, task: &str) -> String {
+    let block = memory_prime(state_root, task);
+    if block.is_empty() {
+        return block;
+    }
+    let flat: String = block
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("{} ", flat.trim_end())
+}
+
+/// Frontend hook for the prime: the GUI dispatch (`doDispatchBridge` / verify wave
+/// in main.js) calls this with the RAW task text and prepends the returned block to
+/// the built prompt before `send_input`. `""` when the gate is off / no hits (JS
+/// then prepends nothing). Mirrors [`memory_prime`].
+#[tauri::command]
+fn memory_prime_task(state: tauri::State<AppState>, task: String) -> String {
+    memory_prime(state.state_root.as_path(), &task)
+}
+
+// ───────────── Post-run knowledge harvest (gate `memory_harvest`) ──────────────
+//
+// The WRITE side of the knowledge flywheel (the read side is `memory_prime` above):
+// when a fan-in synthesis completes, extract the explicitly-marked `LESSON:` lines
+// from the run's pane reports (DETERMINISTIC — `core/memory::harvest_lessons`; never
+// LLM, never prose, max 3/run, length-guarded, exact-title dedup) and store them as
+// notes the NEXT dispatch's recall-prime can inject: run → learn → inject → better
+// run. Same dir resolution as the prime/graph (`memory_notes_dir`), so a harvested
+// lesson is immediately visible to `memory_prime` and the graph view.
+//
+// LINKING: harvested notes land CONNECTED, not as graph orphans — same-run sibling
+// mesh + goal-relevance lineage (the top pre-existing notes `search_notes` ranks for
+// the run's GOAL — the SAME ranking the prime uses, so the lineage edge tracks what
+// recall injected into the run). All deterministic, all inside the gated path; see
+// `core/memory::write_harvested_notes`.
+
+/// Harvest a completed run's pane reports into the note store. Gate `memory_harvest`
+/// (default OFF, read FRESH per run) ⇒ OFF returns 0 and writes NOTHING — every
+/// caller's output/ack stays byte-identical. Returns the number of notes written.
+/// NEVER fails or blocks a synthesis: any resolution/write error degrades to
+/// fewer/zero notes (core/memory skips a failed `create_note` and continues).
+/// `goal` drives the lineage links (empty ⇒ sibling mesh only).
+fn memory_harvest_reports(
+    state_root: &std::path::Path,
+    run_id: &str,
+    reports: &[(String, String)],
+    goal: &str,
+) -> usize {
+    if !read_mcp_config(state_root).memory_harvest {
+        return 0;
+    }
+    let Ok(dir) = memory_notes_dir(state_root) else {
+        return 0;
+    };
+    let candidates = agent_teams_memory::harvest_lessons(reports);
+    if candidates.is_empty() {
+        return 0;
+    }
+    agent_teams_memory::write_harvested_notes(&dir, &candidates, run_id, goal)
+}
+
 /// Create a note from the in-app graph editor. `tags`/`links` default to empty.
 /// Returns the stored note (server-minted id + timestamps). Errors (cap breach / io)
 /// surface as a `String` for the frontend, matching the crate's command style.
@@ -14389,6 +14701,328 @@ fn delete_task_kanban(state: tauri::State<AppState>, id: String) -> Result<(), S
     let tasks = read_tasks(&path);
     let remaining: Vec<_> = tasks.into_iter().filter(|t| t.id != id).collect();
     write_tasks(&path, &remaining).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod memory_prime_tests {
+    // Deterministic memory-prime gate behavior. The formatting/ranking is covered by
+    // core/memory's `recall_block` tests; here we lock the SAFETY-critical wrapper:
+    // default-OFF → no injection, ON → the block appears, ON-but-no-match → still
+    // nothing (no empty header, no behavior change). std-only Scratch (no tempfile).
+    use super::*;
+    use agent_teams_core::mcp_config_path;
+    use agent_teams_memory::create_note;
+    use std::path::{Path, PathBuf};
+
+    struct Scratch {
+        root: PathBuf,
+        state: PathBuf,
+    }
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("at-prime-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let state = root.join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            Scratch { root, state }
+        }
+        fn state_root(&self) -> &Path {
+            &self.state
+        }
+        fn set_gate(&self, on: bool) {
+            let cfg = McpConfig { memory_autoconsult: on, ..Default::default() };
+            let path = mcp_config_path(self.state_root()).unwrap();
+            std::fs::write(path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        }
+        fn add_note(&self, title: &str, body: &str) {
+            let dir = memory_notes_dir(self.state_root()).unwrap();
+            create_note(&dir, title.into(), body.into(), vec![], vec![], None, None).unwrap();
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn gate_off_default_returns_empty() {
+        let s = Scratch::new("off");
+        // No config file at all → read_mcp_config yields the safe default (gate OFF).
+        s.add_note("Tauri state wipe", "The app wipes state_root every launch.");
+        assert_eq!(
+            memory_prime(s.state_root(), "state_root wipe on launch"),
+            "",
+            "gate default OFF must inject nothing"
+        );
+    }
+
+    #[test]
+    fn gate_on_with_match_injects_block() {
+        let s = Scratch::new("on");
+        s.set_gate(true);
+        s.add_note("Tauri state wipe", "The app wipes state_root every launch.");
+        let out = memory_prime(s.state_root(), "state_root wipe on launch");
+        assert!(out.starts_with("## Relevant memory (auto-recall)\n"), "got: {out:?}");
+        assert!(out.contains("Tauri state wipe"));
+    }
+
+    #[test]
+    fn gate_on_no_match_returns_empty() {
+        let s = Scratch::new("nomatch");
+        s.set_gate(true);
+        s.add_note("Unrelated", "Cats and dogs.");
+        assert_eq!(
+            memory_prime(s.state_root(), "zzz qqq nonexistent"),
+            "",
+            "no matching note → no block even when armed"
+        );
+    }
+
+    // ── memory_prime_line (socket-orchestrate dispatch, normalize_input-gated) ──
+
+    #[test]
+    fn prime_line_gate_off_is_empty() {
+        let s = Scratch::new("line-off");
+        // No config file → gate OFF → "" → the dispatched line is byte-identical.
+        s.add_note("Tauri state wipe", "The app wipes state_root every launch.");
+        assert_eq!(
+            memory_prime_line(s.state_root(), "state_root wipe on launch"),
+            "",
+            "gate default OFF must flatten-inject nothing"
+        );
+    }
+
+    #[test]
+    fn prime_line_gate_on_flattens_to_one_normalizable_line() {
+        let s = Scratch::new("line-on");
+        s.set_gate(true);
+        s.add_note(
+            "Tauri state wipe",
+            "The app wipes state_root every launch.\nPersist-data must be a sibling.",
+        );
+        let line = memory_prime_line(s.state_root(), "state_root wipe on launch");
+        assert!(
+            line.starts_with("## Relevant memory (auto-recall) "),
+            "flattened block keeps the recall header — got: {line:?}"
+        );
+        assert!(line.ends_with(' '), "one separating space before the task");
+        assert!(
+            !line.chars().any(|c| c.is_control()),
+            "no control byte may survive the flatten (normalize_input rejects them all)"
+        );
+        // THE load-bearing invariant: the exact composition socket_orchestrate sends
+        // must still pass the Model-A single-line gate — the prime may never make a
+        // previously-sendable task unsendable.
+        let task = format!(
+            "{line}fix the wipe — When finished, write your COMPLETE report as Markdown to this \
+             EXACT absolute path: /tmp/run/p0.md (create parent dirs; overwrite if it exists). \
+             The LAST line of the file MUST be exactly \"## BOUNDARIES\"."
+        );
+        assert!(
+            normalize_input(&task).is_ok(),
+            "primed dispatch line must stay normalizable"
+        );
+    }
+
+    // ── delegate-live worker prompt: recall block BEFORE the whole wrapped prompt ──
+
+    #[test]
+    fn primed_delegate_wrap_keeps_recall_before_protocol() {
+        let s = Scratch::new("delegate");
+        s.set_gate(true);
+        s.add_note(
+            "Fold base mismatch",
+            "The old fold pinned --merge-base=main and dragged the whole branch delta.",
+        );
+        // Mirrors the dispatch-loop composition: prime on the RAW subtask, prepend to
+        // the WHOLE wrapped prompt (never inside the report-protocol section).
+        let prime = memory_prime(s.state_root(), "fix the fold base mismatch");
+        assert!(
+            prime.starts_with("## Relevant memory (auto-recall)\n"),
+            "gate ON + match must produce the block — got: {prime:?}"
+        );
+        let full = format!(
+            "{prime}{}",
+            delegate_wrap_task("fix the fold base mismatch", "/repo/bridge/fw-1", "fw-1-w0", false)
+        );
+        assert!(full.starts_with("## Relevant memory (auto-recall)\n"));
+        let fence = full.find("---\n").expect("recall fence present");
+        let sentinel = full.find("## BOUNDARIES").expect("write-protocol sentinel intact");
+        assert!(
+            fence < sentinel,
+            "recall block must close BEFORE the report protocol begins"
+        );
+        assert!(
+            full.contains("/repo/bridge/fw-1/fw-1-w0.md"),
+            "write-protocol path intact after the prime"
+        );
+        // Gate OFF ⇒ the very same composition is byte-identical to the unprimed wrap.
+        s.set_gate(false);
+        let off = format!(
+            "{}{}",
+            memory_prime(s.state_root(), "fix the fold base mismatch"),
+            delegate_wrap_task("fix the fold base mismatch", "/repo/bridge/fw-1", "fw-1-w0", false)
+        );
+        assert_eq!(
+            off,
+            delegate_wrap_task("fix the fold base mismatch", "/repo/bridge/fw-1", "fw-1-w0", false),
+            "gate OFF must leave the wrapped worker prompt byte-identical"
+        );
+    }
+}
+
+#[cfg(test)]
+mod memory_harvest_tests {
+    // Post-run knowledge-harvest gate behavior at the app boundary. The extraction
+    // grammar/caps/guards are covered by core/memory's `harvest_lessons` tests; here
+    // we lock the SAFETY-critical wrapper: default-OFF → ZERO writes + store
+    // untouched, ON → notes appear with category/tags/provenance/origin, and a
+    // re-harvest of the same run is idempotent (exact-title dedup). Mirrors the
+    // memory_prime_tests Scratch (std-only, no tempfile).
+    use super::*;
+    use agent_teams_core::mcp_config_path;
+    use agent_teams_memory::{list_notes, HARVEST_CATEGORY, HARVEST_TAG};
+    use std::path::{Path, PathBuf};
+
+    struct Scratch {
+        root: PathBuf,
+        state: PathBuf,
+    }
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("at-harvest-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let state = root.join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            Scratch { root, state }
+        }
+        fn state_root(&self) -> &Path {
+            &self.state
+        }
+        fn set_gate(&self, on: bool) {
+            let cfg = McpConfig { memory_harvest: on, ..Default::default() };
+            let path = mcp_config_path(self.state_root()).unwrap();
+            std::fs::write(path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn reports() -> Vec<(String, String)> {
+        vec![(
+            "ws1-p0".to_string(),
+            "# Report\n\
+             did the work.\n\
+             LESSON: panes commit AFTER writing reports — re-fold at synthesis time\n\
+             - LESSON: a dead pane's missing report must be adjudicated, never dropped\n\
+             ## BOUNDARIES\n"
+                .to_string(),
+        )]
+    }
+
+    #[test]
+    fn gate_off_default_zero_writes_store_untouched() {
+        let s = Scratch::new("off");
+        // No mcp-config.json at all → read_mcp_config yields the safe default (OFF).
+        assert_eq!(
+            memory_harvest_reports(s.state_root(), "run-x", &reports(), "some goal"),
+            0,
+            "gate default OFF must write nothing"
+        );
+        // The store was never touched — not even the memory sibling dir exists.
+        assert!(
+            !s.root.join("state-memory").exists(),
+            "OFF ⇒ byte-for-byte zero behavior change on disk"
+        );
+        // An explicit false behaves identically.
+        s.set_gate(false);
+        assert_eq!(
+            memory_harvest_reports(s.state_root(), "run-x", &reports(), "some goal"),
+            0
+        );
+        assert!(!s.root.join("state-memory").exists());
+    }
+
+    #[test]
+    fn gate_on_notes_appear_with_category_tags_provenance() {
+        let s = Scratch::new("on");
+        s.set_gate(true);
+        // Seed a pre-existing note the goal below WILL recall — the lineage target.
+        let dir = memory_notes_dir(s.state_root()).unwrap();
+        let primed = agent_teams_memory::create_note(
+            &dir,
+            "two-wave dispatch pitfalls".into(),
+            "the two-wave bridge dispatch must hold a verify pane".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let goal = "fix the two-wave bridge dispatch";
+        let n = memory_harvest_reports(s.state_root(), "bridge-run-7", &reports(), goal);
+        assert_eq!(n, 2, "both marked lessons land");
+        let notes = list_notes(&dir);
+        assert_eq!(notes.len(), 3);
+        let new_notes: Vec<_> = notes
+            .iter()
+            .filter(|x| x.category.as_deref() == Some(HARVEST_CATEGORY))
+            .collect();
+        assert_eq!(new_notes.len(), 2);
+        for note in &new_notes {
+            assert_eq!(note.tags, vec![HARVEST_TAG.to_string()]);
+            assert_eq!(note.origin.as_deref(), Some("ws1-p0"), "origin = the pane id");
+            assert!(
+                note.body.contains("harvested from run bridge-run-7/ws1-p0, "),
+                "provenance line present: {:?}",
+                note.body
+            );
+            // LINKED, not orphaned: goal-relevance lineage to the primed note + the
+            // same-run sibling mesh — and never a self-link.
+            assert!(
+                note.links.contains(&primed.id),
+                "lineage link to the goal-relevant prior note: {:?}",
+                note.links
+            );
+            let sibling = new_notes.iter().find(|o| o.id != note.id).unwrap();
+            assert!(
+                note.links.contains(&sibling.id),
+                "same-run sibling mesh: {:?}",
+                note.links
+            );
+            assert!(!note.links.contains(&note.id), "no self-link");
+        }
+        assert!(notes.iter().any(|x| x.title.contains("re-fold at synthesis time")));
+        // Re-harvesting the SAME run (e.g. a manual synthesis retry, or the same run
+        // dir consolidated by a second surface) is idempotent: exact-title dedup ⇒ 0.
+        assert_eq!(
+            memory_harvest_reports(s.state_root(), "bridge-run-7", &reports(), goal),
+            0,
+            "second pass over the same reports writes nothing"
+        );
+        assert_eq!(list_notes(&dir).len(), 3);
+    }
+
+    #[test]
+    fn gate_on_unmarked_reports_write_nothing() {
+        let s = Scratch::new("prose");
+        s.set_gate(true);
+        let prose = vec![(
+            "ws1-p1".to_string(),
+            "# Report\nA long prose paragraph with insight but no marker — never harvested.\n"
+                .to_string(),
+        )];
+        assert_eq!(memory_harvest_reports(s.state_root(), "r", &prose, "goal"), 0);
+        assert!(
+            !s.root.join("state-memory").exists(),
+            "no candidates ⇒ store never touched even with the gate on"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -14984,6 +15618,42 @@ mod updater_tests {
         assert!(update_available(1_000, 1_000 + UPDATE_SKEW_SECS + 1));
         // older target → never
         assert!(!update_available(2_000, 1_500));
+    }
+
+    #[test]
+    fn update_eligible_requires_prod_install_and_matching_flavor() {
+        use std::path::Path;
+        let prod_exe = Path::new("/Applications/Agent Teams.app/Contents/MacOS/app");
+        let dev_exe = Path::new("/Applications/Agent Teams Dev.app/Contents/MacOS/app");
+        let bare_exe = Path::new("/Users/x/repo/app/src-tauri/target/release/app");
+        // Only the replaceable install, only a same-flavor target.
+        assert!(update_eligible(prod_exe, SELF_FLAVOR));
+        // The Dev sandbox must NEVER see the card (apply_update dittos over PROD;
+        // its own updates come from install-app.sh --testing). This is the
+        // "Update Available after every prod rebuild" bug.
+        assert!(!update_eligible(dev_exe, SELF_FLAVOR));
+        // Bare target/ runs are not an install the helper can replace.
+        assert!(!update_eligible(bare_exe, SELF_FLAVOR));
+        // Cross-flavor target in the shared build slot → refuse.
+        let other = if SELF_FLAVOR == "default" { "delegate-live" } else { "default" };
+        assert!(!update_eligible(prod_exe, other));
+    }
+
+    #[test]
+    fn bundle_flavor_reads_marker_and_defaults() {
+        let base = std::env::temp_dir().join(format!("at-flavor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let res = base.join("Contents/Resources");
+        std::fs::create_dir_all(&res).unwrap();
+        // No marker (pre-marker bundles were all default builds) → "default".
+        assert_eq!(bundle_flavor(&base), "default");
+        // Marker present → trimmed contents.
+        std::fs::write(res.join("at-flavor"), "delegate-live\n").unwrap();
+        assert_eq!(bundle_flavor(&base), "delegate-live");
+        // Empty/whitespace marker → "default" (never an empty flavor string).
+        std::fs::write(res.join("at-flavor"), "  \n").unwrap();
+        assert_eq!(bundle_flavor(&base), "default");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -17492,6 +18162,9 @@ mod synth_timeout_tests {
 #[cfg(test)]
 mod socket_seam_tests {
     use super::*;
+    // Test-only in this crate (the runtime cap check lives in core): imported HERE so
+    // the non-test build carries no unused import (app clippy is a -D warnings gate).
+    use agent_teams_core::EXTERNAL_SPAWN_MAX_PANES;
 
     #[test]
     fn normalize_appends_single_trailing_carriage_return() {
@@ -17889,6 +18562,120 @@ mod socket_seam_tests {
         let report_at = w.find("write your COMPLETE result").expect("report instruction present");
         assert!(commit_at < report_at, "commit MUST be instructed before the report-write (settle-implies-committed)");
         assert!(!w.contains('\n'), "must stay ONE line");
+    }
+
+    /// The pre-library `delegate_wrap_task` write protocol, spelled INDEPENDENTLY (one
+    /// string per source piece — never derived from the roles consts under test). This is
+    /// the near-inert landing lock for the section-library refactor (ADE slice 2): the
+    /// extracted wording must survive byte-identically inside the new composition.
+    fn pre_library_delegate_report(run_dir: &str, id: &str, when: &str) -> String {
+        let mut s = String::new();
+        s += "  —  When finished";
+        s += when;
+        s += ", write your COMPLETE result as Markdown to this EXACT path";
+        s += " (create parent dirs; overwrite; use EXACTLY this filename, invent no other): ";
+        s += run_dir;
+        s += "/";
+        s += id;
+        s += ".md . It MUST contain these H2 sections IN ORDER —";
+        s += " \"## BASE\": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`;";
+        s += " \"## CHANGED\": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`;";
+        s += " \"## VERIFIED\": for each check, the exact command and its verbatim tail output (never a result you did not run);";
+        s += " \"## CONTRACT\": every public symbol/command/event/type signature other panes depend on, exact, one per line;";
+        s += " \"## UNVERIFIED\": every claim you could NOT check and why;";
+        s += " \"## BOUNDARIES\": the files you touched. An empty section is its heading plus \"none\".";
+        s
+    }
+
+    #[test]
+    fn delegate_wrap_task_keeps_the_pre_library_write_protocol_byte_identical() {
+        // Report-only: the old literal rides VERBATIM inside the new composition (the
+        // defense/freshness/escalation preamble is inserted BEFORE it; the LESSON hook
+        // after) and the whole wrap is exactly task + the library's section block.
+        let w = delegate_wrap_task("do the thing", "/repo/bridge/delegate-1", "delegate-1-w0", false);
+        let old = pre_library_delegate_report("/repo/bridge/delegate-1", "delegate-1-w0", "");
+        assert!(
+            w.contains(&old),
+            "the pre-library write protocol must survive byte-identically inside the wrap"
+        );
+        assert_eq!(
+            w,
+            format!(
+                "do the thing{}",
+                roles::dispatch_sections(
+                    roles::PromptRole::Verifier,
+                    "/repo/bridge/delegate-1",
+                    "delegate-1-w0",
+                    ""
+                )
+            ),
+            "the wrap is exactly task + the library section block (no site-local prose left)"
+        );
+        assert!(
+            w.contains(roles::LESSON_HOOK),
+            "the LESSON harvest hook must reach every delegate worker"
+        );
+        // Write-mode: the when-note still rides inside "When finished{note}," and the old
+        // protocol (with the note) is still byte-identical.
+        let wm = delegate_wrap_task("fix the bug", "/repo/bridge/fw-1", "fw-1-w0", true);
+        let old_wm = pre_library_delegate_report(
+            "/repo/bridge/fw-1",
+            "fw-1-w0",
+            " (do this LAST, AFTER you have committed)",
+        );
+        assert!(wm.contains(&old_wm), "write-mode protocol must stay byte-identical too");
+    }
+
+    #[test]
+    fn role_prompt_sections_projection_matches_the_library_composition() {
+        // The JS splice contract: preamble + report_head + "<runDir>/<paneId>.md" +
+        // report_tail must equal the Rust-side dispatch_sections byte-for-byte, for BOTH
+        // roles — so the GUI Bridge and the delegate path can never drift apart.
+        for (wire, role) in [
+            ("worker", roles::PromptRole::Worker),
+            ("verifier", roles::PromptRole::Verifier),
+        ] {
+            let p = role_prompt_sections(wire.to_string()).expect("known role");
+            assert_eq!(
+                format!("{}{}{}/{}.md{}", p.preamble, p.report_head, "/runs/b1", "ws1-p0", p.report_tail),
+                roles::dispatch_sections(role, "/runs/b1", "ws1-p0", ""),
+                "{wire}: the JS splice must reproduce the Rust composition"
+            );
+            for (name, text) in [
+                ("preamble", &p.preamble),
+                ("report_head", &p.report_head),
+                ("report_tail", &p.report_tail),
+            ] {
+                assert!(!text.contains('\n'), "{wire}/{name} must be single-line");
+            }
+        }
+        // Unknown role is a hard Err (a protocol-less dispatch would silently never settle).
+        assert!(role_prompt_sections("coordinator".to_string()).is_err());
+        assert!(role_prompt_sections("".to_string()).is_err());
+    }
+
+    #[test]
+    fn orchestrate_dispatch_line_stays_normalizable_with_sections_on() {
+        // The exact composition socket_orchestrate now sends (prime "" when the gate is
+        // off): task + the flattened section block. It must still pass the Model-A
+        // single-line gate, keep the pre-library report line byte-identical, and carry
+        // the LESSON hook.
+        let task = "fix the wipe";
+        let line = format!("{}{}", task, roles::orchestrate_sections("/tmp/at-run", "ws1-p0"));
+        assert!(
+            normalize_input(&line).is_ok(),
+            "sections must never make a sendable orchestrate task unsendable"
+        );
+        let mut old = String::new();
+        old += " — When finished, write your COMPLETE report as Markdown to this EXACT absolute path: ";
+        old += "/tmp/at-run/ws1-p0.md";
+        old += " (create parent dirs; overwrite if it exists). The LAST line of the file MUST be exactly \"## BOUNDARIES\".";
+        assert!(
+            line.contains(&old),
+            "the pre-library socket report line must survive byte-identically"
+        );
+        assert!(line.starts_with(task), "task text stays first (after any prime)");
+        assert!(line.contains(roles::LESSON_HOOK), "LESSON hook reaches the socket path");
     }
 
     // The token/cost meter parsers: a json envelope + a stream-json worker log share the usage

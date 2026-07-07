@@ -3098,7 +3098,7 @@ function renderGraphSvg(body, laid, width, height) {
     label.setAttribute("class", "graph-node-label");
     label.setAttribute("x", String(r + 4));
     label.setAttribute("y", "4");
-    label.textContent = nd.title; // textContent only — never innerHTML
+    label.textContent = nd.label || nd.title; // one-word display label; textContent only — never innerHTML
     grp.appendChild(label);
 
     // Native tooltip with the full title (helps when labels overlap on a busy ring).
@@ -3373,8 +3373,14 @@ function runNow(id) {
 // and sit unsubmitted). A pane that died before the timer fires is marked dead (D30).
 const PROMPT_INJECT_DELAY_MS = 900;
 function sendDeferredPrompt(id, prompt) {
-  setTimeout(() => {
-    sendTaskSubmit(id, prompt).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([id]); });
+  setTimeout(async () => {
+    // Memory prime (backend gate `memory_autoconsult`, default OFF → "" → byte-identical):
+    // on the spawn path the deferred prompt IS the raw user-typed task (no protocol
+    // wrapper), so prime on it directly — the same treatment doDispatchBridge / the
+    // verify wave give their tasks. Primed HERE (the send choke point, not spawnPane)
+    // so a queued spawn admitted later (admitPending → rec.prompt) recalls against the
+    // store AS OF dispatch time, with the gate read fresh then. primeTask never throws.
+    sendTaskSubmit(id, (await primeTask(prompt)) + prompt).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([id]); });
   }, PROMPT_INJECT_DELAY_MS);
 }
 
@@ -4735,6 +4741,20 @@ async function sendTaskSubmit(id, text) {
   await invoke("send_input", { id, data: text });
   await new Promise((r) => setTimeout(r, 350));
   await invoke("send_input", { id, data: "\r" });
+}
+
+// Deterministic memory PRIME (backend gate `memory_autoconsult`, default OFF): ask
+// the store for the top notes matching THIS task and return a "## Relevant memory"
+// block to PREPEND to the built prompt, so the agent gets recalled context before
+// acting. "" when the gate is off / store empty / no hits / any error → dispatch is
+// byte-identical to today. Search on the RAW task text (not the wrapped prompt) so
+// the boilerplate report-protocol never pollutes the ranking.
+async function primeTask(task) {
+  try {
+    if (!task) return "";
+    const block = await invoke("memory_prime_task", { task });
+    return block || "";
+  } catch (_) { return ""; }
 }
 
 // Per-pane status chip ("sent" → "working…" → "writing…" → "✓ report" / "✗ dead") so the
@@ -6508,12 +6528,29 @@ async function doDispatchBridge() {
   if (bridgeRunDir) {
     try { localStorage.setItem(LS_KEYS.bridgeRun, JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal })); } catch (_) {}
   }
-  // Build a pane's full prompt: its task + (when we have a run dir) the fan-in
-  // write-instruction. Appended INLINE (no embedded newline): send_input types raw
-  // bytes into the agent's TUI where \n submits, so the whole prompt must be ONE line
-  // with a single trailing newline — else the task submits early and the instruction
-  // lands as a separate message. (07-01 P2-A: single-quoted strings so the backticks
-  // in the template are literal markdown for the agent, never JS template delimiters.)
+  // ADE slice 2: the role-prompt SECTION PACK (core/roles library via role_prompt_sections)
+  // — injection-defense/freshness/escalation preamble + the fan-in write protocol
+  // (report_head/report_tail are byte-identical to the old inline literal) + the LESSON
+  // harvest hook. Fetched ONCE per dispatch batch (never per pane, never persisted — the
+  // text is versioned with the app). Only needed when a run dir exists (no run dir → bare
+  // tasks, today's behavior). A fetch failure would dispatch protocol-less tasks that never
+  // write reports (the silent settle-timeout class) → abort LOUDLY before anything is sent.
+  let SEC = null;
+  if (bridgeRunDir) {
+    try { SEC = await invoke("role_prompt_sections", { role: "worker" }); }
+    catch (e) {
+      showToast("Dispatch aborted — role prompt sections unavailable: " + String(e));
+      bridgeRunDir = null;
+      try { localStorage.removeItem(LS_KEYS.bridgeRun); } catch (_) {}
+      setBridgePhase("preview"); // plan intact — the user can retry
+      return;
+    }
+  }
+  // Build a pane's full prompt: its task + (when we have a run dir) the section block.
+  // Appended INLINE (no embedded newline): send_input types raw bytes into the agent's
+  // TUI where \n submits, so the whole prompt must be ONE line with a single trailing
+  // newline — else the task submits early and the instruction lands as a separate
+  // message. (The section pack is single-line by construction — locked in core/roles.)
   // 07-04: two-wave needs a run dir (panes commit + assemble against it). OFF or no run
   // dir → byte-for-byte the single-wave 07-01/07-02 path (no commit barrier, dispatch ALL
   // panes now, synth vs main). A pane's wave defaults to "code" (back-compat).
@@ -6525,15 +6562,7 @@ async function doDispatchBridge() {
   const buildTask = (d) => {
     let task = d.task;
     if (bridgeRunDir) {
-      task += '  —  When finished, write your COMPLETE result as Markdown to this EXACT path'
-        + ' (create parent dirs; overwrite; use EXACTLY this filename, invent no other): '
-        + bridgeRunDir + '/' + d.id + '.md . It MUST contain these H2 sections IN ORDER —'
-        + ' "## BASE": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`;'
-        + ' "## CHANGED": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`;'
-        + ' "## VERIFIED": for each check, the exact command and its verbatim tail output (never a result you did not run);'
-        + ' "## CONTRACT": every public symbol/command/event/type signature other panes depend on, exact, one per line;'
-        + ' "## UNVERIFIED": every claim you could NOT check and why (e.g. could not see a sibling worktree);'
-        + ' "## BOUNDARIES": the files you touched. An empty section is its heading plus "none".';
+      task += SEC.preamble + SEC.report_head + bridgeRunDir + '/' + d.id + '.md' + SEC.report_tail;
       if (twoWave && d.wave !== "verify") {
         task += '  THEN commit your owned files on your branch so siblings can assemble them:'
           + ' run `git add -A && git commit -m ' + "'bridge:" + bridgeRunLabel() + ':' + d.id + "'`"
@@ -6575,8 +6604,8 @@ async function doDispatchBridge() {
   // skipped from fan-in, not silently swallowed by a fire-and-forget invoke.
   // sendTaskSubmit = paste then a separate deferred Enter (long pastes can sit
   // unsubmitted in the TUI input when the trailing \n rides inside the paste).
-  const sent = await Promise.all(liveTargets.map((d) =>
-    sendTaskSubmit(d.id, buildTask(d))
+  const sent = await Promise.all(liveTargets.map(async (d) =>
+    sendTaskSubmit(d.id, (await primeTask(d.task)) + buildTask(d))
       .then(() => ({ id: d.id, ok: true, dead: false }))
       // ANY send failure = the pane did NOT get its task. A dead-pane reject additionally
       // marks the corpse; a non-dead error (IPC hiccup etc.) is still a FAILURE — the old
@@ -6695,6 +6724,21 @@ async function assembleAndDispatchVerify() {
   const codePanes = bridgeCodePaneIds.slice();
   const verify = bridgeVerifyPending.slice();
   const note = document.getElementById("br-note");
+  // ADE slice 2: the VERIFIER-flavored section pack, fetched ONCE for the wave (its
+  // report contract differs from the worker flavor by one clause — core/roles is the
+  // SSOT). Failure = the verify panes would get protocol-less tasks that never settle:
+  // abort the WAVE loudly (at-most-once, like a degraded assembly) and let synthesis
+  // proceed on the code-wave reports already in hand.
+  let SECV = null;
+  try { SECV = await invoke("role_prompt_sections", { role: "verifier" }); }
+  catch (e) {
+    bridgeVerifyDispatched = true;
+    bridgeVerifyPending = [];
+    showToast("Verify wave aborted — role prompt sections unavailable: " + String(e));
+    if (note) note.textContent = "Verify wave aborted (role prompt sections unavailable) — synthesizing code-wave reports only.";
+    bridgeAssembling = false;
+    return;
+  }
   if (note) note.textContent = "Wave 1 committed — assembling the integration tree (3-way merge)…";
   let res = null;
   try {
@@ -6726,19 +6770,13 @@ async function assembleAndDispatchVerify() {
       task += '  NOTE: these files had unresolved 3-way merge conflicts and were NOT integrated: '
         + cs + ' — flag them as needing human resolution, do not assume their merged state.';
     }
-    task += '  —  When finished, write your COMPLETE result as Markdown to this EXACT path'
-      + ' (create parent dirs; overwrite; use EXACTLY this filename, invent no other): '
-      + dir + '/' + d.id + '.md . It MUST contain these H2 sections IN ORDER —'
-      + ' "## BASE": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`;'
-      + ' "## CHANGED": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`;'
-      + ' "## VERIFIED": for each check, the exact command and its verbatim tail output (never a result you did not run);'
-      + ' "## CONTRACT": every public symbol/command/event/type signature other panes depend on, exact, one per line;'
-      + ' "## UNVERIFIED": every claim you could NOT check and why;'
-      + ' "## BOUNDARIES": the files you touched. An empty section is its heading plus "none".';
+    // Verifier section block from core/roles (defense/freshness/escalation preamble + the
+    // verify-flavored write protocol + LESSON hook); report path spliced per pane.
+    task += SECV.preamble + SECV.report_head + dir + '/' + d.id + '.md' + SECV.report_tail;
     return task;
   };
-  const sent = await Promise.all(liveVerify.map((d) =>
-    sendTaskSubmit(d.id, buildVerifyTask(d)) // paste + deferred Enter (same no-submit fix as wave 1)
+  const sent = await Promise.all(liveVerify.map(async (d) =>
+    sendTaskSubmit(d.id, (await primeTask(d.task)) + buildVerifyTask(d)) // paste + deferred Enter (same no-submit fix as wave 1)
       .then(() => ({ id: d.id, ok: true }))
       .catch((e) => ({ id: d.id, ok: !DEAD_RE.test(String(e)) }))));
   const verifyIds = [];

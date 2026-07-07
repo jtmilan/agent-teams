@@ -14,6 +14,14 @@ import {
   CATEGORY_META,
   categoryShape,
   SHAPE_NAMES,
+  strikeEnvelope,
+  strikeOvershoot,
+  electricColor,
+  ELECTRIC_STOPS,
+  rollBranch,
+  yawX,
+  yawDepth,
+  nodeZOffset,
 } from "./lightning-core.js";
 
 // Cycling deterministic rng stub: walks `values` forever. Values must be [0,1).
@@ -237,6 +245,226 @@ describe("categoryColor / hexToRgb01 (orb + edge colors)", () => {
     expect(hexToRgb01(0xff8000)).toEqual([1, 128 / 255, 0]);
     expect(hexToRgb01(0x000000)).toEqual([0, 0, 0]);
     expect(hexToRgb01(0xffffff)).toEqual([1, 1, 1]);
+  });
+});
+
+describe("strikeEnvelope (cinematic cubic ease-out strike fade)", () => {
+  it("blazes at exactly 1 through the whole hold window", () => {
+    expect(strikeEnvelope(0, 0.1, 0.85)).toBe(1);
+    expect(strikeEnvelope(0.05, 0.1, 0.85)).toBe(1);
+    expect(strikeEnvelope(0.1, 0.1, 0.85)).toBe(1);
+  });
+
+  it("dies to exactly 0 at end and clamps to 0 after", () => {
+    expect(strikeEnvelope(0.85, 0.1, 0.85)).toBe(0);
+    expect(strikeEnvelope(0.99, 0.1, 0.85)).toBe(0);
+    expect(strikeEnvelope(5, 0.1, 0.85)).toBe(0);
+  });
+
+  it("fades as a cubic ease-out: (1-u)^3 over the hold→end span", () => {
+    // halfway through the fade → (0.5)^3; quarter through → (0.75)^3
+    expect(strikeEnvelope(0.1 + 0.375, 0.1, 0.85)).toBeCloseTo(0.125, 12);
+    expect(strikeEnvelope(0.1 + 0.1875, 0.1, 0.85)).toBeCloseTo(0.421875, 12);
+  });
+
+  it("is monotonically non-increasing across the whole lifetime", () => {
+    let prev = Infinity;
+    for (let k = 0; k <= 1.2; k += 0.01) {
+      const v = strikeEnvelope(k, 0.1, 0.85);
+      expect(v).toBeLessThanOrEqual(prev + 1e-12);
+      prev = v;
+    }
+  });
+
+  it("a glow envelope with a later end outlives its core (the lingering light)", () => {
+    const k = 0.9; // past the core's end, before the glow's
+    expect(strikeEnvelope(k, 0.1, 0.85)).toBe(0);
+    expect(strikeEnvelope(k, 0.1, 1)).toBeGreaterThan(0);
+  });
+
+  it("supports ends past 1 (the aura outliving the normalized core lifetime)", () => {
+    expect(strikeEnvelope(1.05, 0.1, 1.15)).toBeGreaterThan(0);
+    expect(strikeEnvelope(1.15, 0.1, 1.15)).toBe(0);
+  });
+});
+
+describe("yawX / yawDepth (planetary yaw projection under ortho)", () => {
+  it("zero yaw is the identity: x projects to x, depth = the node's own z", () => {
+    expect(yawX(340, 400, 120, 1, 0)).toBe(340);
+    expect(yawDepth(340, 400, 120, 1, 0)).toBe(120);
+  });
+
+  it("quarter turn swaps the axes: z becomes lateral offset, −dx becomes depth", () => {
+    expect(yawX(340, 400, 120, 0, 1)).toBe(400 + 120); // cx + z
+    expect(yawDepth(340, 400, 120, 0, 1)).toBe(60); // −(340−400)
+  });
+
+  it("is a rigid rotation: dx² + z² is preserved for any yaw", () => {
+    const x = 512, cx = 400, z = -75;
+    const r2 = (x - cx) ** 2 + z ** 2;
+    for (const th of [0.3, 1.2, 2.5, 4.0]) {
+      const c = Math.cos(th);
+      const s = Math.sin(th);
+      const px = yawX(x, cx, z, c, s) - cx;
+      const pd = yawDepth(x, cx, z, c, s);
+      expect(px * px + pd * pd).toBeCloseTo(r2, 9);
+    }
+  });
+
+  it("the pivot axis is fixed: a node at (cx, z=0) never moves", () => {
+    for (const th of [0, 0.7, 2.1]) {
+      const c = Math.cos(th);
+      const s = Math.sin(th);
+      expect(yawX(400, 400, 0, c, s)).toBe(400);
+      expect(yawDepth(400, 400, 0, c, s)).toBeCloseTo(0, 12); // −0·sin → negative zero; toBe would trip on Object.is
+    }
+  });
+});
+
+describe("nodeZOffset (category shells + per-node jitter)", () => {
+  it("a single category centers the shell — depth is jitter-only", () => {
+    expect(nodeZOffset(0, 1, 0.5, 220, 90)).toBe(0);
+    expect(nodeZOffset(0, 1, 1, 220, 90)).toBeCloseTo(45, 12); // +jitterAmp/2
+    expect(nodeZOffset(0, 0, 0, 220, 90)).toBeCloseTo(-45, 12); // −jitterAmp/2
+  });
+
+  it("shells span ±spread/2 symmetrically across the category range", () => {
+    expect(nodeZOffset(0, 3, 0.5, 200, 0)).toBeCloseTo(-100, 12);
+    expect(nodeZOffset(1, 3, 0.5, 200, 0)).toBeCloseTo(0, 12);
+    expect(nodeZOffset(2, 3, 0.5, 200, 0)).toBeCloseTo(100, 12);
+  });
+
+  it("total depth is bounded by ±(spread + jitterAmp)/2", () => {
+    const bound = (220 + 90) / 2;
+    for (const g of [0, 1, 2, 3]) {
+      for (const j of [0, 0.5, 0.999]) {
+        expect(Math.abs(nodeZOffset(g, 4, j, 220, 90))).toBeLessThanOrEqual(bound);
+      }
+    }
+  });
+});
+
+describe("strikeOvershoot (camera-flash pops at birth + re-strikes)", () => {
+  const EVENTS = [0, 0.1, 0.22]; // birth + the re-strike moments
+
+  it("peaks at exactly 1 + boost at each event instant", () => {
+    for (const e of EVENTS) {
+      expect(strikeOvershoot(e, EVENTS, 0.15, 0.4)).toBeCloseTo(1.4, 12);
+    }
+  });
+
+  it("returns exactly 1 outside every flash window (before, between, after)", () => {
+    expect(strikeOvershoot(-0.01, EVENTS, 0.02, 0.4)).toBe(1); // before birth
+    expect(strikeOvershoot(0.05, EVENTS, 0.02, 0.4)).toBe(1); // between pops
+    expect(strikeOvershoot(0.9, EVENTS, 0.02, 0.4)).toBe(1); // long after
+    expect(strikeOvershoot(0.22 + 0.02, EVENTS, 0.02, 0.4)).toBe(1); // window end is exclusive
+  });
+
+  it("eases back on a cubic: partway through a window the pop is boost·(1-u)³", () => {
+    expect(strikeOvershoot(0.075, [0], 0.15, 0.4)).toBeCloseTo(1 + 0.4 * 0.125, 12); // u = 1/2
+    expect(strikeOvershoot(0.0375, [0], 0.15, 0.4)).toBeCloseTo(1 + 0.4 * 0.421875, 12); // u = 1/4
+  });
+
+  it("is monotonically non-increasing within a single window", () => {
+    let prev = Infinity;
+    for (let k = 0; k < 0.15; k += 0.005) {
+      const v = strikeOvershoot(k, [0], 0.15, 0.4);
+      expect(v).toBeLessThanOrEqual(prev + 1e-12);
+      prev = v;
+    }
+  });
+
+  it("overlapping windows take the STRONGEST pop, never the sum", () => {
+    // At k = 0.1 both the birth window (decayed) and the re-strike window
+    // (fresh) are live — the fresh one wins outright and the result never
+    // exceeds 1 + boost (no stacking).
+    const v = strikeOvershoot(0.1, [0, 0.1], 0.15, 0.4);
+    expect(v).toBeCloseTo(1.4, 12);
+    expect(v).toBeLessThanOrEqual(1.4);
+  });
+});
+
+describe("electricColor (fixed electric palette ramp)", () => {
+  it("hits the exact stop colors at their stop positions", () => {
+    const out = new Float32Array(3);
+    for (const [t, hex] of ELECTRIC_STOPS) {
+      electricColor(t, out);
+      const [r, g, b] = hexToRgb01(hex);
+      expect(out[0]).toBeCloseTo(r, 6);
+      expect(out[1]).toBeCloseTo(g, 6);
+      expect(out[2]).toBeCloseTo(b, 6);
+    }
+  });
+
+  it("clamps t outside [0,1] to the end stops (violet fringe / white-hot)", () => {
+    const out = new Float32Array(3);
+    const violet = hexToRgb01(ELECTRIC_STOPS[0][1]);
+    electricColor(-3, out);
+    for (let c = 0; c < 3; c++) expect(out[c]).toBeCloseTo(violet[c], 6);
+    electricColor(7, out);
+    expect([...out]).toEqual([1, 1, 1]);
+  });
+
+  it("lerps linearly midway between adjacent stops", () => {
+    const out = new Float32Array(3);
+    const [t0, h0] = ELECTRIC_STOPS[2];
+    const [t1, h1] = ELECTRIC_STOPS[3];
+    electricColor((t0 + t1) / 2, out);
+    const a = hexToRgb01(h0);
+    const b = hexToRgb01(h1);
+    for (let c = 0; c < 3; c++) expect(out[c]).toBeCloseTo((a[c] + b[c]) / 2, 6);
+  });
+
+  it("writes at the given base offset and returns out (render-loop out-param style)", () => {
+    const slab = new Float32Array(9).fill(-1);
+    const ret = electricColor(1, slab, 3);
+    expect(ret).toBe(slab);
+    expect([...slab.subarray(3, 6)]).toEqual([1, 1, 1]);
+    expect(slab[0]).toBe(-1); // neighbours untouched
+    expect(slab[6]).toBe(-1);
+  });
+});
+
+describe("rollBranch (strike fork parameters)", () => {
+  it("writes [t, angle, len] inside the default ranges for any rng value", () => {
+    // Bounds go through Float32Array storage — compare against f32-rounded
+    // range edges (Math.fround) or exact boundary values fail by ~1e-8.
+    const out = new Float32Array(3);
+    for (const r of [0, 0.25, 0.5, 0.75, 0.999]) {
+      rollBranch(() => r, out);
+      expect(out[0]).toBeGreaterThanOrEqual(Math.fround(0.25)); // bud station: interior only
+      expect(out[0]).toBeLessThanOrEqual(Math.fround(0.75));
+      expect(Math.abs(out[1])).toBeGreaterThanOrEqual(Math.fround(0.35));
+      expect(Math.abs(out[1])).toBeLessThanOrEqual(Math.fround(0.95));
+      expect(out[2]).toBeGreaterThanOrEqual(Math.fround(0.25)); // reach: 25–45% of the parent span
+      expect(out[2]).toBeLessThanOrEqual(Math.fround(0.45));
+    }
+  });
+
+  it("consumes exactly four rng draws (t, sign, magnitude, reach)", () => {
+    let calls = 0;
+    const rng = () => { calls++; return 0.5; };
+    rollBranch(rng, new Float32Array(3));
+    expect(calls).toBe(4);
+  });
+
+  it("signs the fork angle from the second draw (fair coin)", () => {
+    const out = new Float32Array(3);
+    rollBranch(cyclingRng([0.5, 0.1, 0.5, 0.5]), out); // 2nd draw < 0.5 → negative
+    expect(out[1]).toBeLessThan(0);
+    rollBranch(cyclingRng([0.5, 0.9, 0.5, 0.5]), out); // 2nd draw ≥ 0.5 → positive
+    expect(out[1]).toBeGreaterThan(0);
+  });
+
+  it("respects range overrides and writes at the base offset only", () => {
+    const slab = new Float32Array(6).fill(-1);
+    rollBranch(() => 0, slab, 3, { tMin: 0.4, tMax: 0.6, angMin: 0.2, angMax: 0.3, lenMin: 0.1, lenMax: 0.2 });
+    expect(slab[3]).toBeCloseTo(0.4, 6);
+    expect(Math.abs(slab[4])).toBeCloseTo(0.2, 6);
+    expect(slab[5]).toBeCloseTo(0.1, 6);
+    expect(slab[0]).toBe(-1); // neighbours untouched
+    expect(slab[1]).toBe(-1);
+    expect(slab[2]).toBe(-1);
   });
 });
 

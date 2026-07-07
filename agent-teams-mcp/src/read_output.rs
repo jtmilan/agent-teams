@@ -245,7 +245,10 @@ pub fn resolve(state_dir: &Path, id: &str, max_bytes: Option<u32>) -> PaneOutput
 fn live_scrollback_via_socket(state_dir: &Path, id: &str, cap: usize) -> Option<(String, bool)> {
     use agent_teams_core::{socket_path, SocketData, SocketRequest};
     let sock = socket_path(state_dir)?;
-    let req = SocketRequest::ReadOutput { id: id.to_string(), max_bytes: Some(cap as u64) };
+    let req = SocketRequest::ReadOutput {
+        id: id.to_string(),
+        max_bytes: Some(cap as u64),
+    };
     let resp = crate::phase_b::dial_selected(&sock, state_dir, &req, true).ok()?;
     if !resp.ok {
         return None;
@@ -299,7 +302,7 @@ fn newest_report_md(state_dir: &Path, repo: Option<&str>, id: &str) -> Option<(S
             if let Ok(md) = fs::metadata(&candidate) {
                 if md.is_file() && md.len() > 0 {
                     let mt = md.modified().unwrap_or(UNIX_EPOCH);
-                    if best.as_ref().map_or(true, |(_, bt)| mt > *bt) {
+                    if best.as_ref().is_none_or(|(_, bt)| mt > *bt) {
                         best = Some((candidate, mt));
                     }
                 }
@@ -338,7 +341,7 @@ fn newest_claude_transcript(id: &str) -> Option<(String, String)> {
             }
             if let Ok(md) = f.metadata() {
                 let mt = md.modified().unwrap_or(UNIX_EPOCH);
-                if best.as_ref().map_or(true, |(_, bt)| mt > *bt) {
+                if best.as_ref().is_none_or(|(_, bt)| mt > *bt) {
                     best = Some((fp, mt));
                 }
             }
@@ -382,7 +385,7 @@ fn newest_claude_transcript_by_session_in(
         if let Ok(md) = fs::metadata(&candidate) {
             if md.is_file() && md.len() > 0 {
                 let mt = md.modified().unwrap_or(UNIX_EPOCH);
-                if best.as_ref().map_or(true, |(_, bt)| mt > *bt) {
+                if best.as_ref().is_none_or(|(_, bt)| mt > *bt) {
                     best = Some((candidate, mt));
                 }
             }
@@ -425,7 +428,7 @@ fn newest_cursor_transcript(id: &str) -> Option<(String, String)> {
                 }
                 if let Ok(md) = f.metadata() {
                     let mt = md.modified().unwrap_or(UNIX_EPOCH);
-                    if best.as_ref().map_or(true, |(_, bt)| mt > *bt) {
+                    if best.as_ref().is_none_or(|(_, bt)| mt > *bt) {
                         best = Some((fp, mt));
                     }
                 }
@@ -498,7 +501,10 @@ fn audit_read(state_dir: &Path, id: &str, bytes: usize, source: &str) {
     let _ = (|| -> Option<()> {
         let parent = state_dir.parent()?;
         let path = parent.join("agent-teams-external-reads.jsonl");
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis() as u64;
         let line = serde_json::json!({
             "ts": ts,
             "op": "read_output",
@@ -508,7 +514,11 @@ fn audit_read(state_dir: &Path, id: &str, bytes: usize, source: &str) {
         })
         .to_string();
         use std::io::Write;
-        let mut f = fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
         f.write_all(line.as_bytes()).ok()?;
         f.write_all(b"\n").ok()?;
         Some(())
@@ -580,7 +590,10 @@ mod tests {
         let out = extract_transcript_text(&jsonl);
         assert!(out.contains("[user] hi there"));
         assert!(out.contains("[assistant] hello"));
-        assert!(out.contains("[assistant] I am Auto in pane p5"), "cursor role shape parsed");
+        assert!(
+            out.contains("[assistant] I am Auto in pane p5"),
+            "cursor role shape parsed"
+        );
         assert!(!out.contains("IGNORED"), "non user/assistant roles dropped");
         assert!(!out.contains("tool_use"), "tool blocks dropped");
         assert!(!out.contains("TOOLNOISE"), "tool role dropped");
@@ -600,19 +613,29 @@ mod tests {
         // newer report (written second → newer mtime)
         let new = root.join("agent-teams-orchestrate").join("run-2");
         fs::create_dir_all(&new).unwrap();
-        fs::write(new.join(format!("{id}.md")), "# Coordinator Status\nNEW report body").unwrap();
+        fs::write(
+            new.join(format!("{id}.md")),
+            "# Coordinator Status\nNEW report body",
+        )
+        .unwrap();
 
         let r = resolve(&state, id, None);
         assert_eq!(r.source, "orchestrate_report");
         assert!(r.content.as_deref().unwrap().contains("NEW report body"));
-        assert!(r.path.as_deref().unwrap().contains("run-2"), "newest run wins");
+        assert!(
+            r.path.as_deref().unwrap().contains("run-2"),
+            "newest run wins"
+        );
         assert!(!r.truncated);
 
         // the read was audited (id + source, not content)
         let audit = fs::read_to_string(root.join("agent-teams-external-reads.jsonl")).unwrap();
         assert!(audit.contains("\"op\":\"read_output\""));
         assert!(audit.contains(id));
-        assert!(!audit.contains("NEW report body"), "audit must NOT carry content");
+        assert!(
+            !audit.contains("NEW report body"),
+            "audit must NOT carry content"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -638,7 +661,10 @@ mod tests {
         .unwrap();
 
         // Premise: the id-suffix locator's match (dir must END WITH the pane id) misses "-".
-        assert!(!"-".ends_with(pane_id), "bare dash dir never ends with the pane id");
+        assert!(
+            !"-".ends_with(pane_id),
+            "bare dash dir never ends with the pane id"
+        );
         // And a validated uuid is the precondition resolve() gates on before calling this.
         assert!(validate_session_id(session));
 
@@ -650,7 +676,10 @@ mod tests {
             "returns the transcript path: {}",
             found.0
         );
-        assert!(found.1.contains("from cwd=/ pane"), "returns the transcript body");
+        assert!(
+            found.1.contains("from cwd=/ pane"),
+            "returns the transcript body"
+        );
 
         // An unknown session id (no such file) → None, never a panic.
         assert!(newest_claude_transcript_by_session_in(&projects, "no-such-session").is_none());
@@ -729,8 +758,14 @@ mod tests {
         assert!(r.truncated, "the app's truncated flag passes through");
         assert!(r.path.is_none(), "a live tail has no artifact path");
         let note = r.note.as_deref().unwrap_or("");
-        assert!(note.contains("UNVERIFIED"), "note flags the live tail: {note}");
-        assert!(note.contains("mid-stream"), "note warns it may be mid-stream: {note}");
+        assert!(
+            note.contains("UNVERIFIED"),
+            "note flags the live tail: {note}"
+        );
+        assert!(
+            note.contains("mid-stream"),
+            "note warns it may be mid-stream: {note}"
+        );
 
         // The read was audited (id + source, NEVER content).
         let audit = fs::read_to_string(root.join("agent-teams-external-reads.jsonl")).unwrap();
@@ -762,7 +797,10 @@ mod tests {
         assert_eq!(r.source, "none");
         assert!(r.content.is_none());
         let note = r.note.as_deref().unwrap_or("");
-        assert!(note.contains("live scrollback read"), "notes the attempt: {note}");
+        assert!(
+            note.contains("live scrollback read"),
+            "notes the attempt: {note}"
+        );
 
         // A pane NOT in the live registry: no live read is attempted (or claimed).
         let r2 = resolve(&state, "ws9-p8", None);
@@ -796,7 +834,10 @@ mod tests {
         assert!(r.content.is_none());
         let note = r.note.unwrap();
         assert!(note.contains("cursor"), "names the harness: {note}");
-        assert!(note.contains("team_orchestrate"), "tells the brain what to do: {note}");
+        assert!(
+            note.contains("team_orchestrate"),
+            "tells the brain what to do: {note}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

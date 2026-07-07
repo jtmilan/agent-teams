@@ -910,7 +910,9 @@ pub const EXTERNAL_SPAWN_MAX_PANES: u32 = 8;
 /// clamped to 1..=16 (16 = the daemon's `MAX_DAEMON_PANES` live ceiling — a bigger
 /// per-request cap could never spawn anyway). Pure → unit-tested.
 pub fn external_spawn_cap(cfg: &McpConfig) -> u32 {
-    cfg.external_spawn_max_panes.unwrap_or(EXTERNAL_SPAWN_MAX_PANES).clamp(1, 16)
+    cfg.external_spawn_max_panes
+        .unwrap_or(EXTERNAL_SPAWN_MAX_PANES)
+        .clamp(1, 16)
 }
 
 /// The EFFECTIVE pinned external-orchestrator executable set: the singular
@@ -1175,7 +1177,11 @@ pub enum SocketData {
     /// verdicts. `report_path` is the absolute `final.md`; `run_id` is the run dir name;
     /// `verdicts` is the `verify_dispatched` engine's answer to "did every dispatched
     /// harness produce a usable report" (so the host sees what was/wasn't consolidated).
-    Synthesis { report_path: String, run_id: String, verdicts: Vec<PaneVerdictWire> },
+    Synthesis {
+        report_path: String,
+        run_id: String,
+        verdicts: Vec<PaneVerdictWire>,
+    },
     /// `team_synthesize{pane_ids}` SIDECAR-LOCAL fan-in result (Phase 21): the
     /// consolidated markdown assembled from each requested pane's on-disk output (the
     /// same report/transcript resolution as `team_read_output` — no orchestrate run
@@ -1570,6 +1576,33 @@ pub struct McpConfig {
     /// Coordinator pane built with the phase-b sidecar even HAS the tool).
     #[serde(default)]
     pub send_input_enabled: bool,
+    /// MEMORY AUTO-CONSULT gate (deterministic prime): when `true`, the app/supervisor
+    /// runs `core/memory::search_notes` on a pane's TASK text at dispatch/orchestrate/
+    /// worker-spawn and PREPENDS the top matching notes (`recall_block`) to the prompt
+    /// before the agent sees it — the store actually feeds the agents instead of
+    /// waiting for a tool call. Its OWN axis, ORTHOGONAL to `allow_mutations` (this
+    /// only injects READ-ONLY recalled text into an outbound prompt; it never mutates
+    /// state or another pane). DEFAULT `false` ⇒ dispatch prompts are byte-identical to
+    /// today (no prime). Read FRESH per dispatch so flipping it never needs a restart.
+    /// File-only for now (Dev enables it in mcp-config.json); not LLM-settable.
+    #[serde(default)]
+    pub memory_autoconsult: bool,
+    /// POST-RUN KNOWLEDGE HARVEST gate (deterministic lesson extraction): when `true`,
+    /// a completed fan-in synthesis (Bridge `bridge_synthesize`, the MCP dir-mode
+    /// `socket_synthesize`, the delegate-live verdict path, the sidecar-local
+    /// `synthesize_panes_local`) extracts explicitly-marked `LESSON:` lines from the
+    /// run's worker reports and writes them into the memory store as notes
+    /// (`core/memory::harvest_lessons` + `write_harvested_notes`: max 3/run,
+    /// length-guarded, exact-title dedup) — the WRITE side of the flywheel whose READ
+    /// side is `memory_autoconsult`. Its OWN axis, ORTHOGONAL to `allow_mutations`
+    /// AND to `memory_autoconsult` ON PURPOSE: it WRITES notes (not read-only like
+    /// the prime) but never mutates panes/PTY/agent state, and arming recall must not
+    /// silently arm store-writes (garbage-in feeds every future dispatch). DEFAULT
+    /// `false` ⇒ zero writes and byte-identical synthesis output/acks. Read FRESH per
+    /// run so flipping it never needs a restart; harvest never fails or blocks a
+    /// synthesis. File-only for now; not LLM-settable.
+    #[serde(default)]
+    pub memory_harvest: bool,
     /// UNKNOWN-KEY PRESERVATION (Settings RMW safety): every key this build does not
     /// model — a NEWER build's gate, or an unrelated tool's sibling setting kept in the
     /// same file (e.g. `insforge_dashboard`, read as raw JSON elsewhere) — is captured
@@ -1614,6 +1647,8 @@ impl Default for McpConfig {
             daemon_spawn_enabled: false,
             daemon_spawn: false,
             send_input_enabled: false,
+            memory_autoconsult: false,
+            memory_harvest: false,
             extra: serde_json::Map::new(),
         }
     }
@@ -2114,8 +2149,14 @@ mod tests {
         assert!(rows[0].tag.is_none());
         let json = serde_json::to_string(&rows[0]).unwrap();
         assert!(json.contains(r#""workspace":"ws50144x0""#));
-        assert!(!json.contains(r#""role""#), "unset role must be OMITTED, not null");
-        assert!(!json.contains(r#""tag""#), "unset tag must be OMITTED, not null");
+        assert!(
+            !json.contains(r#""role""#),
+            "unset role must be OMITTED, not null"
+        );
+        assert!(
+            !json.contains(r#""tag""#),
+            "unset tag must be OMITTED, not null"
+        );
     }
 
     #[test]
@@ -2143,9 +2184,18 @@ mod tests {
         // (id only — the pre-identity writer shape) → its row keeps None/None. Both
         // rows still carry the id-derived `workspace`.
         let s = Scratch::new("identity-join");
-        s.workspace("ws1x0-p0", r#"{"harness":"claude","event":"SessionStart","ts":1}"#);
-        s.workspace("ws1x0-p1", r#"{"harness":"claude","event":"SessionStart","ts":2}"#);
-        s.workspace("ws9x9-p0", r#"{"harness":"claude","event":"SessionStart","ts":3}"#);
+        s.workspace(
+            "ws1x0-p0",
+            r#"{"harness":"claude","event":"SessionStart","ts":1}"#,
+        );
+        s.workspace(
+            "ws1x0-p1",
+            r#"{"harness":"claude","event":"SessionStart","ts":2}"#,
+        );
+        s.workspace(
+            "ws9x9-p0",
+            r#"{"harness":"claude","event":"SessionStart","ts":3}"#,
+        );
         s.write_registry(
             r#"{"schema":1,"workspaces":[
                 {"id":"ws1x0-p0","role":"coordinator","tag":"team-a"},
@@ -2293,17 +2343,19 @@ mod tests {
     fn registry_active_field_roundtrips_and_is_omitted_when_none() {
         // The frontend's active-workspace prefix parses + round-trips (the contract
         // GlikaAgents' live block + Team-Grid depend on).
-        let with_active: LiveRegistry = serde_json::from_str(
-            r#"{"schema":1,"active":"ws50144x0","workspaces":[]}"#,
-        )
-        .unwrap();
+        let with_active: LiveRegistry =
+            serde_json::from_str(r#"{"schema":1,"active":"ws50144x0","workspaces":[]}"#).unwrap();
         assert_eq!(with_active.active.as_deref(), Some("ws50144x0"));
-        let back: LiveRegistry = serde_json::from_str(&serde_json::to_string(&with_active).unwrap()).unwrap();
+        let back: LiveRegistry =
+            serde_json::from_str(&serde_json::to_string(&with_active).unwrap()).unwrap();
         assert_eq!(back, with_active);
         // Absent → None; and None is skipped on serialize (no `"active":null` noise).
-        let no_active: LiveRegistry = serde_json::from_str(r#"{"schema":1,"workspaces":[]}"#).unwrap();
+        let no_active: LiveRegistry =
+            serde_json::from_str(r#"{"schema":1,"workspaces":[]}"#).unwrap();
         assert!(no_active.active.is_none());
-        assert!(!serde_json::to_string(&no_active).unwrap().contains("active"));
+        assert!(!serde_json::to_string(&no_active)
+            .unwrap()
+            .contains("active"));
     }
 
     // ───────────────── Phase-B mutation seam shared types (06-02) ───────────────
@@ -2363,7 +2415,10 @@ mod tests {
         })
         .unwrap();
         // target_workspace: None is skip_serializing_if → the wire stays byte-identical.
-        assert_eq!(o, r#"{"op":"orchestrate","goal":"ship the login page","dispatch":false}"#);
+        assert_eq!(
+            o,
+            r#"{"op":"orchestrate","goal":"ship the login page","dispatch":false}"#
+        );
         assert_eq!(
             serde_json::from_str::<SocketRequest>(&o).unwrap(),
             SocketRequest::Orchestrate {
@@ -2482,41 +2537,114 @@ mod tests {
     fn op_requires_mutations_false_for_read_ops_true_for_mutations() {
         // Read ops (MF-D): euid-gated only, no allow_mutations gate.
         assert!(!op_requires_mutations(&SocketRequest::ListLive));
-        assert!(!op_requires_mutations(&SocketRequest::Attach { id: "w".into() }));
-        assert!(!op_requires_mutations(&SocketRequest::Detach { id: "w".into() }));
+        assert!(!op_requires_mutations(&SocketRequest::Attach {
+            id: "w".into()
+        }));
+        assert!(!op_requires_mutations(&SocketRequest::Detach {
+            id: "w".into()
+        }));
         // gap-7: the live-scrollback read is a READ op (never behind allow_mutations);
         // its content-exfil admission is layered app-side (coordinator OR external gate).
-        assert!(!op_requires_mutations(&SocketRequest::ReadOutput { id: "w".into(), max_bytes: None }));
-        // Mutating ops: behind allow_mutations.
-        assert!(op_requires_mutations(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
-        assert!(op_requires_mutations(&SocketRequest::Focus { id: "w".into() }));
-        assert!(op_requires_mutations(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
-        assert!(op_requires_mutations(&SocketRequest::Broadcast { text: "t".into() }));
-        assert!(op_requires_mutations(&SocketRequest::Handoff {
-            from: "a".into(), to: "b".into(), instruction: "i".into()
+        assert!(!op_requires_mutations(&SocketRequest::ReadOutput {
+            id: "w".into(),
+            max_bytes: None
         }));
-        assert!(op_requires_mutations(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
+        // Mutating ops: behind allow_mutations.
+        assert!(op_requires_mutations(&SocketRequest::SendInput {
+            id: "w".into(),
+            text: "y".into()
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Focus {
+            id: "w".into()
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Orchestrate {
+            goal: "g".into(),
+            dispatch: false,
+            target_workspace: None
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Broadcast {
+            text: "t".into()
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Handoff {
+            from: "a".into(),
+            to: "b".into(),
+            instruction: "i".into()
+        }));
+        assert!(op_requires_mutations(&SocketRequest::Synthesize {
+            dir: "d".into(),
+            goal: "g".into()
+        }));
         assert!(op_requires_mutations(&SocketRequest::Delegate {
-            parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1
+            parent_id: "p".into(),
+            goal: "g".into(),
+            max_workers: 1,
+            depth: 1
         }));
     }
 
     #[test]
     fn op_external_orchestrator_allowed_is_visible_pane_subset_only() {
         // The trusted-external subset: prompt one pane / broadcast / orchestrate / focus.
-        assert!(op_external_orchestrator_allowed(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
-        assert!(op_external_orchestrator_allowed(&SocketRequest::Broadcast { text: "t".into() }));
-        assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
-        assert!(op_external_orchestrator_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true, target_workspace: None }));
-        assert!(op_external_orchestrator_allowed(&SocketRequest::Focus { id: "w".into() }));
+        assert!(op_external_orchestrator_allowed(
+            &SocketRequest::SendInput {
+                id: "w".into(),
+                text: "y".into()
+            }
+        ));
+        assert!(op_external_orchestrator_allowed(
+            &SocketRequest::Broadcast { text: "t".into() }
+        ));
+        assert!(op_external_orchestrator_allowed(
+            &SocketRequest::Orchestrate {
+                goal: "g".into(),
+                dispatch: false,
+                target_workspace: None
+            }
+        ));
+        assert!(op_external_orchestrator_allowed(
+            &SocketRequest::Orchestrate {
+                goal: "g".into(),
+                dispatch: true,
+                target_workspace: None
+            }
+        ));
+        assert!(op_external_orchestrator_allowed(&SocketRequest::Focus {
+            id: "w".into()
+        }));
         // gap-7: the live-scrollback READ is in the subset — the external brain must be
         // able to read what a state-blind pane produced, gated exactly like the control ops.
-        assert!(op_external_orchestrator_allowed(&SocketRequest::ReadOutput { id: "w".into(), max_bytes: None }));
-        assert!(op_external_orchestrator_allowed(&SocketRequest::ReadOutput { id: "w".into(), max_bytes: Some(1024) }));
+        assert!(op_external_orchestrator_allowed(
+            &SocketRequest::ReadOutput {
+                id: "w".into(),
+                max_bytes: None
+            }
+        ));
+        assert!(op_external_orchestrator_allowed(
+            &SocketRequest::ReadOutput {
+                id: "w".into(),
+                max_bytes: Some(1024)
+            }
+        ));
         // Autonomous / multi-hop / lifecycle are EXCLUDED — they stay coordinator-only.
-        assert!(!op_external_orchestrator_allowed(&SocketRequest::Handoff { from: "a".into(), to: "b".into(), instruction: "i".into() }));
-        assert!(!op_external_orchestrator_allowed(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
-        assert!(!op_external_orchestrator_allowed(&SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 }));
+        assert!(!op_external_orchestrator_allowed(&SocketRequest::Handoff {
+            from: "a".into(),
+            to: "b".into(),
+            instruction: "i".into()
+        }));
+        assert!(!op_external_orchestrator_allowed(
+            &SocketRequest::Synthesize {
+                dir: "d".into(),
+                goal: "g".into()
+            }
+        ));
+        assert!(!op_external_orchestrator_allowed(
+            &SocketRequest::Delegate {
+                parent_id: "p".into(),
+                goal: "g".into(),
+                max_workers: 1,
+                depth: 1
+            }
+        ));
         assert!(!op_external_orchestrator_allowed(&SocketRequest::ListLive));
     }
 
@@ -2524,11 +2652,24 @@ mod tests {
     fn read_output_wire_shape_is_additive_and_backward_compatible() {
         // Omitted max_bytes ⇒ None and NOT re-serialized (the serde-additive contract
         // every optional field in this enum follows).
-        let req: SocketRequest = serde_json::from_str(r#"{"op":"read_output","id":"ws9-p4"}"#).unwrap();
-        assert_eq!(req, SocketRequest::ReadOutput { id: "ws9-p4".into(), max_bytes: None });
-        assert_eq!(serde_json::to_string(&req).unwrap(), r#"{"op":"read_output","id":"ws9-p4"}"#);
+        let req: SocketRequest =
+            serde_json::from_str(r#"{"op":"read_output","id":"ws9-p4"}"#).unwrap();
+        assert_eq!(
+            req,
+            SocketRequest::ReadOutput {
+                id: "ws9-p4".into(),
+                max_bytes: None
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&req).unwrap(),
+            r#"{"op":"read_output","id":"ws9-p4"}"#
+        );
         // Present max_bytes round-trips.
-        let req = SocketRequest::ReadOutput { id: "ws9-p4".into(), max_bytes: Some(4096) };
+        let req = SocketRequest::ReadOutput {
+            id: "ws9-p4".into(),
+            max_bytes: Some(4096),
+        };
         let s = serde_json::to_string(&req).unwrap();
         assert_eq!(s, r#"{"op":"read_output","id":"ws9-p4","max_bytes":4096}"#);
         assert_eq!(serde_json::from_str::<SocketRequest>(&s).unwrap(), req);
@@ -2540,10 +2681,14 @@ mod tests {
         .is_ok());
         // …and an UNKNOWN op (what an old app sees from a newer peer) is a clean serde
         // Err — the server maps it to a structured BAD_REQUEST, never a panic.
-        assert!(serde_json::from_str::<SocketRequest>(r#"{"op":"read_output_v2","id":"w"}"#).is_err());
+        assert!(
+            serde_json::from_str::<SocketRequest>(r#"{"op":"read_output_v2","id":"w"}"#).is_err()
+        );
         // The Output payload round-trips through SocketResponse.data.
-        let resp = SocketResponse::ok("live tail")
-            .with_data(SocketData::Output { content: "hello".into(), truncated: true });
+        let resp = SocketResponse::ok("live tail").with_data(SocketData::Output {
+            content: "hello".into(),
+            truncated: true,
+        });
         let s = serde_json::to_string(&resp).unwrap();
         let back: SocketResponse = serde_json::from_str(&s).unwrap();
         assert_eq!(back, resp);
@@ -2566,21 +2711,60 @@ mod tests {
             READ_OUTPUT_HARD_MAX_BYTES
         );
         assert_eq!(read_output_cap(Some(u64::MAX)), READ_OUTPUT_HARD_MAX_BYTES);
-        // The default is itself within the hard cap (the constants can't drift inverted).
-        assert!(READ_OUTPUT_DEFAULT_MAX_BYTES <= READ_OUTPUT_HARD_MAX_BYTES);
+        // The default is itself within the hard cap (the constants can't drift
+        // inverted) — a const block so the check runs at COMPILE time (and clippy's
+        // assertions_on_constants stays quiet in the runtime test body).
+        const {
+            assert!(READ_OUTPUT_DEFAULT_MAX_BYTES <= READ_OUTPUT_HARD_MAX_BYTES);
+        }
     }
 
     #[test]
     fn op_external_spawn_subset_and_disjoint_from_control() {
         // Spawn subset = CreateWorkspace + AddPane ONLY.
-        assert!(op_external_spawn_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, panes: vec![], tag: None }));
-        assert!(op_external_spawn_allowed(&SocketRequest::AddPane { harness: None, role: None, model: None, target_workspace: None }));
+        assert!(op_external_spawn_allowed(&SocketRequest::CreateWorkspace {
+            repo: "/r".into(),
+            harness: "claude".into(),
+            count: 1,
+            role: None,
+            model: None,
+            panes: vec![],
+            tag: None
+        }));
+        assert!(op_external_spawn_allowed(&SocketRequest::AddPane {
+            harness: None,
+            role: None,
+            model: None,
+            target_workspace: None
+        }));
         // Control ops are NOT spawn ops (disjoint axes), and lifecycle/autonomous stay out.
-        assert!(!op_external_spawn_allowed(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
-        assert!(!op_external_spawn_allowed(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
-        assert!(!op_external_spawn_allowed(&SocketRequest::Delegate { parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1 }));
+        assert!(!op_external_spawn_allowed(&SocketRequest::SendInput {
+            id: "w".into(),
+            text: "y".into()
+        }));
+        assert!(!op_external_spawn_allowed(&SocketRequest::Orchestrate {
+            goal: "g".into(),
+            dispatch: false,
+            target_workspace: None
+        }));
+        assert!(!op_external_spawn_allowed(&SocketRequest::Delegate {
+            parent_id: "p".into(),
+            goal: "g".into(),
+            max_workers: 1,
+            depth: 1
+        }));
         // ...and the spawn ops are NOT in the control subset.
-        assert!(!op_external_orchestrator_allowed(&SocketRequest::CreateWorkspace { repo: "/r".into(), harness: "claude".into(), count: 1, role: None, model: None, panes: vec![], tag: None }));
+        assert!(!op_external_orchestrator_allowed(
+            &SocketRequest::CreateWorkspace {
+                repo: "/r".into(),
+                harness: "claude".into(),
+                count: 1,
+                role: None,
+                model: None,
+                panes: vec![],
+                tag: None
+            }
+        ));
     }
 
     #[test]
@@ -2599,13 +2783,23 @@ mod tests {
     fn external_spawn_role_allowlist_known_roles_only() {
         // All known core/roles variants (+ aliases) are accepted, case/space tolerant.
         for r in [
-            "coordinator", "builder", "coder", "scout", "reviewer", "tester",
-            "performance", "perf", "security", "db-migration", "dbmigration", "migration",
+            "coordinator",
+            "builder",
+            "coder",
+            "scout",
+            "reviewer",
+            "tester",
+            "performance",
+            "perf",
+            "security",
+            "db-migration",
+            "dbmigration",
+            "migration",
         ] {
             assert!(external_spawn_role_allowed(r), "expected allowed: {r}");
         }
         assert!(external_spawn_role_allowed("  Coordinator  ")); // trim + case
-        // Operator opted to permit coordinator on this path (pid-pin + audit + confirm backstop).
+                                                                 // Operator opted to permit coordinator on this path (pid-pin + audit + confirm backstop).
         assert!(external_spawn_role_allowed("coordinator"));
         // Garbage / injection strings fail CLOSED — never silently dropped to "no role".
         assert!(!external_spawn_role_allowed("root"));
@@ -2629,7 +2823,9 @@ mod tests {
         let legacy = r#"{"op":"create_workspace","repo":"/r","harness":"claude","count":2}"#;
         let req: SocketRequest = serde_json::from_str(legacy).unwrap();
         match req {
-            SocketRequest::CreateWorkspace { ref panes, count, .. } => {
+            SocketRequest::CreateWorkspace {
+                ref panes, count, ..
+            } => {
                 assert!(panes.is_empty());
                 assert_eq!(count, 2);
             }
@@ -2655,18 +2851,35 @@ mod tests {
     fn op_served_by_app_true_only_for_synthesis_ops() {
         // MF-D routing: the synthesis/orchestration ops are SERVED_BY_APP regardless of
         // the mutation gate (a routing fact, not a capability grant).
-        assert!(op_served_by_app(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: false, target_workspace: None }));
-        assert!(op_served_by_app(&SocketRequest::Broadcast { text: "t".into() }));
-        assert!(op_served_by_app(&SocketRequest::Handoff {
-            from: "a".into(), to: "b".into(), instruction: "i".into()
+        assert!(op_served_by_app(&SocketRequest::Orchestrate {
+            goal: "g".into(),
+            dispatch: false,
+            target_workspace: None
         }));
-        assert!(op_served_by_app(&SocketRequest::Synthesize { dir: "d".into(), goal: "g".into() }));
+        assert!(op_served_by_app(&SocketRequest::Broadcast {
+            text: "t".into()
+        }));
+        assert!(op_served_by_app(&SocketRequest::Handoff {
+            from: "a".into(),
+            to: "b".into(),
+            instruction: "i".into()
+        }));
+        assert!(op_served_by_app(&SocketRequest::Synthesize {
+            dir: "d".into(),
+            goal: "g".into()
+        }));
         assert!(op_served_by_app(&SocketRequest::Delegate {
-            parent_id: "p".into(), goal: "g".into(), max_workers: 1, depth: 1
+            parent_id: "p".into(),
+            goal: "g".into(),
+            max_workers: 1,
+            depth: 1
         }));
         // Daemon-local / read ops are NOT served by the app.
         assert!(!op_served_by_app(&SocketRequest::ListLive));
-        assert!(!op_served_by_app(&SocketRequest::SendInput { id: "w".into(), text: "y".into() }));
+        assert!(!op_served_by_app(&SocketRequest::SendInput {
+            id: "w".into(),
+            text: "y".into()
+        }));
         assert!(!op_served_by_app(&SocketRequest::Focus { id: "w".into() }));
         assert!(!op_served_by_app(&SocketRequest::Attach { id: "w".into() }));
         assert!(!op_served_by_app(&SocketRequest::Detach { id: "w".into() }));
@@ -2987,6 +3200,37 @@ mod tests {
     }
 
     #[test]
+    fn memory_harvest_defaults_off_is_its_own_axis_and_reads_fresh() {
+        // The post-run knowledge-harvest gate — its OWN axis, orthogonal to BOTH
+        // allow_mutations (it writes notes, never panes) and memory_autoconsult
+        // (arming recall must not silently arm store-writes).
+        assert!(!McpConfig::default().memory_harvest, "default OFF");
+        let s = Scratch::new("memory-harvest-gate");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent file ⇒ OFF; missing field ⇒ serde default OFF.
+        assert!(!read_mcp_config(s.path()).memory_harvest);
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        assert!(
+            !read_mcp_config(s.path()).memory_harvest,
+            "the broad mutation gate does NOT arm harvest"
+        );
+        // Recall armed ≠ harvest armed (read side and write side are separate opt-ins).
+        fs::write(&p, r#"{"memory_autoconsult":true}"#).unwrap();
+        let cfg = read_mcp_config(s.path());
+        assert!(
+            cfg.memory_autoconsult && !cfg.memory_harvest,
+            "autoconsult is a separate axis"
+        );
+        // And vice-versa: harvest ON arms neither recall nor mutations.
+        fs::write(&p, r#"{"memory_harvest":true}"#).unwrap();
+        let cfg = read_mcp_config(s.path());
+        assert!(cfg.memory_harvest && !cfg.memory_autoconsult && !cfg.allow_mutations);
+        // Malformed ⇒ STILL locked down (never fail open).
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).memory_harvest);
+    }
+
+    #[test]
     fn normalize_input_appends_cr_and_rejects_interior_and_control_bytes() {
         // bare text gains exactly one \r (CR — Enter for raw-mode TUIs)
         assert_eq!(normalize_input("approve").unwrap(), "approve\r");
@@ -3097,7 +3341,12 @@ mod tests {
                     bytes: 42,
                     truncated: false,
                 },
-                PaneSourceWire { id: "ws9-p1".into(), source: "none".into(), bytes: 0, truncated: false },
+                PaneSourceWire {
+                    id: "ws9-p1".into(),
+                    source: "none".into(),
+                    bytes: 0,
+                    truncated: false,
+                },
             ],
         });
         let s = serde_json::to_string(&resp).unwrap();
@@ -3134,7 +3383,11 @@ mod tests {
     fn op_timeout_is_long_only_for_orchestrate_fast_for_everything_else() {
         // GAP 2: only the synthesis-wrapping ops get the >120s window; the rest stay
         // bounded so a wedged peer on a fast op can't tie up the listener unbounded.
-        let long = op_timeout(&SocketRequest::Orchestrate { goal: "g".into(), dispatch: true, target_workspace: None });
+        let long = op_timeout(&SocketRequest::Orchestrate {
+            goal: "g".into(),
+            dispatch: true,
+            target_workspace: None,
+        });
         assert_eq!(long, ORCHESTRATE_TIMEOUT);
         assert!(
             long.as_secs() > 120,
@@ -3201,26 +3454,45 @@ mod tests {
         assert!(external_orchestrator_pins(&cfg).is_empty());
         // Singular only (today's installs) — unchanged behavior.
         cfg.external_orchestrator_path = Some("/Applications/Dev.app/Contents/MacOS/x".into());
-        assert_eq!(external_orchestrator_pins(&cfg), vec!["/Applications/Dev.app/Contents/MacOS/x"]);
+        assert_eq!(
+            external_orchestrator_pins(&cfg),
+            vec!["/Applications/Dev.app/Contents/MacOS/x"]
+        );
         // Plural adds MORE authorized binaries (e.g. the main app too)…
-        cfg.external_orchestrator_paths =
-            vec!["/Applications/Main.app/Contents/MacOS/x".into(), "  ".into(), "/Applications/Dev.app/Contents/MacOS/x".into()];
+        cfg.external_orchestrator_paths = vec![
+            "/Applications/Main.app/Contents/MacOS/x".into(),
+            "  ".into(),
+            "/Applications/Dev.app/Contents/MacOS/x".into(),
+        ];
         // …trimmed, empties dropped, duplicates of the singular deduped, order-preserving.
         assert_eq!(
             external_orchestrator_pins(&cfg),
-            vec!["/Applications/Dev.app/Contents/MacOS/x", "/Applications/Main.app/Contents/MacOS/x"]
+            vec![
+                "/Applications/Dev.app/Contents/MacOS/x",
+                "/Applications/Main.app/Contents/MacOS/x"
+            ]
         );
         // Plural works without the singular too.
         cfg.external_orchestrator_path = None;
         assert_eq!(
             external_orchestrator_pins(&cfg),
-            vec!["/Applications/Main.app/Contents/MacOS/x", "/Applications/Dev.app/Contents/MacOS/x"]
+            vec![
+                "/Applications/Main.app/Contents/MacOS/x",
+                "/Applications/Dev.app/Contents/MacOS/x"
+            ]
         );
         // File round-trip: both fields are plain JSON in mcp-config.json.
         let s = Scratch::new("mcp-config-pins");
         let p = mcp_config_path(s.path()).unwrap();
-        fs::write(&p, r#"{"external_orchestrator_path":"/a","external_orchestrator_paths":["/b","/a"]}"#).unwrap();
-        assert_eq!(external_orchestrator_pins(&read_mcp_config(s.path())), vec!["/a", "/b"]);
+        fs::write(
+            &p,
+            r#"{"external_orchestrator_path":"/a","external_orchestrator_paths":["/b","/a"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            external_orchestrator_pins(&read_mcp_config(s.path())),
+            vec!["/a", "/b"]
+        );
     }
 
     #[test]

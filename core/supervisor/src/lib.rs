@@ -2291,8 +2291,16 @@ mod tests {
         let m1 = std::env::temp_dir().join(format!("at-cwd-m1-{}", test_nonce()));
         let m2 = std::env::temp_dir().join(format!("at-cwd-m2-{}", test_nonce()));
         let got = resolve_spawn_cwd(Some(&m1), Some(&m2));
-        assert!(got.is_dir(), "fallback must be a REAL dir: {}", got.display());
-        assert!(got.parent().is_some(), "fallback must never be `/`: {}", got.display());
+        assert!(
+            got.is_dir(),
+            "fallback must be a REAL dir: {}",
+            got.display()
+        );
+        assert!(
+            got.parent().is_some(),
+            "fallback must never be `/`: {}",
+            got.display()
+        );
         let home = std::env::var_os("HOME").map(PathBuf::from);
         if let Some(h) = home.filter(|h| h.is_dir()) {
             assert_eq!(got, h, "HOME wins when set + real");

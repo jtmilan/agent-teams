@@ -91,12 +91,20 @@ pub const APP_NOT_RUNNING: &str = "APP_NOT_RUNNING";
 /// - reply `ok:false` (e.g. `DEAD_PANE` from the D30 gate, `UNKNOWN_WORKSPACE`,
 ///   `MUTATIONS_DISABLED`, `FORBIDDEN`, `BAD_REQUEST`) ⇒ [`MutationError::Rejected`] —
 ///   never a silent vanish (AC-2).
-pub fn map_reply(reply: Result<socket::SocketResponse, PhaseBError>) -> Result<MutationAck, MutationError> {
+pub fn map_reply(
+    reply: Result<socket::SocketResponse, PhaseBError>,
+) -> Result<MutationAck, MutationError> {
     match reply {
         // Any dial failure means we could not reach the live app.
         Err(_) => Err(MutationError::AppNotRunning),
-        Ok(resp) if resp.ok => Ok(MutationAck { ok: true, detail: resp.detail }),
-        Ok(resp) => Err(MutationError::Rejected { code: resp.code, detail: resp.detail }),
+        Ok(resp) if resp.ok => Ok(MutationAck {
+            ok: true,
+            detail: resp.detail,
+        }),
+        Ok(resp) => Err(MutationError::Rejected {
+            code: resp.code,
+            detail: resp.detail,
+        }),
     }
 }
 
@@ -108,15 +116,24 @@ pub fn map_reply(reply: Result<socket::SocketResponse, PhaseBError>) -> Result<M
 /// (e.g. the `is_alive()` / D30 dead-pane gate, or the `allow_mutations` gate) ⇒
 /// [`MutationError::Rejected`] — never a silent vanish (AC-2). NEVER auto-approves
 /// (Model A): there is no queue read and no branch on the text content.
-pub fn team_send_input(socket_path: &Path, args: SendInputArgs) -> Result<MutationAck, MutationError> {
-    let req = SocketRequest::SendInput { id: args.id, text: args.text };
+pub fn team_send_input(
+    socket_path: &Path,
+    args: SendInputArgs,
+) -> Result<MutationAck, MutationError> {
+    let req = SocketRequest::SendInput {
+        id: args.id,
+        text: args.text,
+    };
     map_reply(socket::dial(socket_path, &req))
 }
 
 /// `team_focus_workspace` (Phase B). Dials [`SocketRequest::Focus`]`{id}`; socket
 /// absent ⇒ [`MutationError::AppNotRunning`]; an unknown id ⇒
 /// [`MutationError::Rejected`]`(UNKNOWN_WORKSPACE)`.
-pub fn team_focus_workspace(socket_path: &Path, args: FocusWorkspaceArgs) -> Result<MutationAck, MutationError> {
+pub fn team_focus_workspace(
+    socket_path: &Path,
+    args: FocusWorkspaceArgs,
+) -> Result<MutationAck, MutationError> {
     let req = SocketRequest::Focus { id: args.id };
     map_reply(socket::dial(socket_path, &req))
 }
@@ -356,17 +373,13 @@ pub fn synthesize_mode(args: &SynthesizeArgs) -> Result<SynthesizeMode, String> 
         ),
         (Some(d), None) => {
             if d.trim().is_empty() {
-                return Err(
-                    "BAD_REQUEST: `dir` is empty — pass the absolute run directory".into()
-                );
+                return Err("BAD_REQUEST: `dir` is empty — pass the absolute run directory".into());
             }
             Ok(SynthesizeMode::Dir(d.clone()))
         }
         (None, Some(ids)) => {
             if ids.is_empty() {
-                return Err(
-                    "BAD_REQUEST: `pane_ids` is empty — name at least one pane id".into()
-                );
+                return Err("BAD_REQUEST: `pane_ids` is empty — name at least one pane id".into());
             }
             if ids.len() > SYNTH_PANE_IDS_CAP {
                 return Err(format!(
@@ -411,8 +424,15 @@ pub fn map_router_reply(
 ) -> Result<RouterAck, MutationError> {
     match reply {
         Err(_) => Err(MutationError::AppNotRunning),
-        Ok(resp) if resp.ok => Ok(RouterAck { ok: true, detail: resp.detail, data: resp.data }),
-        Ok(resp) => Err(MutationError::Rejected { code: resp.code, detail: resp.detail }),
+        Ok(resp) if resp.ok => Ok(RouterAck {
+            ok: true,
+            detail: resp.detail,
+            data: resp.data,
+        }),
+        Ok(resp) => Err(MutationError::Rejected {
+            code: resp.code,
+            detail: resp.detail,
+        }),
     }
 }
 
@@ -422,7 +442,10 @@ pub fn map_router_reply(
 /// the fan-out to one workspace's panes; the app refuses (`BAD_REQUEST`) when it is omitted
 /// AND >1 workspace is live. The sidecar adds NO synthesis. This op needs the LONG read
 /// window (the app runs headless claude up to 120s), so it dials via the per-op SSOT timeout.
-pub fn team_orchestrate(socket_path: &Path, args: OrchestrateArgs) -> Result<RouterAck, MutationError> {
+pub fn team_orchestrate(
+    socket_path: &Path,
+    args: OrchestrateArgs,
+) -> Result<RouterAck, MutationError> {
     let req = SocketRequest::Orchestrate {
         goal: args.goal,
         dispatch: args.dispatch,
@@ -443,7 +466,11 @@ pub fn team_broadcast(socket_path: &Path, args: BroadcastArgs) -> Result<RouterA
 /// the app composes ONE single-line message and relays it to `to` through the gate.
 /// ONE hop — no multi-turn loop.
 pub fn team_handoff(socket_path: &Path, args: HandoffArgs) -> Result<RouterAck, MutationError> {
-    let req = SocketRequest::Handoff { from: args.from, to: args.to, instruction: args.instruction };
+    let req = SocketRequest::Handoff {
+        from: args.from,
+        to: args.to,
+        instruction: args.instruction,
+    };
     map_router_reply(socket::dial_op(socket_path, &req))
 }
 
@@ -460,7 +487,10 @@ pub fn team_synthesize(
     dir: String,
     goal: Option<String>,
 ) -> Result<RouterAck, MutationError> {
-    let req = SocketRequest::Synthesize { dir, goal: goal.unwrap_or_default() };
+    let req = SocketRequest::Synthesize {
+        dir,
+        goal: goal.unwrap_or_default(),
+    };
     map_router_reply(socket::dial_op(socket_path, &req))
 }
 
@@ -498,7 +528,11 @@ pub fn merge_pane_outputs(
         .collect();
 
     let found = panes.iter().filter(|p| p.source != "none").count();
-    let goal_line = if goal.trim().is_empty() { "(none supplied)" } else { goal };
+    let goal_line = if goal.trim().is_empty() {
+        "(none supplied)"
+    } else {
+        goal
+    };
 
     let mut doc = String::new();
     doc.push_str("# Consolidated pane outputs (CLAIMED)\n\n");
@@ -543,7 +577,11 @@ pub fn merge_pane_outputs(
                 "## {} — source: {}{}\n\n",
                 r.id,
                 r.source,
-                if r.truncated { " (TRUNCATED: newest tail only)" } else { "" }
+                if r.truncated {
+                    " (TRUNCATED: newest tail only)"
+                } else {
+                    ""
+                }
             ));
             doc.push_str(r.content.as_deref().unwrap_or(""));
             if !doc.ends_with('\n') {
@@ -571,8 +609,10 @@ pub fn synthesize_panes_local(
     ids: &[String],
     goal: &str,
 ) -> Result<RouterAck, String> {
-    let results: Vec<PaneOutputResult> =
-        ids.iter().map(|id| crate::read_output::resolve(state_dir, id, None)).collect();
+    let results: Vec<PaneOutputResult> = ids
+        .iter()
+        .map(|id| crate::read_output::resolve(state_dir, id, None))
+        .collect();
     let (doc, panes) = merge_pane_outputs(goal, &results);
 
     // Server-chosen synth dir, a sibling of the `agent-teams-orchestrate` run-dir root
@@ -590,15 +630,37 @@ pub fn synthesize_panes_local(
     let write_path = synth_dir.join("final.md");
     std::fs::write(&write_path, &doc).map_err(|e| format!("write final.md: {e}"))?;
 
+    // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0 ⇒ the ack below
+    // stays byte-identical): final.md is written, so extract the explicitly-marked
+    // `LESSON:` lines from the resolved pane outputs. The caller's `goal` arg drives the
+    // lineage links (empty ⇒ sibling mesh only). Compiled only when the store crate is
+    // linked (`memory-notes` — the shipped coordinator sidecar carries BOTH features);
+    // a phase-b-only build has no store to write and harvests nothing. Never fails the op.
+    #[cfg(feature = "memory-notes")]
+    let harvested: usize = {
+        let reports: Vec<(String, String)> = results
+            .iter()
+            .filter_map(|r| r.content.as_ref().map(|c| (r.id.clone(), c.clone())))
+            .collect();
+        crate::memory::harvest_reports(state_dir, &run_id, &reports, goal)
+    };
+    #[cfg(not(feature = "memory-notes"))]
+    let harvested: usize = 0;
+
     let found = panes.iter().filter(|p| p.source != "none").count();
+    let mut detail = format!(
+        "consolidated {found}/{} pane output(s) → {} (sidecar-local, CLAIMED — \
+         assembled from on-disk reports/transcripts, not verified)",
+        panes.len(),
+        write_path.to_string_lossy(),
+    );
+    // Surface the harvest honestly on the EXISTING ack detail — only when N>0.
+    if harvested > 0 {
+        detail.push_str(&format!(" — harvested {harvested} lesson(s)"));
+    }
     Ok(RouterAck {
         ok: true,
-        detail: format!(
-            "consolidated {found}/{} pane output(s) → {} (sidecar-local, CLAIMED — \
-             assembled from on-disk reports/transcripts, not verified)",
-            panes.len(),
-            write_path.to_string_lossy(),
-        ),
+        detail,
         data: Some(SocketData::PaneSynthesis {
             report_path: write_path.to_string_lossy().into_owned(),
             run_id,
@@ -624,7 +686,9 @@ pub fn team_delegate(
     let req = SocketRequest::Delegate {
         parent_id,
         goal: args.goal,
-        max_workers: args.max_workers.unwrap_or(agent_teams_core::DELEGATE_MAX_WORKERS),
+        max_workers: args
+            .max_workers
+            .unwrap_or(agent_teams_core::DELEGATE_MAX_WORKERS),
         depth: args.depth.unwrap_or(1),
     };
     map_router_reply(socket::dial_op(socket_path, &req))
@@ -640,8 +704,12 @@ pub const DELEGATE_TOOLS: &[&str] = &["team_delegate"];
 
 /// The 06-03 Context Router tool names (registered alongside the mutation tools
 /// under `phase-b-mutations`). Listed so the gated surface is reviewable.
-pub const CONTEXT_ROUTER_TOOLS: &[&str] =
-    &["team_orchestrate", "team_broadcast", "team_handoff", "team_synthesize"];
+pub const CONTEXT_ROUTER_TOOLS: &[&str] = &[
+    "team_orchestrate",
+    "team_broadcast",
+    "team_handoff",
+    "team_synthesize",
+];
 
 #[cfg(test)]
 mod tests {
@@ -653,7 +721,13 @@ mod tests {
         // a panic and never a silent success.
         let nope = std::env::temp_dir().join("agent-teams-mut-DEFINITELY-ABSENT.sock");
         let _ = std::fs::remove_file(&nope);
-        let r = team_send_input(&nope, SendInputArgs { id: "w".into(), text: "approve".into() });
+        let r = team_send_input(
+            &nope,
+            SendInputArgs {
+                id: "w".into(),
+                text: "approve".into(),
+            },
+        );
         assert_eq!(r, Err(MutationError::AppNotRunning));
         let r = team_focus_workspace(&nope, FocusWorkspaceArgs { id: "w".into() });
         assert_eq!(r, Err(MutationError::AppNotRunning));
@@ -665,7 +739,10 @@ mod tests {
         // ok:true ⇒ ack
         assert_eq!(
             map_reply(Ok(SocketResponse::ok("sent"))),
-            Ok(MutationAck { ok: true, detail: "sent".into() })
+            Ok(MutationAck {
+                ok: true,
+                detail: "sent".into()
+            })
         );
         // ok:false (D30 dead-pane gate) ⇒ Rejected, NOT a silent vanish (AC-2);
         // the app's detail rides along.
@@ -702,7 +779,10 @@ mod tests {
         // reorder/drop or a constant drift that fell through to the generic arm
         // is caught (the existing test only checks AppNotRunning + MUTATIONS_DISABLED).
         fn rej(code: &str, detail: &str) -> MutationError {
-            MutationError::Rejected { code: code.to_string(), detail: detail.to_string() }
+            MutationError::Rejected {
+                code: code.to_string(),
+                detail: detail.to_string(),
+            }
         }
         assert!(mutation_error_message(&AppNotRunning).contains("not running"));
         // The app's detail is AUTHORITATIVE — relayed verbatim, whatever the code.
@@ -712,15 +792,32 @@ mod tests {
             response_code::FORBIDDEN,
             "external spawn: repo is not in the trusted-repos allowlist (trust it in Agent Teams first)",
         ));
-        assert!(m.contains("trusted-repos allowlist") && m.contains("FORBIDDEN"), "{m}");
-        assert!(!m.contains("euid"), "must NOT invent a same-user cause: {m}");
+        assert!(
+            m.contains("trusted-repos allowlist") && m.contains("FORBIDDEN"),
+            "{m}"
+        );
+        assert!(
+            !m.contains("euid"),
+            "must NOT invent a same-user cause: {m}"
+        );
         // Empty-detail fallbacks keep the canned, code-specific texts.
-        assert!(mutation_error_message(&rej(response_code::DEAD_PANE, "")).contains("no longer alive"));
-        assert!(mutation_error_message(&rej(response_code::UNKNOWN_WORKSPACE, "")).contains("no such workspace"));
-        assert!(mutation_error_message(&rej(response_code::MUTATIONS_DISABLED, "")).contains("mutations are off"));
+        assert!(
+            mutation_error_message(&rej(response_code::DEAD_PANE, "")).contains("no longer alive")
+        );
+        assert!(
+            mutation_error_message(&rej(response_code::UNKNOWN_WORKSPACE, ""))
+                .contains("no such workspace")
+        );
+        assert!(
+            mutation_error_message(&rej(response_code::MUTATIONS_DISABLED, ""))
+                .contains("mutations are off")
+        );
         // FORBIDDEN with no detail: honest ambiguity — names the candidate gates, asserts none.
         let f = mutation_error_message(&rej(response_code::FORBIDDEN, ""));
-        assert!(f.contains("no detail") && f.contains("trusted-repos"), "{f}");
+        assert!(
+            f.contains("no detail") && f.contains("trusted-repos"),
+            "{f}"
+        );
         // an UNRECOGNIZED code falls through to the generic arm (echoing the code).
         let g = mutation_error_message(&rej("WAT_UNKNOWN", ""));
         assert!(g.contains("rejected by the app") && g.contains("WAT_UNKNOWN"));
@@ -740,7 +837,12 @@ mod tests {
     fn context_router_tool_surface_is_stable() {
         assert_eq!(
             CONTEXT_ROUTER_TOOLS,
-            &["team_orchestrate", "team_broadcast", "team_handoff", "team_synthesize"]
+            &[
+                "team_orchestrate",
+                "team_broadcast",
+                "team_handoff",
+                "team_synthesize"
+            ]
         );
     }
 
@@ -751,7 +853,10 @@ mod tests {
 
         // ok + Mapping payload (the dispatch:false preview) flows through to the host.
         let resp = SocketResponse::ok("preview").with_data(SocketData::Mapping {
-            tasks: vec![DispatchEntry { id: "a".into(), task: "do A".into() }],
+            tasks: vec![DispatchEntry {
+                id: "a".into(),
+                task: "do A".into(),
+            }],
         });
         let ack = map_router_reply(Ok(resp)).expect("ok reply");
         assert!(ack.ok);
@@ -760,8 +865,10 @@ mod tests {
             other => panic!("expected Mapping, got {other:?}"),
         }
         // ok + Broadcast payload preserved.
-        let resp = SocketResponse::ok("broadcast")
-            .with_data(SocketData::Broadcast { sent: vec!["a".into()], skipped: vec!["d".into()] });
+        let resp = SocketResponse::ok("broadcast").with_data(SocketData::Broadcast {
+            sent: vec!["a".into()],
+            skipped: vec!["d".into()],
+        });
         let ack = map_router_reply(Ok(resp)).expect("ok reply");
         assert!(matches!(ack.data, Some(SocketData::Broadcast { .. })));
         // non-OK reply ⇒ Rejected (NOT a silent vanish), carrying the code.
@@ -791,7 +898,11 @@ mod tests {
         assert_eq!(
             team_orchestrate(
                 &nope,
-                OrchestrateArgs { goal: "g".into(), dispatch: false, target_workspace: None }
+                OrchestrateArgs {
+                    goal: "g".into(),
+                    dispatch: false,
+                    target_workspace: None
+                }
             ),
             Err(MutationError::AppNotRunning)
         );
@@ -802,7 +913,11 @@ mod tests {
         assert_eq!(
             team_handoff(
                 &nope,
-                HandoffArgs { from: "a".into(), to: "b".into(), instruction: "go".into() }
+                HandoffArgs {
+                    from: "a".into(),
+                    to: "b".into(),
+                    instruction: "go".into()
+                }
             ),
             Err(MutationError::AppNotRunning)
         );
@@ -834,14 +949,25 @@ mod tests {
         assert!(e.contains("not both"), "{e}");
 
         // NEITHER ⇒ same clarity.
-        let neither = SynthesizeArgs { dir: None, pane_ids: None, goal: None };
+        let neither = SynthesizeArgs {
+            dir: None,
+            pane_ids: None,
+            goal: None,
+        };
         let e = synthesize_mode(&neither).unwrap_err();
         assert!(e.starts_with("BAD_REQUEST"), "{e}");
         assert!(e.contains("got neither"), "{e}");
 
         // Exactly one ⇒ the matching mode.
-        let dir = SynthesizeArgs { dir: Some("/tmp/run".into()), pane_ids: None, goal: None };
-        assert_eq!(synthesize_mode(&dir).unwrap(), SynthesizeMode::Dir("/tmp/run".into()));
+        let dir = SynthesizeArgs {
+            dir: Some("/tmp/run".into()),
+            pane_ids: None,
+            goal: None,
+        };
+        assert_eq!(
+            synthesize_mode(&dir).unwrap(),
+            SynthesizeMode::Dir("/tmp/run".into())
+        );
         let panes = SynthesizeArgs {
             dir: None,
             pane_ids: Some(vec!["ws9-p0".into(), "ws9-p1".into()]),
@@ -853,10 +979,22 @@ mod tests {
         );
 
         // Empty selections are rejected, not silently treated as "the other mode".
-        let empty_dir = SynthesizeArgs { dir: Some("  ".into()), pane_ids: None, goal: None };
-        assert!(synthesize_mode(&empty_dir).unwrap_err().contains("`dir` is empty"));
-        let empty_ids = SynthesizeArgs { dir: None, pane_ids: Some(vec![]), goal: None };
-        assert!(synthesize_mode(&empty_ids).unwrap_err().contains("`pane_ids` is empty"));
+        let empty_dir = SynthesizeArgs {
+            dir: Some("  ".into()),
+            pane_ids: None,
+            goal: None,
+        };
+        assert!(synthesize_mode(&empty_dir)
+            .unwrap_err()
+            .contains("`dir` is empty"));
+        let empty_ids = SynthesizeArgs {
+            dir: None,
+            pane_ids: Some(vec![]),
+            goal: None,
+        };
+        assert!(synthesize_mode(&empty_ids)
+            .unwrap_err()
+            .contains("`pane_ids` is empty"));
     }
 
     #[test]
@@ -874,12 +1012,23 @@ mod tests {
         }
         // 17 ids ⇒ over the cap of 16; exactly 16 is allowed.
         let ids17: Vec<String> = (0..17).map(|i| format!("ws9-p{i}")).collect();
-        let args = SynthesizeArgs { dir: None, pane_ids: Some(ids17), goal: None };
+        let args = SynthesizeArgs {
+            dir: None,
+            pane_ids: Some(ids17),
+            goal: None,
+        };
         let e = synthesize_mode(&args).unwrap_err();
         assert!(e.contains("cap of 16"), "{e}");
         let ids16: Vec<String> = (0..16).map(|i| format!("ws9-p{i}")).collect();
-        let args = SynthesizeArgs { dir: None, pane_ids: Some(ids16.clone()), goal: None };
-        assert_eq!(synthesize_mode(&args).unwrap(), SynthesizeMode::Panes(ids16));
+        let args = SynthesizeArgs {
+            dir: None,
+            pane_ids: Some(ids16.clone()),
+            goal: None,
+        };
+        assert_eq!(
+            synthesize_mode(&args).unwrap(),
+            SynthesizeMode::Panes(ids16)
+        );
     }
 
     #[test]
@@ -888,12 +1037,18 @@ mod tests {
         let old: SynthesizeArgs = serde_json::from_str(r#"{"dir":"/tmp/run-1"}"#).unwrap();
         assert_eq!(old.dir.as_deref(), Some("/tmp/run-1"));
         assert!(old.pane_ids.is_none());
-        assert_eq!(synthesize_mode(&old).unwrap(), SynthesizeMode::Dir("/tmp/run-1".into()));
+        assert_eq!(
+            synthesize_mode(&old).unwrap(),
+            SynthesizeMode::Dir("/tmp/run-1".into())
+        );
         // The NEW form {pane_ids[,goal]} deserializes into panes mode.
         let new: SynthesizeArgs =
             serde_json::from_str(r#"{"pane_ids":["ws9-p0"],"goal":"ship"}"#).unwrap();
         assert!(new.dir.is_none());
-        assert_eq!(synthesize_mode(&new).unwrap(), SynthesizeMode::Panes(vec!["ws9-p0".into()]));
+        assert_eq!(
+            synthesize_mode(&new).unwrap(),
+            SynthesizeMode::Panes(vec!["ws9-p0".into()])
+        );
     }
 
     #[test]
@@ -964,15 +1119,28 @@ mod tests {
         let miss = "wsSYNTHT21x0-p1";
         let run = root.join("agent-teams-orchestrate").join("run-1");
         std::fs::create_dir_all(&run).unwrap();
-        std::fs::write(run.join(format!("{hit}.md")), "# Report\np0 shipped the fix").unwrap();
+        std::fs::write(
+            run.join(format!("{hit}.md")),
+            "# Report\np0 shipped the fix",
+        )
+        .unwrap();
 
         let ack = synthesize_panes_local(&state, &[hit.into(), miss.into()], "fix the bug")
             .expect("local synthesis succeeds");
         assert!(ack.ok);
-        assert!(ack.detail.contains("1/2"), "detail counts found panes: {}", ack.detail);
+        assert!(
+            ack.detail.contains("1/2"),
+            "detail counts found panes: {}",
+            ack.detail
+        );
         assert!(ack.detail.contains("CLAIMED"));
 
-        let Some(SocketData::PaneSynthesis { report_path, run_id, content, panes }) = ack.data
+        let Some(SocketData::PaneSynthesis {
+            report_path,
+            run_id,
+            content,
+            panes,
+        }) = ack.data
         else {
             panic!("expected PaneSynthesis data");
         };
@@ -998,13 +1166,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Gate OFF (the default — no mcp-config.json at all): the sidecar-local fan-in
+    /// writes ZERO notes, creates no store dir, and its ack detail is byte-free of any
+    /// harvest mention — synthesis output unchanged.
+    #[test]
+    #[cfg(feature = "memory-notes")]
+    fn synthesize_panes_local_gate_off_harvests_nothing() {
+        let root = unique_root("harvest-off");
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let hit = "wsHARVOFFx0-p0";
+        let run = root.join("agent-teams-orchestrate").join("run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join(format!("{hit}.md")),
+            "# Report\nLESSON: this marked lesson must NOT be stored while the gate is off\n",
+        )
+        .unwrap();
+
+        let ack = synthesize_panes_local(&state, &[hit.into()], "goal").unwrap();
+        assert!(ack.ok);
+        assert!(
+            !ack.detail.contains("harvested"),
+            "gate off ⇒ ack detail byte-identical (no harvest mention): {}",
+            ack.detail
+        );
+        // The store was never touched: the memory sibling of the state dir is absent.
+        assert!(
+            !root.join("state-memory").exists(),
+            "gate off ⇒ zero writes, no store dir"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Gate ON: the marked lesson lands as a note (category/tags/provenance/origin),
+    /// and the ack detail honestly reports the count.
+    #[test]
+    #[cfg(feature = "memory-notes")]
+    fn synthesize_panes_local_gate_on_harvests_marked_lessons() {
+        let root = unique_root("harvest-on");
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        // Arm the gate (mcp-config.json is a SIBLING of the state dir).
+        std::fs::write(
+            agent_teams_core::mcp_config_path(&state).unwrap(),
+            r#"{"memory_harvest":true}"#,
+        )
+        .unwrap();
+        let hit = "wsHARVONx0-p0";
+        let run = root.join("agent-teams-orchestrate").join("run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join(format!("{hit}.md")),
+            "# Report\n\
+             - LESSON: gate-on harvest stores this marked line as a note\n\
+             - LESSON: a second marked lesson meshes with its run sibling\n\
+             prose line\n",
+        )
+        .unwrap();
+
+        let ack = synthesize_panes_local(&state, &[hit.into()], "goal").unwrap();
+        assert!(ack.ok);
+        assert!(
+            ack.detail.contains("harvested 2 lesson(s)"),
+            "gate on + markers ⇒ honest ack: {}",
+            ack.detail
+        );
+        // The notes landed in the SAME dir the memory tools resolve (env/cwd-keyed).
+        let dir = crate::memory::notes_dir(&state).unwrap();
+        let notes = agent_teams_memory::list_notes(&dir);
+        assert_eq!(notes.len(), 2);
+        for n in &notes {
+            assert_eq!(
+                n.category.as_deref(),
+                Some(agent_teams_memory::HARVEST_CATEGORY)
+            );
+            assert_eq!(n.tags, vec![agent_teams_memory::HARVEST_TAG.to_string()]);
+            assert_eq!(n.origin.as_deref(), Some(hit));
+            assert!(
+                n.body.contains(&format!("/{hit}, "))
+                    && n.body.contains("harvested from run synth-"),
+                "provenance line carries run + pane: {:?}",
+                n.body
+            );
+            // LINKED, not orphaned: the same-run sibling mesh (2 notes → each links
+            // the other; the empty pre-run store yields no lineage hits here).
+            let sibling = notes.iter().find(|o| o.id != n.id).unwrap();
+            assert_eq!(
+                n.links,
+                vec![sibling.id.clone()],
+                "same-run sibling mesh, no self-link"
+            );
+        }
+        assert!(notes
+            .iter()
+            .any(|n| n.title == "gate-on harvest stores this marked line as a note"));
+        // Idempotent: re-synthesizing the same reports writes 0 new notes (title dedup).
+        let ack2 = synthesize_panes_local(&state, &[hit.into()], "goal").unwrap();
+        assert!(!ack2.detail.contains("harvested"), "dedup ⇒ 0 ⇒ no mention");
+        assert_eq!(agent_teams_memory::list_notes(&dir).len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn orchestrate_dispatch_arg_defaults_false_preview_first() {
         // The preview-first invariant at the args boundary: an MCP client that omits
         // `dispatch` must get the SAFE preview (false), never a blind fan-out.
         let args: OrchestrateArgs = serde_json::from_str(r#"{"goal":"ship it"}"#).unwrap();
-        assert!(!args.dispatch, "dispatch must default to false (preview-first)");
-        assert!(args.target_workspace.is_none(), "target_workspace defaults to None (unscoped)");
+        assert!(
+            !args.dispatch,
+            "dispatch must default to false (preview-first)"
+        );
+        assert!(
+            args.target_workspace.is_none(),
+            "target_workspace defaults to None (unscoped)"
+        );
         let args: OrchestrateArgs =
             serde_json::from_str(r#"{"goal":"ship it","dispatch":true}"#).unwrap();
         assert!(args.dispatch);

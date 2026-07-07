@@ -256,8 +256,14 @@ fn spawn_injects_dev_path() {
     // the non-interactive login-shell probe never sources — a bun-installed opencode
     // was unspawnable without this).
     let snap = sup.snapshot();
-    assert!(snap.contains("/.bun/bin"), "~/.bun/bin must be in the injected PATH; got: {snap:?}");
-    assert!(snap.contains("/Library/pnpm"), "~/Library/pnpm must be in the injected PATH; got: {snap:?}");
+    assert!(
+        snap.contains("/.bun/bin"),
+        "~/.bun/bin must be in the injected PATH; got: {snap:?}"
+    );
+    assert!(
+        snap.contains("/Library/pnpm"),
+        "~/Library/pnpm must be in the injected PATH; got: {snap:?}"
+    );
 
     sup.kill();
     let _ = std::fs::remove_dir_all(&dir);
@@ -403,7 +409,11 @@ fn spawn_runs_child_in_the_given_worktree_dir() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(ok, "child cwd must be the worktree dir ({base}); got: {:?}", sup.snapshot());
+    assert!(
+        ok,
+        "child cwd must be the worktree dir ({base}); got: {:?}",
+        sup.snapshot()
+    );
 
     sup.kill();
     let _ = std::fs::remove_dir_all(&dir);

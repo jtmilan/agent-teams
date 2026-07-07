@@ -20,16 +20,16 @@
 //!
 //! The whole module is compiled only under the `memory-notes` feature.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::{tool, tool_router, ErrorData};
 use serde::{Deserialize, Serialize};
 
 use agent_teams_memory::{
-    backlinks, build_graph, create_note, delete_note, get_note, list_notes, memory_root, repo_dir,
-    repo_key_for, search_notes, suggest, update_note, valid_note_id, MemoryGraph, Note, NotePatch,
-    Suggestion,
+    backlinks, build_graph, create_note, delete_note, get_note, harvest_lessons, list_notes,
+    memory_root, repo_dir, repo_key_for, search_notes, suggest, update_note, valid_note_id,
+    write_harvested_notes, MemoryGraph, Note, NotePatch, Suggestion,
 };
 
 use crate::TeamServer;
@@ -129,22 +129,58 @@ fn reject_bad_id() -> ErrorData {
     ErrorData::invalid_params("invalid note id".to_string(), None)
 }
 
+/// Resolve the per-repo notes dir for a state dir (free-fn form shared by the tool
+/// methods below and the phase-b post-run harvest hook, which holds no server):
+/// `<state_root>/../<name>-memory/<repo-key>`; repo-key =
+/// `$AGENT_TEAMS_MEMORY_REPO_KEY` (explicit override) else the FNV-1a of the launch
+/// cwd (so each project gets its own notes subdir). `None` when the state dir has
+/// no parent.
+pub(crate) fn notes_dir(state_dir: &Path) -> Option<PathBuf> {
+    let root = memory_root(state_dir)?;
+    let key = std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        repo_key_for(&cwd)
+    });
+    Some(repo_dir(&root, &key))
+}
+
+/// Post-run knowledge harvest for the sidecar-local fan-in (`team_synthesize
+/// {pane_ids}`): gate `memory_harvest` (mcp-config.json, default OFF, read FRESH per
+/// run) ⇒ OFF returns 0 and writes NOTHING. ON ⇒ deterministic `LESSON:` extraction
+/// (`core/memory::harvest_lessons` — max 3/run, length-guarded) + store writes with
+/// exact-title dedup (`write_harvested_notes`). New notes land LINKED (same-run
+/// sibling mesh + goal-relevance lineage over the pre-existing store — `goal` empty
+/// ⇒ mesh-only). Returns notes written. NEVER fails the synthesis: any
+/// resolution/write error degrades to fewer/zero notes.
+pub(crate) fn harvest_reports(
+    state_dir: &Path,
+    run_id: &str,
+    reports: &[(String, String)],
+    goal: &str,
+) -> usize {
+    if !agent_teams_core::read_mcp_config(state_dir).memory_harvest {
+        return 0;
+    }
+    let Some(dir) = notes_dir(state_dir) else {
+        return 0;
+    };
+    let candidates = harvest_lessons(reports);
+    if candidates.is_empty() {
+        return 0;
+    }
+    write_harvested_notes(&dir, &candidates, run_id, goal)
+}
+
 impl TeamServer {
     /// Resolve the per-repo notes dir: `<state_root>/../<name>-memory/<repo-key>`.
-    /// repo-key = `$AGENT_TEAMS_MEMORY_REPO_KEY` (explicit override) else the FNV-1a
-    /// of the launch cwd (so each project gets its own notes subdir).
+    /// See [`notes_dir`] (the shared free-fn form).
     fn memory_dir(&self) -> Result<PathBuf, ErrorData> {
-        let root = memory_root(&self.state_dir).ok_or_else(|| {
+        notes_dir(&self.state_dir).ok_or_else(|| {
             ErrorData::internal_error(
                 "no parent for the state dir — cannot resolve the memory root".to_string(),
                 None,
             )
-        })?;
-        let key = std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            repo_key_for(&cwd)
-        });
-        Ok(repo_dir(&root, &key))
+        })
     }
 }
 
@@ -432,6 +468,7 @@ mod tests {
                     body: None,
                     tags: None,
                     links: None,
+                    category: None,
                 }))
                 .await;
             assert_eq!(err_code(u), Some(-32602), "update_memory({bad:?}) must Err");
@@ -458,6 +495,7 @@ mod tests {
                 body: "atomic rename + LWW".into(),
                 tags: vec!["arch".into()],
                 links: vec![],
+                category: None,
             }))
             .await
             .expect("create_memory ok")
@@ -539,6 +577,7 @@ mod tests {
                 body: oversize,
                 tags: vec![],
                 links: vec![],
+                category: None,
             }))
             .await;
         assert_eq!(

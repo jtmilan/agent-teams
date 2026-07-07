@@ -516,6 +516,346 @@ pub fn search_notes(notes: &[Note], query: &str, limit: usize) -> Vec<Note> {
         .collect()
 }
 
+/// PROVENANCE line under the recall header (system-prompt `memory_system` +
+/// `knowledge_cutoff` patterns fused, per docs/ADE-PROMPT-GOVERNANCE.md P5+P6):
+/// says where the notes come from AND orders the agent to re-verify any
+/// present-state claim against HEAD — recalled knowledge is point-in-time, and
+/// acting on stale recall has a proven cost (round-5 ground-truthing found 4
+/// stale ledger items). One const so tests/consumers can't drift from the text.
+pub const RECALL_PROVENANCE: &str = "_Recalled from the local memory store; each \
+note reflects when it was written. Verify any claim about the CURRENT state of \
+the repo/app against HEAD before acting on it._\n";
+
+/// `unix_ms` → `YYYY-MM-DD` (UTC), std-only (the crate is deliberately zero-dep —
+/// no chrono/time). Howard Hinnant's civil-from-days algorithm; exact for the
+/// whole u64-ms range we mint (`now_ms`). Used to stamp each recalled note with
+/// its write date so the reader can judge staleness at a glance.
+fn date_ymd(unix_ms: u64) -> String {
+    let days = (unix_ms / 86_400_000) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// DETERMINISTIC MEMORY PRIME: format the top-`limit` notes matching `task` as a
+/// compact markdown preamble to PREPEND to a pane's task text before the agent
+/// sees it — the "auto-consult" that makes the store actually feed the agents,
+/// instead of waiting for the agent to call a search tool. Returns `None` when the
+/// query is empty OR nothing matches (caller then sends the task unchanged — no
+/// empty header, no behavior change). Pure (notes in): the caller resolves the dir
+/// via [`memory_root`]/[`repo_dir`] + [`list_notes`]. Ranking is [`search_notes`]
+/// (token overlap); each bullet is `title [YYYY-MM-DD] — snippet (id: …)` — the
+/// date is the note's `updated_at` (staleness at a glance, see [`RECALL_PROVENANCE`])
+/// and the snippet reuses the same char-capped, multibyte-safe [`snippet_of`] the
+/// graph hover-card uses, so with a small `limit` the whole block stays a couple KB
+/// at most. The trailing `---` fences the recall from the real task.
+pub fn recall_block(notes: &[Note], task: &str, limit: usize) -> Option<String> {
+    let hits = search_notes(notes, task, limit);
+    if hits.is_empty() {
+        return None;
+    }
+    let mut out = String::from("## Relevant memory (auto-recall)\n");
+    out.push_str(RECALL_PROVENANCE);
+    for n in &hits {
+        out.push_str("- ");
+        out.push_str(n.title.trim());
+        out.push_str(" [");
+        out.push_str(&date_ymd(n.updated_at));
+        out.push(']');
+        let snippet = snippet_of(&n.body);
+        if !snippet.is_empty() {
+            out.push_str(" — ");
+            out.push_str(&snippet);
+        }
+        out.push_str(" (id: ");
+        out.push_str(&n.id);
+        out.push_str(")\n");
+    }
+    out.push_str("---\n");
+    Some(out)
+}
+
+// ───────────── Post-run knowledge harvest (deterministic LESSON: extraction) ────
+//
+// The WRITE side of the knowledge flywheel: dispatch-time recall (`recall_block`,
+// gate `memory_autoconsult`) reads the store; the post-run harvest writes it from
+// each synthesized run's worker reports — run → learn → inject → better run. The
+// garbage-in flywheel is THE failure mode (the store feeds every future dispatch),
+// so extraction is DETERMINISTIC, not LLM: ONLY a line a worker explicitly marked
+// `LESSON:` becomes a candidate. Harvest quality is therefore a PROMPT problem
+// (the report protocol can ask workers for `LESSON:` lines) instead of a
+// parsing-heuristics problem — prose paragraphs are NEVER harvested, nothing is
+// summarized. Self-reports can launder failure into success (the
+// bridge-synthesis-failure-modes lesson); a strict marker + tight length window +
+// a small per-run cap keeps a launder-y report from flooding the store.
+//
+// Marker grammar (case-sensitive, per line):
+//   optional leading whitespace, optional ONE bullet marker (`-` or `*`) with
+//   optional whitespace after it, then the literal `LESSON:`. The candidate text
+//   is everything after the marker, trimmed. So `LESSON: x`, `  LESSON:x`,
+//   `- LESSON: x`, and `* LESSON: x` all match; `lesson: x` (case), `see LESSON:`
+//   (mid-line), and `-- LESSON:` (double bullet) do not.
+//
+// Split of responsibilities: [`harvest_lessons`] is PURE (marker parse + length
+// guards + batch title-dedup + the per-run cap — unit-tested without disk).
+// [`write_harvested_notes`] owns the store-side exact-title DEDUP (needs
+// `list_notes`) + the note shape (category/tags/provenance/origin) and NEVER
+// fails a run: a `create_note` error (e.g. the [`MAX_NOTES_PER_DIR`] cap) skips
+// that candidate and continues. The capability GATE (`memory_harvest`, default
+// OFF) lives in the CALLERS (app / sidecar) — this crate stays hermetic and
+// never reads config or env.
+//
+// LINKING (deterministic — notes must not land as graph orphans): a run factually
+// creates exactly two relations, and both are derived from facts held at write
+// time, never from similarity guessing:
+//   1. SAME-RUN SIBLING MESH — every note written by one call links to every
+//      other note of the same call (one activity, one run; the 3/run cap keeps
+//      this ≤2 links per note). Pure plan: [`harvest_link_plan`].
+//   2. GOAL-RELEVANCE LINEAGE — each new note links to the top pre-existing
+//      notes [`search_notes`] ranks for the run's GOAL ([`harvest_relevant_ids`],
+//      capped at [`HARVEST_LINK_RELEVANT_MAX`]). `search_notes` is the SAME
+//      ranking the recall-prime uses, so the hits deterministically approximate
+//      "what recall injected into this run" — the learning-chain edge
+//      lesson-that-primed-the-run → lesson-the-run-produced. Outbound-only:
+//      nothing is ever written on the old notes; the reverse direction stays
+//      DERIVED via [`backlinks`]. Empty goal ⇒ no lineage links (mesh still
+//      applies).
+// Crash tolerance / ids: `create_note` mints ids server-side, so sibling ids are
+// unknowable up front. Notes are therefore created WITH their lineage links (ids
+// that already exist), then the sibling mesh is PATCHED on only the ids whose
+// create succeeded. Dying between create and patch leaves a VALID store
+// (lineage-linked or orphan notes at worst — never a dangling sibling id), and a
+// failed create can never appear in another note's links by construction.
+
+/// The line marker a worker report uses to flag a durable lesson. Case-sensitive.
+pub const HARVEST_MARKER: &str = "LESSON:";
+/// Max notes one run may harvest — the first this-many valid candidates win;
+/// later ones are dropped (a single run must not flood the store).
+pub const HARVEST_MAX_PER_RUN: usize = 3;
+/// Minimum candidate length in CHARS after trimming — shorter is noise.
+pub const HARVEST_MIN_CHARS: usize = 20;
+/// Maximum candidate length in CHARS after trimming — longer is a dump, not a lesson.
+pub const HARVEST_MAX_CHARS: usize = 500;
+/// Char budget for a harvested note's title (word-boundary truncated).
+pub const HARVEST_TITLE_MAX_CHARS: usize = 80;
+/// Category stamped on every harvested note.
+pub const HARVEST_CATEGORY: &str = "lesson";
+/// Tag stamped on every harvested note.
+pub const HARVEST_TAG: &str = "harvest";
+/// Max pre-existing notes each NEW lesson links to as goal-relevance lineage
+/// (the [`search_notes`] top-N over the pre-run store — mirrors the recall-prime's
+/// own limit, so the lineage edges track what the prime would have injected).
+pub const HARVEST_LINK_RELEVANT_MAX: usize = 5;
+
+/// One extracted lesson, pre-write: the source pane, the derived title (dedup
+/// key), and the full lesson text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LessonCandidate {
+    /// The pane id whose report carried the lesson (becomes [`Note::origin`]).
+    pub pane_id: String,
+    /// First ≤[`HARVEST_TITLE_MAX_CHARS`] chars of the lesson, word-boundary
+    /// truncated ([`lesson_title`]) — the exact-match dedup key.
+    pub title: String,
+    /// The full trimmed lesson text (one marked line).
+    pub lesson: String,
+}
+
+/// Parse ONE report line against the marker grammar (see the module comment).
+/// Returns the trimmed candidate text, or `None` when the line is not a marked
+/// lesson. Pure; no length guard here (the caller applies it).
+fn lesson_of_line(line: &str) -> Option<&str> {
+    let s = line.trim_start();
+    // Optional ONE bullet marker (`-` or `*`), optional whitespace after it.
+    let s = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('*'))
+        .map(str::trim_start)
+        .unwrap_or(s);
+    s.strip_prefix(HARVEST_MARKER).map(str::trim)
+}
+
+/// Title of a lesson: the whole text when it fits [`HARVEST_TITLE_MAX_CHARS`];
+/// otherwise the first ≤cap chars cut back to the last word boundary (whitespace)
+/// inside the budget — a lesson whose first "word" alone overflows the cap is
+/// hard-cut at the cap (chars, never bytes — multibyte-safe). No ellipsis: the
+/// title is a deterministic exact-match dedup key, not display prose.
+pub fn lesson_title(lesson: &str) -> String {
+    let total = lesson.chars().count();
+    if total <= HARVEST_TITLE_MAX_CHARS {
+        return lesson.to_string();
+    }
+    let head: String = lesson.chars().take(HARVEST_TITLE_MAX_CHARS).collect();
+    match head.rfind(char::is_whitespace) {
+        Some(cut) if cut > 0 => head[..cut].trim_end().to_string(),
+        _ => head,
+    }
+}
+
+/// DETERMINISTIC post-run lesson extraction over a run's worker reports
+/// (`(pane_id, report_text)` in dispatch order). Per line: marker grammar →
+/// candidate text; guard [`HARVEST_MIN_CHARS`]`..=`[`HARVEST_MAX_CHARS`] (chars,
+/// trimmed); derive the title. A candidate whose title repeats an EARLIER
+/// candidate's title in the same batch is skipped (first wins — two panes
+/// reporting the identical lesson must not burn two cap slots). The first
+/// [`HARVEST_MAX_PER_RUN`] survivors are returned; later ones are dropped.
+/// Store-side dedup (against existing note titles) is deliberately CALLER-side —
+/// see [`write_harvested_notes`] — so this stays pure and disk-free.
+pub fn harvest_lessons(reports: &[(String, String)]) -> Vec<LessonCandidate> {
+    let mut out: Vec<LessonCandidate> = Vec::new();
+    for (pane_id, text) in reports {
+        for line in text.lines() {
+            if out.len() >= HARVEST_MAX_PER_RUN {
+                return out;
+            }
+            let Some(lesson) = lesson_of_line(line) else {
+                continue;
+            };
+            let n = lesson.chars().count();
+            if !(HARVEST_MIN_CHARS..=HARVEST_MAX_CHARS).contains(&n) {
+                continue;
+            }
+            let title = lesson_title(lesson);
+            if out.iter().any(|c| c.title == title) {
+                continue;
+            }
+            out.push(LessonCandidate {
+                pane_id: pane_id.clone(),
+                title,
+                lesson: lesson.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// GOAL-RELEVANCE LINEAGE ids: the pre-existing notes the run's goal would recall,
+/// in [`search_notes`] ranking order, capped at [`HARVEST_LINK_RELEVANT_MAX`].
+/// This is the SAME ranking function the recall-prime uses, so re-running it over
+/// the PRE-RUN store deterministically approximates "what recall injected into
+/// this run" — no cross-layer plumbing of primed-note ids. Pure (notes in);
+/// blank/whitespace goal ⇒ empty (no lineage links, mesh-only harvest).
+pub fn harvest_relevant_ids(existing: &[Note], goal: &str) -> Vec<String> {
+    if goal.trim().is_empty() {
+        return Vec::new();
+    }
+    search_notes(existing, goal, HARVEST_LINK_RELEVANT_MAX)
+        .into_iter()
+        .map(|n| n.id)
+        .collect()
+}
+
+/// PURE link plan for one harvest batch: for each successfully-WRITTEN note id,
+/// its final outbound `links` = the goal-relevance lineage ids (ranking order)
+/// then the same-run sibling mesh (every OTHER written id, write order). No
+/// self-links; duplicates (a relevance hit that is somehow also a sibling, or a
+/// repeated hit) are deduped, first occurrence wins — all deterministic.
+/// Taking only WRITTEN ids as input is the failed-create exclusion by
+/// construction: a note whose `create_note` errored never enters any sibling's
+/// links. Unit-testable without IO.
+pub fn harvest_link_plan(written: &[String], relevant: &[String]) -> Vec<(String, Vec<String>)> {
+    written
+        .iter()
+        .map(|id| {
+            let mut links: Vec<String> = Vec::new();
+            for l in relevant.iter().chain(written.iter()) {
+                if l != id && !links.contains(l) {
+                    links.push(l.clone());
+                }
+            }
+            (id.clone(), links)
+        })
+        .collect()
+}
+
+/// Write harvested candidates into the store as notes: category
+/// [`HARVEST_CATEGORY`], tags = `[`[`HARVEST_TAG`]`]`, `origin` = the pane id,
+/// body = the lesson + one provenance line (`harvested from run
+/// <run-id>/<pane-id>, YYYY-MM-DD`). DEDUP: a candidate whose title EXACTLY
+/// matches an existing note title (or one already written by this call) is
+/// skipped — no near-dup heuristics, deterministic, and the mechanism that makes
+/// a re-synthesis of the same run idempotent (second pass writes 0). NEVER fails
+/// the run: a `create_note` error (store cap / io) skips that candidate and
+/// continues. Returns the number of notes actually written. Gate-checking is the
+/// CALLER's job — with `memory_harvest` OFF this is simply never called.
+///
+/// LINKING (see the module comment): `goal` is the run's goal text — the
+/// [`harvest_relevant_ids`] lineage hits over the PRE-RUN store ride each create
+/// (ids that already exist ⇒ crash-safe), then the same-run sibling mesh
+/// ([`harvest_link_plan`]) is patched onto only the successfully-created ids via
+/// the crate's own atomic [`update_note`] path (a failed patch is skipped — that
+/// note keeps its create-time lineage links; never a dangling id). Backlinks to
+/// the old lineage notes stay DERIVED ([`backlinks`]) — nothing is written on
+/// them. Empty `goal` ⇒ mesh-only.
+pub fn write_harvested_notes(
+    dir: &Path,
+    candidates: &[LessonCandidate],
+    run_id: &str,
+    goal: &str,
+) -> usize {
+    if candidates.is_empty() {
+        return 0;
+    }
+    // ONE pre-run snapshot serves both the title dedup and the lineage ranking —
+    // notes written below can never rank as their own "relevance" hits.
+    let existing = list_notes(dir);
+    let relevant = harvest_relevant_ids(&existing, goal);
+    let mut seen: HashSet<String> = existing.into_iter().map(|n| n.title).collect();
+    let mut written_ids: Vec<String> = Vec::new();
+    for c in candidates.iter().take(HARVEST_MAX_PER_RUN) {
+        if seen.contains(&c.title) {
+            continue;
+        }
+        let body = format!(
+            "{}\n\nharvested from run {}/{}, {}",
+            c.lesson,
+            run_id,
+            c.pane_id,
+            date_ymd(now_ms())
+        );
+        // Created WITH the lineage links (those ids exist NOW): a crash before the
+        // mesh patch below leaves a valid store — orphans at worst, never dangling.
+        if let Ok(note) = create_note(
+            dir,
+            c.title.clone(),
+            body,
+            vec![HARVEST_TAG.to_string()],
+            relevant.clone(),
+            Some(HARVEST_CATEGORY.to_string()),
+            Some(c.pane_id.clone()),
+        ) {
+            seen.insert(c.title.clone());
+            written_ids.push(note.id);
+        }
+        // Err (cap / io) → skip + continue: harvest must never fail a synthesis.
+    }
+    // SIBLING MESH: patch the full plan (lineage + siblings) onto the ids that
+    // actually got created. One note written ⇒ its create-time links already ARE
+    // the final plan (lineage only) — no patch needed.
+    if written_ids.len() >= 2 {
+        for (id, links) in harvest_link_plan(&written_ids, &relevant) {
+            // `writer: None` — the patch is the same harvest fixing links, not a new
+            // writer; origin/last_writer keep the pane stamped at create.
+            let _ = update_note(
+                dir,
+                &id,
+                NotePatch {
+                    links: Some(links),
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+    }
+    written_ids.len()
+}
+
 /// DERIVED backlinks: notes whose `links` contain `target_id`. Never stored on the
 /// target (no write-amplification, no second source of truth).
 pub fn backlinks(notes: &[Note], target_id: &str) -> Vec<Note> {
@@ -1833,5 +2173,476 @@ mod tests {
         assert_eq!(count_notes(&dir), 2);
         // And list_notes agrees (same skip discipline → no phantom notes surfaced).
         assert_eq!(list_notes(&dir).len(), 2);
+    }
+
+    #[test]
+    fn recall_block_matches_ranks_and_fences() {
+        let s = Scratch::new("recall");
+        let (_sr, dir) = dir_for(&s);
+        create_note(
+            &dir,
+            "Tauri state wipe".into(),
+            "The app wipes state_root every launch.".into(),
+            vec!["arch".into()],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        create_note(
+            &dir,
+            "Unrelated note".into(),
+            "Cats and dogs.".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let notes = list_notes(&dir);
+        let block = recall_block(&notes, "state_root wipe on launch", 5).expect("has hits");
+        assert!(block.starts_with("## Relevant memory (auto-recall)\n"));
+        assert!(
+            block.contains(RECALL_PROVENANCE),
+            "provenance + verify-against-HEAD line must ride every recall block"
+        );
+        assert!(block.contains("Tauri state wipe"));
+        // Each bullet carries the note's write date (staleness at a glance): the
+        // just-created note must be stamped with today's UTC date.
+        let today = date_ymd(notes.iter().map(|n| n.updated_at).max().unwrap());
+        assert!(
+            block.contains(&format!("Tauri state wipe [{today}]")),
+            "bullet must carry [YYYY-MM-DD] from updated_at; got: {block:?}"
+        );
+        assert!(
+            !block.contains("Unrelated"),
+            "non-matching note must not leak in"
+        );
+        assert!(block.contains("(id: mem_"));
+        assert!(
+            block.trim_end().ends_with("---"),
+            "block must fence the recall from the task"
+        );
+    }
+
+    #[test]
+    fn date_ymd_known_vectors() {
+        // Epoch, epoch+1day, 1e12 ms (= 2001-09-09T01:46:40Z), leap day, and an
+        // end-of-year boundary — pins the std-only civil-date math.
+        assert_eq!(super::date_ymd(0), "1970-01-01");
+        assert_eq!(super::date_ymd(86_400_000), "1970-01-02");
+        assert_eq!(super::date_ymd(1_000_000_000_000), "2001-09-09");
+        assert_eq!(super::date_ymd(1_582_934_400_000), "2020-02-29");
+        assert_eq!(super::date_ymd(1_767_139_199_000), "2025-12-30");
+    }
+
+    #[test]
+    fn recall_block_none_on_no_match_or_empty() {
+        let s = Scratch::new("recall-none");
+        let (_sr, dir) = dir_for(&s);
+        create_note(
+            &dir,
+            "Tauri".into(),
+            "Rust core.".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let notes = list_notes(&dir);
+        assert!(recall_block(&notes, "zzz nonexistent qqq", 5).is_none());
+        assert!(
+            recall_block(&notes, "", 5).is_none(),
+            "empty query → no block"
+        );
+        assert!(
+            recall_block(&[], "tauri", 5).is_none(),
+            "empty store → no block"
+        );
+    }
+
+    // ────────────── Post-run knowledge harvest (LESSON: extraction) ──────────────
+
+    /// `(pane, text)` report helper.
+    fn rep(pane: &str, text: &str) -> (String, String) {
+        (pane.to_string(), text.to_string())
+    }
+
+    #[test]
+    fn harvest_happy_path_marker_variants() {
+        // Every documented marker variant lands; prose never does. One report,
+        // three shapes: bare, bullet-with-space, star-bullet, and no-space-after-colon.
+        let text = "# Report\n\
+                    Some prose about what happened in this run.\n\
+                    LESSON: the fold must base on the fork-point, not merge-base main\n\
+                    - LESSON: rtk mangles git SHAs — use /usr/bin/git for ancestry checks\n\
+                    * LESSON:worktree cwd traps edit MAIN, use git -C with absolute paths\n";
+        let got = harvest_lessons(&[rep("ws1-p0", text)]);
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            got[0].lesson,
+            "the fold must base on the fork-point, not merge-base main"
+        );
+        assert_eq!(
+            got[1].lesson,
+            "rtk mangles git SHAs — use /usr/bin/git for ancestry checks"
+        );
+        assert_eq!(
+            got[2].lesson,
+            "worktree cwd traps edit MAIN, use git -C with absolute paths"
+        );
+        assert!(got.iter().all(|c| c.pane_id == "ws1-p0"));
+        // Short lessons title verbatim (≤80 chars).
+        assert_eq!(got[0].title, got[0].lesson);
+    }
+
+    #[test]
+    fn harvest_ignores_non_marker_lines() {
+        // Case-sensitivity, mid-line markers, double bullets, heading-prefixed, and
+        // plain prose are all rejected — extraction is the marker grammar, nothing else.
+        let text = "lesson: lowercase marker must not match at all\n\
+                    Lesson: capitalized-but-not-uppercase must not match\n\
+                    we learned a LESSON: mid-line marker must not match\n\
+                    -- LESSON: double bullet must not match the grammar\n\
+                    ## LESSON: heading-prefixed marker must not match\n\
+                    A prose paragraph that is definitely long enough to pass the length guard.\n";
+        assert!(harvest_lessons(&[rep("p", text)]).is_empty());
+    }
+
+    #[test]
+    fn harvest_empty_inputs() {
+        assert!(harvest_lessons(&[]).is_empty());
+        assert!(harvest_lessons(&[rep("p", "")]).is_empty());
+        assert!(harvest_lessons(&[rep("p", "just prose, no markers anywhere here")]).is_empty());
+    }
+
+    #[test]
+    fn harvest_length_guards() {
+        let too_short = "LESSON: nineteen chars!"; // 15 chars after marker+trim
+        let at_min = format!("LESSON: {}", "a".repeat(HARVEST_MIN_CHARS));
+        let at_max = format!("LESSON: {}", "b".repeat(HARVEST_MAX_CHARS));
+        let too_long = format!("LESSON: {}", "c".repeat(HARVEST_MAX_CHARS + 1));
+        let text = format!("{too_short}\n{at_min}\n{at_max}\n{too_long}\n");
+        let got = harvest_lessons(&[rep("p", &text)]);
+        assert_eq!(got.len(), 2, "only the in-bounds candidates survive");
+        assert_eq!(got[0].lesson.chars().count(), HARVEST_MIN_CHARS);
+        assert_eq!(got[1].lesson.chars().count(), HARVEST_MAX_CHARS);
+    }
+
+    #[test]
+    fn harvest_caps_at_max_per_run_across_reports() {
+        // Five valid candidates across two reports → the FIRST three (report order,
+        // line order) win; the rest are dropped.
+        let a = "LESSON: candidate one is long enough to pass the guard\n\
+                 LESSON: candidate two is long enough to pass the guard\n";
+        let b = "LESSON: candidate three is long enough to pass the guard\n\
+                 LESSON: candidate four is long enough to pass the guard\n\
+                 LESSON: candidate five is long enough to pass the guard\n";
+        let got = harvest_lessons(&[rep("p0", a), rep("p1", b)]);
+        assert_eq!(got.len(), HARVEST_MAX_PER_RUN);
+        assert!(got[0].lesson.contains("one"));
+        assert!(got[1].lesson.contains("two"));
+        assert!(got[2].lesson.contains("three"));
+        assert_eq!(got[2].pane_id, "p1");
+    }
+
+    #[test]
+    fn harvest_batch_dedup_same_title_first_wins() {
+        // Two panes reporting the IDENTICAL lesson: one candidate, not two — the
+        // duplicate must not burn a cap slot.
+        let same = "LESSON: never share the main checkout with a sibling session\n";
+        let extra = "LESSON: a distinct second lesson still gets its own slot\n";
+        let got = harvest_lessons(&[rep("p0", same), rep("p1", &format!("{same}{extra}"))]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].pane_id, "p0", "first occurrence wins");
+        assert!(got[1].lesson.contains("distinct second"));
+    }
+
+    #[test]
+    fn lesson_title_word_boundary_truncate() {
+        // ≤80 chars → verbatim.
+        let short = "short lesson title";
+        assert_eq!(lesson_title(short), short);
+        // Over the cap → cut back to the last whitespace inside the 80-char budget,
+        // never mid-word, no ellipsis.
+        let long = format!("{} tail-word-past-the-cap", "word ".repeat(16)); // 80 chars of "word " + tail
+        let t = lesson_title(&long);
+        assert!(t.chars().count() <= HARVEST_TITLE_MAX_CHARS);
+        assert!(t.ends_with("word"), "cut lands on a word boundary: {t:?}");
+        // One giant unbroken token → hard cut at the cap (chars, multibyte-safe).
+        let giant = "é".repeat(HARVEST_TITLE_MAX_CHARS + 20);
+        let t = lesson_title(&giant);
+        assert_eq!(t.chars().count(), HARVEST_TITLE_MAX_CHARS);
+    }
+
+    #[test]
+    fn write_harvested_notes_shape_provenance_and_dedup() {
+        let s = Scratch::new("harvest-write");
+        let (_sr, dir) = dir_for(&s);
+        let text = "LESSON: the store dir must be a sibling of state_root to survive wipes\n";
+        let cands = harvest_lessons(&[rep("ws9-p2", text)]);
+        assert_eq!(cands.len(), 1);
+        let n = write_harvested_notes(&dir, &cands, "run-2026-07-06", "");
+        assert_eq!(n, 1);
+        let notes = list_notes(&dir);
+        assert_eq!(notes.len(), 1);
+        let note = &notes[0];
+        assert_eq!(
+            note.title,
+            "the store dir must be a sibling of state_root to survive wipes"
+        );
+        assert_eq!(note.category.as_deref(), Some(HARVEST_CATEGORY));
+        assert_eq!(note.tags, vec![HARVEST_TAG.to_string()]);
+        assert_eq!(note.origin.as_deref(), Some("ws9-p2"));
+        // Body = the lesson + the provenance line (run/pane + write date).
+        assert!(note.body.starts_with(&note.title));
+        let today = date_ymd(note.created_at);
+        assert!(
+            note.body.contains(&format!(
+                "harvested from run run-2026-07-06/ws9-p2, {today}"
+            )),
+            "provenance line present: {:?}",
+            note.body
+        );
+        // A single-note batch has no siblings and (goal "") no lineage → links empty.
+        assert!(note.links.is_empty());
+        // Re-harvesting the SAME run is idempotent: exact-title dedup writes 0.
+        assert_eq!(write_harvested_notes(&dir, &cands, "run-2026-07-06", ""), 0);
+        assert_eq!(list_notes(&dir).len(), 1);
+    }
+
+    #[test]
+    fn write_harvested_notes_skips_existing_title_continues_with_rest() {
+        let s = Scratch::new("harvest-dedup");
+        let (_sr, dir) = dir_for(&s);
+        // Pre-existing note whose title equals the first candidate's title.
+        create_note(
+            &dir,
+            "never dispatch over an active fleet without checking worktrees".into(),
+            "hand-written".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let text = "LESSON: never dispatch over an active fleet without checking worktrees\n\
+                    LESSON: a second, genuinely new lesson lands despite the dup ahead of it\n";
+        let cands = harvest_lessons(&[rep("p0", text)]);
+        assert_eq!(cands.len(), 2);
+        let n = write_harvested_notes(&dir, &cands, "r1", "");
+        assert_eq!(n, 1, "dup skipped, new one written");
+        let notes = list_notes(&dir);
+        assert_eq!(notes.len(), 2);
+        // The pre-existing note is untouched (still the hand-written body).
+        let pre = notes
+            .iter()
+            .find(|x| x.body == "hand-written")
+            .expect("pre-existing note intact");
+        assert!(pre.category.is_none());
+    }
+
+    #[test]
+    fn write_harvested_notes_empty_is_zero_and_touches_nothing() {
+        let s = Scratch::new("harvest-empty");
+        let (_sr, dir) = dir_for(&s);
+        assert_eq!(write_harvested_notes(&dir, &[], "r0", "any goal"), 0);
+        // No dir is even created for an empty batch.
+        assert!(!dir.exists());
+    }
+
+    // ── deterministic harvest LINKING (same-run mesh + goal-relevance lineage) ──
+
+    #[test]
+    fn harvest_link_plan_pure_mesh_dedup_no_self() {
+        let w = vec![
+            "mem_1".to_string(),
+            "mem_2".to_string(),
+            "mem_3".to_string(),
+        ];
+        // Relevance list carries a duplicate AND one of the written ids: both dedup,
+        // never a self-link; lineage ids come FIRST, then siblings in write order.
+        let r = vec![
+            "mem_9".to_string(),
+            "mem_9".to_string(),
+            "mem_2".to_string(),
+        ];
+        let plan = harvest_link_plan(&w, &r);
+        assert_eq!(plan.len(), 3);
+        let links_of =
+            |id: &str| -> Vec<String> { plan.iter().find(|(i, _)| i == id).unwrap().1.clone() };
+        assert_eq!(links_of("mem_1"), vec!["mem_9", "mem_2", "mem_3"]);
+        assert_eq!(
+            links_of("mem_2"),
+            vec!["mem_9", "mem_1", "mem_3"],
+            "own id never self-links, even when it appears in the relevance list"
+        );
+        assert_eq!(links_of("mem_3"), vec!["mem_9", "mem_2", "mem_1"]);
+        // Single written note → lineage only. Empty everything → empty plan.
+        let one = harvest_link_plan(&w[..1], &r);
+        assert_eq!(one[0].1, vec!["mem_9", "mem_2"]);
+        assert!(harvest_link_plan(&[], &r).is_empty());
+    }
+
+    #[test]
+    fn harvest_relevant_ids_ranking_cap_and_empty_goal() {
+        let s = Scratch::new("harvest-relevant");
+        let (_sr, dir) = dir_for(&s);
+        for i in 0..(HARVEST_LINK_RELEVANT_MAX + 2) {
+            create_note(
+                &dir,
+                format!("flywheel note {i}"),
+                "flywheel verify loop".into(),
+                vec![],
+                vec![],
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let notes = list_notes(&dir);
+        // Blank / whitespace goal → NO lineage (mesh-only harvest).
+        assert!(harvest_relevant_ids(&notes, "").is_empty());
+        assert!(harvest_relevant_ids(&notes, "   ").is_empty());
+        // Matching goal → capped at HARVEST_LINK_RELEVANT_MAX, all real ids.
+        let hits = harvest_relevant_ids(&notes, "verify the flywheel loop");
+        assert_eq!(hits.len(), HARVEST_LINK_RELEVANT_MAX);
+        assert!(hits.iter().all(|id| notes.iter().any(|n| &n.id == id)));
+        // Non-matching goal → empty (search_notes finds nothing).
+        assert!(harvest_relevant_ids(&notes, "zzz qqq unrelated").is_empty());
+    }
+
+    #[test]
+    fn write_harvested_same_run_mesh_full() {
+        // 3 lessons, no goal → each note links the OTHER 2 (full mesh), no self-links.
+        let s = Scratch::new("harvest-mesh");
+        let (_sr, dir) = dir_for(&s);
+        let text = "LESSON: mesh lesson one is long enough to pass the guard\n\
+                    LESSON: mesh lesson two is long enough to pass the guard\n\
+                    LESSON: mesh lesson three is long enough to pass the guard\n";
+        let cands = harvest_lessons(&[rep("p0", text)]);
+        assert_eq!(write_harvested_notes(&dir, &cands, "mesh-run", ""), 3);
+        let notes = list_notes(&dir);
+        assert_eq!(notes.len(), 3);
+        for n in &notes {
+            assert_eq!(n.links.len(), 2, "each links the other two: {:?}", n.links);
+            assert!(!n.links.contains(&n.id), "no self-link");
+            for l in &n.links {
+                assert!(notes.iter().any(|o| &o.id == l), "sibling id is real");
+            }
+        }
+        // The mesh renders as HARD graph edges (the operator's orphan fix).
+        let g = build_graph(&notes);
+        assert_eq!(g.edges.iter().filter(|e| e.kind == "link").count(), 6);
+        assert!(g.nodes.iter().all(|n| n.degree > 0), "no orphans");
+    }
+
+    #[test]
+    fn write_harvested_goal_relevance_lineage_and_backlinks_visibility() {
+        let s = Scratch::new("harvest-lineage");
+        let (_sr, dir) = dir_for(&s);
+        // A pre-existing lesson the goal WILL recall, and one it won't.
+        let primed = create_note(
+            &dir,
+            "flywheel verify needs a held pane".into(),
+            "the flywheel verify loop needs at least one held verify pane".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let unrelated = create_note(
+            &dir,
+            "Lunch".into(),
+            "tacos, always tacos".into(), // shares NO token with the goal below
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let text = "LESSON: lineage lesson alpha is long enough to pass the guard\n\
+                    LESSON: lineage lesson beta is long enough to pass the guard\n";
+        let cands = harvest_lessons(&[rep("ws2-p1", text)]);
+        let goal = "run the flywheel verify loop again";
+        assert_eq!(write_harvested_notes(&dir, &cands, "lineage-run", goal), 2);
+        let notes = list_notes(&dir);
+        let new_notes: Vec<&Note> = notes
+            .iter()
+            .filter(|n| n.category.as_deref() == Some(HARVEST_CATEGORY))
+            .collect();
+        assert_eq!(new_notes.len(), 2);
+        for n in &new_notes {
+            // Lineage: the primed note's id rides FIRST; the unrelated note never appears.
+            assert_eq!(
+                n.links.first(),
+                Some(&primed.id),
+                "lineage first: {:?}",
+                n.links
+            );
+            assert!(!n.links.contains(&unrelated.id));
+            // Mesh: the sibling's id is present too; no self, no dups.
+            let sibling = new_notes.iter().find(|o| o.id != n.id).unwrap();
+            assert!(n.links.contains(&sibling.id), "sibling mesh: {:?}", n.links);
+            assert!(!n.links.contains(&n.id));
+            assert_eq!(n.links.len(), 2, "primed + sibling, deduped: {:?}", n.links);
+        }
+        // NOTHING was written on the old note (outbound-only; no write-amplification)…
+        let primed_now = get_note(&dir, &primed.id).unwrap();
+        assert!(primed_now.links.is_empty());
+        assert_eq!(
+            primed_now.updated_at, primed.updated_at,
+            "old note untouched"
+        );
+        // …yet the relationship is VISIBLE from the old note via the DERIVED backlinks —
+        // the operator's "past relationships" ask.
+        let bl = backlinks(&notes, &primed.id);
+        assert_eq!(bl.len(), 2, "both new lessons surface as backlinks");
+        assert!(bl
+            .iter()
+            .all(|b| b.category.as_deref() == Some(HARVEST_CATEGORY)));
+    }
+
+    #[test]
+    fn write_harvested_dup_skipped_candidate_never_enters_mesh() {
+        // The failed/skipped-create exclusion, exercised via the title-dedup skip (the
+        // reachable non-write path): a skipped candidate's PRE-EXISTING note must not
+        // be meshed as a sibling, and the two actually-written notes mesh only each
+        // other. (A create ERROR takes the identical code path — written_ids is built
+        // exclusively from Ok returns, so exclusion holds by construction.)
+        let s = Scratch::new("harvest-skip-mesh");
+        let (_sr, dir) = dir_for(&s);
+        let pre = create_note(
+            &dir,
+            "a lesson title that already exists in the store today".into(),
+            "hand-written".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let text = "LESSON: a lesson title that already exists in the store today\n\
+                    LESSON: fresh lesson one is long enough to pass the guard\n\
+                    LESSON: fresh lesson two is long enough to pass the guard\n";
+        let cands = harvest_lessons(&[rep("p0", text)]);
+        assert_eq!(cands.len(), 3);
+        assert_eq!(write_harvested_notes(&dir, &cands, "skip-run", ""), 2);
+        let notes = list_notes(&dir);
+        let fresh: Vec<&Note> = notes.iter().filter(|n| n.id != pre.id).collect();
+        assert_eq!(fresh.len(), 2);
+        for n in &fresh {
+            assert_eq!(
+                n.links.len(),
+                1,
+                "only the OTHER written note: {:?}",
+                n.links
+            );
+            assert!(!n.links.contains(&pre.id), "skipped candidate not meshed");
+        }
+        // The pre-existing note gained nothing.
+        assert!(get_note(&dir, &pre.id).unwrap().links.is_empty());
     }
 }

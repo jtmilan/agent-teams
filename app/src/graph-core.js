@@ -17,6 +17,58 @@
 export const EDGE_LINK = "link";
 export const EDGE_SUGGESTED = "suggested";
 
+// ---- one-word display labels ---------------------------------------------------
+//
+// Operator directive (2026-07-07): graph nodes read as ONE word, never duplicated.
+// Titles stay contentful in the DATA (harvest dedups by exact title; the hover card
+// and SVG tooltip show the full title) — the short form is DISPLAY-ONLY, derived
+// here so both renderers (WebGL labels, SVG fallback) inherit the same label.
+//
+// Derivation is deterministic in node order (layoutGraph's degree-then-id order):
+// first non-stopword word of the title not already claimed by an earlier node;
+// falls back to any unclaimed word, then to a numeric suffix ("word2") so labels
+// are unique within a view even for identical titles.
+const LABEL_STOPWORDS = new Set([
+  "the", "a", "an", "this", "that", "these", "those", "of", "in", "on", "for",
+  "to", "and", "or", "is", "are", "was", "be", "so", "its", "it", "as", "with",
+  "can", "if", "not", "no", "use", "make", "how", "why", "what", "when",
+]);
+const LABEL_MAX_CHARS = 14;
+
+// Title → candidate words: lowercase, punctuation/backticks stripped, split on
+// whitespace/dashes/slashes, short fragments dropped.
+function labelWords(title) {
+  return String(title)
+    .toLowerCase()
+    .replace(/[`'".,:;!?()[\]{}<>*#=+|~^$%&@\\]/g, " ")
+    .split(/[\s/—–-]+/) // NOT underscore: identifiers (count_unique, mem_42) stay whole words
+    .filter((w) => w.length >= 2 && /[a-z0-9]/.test(w));
+}
+
+// Stamp a unique one-word `label` on every rec (mutates + returns the array).
+// Exported for tests; layoutGraph applies it to each view's node set.
+export function assignShortLabels(recs) {
+  const used = new Set();
+  for (const r of recs) {
+    const words = labelWords(r.title == null ? r.id : r.title);
+    let pick =
+      words.find((w) => !LABEL_STOPWORDS.has(w) && !used.has(w)) ||
+      words.find((w) => !used.has(w)) ||
+      words.find((w) => !LABEL_STOPWORDS.has(w)) ||
+      words[0] ||
+      "note";
+    let label = pick.slice(0, LABEL_MAX_CHARS);
+    if (used.has(label)) {
+      let i = 2;
+      while (used.has(label + i)) i += 1;
+      label = label + i;
+    }
+    used.add(label);
+    r.label = label;
+  }
+  return recs;
+}
+
 // Deterministic ring layout. Nodes are placed on a single circle, ordered by
 // DESCENDING degree (the most-connected notes first) then id, so the busiest hubs
 // land in stable, spread-out slots and the layout does not jump between polls. The
@@ -79,6 +131,9 @@ export function layoutGraph(graph, opts = {}) {
     placed.set(rec.id, rec);
     return rec;
   });
+
+  // Display labels: one word, unique within the view (see assignShortLabels).
+  assignShortLabels(nodes);
 
   const edges = [];
   for (const e of rawEdges) {
