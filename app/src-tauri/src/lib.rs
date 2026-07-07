@@ -6581,23 +6581,26 @@ fn socket_orchestrate(
         return SocketResponse::err(response_code::BAD_REQUEST, format!("create run dir: {e}"));
     }
     let run_dir_str = run_dir.to_string_lossy().to_string();
-    // Append the report-path instruction to each task. Kept SINGLE-LINE so `normalize_input`
-    // accepts it (a multi-line base task would already be dropped by partition_normalizable).
-    // Memory prime (gate `memory_autoconsult`, default OFF → "" → byte-identical): searched on
-    // the RAW subtask (never the report-protocol boilerplate) and prepended BEFORE the whole
-    // wrapped line via the FLATTENED `memory_prime_line` — this path is normalize_input-gated,
-    // so the multi-line `recall_block` cannot ride here verbatim, and the flattening guarantees
-    // a sendable task stays sendable with the gate ON. Gate read fresh per dispatch.
+    // Append the role-prompt section block (core/roles library, ADE governance slice 2) to
+    // each task: injection-defense/freshness/escalation preamble + the pre-library report
+    // line (byte-identical inside `orchestrate_sections`) + the LESSON harvest hook. Kept
+    // SINGLE-LINE so `normalize_input` accepts it (a multi-line base task would already be
+    // dropped by partition_normalizable) — the library's sections are one-line consts by
+    // construction, riding flattened exactly like `memory_prime_line`. Memory prime (gate
+    // `memory_autoconsult`, default OFF → "" → byte-identical): searched on the RAW subtask
+    // (never the section boilerplate) and prepended BEFORE the whole wrapped line via the
+    // FLATTENED `memory_prime_line` — this path is normalize_input-gated, so the multi-line
+    // `recall_block` cannot ride here verbatim, and the flattening guarantees a sendable
+    // task stays sendable with the gate ON. Gate read fresh per dispatch.
     let with_report: Vec<Dispatch> = to_write
         .iter()
         .map(|d| Dispatch {
             id: d.id.clone(),
             task: format!(
-                "{}{} — When finished, write your COMPLETE report as Markdown to this EXACT absolute \
-                 path: {}/{}.md (create parent dirs; overwrite if it exists). The LAST line of the \
-                 file MUST be exactly \"## BOUNDARIES\".",
+                "{}{}{}",
                 memory_prime_line(&st.state_root, &d.task),
-                d.task, run_dir_str, d.id
+                d.task,
+                roles::orchestrate_sections(&run_dir_str, &d.id)
             ),
             ..Default::default()
         })
@@ -9343,14 +9346,19 @@ fn prepend_repo_map(block: &str, wrapped_task: &str) -> String {
     }
 }
 
-/// Wrap a worker's orchestrated subtask with the fan-in WRITE PROTOCOL — the SAME instruction
-/// the GUI Bridge appends in main.js (`buildTask`) at dispatch time. Tells the worker the EXACT
-/// absolute path to write its Markdown report to (`<run_dir>/<id>.md`) and the mandated H2
-/// sections ending in `## BOUNDARIES` (the completion sentinel `bridge_ready` polls for) — and
-/// the section set `gather_pane_truth`/`build_synthesis_prompt` ground-truth against. WITHOUT
-/// this, `orchestrate_sync` produces a bare task with no write target, so the worker never
-/// writes its report, `bridge_ready` never marks it complete, and the settle loop times out on
-/// EVERY run. Appended INLINE (no newline) so the whole prompt stays ONE line for the
+/// Wrap a worker's orchestrated subtask with the role-prompt SECTION BLOCK — the SAME
+/// composition the GUI Bridge appends in main.js (`buildTask`) at dispatch time, both now
+/// composed from the `core/roles` section library (ADE governance slice 2) so the prose
+/// governing worker behavior has ONE home. The block carries the injection-defense /
+/// freshness / escalation preamble plus the fan-in WRITE PROTOCOL: the EXACT absolute path
+/// to write the Markdown report to (`<run_dir>/<id>.md`) and the mandated H2 sections ending
+/// in `## BOUNDARIES` (the completion sentinel `bridge_ready` polls for) — the section set
+/// `gather_pane_truth`/`build_synthesis_prompt` ground-truth against — plus the `LESSON:`
+/// harvest hook (`memory_harvest_reports` reads what this sentence makes workers write).
+/// WITHOUT the write protocol, `orchestrate_sync` produces a bare task with no write target,
+/// so the worker never writes its report, `bridge_ready` never marks it complete, and the
+/// settle loop times out on EVERY run. Appended INLINE (no newline — the library's sections
+/// are single-line by construction) so the whole prompt stays ONE line for the
 /// `\n`-submits-TUI invariant. Pure → unit-tested in the DEFAULT build.
 #[cfg_attr(not(feature = "delegate-live"), allow(dead_code))]
 fn delegate_wrap_task(task: &str, run_dir: &str, id: &str, write_mode: bool) -> String {
@@ -9374,17 +9382,61 @@ fn delegate_wrap_task(task: &str, run_dir: &str, id: &str, write_mode: bool) -> 
         String::new()
     };
     let when = if write_mode { " (do this LAST, AFTER you have committed)" } else { "" };
+    // `PromptRole::Verifier` is the BYTE-IDENTITY choice, not a wave statement: this
+    // wrapper's historical "## UNVERIFIED" wording carried no sibling-worktree example,
+    // which is the library's Verifier report flavor — composing Worker would change
+    // dispatched bytes (the near-inert landing rule; locked by the tests below). The
+    // write-mode note rides inside "When finished{note}," exactly as pre-library; the
+    // commit step stays site-owned (workflow, not governance) and PRECEDES the report
+    // protocol so "settled" still implies "committed".
     format!(
-        "{task}{commit_step}  —  When finished{when}, write your COMPLETE result as Markdown to this EXACT path \
-         (create parent dirs; overwrite; use EXACTLY this filename, invent no other): \
-         {run_dir}/{id}.md . It MUST contain these H2 sections IN ORDER — \
-         \"## BASE\": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`; \
-         \"## CHANGED\": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`; \
-         \"## VERIFIED\": for each check, the exact command and its verbatim tail output (never a result you did not run); \
-         \"## CONTRACT\": every public symbol/command/event/type signature other panes depend on, exact, one per line; \
-         \"## UNVERIFIED\": every claim you could NOT check and why; \
-         \"## BOUNDARIES\": the files you touched. An empty section is its heading plus \"none\"."
+        "{task}{commit_step}{}",
+        roles::dispatch_sections(roles::PromptRole::Verifier, run_dir, id, when)
     )
+}
+
+/// Serialized role-prompt section pack for ONE GUI dispatch batch (core/roles P1 section
+/// library). main.js (`buildTask`/`buildVerifyTask`) fetches this ONCE per dispatch batch —
+/// never per pane, never persisted (the sections change only with the app version) — and
+/// splices the per-pane report path between `report_head` and `report_tail`:
+///   task + preamble + report_head + `<runDir>/<paneId>.md` + report_tail
+/// == `roles::dispatch_sections(role, run_dir, pane_id, "")` byte-for-byte (locked by test).
+/// Field names are the wire contract with main.js.
+#[derive(Clone, serde::Serialize)]
+struct RolePromptSections {
+    /// "  —  " + InjectionDefense + Freshness + Escalation (additive NEW text).
+    preamble: String,
+    /// Byte-identical to the pre-library inline write head (ends "…invent no other): ").
+    report_head: String,
+    /// The H2 report contract + "## BOUNDARIES" line (byte-identical to the pre-library
+    /// tail, per role flavor) + the LESSON harvest hook (additive).
+    report_tail: String,
+}
+
+/// Section-library projection for the JS dispatch sites — main.js cannot import a Rust
+/// crate, so this ONE command carries the composed texts across. Pure (no state, no IO);
+/// `role` is `"worker"` (code wave) or `"verifier"` (verify wave). Unknown roles are a
+/// hard Err — dispatching a protocol-less task would silently never settle.
+#[tauri::command]
+fn role_prompt_sections(role: String) -> Result<RolePromptSections, String> {
+    let r: roles::PromptRole = role.parse().map_err(|_| {
+        format!("unknown prompt role: {role:?} (expected \"worker\" or \"verifier\")")
+    })?;
+    Ok(RolePromptSections {
+        preamble: roles::dispatch_preamble(r),
+        report_head: roles::REPORT_WRITE_HEAD.to_string(),
+        report_tail: format!(
+            "{} {}",
+            roles::compose_sections(
+                r,
+                &[
+                    roles::PromptSection::ReportFormat,
+                    roles::PromptSection::Boundaries
+                ]
+            ),
+            roles::LESSON_HOOK
+        ),
+    })
 }
 
 /// Per-worker work deadline: how long the controller waits for ALL dispatched workers'
@@ -13688,6 +13740,9 @@ pub fn run() {
             memory_get_note,
             // Memory auto-consult: deterministic prime for GUI dispatch (gated, default off).
             memory_prime_task,
+            // ADE governance slice 2: core/roles section-library projection for the JS
+            // dispatch sites (buildTask/buildVerifyTask fetch once per dispatch batch).
+            role_prompt_sections,
             // Phase 14-T2: Tier B true-kanban — operator-owned Task CRUD over core/task.
             create_task_kanban,
             list_tasks_kanban,
@@ -18332,6 +18387,120 @@ mod socket_seam_tests {
         let report_at = w.find("write your COMPLETE result").expect("report instruction present");
         assert!(commit_at < report_at, "commit MUST be instructed before the report-write (settle-implies-committed)");
         assert!(!w.contains('\n'), "must stay ONE line");
+    }
+
+    /// The pre-library `delegate_wrap_task` write protocol, spelled INDEPENDENTLY (one
+    /// string per source piece — never derived from the roles consts under test). This is
+    /// the near-inert landing lock for the section-library refactor (ADE slice 2): the
+    /// extracted wording must survive byte-identically inside the new composition.
+    fn pre_library_delegate_report(run_dir: &str, id: &str, when: &str) -> String {
+        let mut s = String::new();
+        s += "  —  When finished";
+        s += when;
+        s += ", write your COMPLETE result as Markdown to this EXACT path";
+        s += " (create parent dirs; overwrite; use EXACTLY this filename, invent no other): ";
+        s += run_dir;
+        s += "/";
+        s += id;
+        s += ".md . It MUST contain these H2 sections IN ORDER —";
+        s += " \"## BASE\": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`;";
+        s += " \"## CHANGED\": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`;";
+        s += " \"## VERIFIED\": for each check, the exact command and its verbatim tail output (never a result you did not run);";
+        s += " \"## CONTRACT\": every public symbol/command/event/type signature other panes depend on, exact, one per line;";
+        s += " \"## UNVERIFIED\": every claim you could NOT check and why;";
+        s += " \"## BOUNDARIES\": the files you touched. An empty section is its heading plus \"none\".";
+        s
+    }
+
+    #[test]
+    fn delegate_wrap_task_keeps_the_pre_library_write_protocol_byte_identical() {
+        // Report-only: the old literal rides VERBATIM inside the new composition (the
+        // defense/freshness/escalation preamble is inserted BEFORE it; the LESSON hook
+        // after) and the whole wrap is exactly task + the library's section block.
+        let w = delegate_wrap_task("do the thing", "/repo/bridge/delegate-1", "delegate-1-w0", false);
+        let old = pre_library_delegate_report("/repo/bridge/delegate-1", "delegate-1-w0", "");
+        assert!(
+            w.contains(&old),
+            "the pre-library write protocol must survive byte-identically inside the wrap"
+        );
+        assert_eq!(
+            w,
+            format!(
+                "do the thing{}",
+                roles::dispatch_sections(
+                    roles::PromptRole::Verifier,
+                    "/repo/bridge/delegate-1",
+                    "delegate-1-w0",
+                    ""
+                )
+            ),
+            "the wrap is exactly task + the library section block (no site-local prose left)"
+        );
+        assert!(
+            w.contains(roles::LESSON_HOOK),
+            "the LESSON harvest hook must reach every delegate worker"
+        );
+        // Write-mode: the when-note still rides inside "When finished{note}," and the old
+        // protocol (with the note) is still byte-identical.
+        let wm = delegate_wrap_task("fix the bug", "/repo/bridge/fw-1", "fw-1-w0", true);
+        let old_wm = pre_library_delegate_report(
+            "/repo/bridge/fw-1",
+            "fw-1-w0",
+            " (do this LAST, AFTER you have committed)",
+        );
+        assert!(wm.contains(&old_wm), "write-mode protocol must stay byte-identical too");
+    }
+
+    #[test]
+    fn role_prompt_sections_projection_matches_the_library_composition() {
+        // The JS splice contract: preamble + report_head + "<runDir>/<paneId>.md" +
+        // report_tail must equal the Rust-side dispatch_sections byte-for-byte, for BOTH
+        // roles — so the GUI Bridge and the delegate path can never drift apart.
+        for (wire, role) in [
+            ("worker", roles::PromptRole::Worker),
+            ("verifier", roles::PromptRole::Verifier),
+        ] {
+            let p = role_prompt_sections(wire.to_string()).expect("known role");
+            assert_eq!(
+                format!("{}{}{}/{}.md{}", p.preamble, p.report_head, "/runs/b1", "ws1-p0", p.report_tail),
+                roles::dispatch_sections(role, "/runs/b1", "ws1-p0", ""),
+                "{wire}: the JS splice must reproduce the Rust composition"
+            );
+            for (name, text) in [
+                ("preamble", &p.preamble),
+                ("report_head", &p.report_head),
+                ("report_tail", &p.report_tail),
+            ] {
+                assert!(!text.contains('\n'), "{wire}/{name} must be single-line");
+            }
+        }
+        // Unknown role is a hard Err (a protocol-less dispatch would silently never settle).
+        assert!(role_prompt_sections("coordinator".to_string()).is_err());
+        assert!(role_prompt_sections("".to_string()).is_err());
+    }
+
+    #[test]
+    fn orchestrate_dispatch_line_stays_normalizable_with_sections_on() {
+        // The exact composition socket_orchestrate now sends (prime "" when the gate is
+        // off): task + the flattened section block. It must still pass the Model-A
+        // single-line gate, keep the pre-library report line byte-identical, and carry
+        // the LESSON hook.
+        let task = "fix the wipe";
+        let line = format!("{}{}", task, roles::orchestrate_sections("/tmp/at-run", "ws1-p0"));
+        assert!(
+            normalize_input(&line).is_ok(),
+            "sections must never make a sendable orchestrate task unsendable"
+        );
+        let mut old = String::new();
+        old += " — When finished, write your COMPLETE report as Markdown to this EXACT absolute path: ";
+        old += "/tmp/at-run/ws1-p0.md";
+        old += " (create parent dirs; overwrite if it exists). The LAST line of the file MUST be exactly \"## BOUNDARIES\".";
+        assert!(
+            line.contains(&old),
+            "the pre-library socket report line must survive byte-identically"
+        );
+        assert!(line.starts_with(task), "task text stays first (after any prime)");
+        assert!(line.contains(roles::LESSON_HOOK), "LESSON hook reaches the socket path");
     }
 
     // The token/cost meter parsers: a json envelope + a stream-json worker log share the usage

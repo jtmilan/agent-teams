@@ -14,18 +14,30 @@ fn ac1_dispatch_mints_a_run_directory_before_fanout() {
         js.contains(r#"invoke("bridge_new_run", { repo, label: bridgeRunLabel() })"#),
         "dispatchBridge must mint a run directory before sending pane work"
     );
+    // ADE slice 2: the report wording moved to the core/roles section library; main.js now
+    // fetches the pack once per dispatch batch and splices the per-pane result path between
+    // report_head and report_tail. Assert BOTH halves of the seam: the JS splice + the
+    // library wording (via the roles API the app composes from).
     assert!(
-        js.contains("write your COMPLETE result as Markdown")
-            && js.contains("bridgeRunDir + '/' + d.id"),
+        js.contains(r#"invoke("role_prompt_sections""#),
+        "dispatch must fetch the role-prompt section pack (core/roles library)"
+    );
+    assert!(
+        js.contains("SEC.report_head + bridgeRunDir + '/' + d.id + '.md' + SEC.report_tail"),
         "each dispatched pane must receive an exact per-pane result path"
+    );
+    assert!(
+        roles::REPORT_WRITE_HEAD.contains("write your COMPLETE result as Markdown"),
+        "the library write head must carry the report-write instruction"
     );
     // 07-01: authoritative dispatched-id manifest + structured pane-report instruction
     assert!(
         js.contains(r#"invoke("bridge_write_manifest""#),
         "dispatch must write the authoritative dispatched-id manifest (P2-B)"
     );
+    let contract = roles::prompt_section(roles::PromptRole::Worker, roles::PromptSection::ReportFormat);
     assert!(
-        js.contains("## CONTRACT") && js.contains("## UNVERIFIED"),
+        contract.contains("## CONTRACT") && contract.contains("## UNVERIFIED"),
         "the pane-report instruction must require the structured verification sections (P2-A)"
     );
 }

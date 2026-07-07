@@ -6528,12 +6528,29 @@ async function doDispatchBridge() {
   if (bridgeRunDir) {
     try { localStorage.setItem(LS_KEYS.bridgeRun, JSON.stringify({ dir: bridgeRunDir, goal: bridgeGoal })); } catch (_) {}
   }
-  // Build a pane's full prompt: its task + (when we have a run dir) the fan-in
-  // write-instruction. Appended INLINE (no embedded newline): send_input types raw
-  // bytes into the agent's TUI where \n submits, so the whole prompt must be ONE line
-  // with a single trailing newline — else the task submits early and the instruction
-  // lands as a separate message. (07-01 P2-A: single-quoted strings so the backticks
-  // in the template are literal markdown for the agent, never JS template delimiters.)
+  // ADE slice 2: the role-prompt SECTION PACK (core/roles library via role_prompt_sections)
+  // — injection-defense/freshness/escalation preamble + the fan-in write protocol
+  // (report_head/report_tail are byte-identical to the old inline literal) + the LESSON
+  // harvest hook. Fetched ONCE per dispatch batch (never per pane, never persisted — the
+  // text is versioned with the app). Only needed when a run dir exists (no run dir → bare
+  // tasks, today's behavior). A fetch failure would dispatch protocol-less tasks that never
+  // write reports (the silent settle-timeout class) → abort LOUDLY before anything is sent.
+  let SEC = null;
+  if (bridgeRunDir) {
+    try { SEC = await invoke("role_prompt_sections", { role: "worker" }); }
+    catch (e) {
+      showToast("Dispatch aborted — role prompt sections unavailable: " + String(e));
+      bridgeRunDir = null;
+      try { localStorage.removeItem(LS_KEYS.bridgeRun); } catch (_) {}
+      setBridgePhase("preview"); // plan intact — the user can retry
+      return;
+    }
+  }
+  // Build a pane's full prompt: its task + (when we have a run dir) the section block.
+  // Appended INLINE (no embedded newline): send_input types raw bytes into the agent's
+  // TUI where \n submits, so the whole prompt must be ONE line with a single trailing
+  // newline — else the task submits early and the instruction lands as a separate
+  // message. (The section pack is single-line by construction — locked in core/roles.)
   // 07-04: two-wave needs a run dir (panes commit + assemble against it). OFF or no run
   // dir → byte-for-byte the single-wave 07-01/07-02 path (no commit barrier, dispatch ALL
   // panes now, synth vs main). A pane's wave defaults to "code" (back-compat).
@@ -6545,15 +6562,7 @@ async function doDispatchBridge() {
   const buildTask = (d) => {
     let task = d.task;
     if (bridgeRunDir) {
-      task += '  —  When finished, write your COMPLETE result as Markdown to this EXACT path'
-        + ' (create parent dirs; overwrite; use EXACTLY this filename, invent no other): '
-        + bridgeRunDir + '/' + d.id + '.md . It MUST contain these H2 sections IN ORDER —'
-        + ' "## BASE": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`;'
-        + ' "## CHANGED": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`;'
-        + ' "## VERIFIED": for each check, the exact command and its verbatim tail output (never a result you did not run);'
-        + ' "## CONTRACT": every public symbol/command/event/type signature other panes depend on, exact, one per line;'
-        + ' "## UNVERIFIED": every claim you could NOT check and why (e.g. could not see a sibling worktree);'
-        + ' "## BOUNDARIES": the files you touched. An empty section is its heading plus "none".';
+      task += SEC.preamble + SEC.report_head + bridgeRunDir + '/' + d.id + '.md' + SEC.report_tail;
       if (twoWave && d.wave !== "verify") {
         task += '  THEN commit your owned files on your branch so siblings can assemble them:'
           + ' run `git add -A && git commit -m ' + "'bridge:" + bridgeRunLabel() + ':' + d.id + "'`"
@@ -6715,6 +6724,21 @@ async function assembleAndDispatchVerify() {
   const codePanes = bridgeCodePaneIds.slice();
   const verify = bridgeVerifyPending.slice();
   const note = document.getElementById("br-note");
+  // ADE slice 2: the VERIFIER-flavored section pack, fetched ONCE for the wave (its
+  // report contract differs from the worker flavor by one clause — core/roles is the
+  // SSOT). Failure = the verify panes would get protocol-less tasks that never settle:
+  // abort the WAVE loudly (at-most-once, like a degraded assembly) and let synthesis
+  // proceed on the code-wave reports already in hand.
+  let SECV = null;
+  try { SECV = await invoke("role_prompt_sections", { role: "verifier" }); }
+  catch (e) {
+    bridgeVerifyDispatched = true;
+    bridgeVerifyPending = [];
+    showToast("Verify wave aborted — role prompt sections unavailable: " + String(e));
+    if (note) note.textContent = "Verify wave aborted (role prompt sections unavailable) — synthesizing code-wave reports only.";
+    bridgeAssembling = false;
+    return;
+  }
   if (note) note.textContent = "Wave 1 committed — assembling the integration tree (3-way merge)…";
   let res = null;
   try {
@@ -6746,15 +6770,9 @@ async function assembleAndDispatchVerify() {
       task += '  NOTE: these files had unresolved 3-way merge conflicts and were NOT integrated: '
         + cs + ' — flag them as needing human resolution, do not assume their merged state.';
     }
-    task += '  —  When finished, write your COMPLETE result as Markdown to this EXACT path'
-      + ' (create parent dirs; overwrite; use EXACTLY this filename, invent no other): '
-      + dir + '/' + d.id + '.md . It MUST contain these H2 sections IN ORDER —'
-      + ' "## BASE": paste verbatim `git rev-parse HEAD`, `git rev-parse main`, `git merge-base HEAD main`;'
-      + ' "## CHANGED": first run `git merge-base HEAD main` to get the BASE sha, then paste `git diff --stat <that-base-sha>` (do NOT use a $(...) subshell) and `git status --short`;'
-      + ' "## VERIFIED": for each check, the exact command and its verbatim tail output (never a result you did not run);'
-      + ' "## CONTRACT": every public symbol/command/event/type signature other panes depend on, exact, one per line;'
-      + ' "## UNVERIFIED": every claim you could NOT check and why;'
-      + ' "## BOUNDARIES": the files you touched. An empty section is its heading plus "none".';
+    // Verifier section block from core/roles (defense/freshness/escalation preamble + the
+    // verify-flavored write protocol + LESSON hook); report path spliced per pane.
+    task += SECV.preamble + SECV.report_head + dir + '/' + d.id + '.md' + SECV.report_tail;
     return task;
   };
   const sent = await Promise.all(liveVerify.map(async (d) =>
