@@ -3373,8 +3373,14 @@ function runNow(id) {
 // and sit unsubmitted). A pane that died before the timer fires is marked dead (D30).
 const PROMPT_INJECT_DELAY_MS = 900;
 function sendDeferredPrompt(id, prompt) {
-  setTimeout(() => {
-    sendTaskSubmit(id, prompt).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([id]); });
+  setTimeout(async () => {
+    // Memory prime (backend gate `memory_autoconsult`, default OFF → "" → byte-identical):
+    // on the spawn path the deferred prompt IS the raw user-typed task (no protocol
+    // wrapper), so prime on it directly — the same treatment doDispatchBridge / the
+    // verify wave give their tasks. Primed HERE (the send choke point, not spawnPane)
+    // so a queued spawn admitted later (admitPending → rec.prompt) recalls against the
+    // store AS OF dispatch time, with the gate read fresh then. primeTask never throws.
+    sendTaskSubmit(id, (await primeTask(prompt)) + prompt).catch((e) => { if (DEAD_RE.test(String(e))) noteDeadPanes([id]); });
   }, PROMPT_INJECT_DELAY_MS);
 }
 

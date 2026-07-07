@@ -6568,14 +6568,20 @@ fn socket_orchestrate(
     let run_dir_str = run_dir.to_string_lossy().to_string();
     // Append the report-path instruction to each task. Kept SINGLE-LINE so `normalize_input`
     // accepts it (a multi-line base task would already be dropped by partition_normalizable).
+    // Memory prime (gate `memory_autoconsult`, default OFF → "" → byte-identical): searched on
+    // the RAW subtask (never the report-protocol boilerplate) and prepended BEFORE the whole
+    // wrapped line via the FLATTENED `memory_prime_line` — this path is normalize_input-gated,
+    // so the multi-line `recall_block` cannot ride here verbatim, and the flattening guarantees
+    // a sendable task stays sendable with the gate ON. Gate read fresh per dispatch.
     let with_report: Vec<Dispatch> = to_write
         .iter()
         .map(|d| Dispatch {
             id: d.id.clone(),
             task: format!(
-                "{} — When finished, write your COMPLETE report as Markdown to this EXACT absolute \
+                "{}{} — When finished, write your COMPLETE report as Markdown to this EXACT absolute \
                  path: {}/{}.md (create parent dirs; overwrite if it exists). The LAST line of the \
                  file MUST be exactly \"## BOUNDARIES\".",
+                memory_prime_line(&st.state_root, &d.task),
                 d.task, run_dir_str, d.id
             ),
             ..Default::default()
@@ -10489,7 +10495,20 @@ fn delegate_controller(
             say_back("[delegate] cancelled during spawn");
             return;
         }
-        let wrapped = prepend_repo_map(&repo_map, &delegate_wrap_task(&d.task, &dir, &d.id, write_mode));
+        // Memory prime (gate `memory_autoconsult`, default OFF → "" → byte-identical):
+        // searched on the RAW subtask (never the wrapped boilerplate), prepended BEFORE the
+        // whole wrapped prompt (repo-map + write-protocol) so the recall block can never land
+        // inside the report-protocol section. Headless workers take the prompt via argv/stdin,
+        // so the multi-line block rides as-is (no normalize_input on this path). Read fresh per
+        // worker (`memory_prime` → `read_mcp_config`) — flipping the gate needs no restart.
+        let prime = {
+            let st = app.state::<AppState>();
+            memory_prime(&st.state_root, &d.task)
+        };
+        let wrapped = format!(
+            "{prime}{}",
+            prepend_repo_map(&repo_map, &delegate_wrap_task(&d.task, &dir, &d.id, write_mode))
+        );
         let log_path = PathBuf::from(&dir).join(format!("{}.log", d.id));
         // pgid capture for the orphan-reap (registry `pgid` field): RunContext spawns the worker
         // as its process-group LEADER (`process_group(0)` ⇒ pgid == pid) but exposes no pid
@@ -14210,6 +14229,28 @@ fn memory_prime(state_root: &std::path::Path, task: &str) -> String {
     agent_teams_memory::recall_block(&notes, task, MEMORY_PRIME_LIMIT).unwrap_or_default()
 }
 
+/// SINGLE-LINE variant of [`memory_prime`] for dispatch paths that must pass
+/// `normalize_input` (the socket-orchestrate fan-out sends each task as ONE literal
+/// line — interior newlines and every other control char are Model-A-rejected,
+/// security review A.4/D38). The recall block is multi-line markdown, so every
+/// control character (newlines included) is flattened to a space; the agent still
+/// reads "## Relevant memory … --- <task>" left-to-right. Ends with ONE separating
+/// space. INVARIANT: a task `normalize_input` accepted stays accepted with the gate
+/// ON (the flattened block carries no control bytes) — the prime may never make a
+/// sendable task unsendable — and gate OFF / no hits ⇒ `""` ⇒ the dispatched line
+/// is byte-identical to today.
+fn memory_prime_line(state_root: &std::path::Path, task: &str) -> String {
+    let block = memory_prime(state_root, task);
+    if block.is_empty() {
+        return block;
+    }
+    let flat: String = block
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("{} ", flat.trim_end())
+}
+
 /// Frontend hook for the prime: the GUI dispatch (`doDispatchBridge` / verify wave
 /// in main.js) calls this with the RAW task text and prepends the returned block to
 /// the built prompt before `send_input`. `""` when the gate is off / no hits (JS
@@ -14504,6 +14545,98 @@ mod memory_prime_tests {
             memory_prime(s.state_root(), "zzz qqq nonexistent"),
             "",
             "no matching note → no block even when armed"
+        );
+    }
+
+    // ── memory_prime_line (socket-orchestrate dispatch, normalize_input-gated) ──
+
+    #[test]
+    fn prime_line_gate_off_is_empty() {
+        let s = Scratch::new("line-off");
+        // No config file → gate OFF → "" → the dispatched line is byte-identical.
+        s.add_note("Tauri state wipe", "The app wipes state_root every launch.");
+        assert_eq!(
+            memory_prime_line(s.state_root(), "state_root wipe on launch"),
+            "",
+            "gate default OFF must flatten-inject nothing"
+        );
+    }
+
+    #[test]
+    fn prime_line_gate_on_flattens_to_one_normalizable_line() {
+        let s = Scratch::new("line-on");
+        s.set_gate(true);
+        s.add_note(
+            "Tauri state wipe",
+            "The app wipes state_root every launch.\nPersist-data must be a sibling.",
+        );
+        let line = memory_prime_line(s.state_root(), "state_root wipe on launch");
+        assert!(
+            line.starts_with("## Relevant memory (auto-recall) "),
+            "flattened block keeps the recall header — got: {line:?}"
+        );
+        assert!(line.ends_with(' '), "one separating space before the task");
+        assert!(
+            !line.chars().any(|c| c.is_control()),
+            "no control byte may survive the flatten (normalize_input rejects them all)"
+        );
+        // THE load-bearing invariant: the exact composition socket_orchestrate sends
+        // must still pass the Model-A single-line gate — the prime may never make a
+        // previously-sendable task unsendable.
+        let task = format!(
+            "{line}fix the wipe — When finished, write your COMPLETE report as Markdown to this \
+             EXACT absolute path: /tmp/run/p0.md (create parent dirs; overwrite if it exists). \
+             The LAST line of the file MUST be exactly \"## BOUNDARIES\"."
+        );
+        assert!(
+            normalize_input(&task).is_ok(),
+            "primed dispatch line must stay normalizable"
+        );
+    }
+
+    // ── delegate-live worker prompt: recall block BEFORE the whole wrapped prompt ──
+
+    #[test]
+    fn primed_delegate_wrap_keeps_recall_before_protocol() {
+        let s = Scratch::new("delegate");
+        s.set_gate(true);
+        s.add_note(
+            "Fold base mismatch",
+            "The old fold pinned --merge-base=main and dragged the whole branch delta.",
+        );
+        // Mirrors the dispatch-loop composition: prime on the RAW subtask, prepend to
+        // the WHOLE wrapped prompt (never inside the report-protocol section).
+        let prime = memory_prime(s.state_root(), "fix the fold base mismatch");
+        assert!(
+            prime.starts_with("## Relevant memory (auto-recall)\n"),
+            "gate ON + match must produce the block — got: {prime:?}"
+        );
+        let full = format!(
+            "{prime}{}",
+            delegate_wrap_task("fix the fold base mismatch", "/repo/bridge/fw-1", "fw-1-w0", false)
+        );
+        assert!(full.starts_with("## Relevant memory (auto-recall)\n"));
+        let fence = full.find("---\n").expect("recall fence present");
+        let sentinel = full.find("## BOUNDARIES").expect("write-protocol sentinel intact");
+        assert!(
+            fence < sentinel,
+            "recall block must close BEFORE the report protocol begins"
+        );
+        assert!(
+            full.contains("/repo/bridge/fw-1/fw-1-w0.md"),
+            "write-protocol path intact after the prime"
+        );
+        // Gate OFF ⇒ the very same composition is byte-identical to the unprimed wrap.
+        s.set_gate(false);
+        let off = format!(
+            "{}{}",
+            memory_prime(s.state_root(), "fix the fold base mismatch"),
+            delegate_wrap_task("fix the fold base mismatch", "/repo/bridge/fw-1", "fw-1-w0", false)
+        );
+        assert_eq!(
+            off,
+            delegate_wrap_task("fix the fold base mismatch", "/repo/bridge/fw-1", "fw-1-w0", false),
+            "gate OFF must leave the wrapped worker prompt byte-identical"
         );
     }
 }
