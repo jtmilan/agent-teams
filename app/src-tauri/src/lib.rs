@@ -5407,6 +5407,9 @@ async fn bridge_synthesize(
             duration_ms: started_ms.map(|s| now.saturating_sub(s)).unwrap_or(0),
         };
         append_delegate_run_record(&state.state_root, &rec);
+        // Deterministic run-outcome capture into the global memory store (gate
+        // `memory_capture`, default OFF). Best-effort — never fails the run.
+        let _ = memory_capture_run(&state.state_root, &rec);
     }
     Ok(write_path.to_string_lossy().to_string())
 }
@@ -11865,6 +11868,9 @@ fn flywheel_tail(
                     .unwrap_or(0),
             };
             append_delegate_run_record(&app.state::<AppState>().state_root, &record);
+            // Deterministic run-outcome capture into the global memory store (gate
+            // `memory_capture`, default OFF). Best-effort — never fails the run.
+            let _ = memory_capture_run(&app.state::<AppState>().state_root, &record);
 
             // P10.1 (§5 "Verdict decided") + P10.3 (worker_end / pr_open): mirror the FINAL run state
             // into the dashboard. Read straight off the SAME values that fed the audit record +
@@ -14335,9 +14341,9 @@ fn list_tasks_kanban(state: tauri::State<AppState>) -> Vec<TaskRow> {
 /// (async): re-reads + re-projects the whole notes dir from disk on every call.
 #[tauri::command(async)]
 fn memory_graph(state: tauri::State<AppState>) -> agent_teams_memory::MemoryGraph {
-    use agent_teams_memory::{build_graph, list_notes, memory_root, repo_dir, repo_key_for};
+    use agent_teams_memory::{build_graph, list_notes, memory_root, repo_dir, GLOBAL_SCOPE};
 
-    // Resolve the per-repo notes dir.  `memory_root` mirrors `tasks_path`:
+    // Resolve the notes dir.  `memory_root` mirrors `tasks_path`:
     // a sibling of state_root named `<state-name>-memory`.  Falls back to an
     // empty graph when state_root has no parent (shouldn't happen in production).
     let Some(root) = memory_root(state.state_root.as_path()) else {
@@ -14347,13 +14353,11 @@ fn memory_graph(state: tauri::State<AppState>) -> agent_teams_memory::MemoryGrap
         };
     };
 
-    // Repo key: explicit env-var override (same env the sidecar reads) else FNV-1a
-    // of the launch cwd.  Both callers hitting the same key guarantees notes dir
-    // agreement between the MCP tool and this Tauri command.
-    let key = std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        repo_key_for(&cwd)
-    });
+    // Scope key: explicit env-var override (same env the sidecar reads) else the
+    // GLOBAL_SCOPE ("global") shared store — so the app, every pane, and the MCP
+    // sidecar all agree on ONE notes dir instead of fragmenting per launch cwd.
+    let key =
+        std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| GLOBAL_SCOPE.to_string());
     let dir = repo_dir(&root, &key);
 
     // Pure projection — degrades gracefully (fewer edges) when the store is large;
@@ -14373,19 +14377,17 @@ fn memory_graph(state: tauri::State<AppState>) -> agent_teams_memory::MemoryGrap
 // app command context (unlike the MCP sidecar's `$AGENT_TEAMS_PANE_ID`), so `writer`
 // is `None` — operator-driven edits are not pane-attributed.
 
-/// Resolve the per-repo notes dir the way `memory_graph` does: `memory_root(state_root)`
+/// Resolve the notes dir the way `memory_graph` does: `memory_root(state_root)`
 /// → `<state_root>/../<name>-memory`, then `repo_dir(root, key)` where `key` is the
-/// `AGENT_TEAMS_MEMORY_REPO_KEY` override else FNV-1a of the launch cwd. `Err` only when
+/// `AGENT_TEAMS_MEMORY_REPO_KEY` override else `GLOBAL_SCOPE` ("global"). `Err` only when
 /// state_root has no parent (shouldn't happen in production).
 fn memory_notes_dir(state_root: &std::path::Path) -> Result<PathBuf, String> {
-    use agent_teams_memory::{memory_root, repo_dir, repo_key_for};
+    use agent_teams_memory::{memory_root, repo_dir, GLOBAL_SCOPE};
     let root = memory_root(state_root).ok_or_else(|| {
         "no parent for the state dir — cannot resolve the memory root".to_string()
     })?;
-    let key = std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        repo_key_for(&cwd)
-    });
+    let key =
+        std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| GLOBAL_SCOPE.to_string());
     Ok(repo_dir(&root, &key))
 }
 
@@ -14489,6 +14491,43 @@ fn memory_harvest_reports(
         return 0;
     }
     agent_teams_memory::write_harvested_notes(&dir, &candidates, run_id, goal)
+}
+
+/// Capture ONE completed run as a structured note in the GLOBAL memory store. Gate
+/// `memory_capture` (default OFF, read FRESH per run) ⇒ OFF returns 0 and writes
+/// NOTHING (every run's output/ack stays byte-identical). ON ⇒ map the run's
+/// `DelegateRunRecord` (verdict/workspace/harness/held-reason/PR — never a transcript,
+/// never summarized) into `core/memory::write_run_capture`, which secret-scans, dedups
+/// by run_id (idempotent re-completion), links goal-relevant prior notes, and atomically
+/// writes. Returns 1 if a note was written, else 0. NEVER fails or blocks a run: any
+/// resolution/dedup/write miss degrades to 0. Same dir resolution as the prime/harvest
+/// (`memory_notes_dir`, global scope), so a capture is immediately visible to the
+/// recall-prime and the graph view. Gated behind `delegate-live` — its only callers are
+/// the two `append_delegate_run_record` sites.
+#[cfg(feature = "delegate-live")]
+fn memory_capture_run(state_root: &std::path::Path, record: &DelegateRunRecord) -> usize {
+    if !read_mcp_config(state_root).memory_capture {
+        return 0;
+    }
+    let Ok(dir) = memory_notes_dir(state_root) else {
+        return 0;
+    };
+    let existing = agent_teams_memory::list_notes(&dir);
+    let fields = agent_teams_memory::RunCaptureFields {
+        run_id: record.run_id.clone(),
+        workspace_id: record.workspace_id.clone(),
+        goal: record.goal.clone(),
+        verdict: record.verdict.clone(),
+        harness: record.harness.clone(),
+        // Empty ⇒ None (a Pass has no held reason; a run may open no PR).
+        held_reason: Some(record.held_reason.clone()).filter(|s| !s.is_empty()),
+        pr_url: record.pr_url.clone().filter(|s| !s.is_empty()),
+        extra: None,
+    };
+    match agent_teams_memory::write_run_capture(&dir, &fields, &existing) {
+        Some(_) => 1,
+        None => 0,
+    }
 }
 
 /// Create a note from the in-app graph editor. `tags`/`links` default to empty.

@@ -1603,6 +1603,19 @@ pub struct McpConfig {
     /// synthesis. File-only for now; not LLM-settable.
     #[serde(default)]
     pub memory_harvest: bool,
+    /// RUN-OUTCOME CAPTURE gate (deterministic, no-LLM): when `true`, a completed
+    /// delegate/synthesize run writes ONE structured note into the GLOBAL memory store
+    /// (`core/memory::write_run_capture`: verdict/workspace/harness/held-reason/PR from
+    /// the run's `DelegateRunRecord` — never a transcript, never summarized; secret-
+    /// scanned; deduped by run_id; linked to goal-relevant prior notes) so ADE learns
+    /// run outcomes across workspaces. Its OWN axis, ORTHOGONAL to `allow_mutations`,
+    /// `memory_autoconsult` (recall), AND `memory_harvest` (LESSON: lines): this is the
+    /// broader WRITE-side capture, and arming recall/harvest must not silently arm it.
+    /// DEFAULT `false` ⇒ zero writes, every run's output/ack byte-identical. Read FRESH
+    /// per run so flipping it never needs a restart; capture never fails or blocks a
+    /// run. File-only for now; not LLM-settable.
+    #[serde(default)]
+    pub memory_capture: bool,
     /// UNKNOWN-KEY PRESERVATION (Settings RMW safety): every key this build does not
     /// model — a NEWER build's gate, or an unrelated tool's sibling setting kept in the
     /// same file (e.g. `insforge_dashboard`, read as raw JSON elsewhere) — is captured
@@ -1649,6 +1662,7 @@ impl Default for McpConfig {
             send_input_enabled: false,
             memory_autoconsult: false,
             memory_harvest: false,
+            memory_capture: false,
             extra: serde_json::Map::new(),
         }
     }
@@ -3228,6 +3242,38 @@ mod tests {
         // Malformed ⇒ STILL locked down (never fail open).
         fs::write(&p, "{ not json").unwrap();
         assert!(!read_mcp_config(s.path()).memory_harvest);
+    }
+
+    #[test]
+    fn memory_capture_defaults_off_is_its_own_axis_and_reads_fresh() {
+        // The run-outcome capture (WRITE-side) gate — its OWN axis, orthogonal to
+        // allow_mutations, memory_autoconsult (recall) AND memory_harvest (LESSON:).
+        assert!(!McpConfig::default().memory_capture, "default OFF");
+        let s = Scratch::new("memory-capture-gate");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent file ⇒ OFF; missing field ⇒ serde default OFF.
+        assert!(!read_mcp_config(s.path()).memory_capture);
+        // Neither the broad mutation gate nor the sibling memory gates arm capture.
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        assert!(!read_mcp_config(s.path()).memory_capture);
+        fs::write(&p, r#"{"memory_harvest":true,"memory_autoconsult":true}"#).unwrap();
+        let cfg = read_mcp_config(s.path());
+        assert!(
+            cfg.memory_harvest && cfg.memory_autoconsult && !cfg.memory_capture,
+            "capture is a separate axis"
+        );
+        // Reads the flipped value fresh; and arms neither sibling nor mutations.
+        fs::write(&p, r#"{"memory_capture":true}"#).unwrap();
+        let cfg = read_mcp_config(s.path());
+        assert!(
+            cfg.memory_capture
+                && !cfg.memory_harvest
+                && !cfg.memory_autoconsult
+                && !cfg.allow_mutations
+        );
+        // Malformed ⇒ STILL locked down (never fail open).
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).memory_capture);
     }
 
     #[test]

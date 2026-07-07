@@ -1013,9 +1013,13 @@ impl Supervisor {
         state_root: &Path,
         sidecar_bin: &Path,
     ) -> std::io::Result<Self> {
-        // The team-shared memory key (C7) and per-pane task scope (4c), derived ONCE
-        // so the InjectConfig env block and the cmd.env below can never disagree.
-        let ws_key = workspace_key(&spec.id).to_string();
+        // The GLOBAL memory scope-key (single personal Second Brain) and per-pane task
+        // scope (4c), derived ONCE so the InjectConfig env block and the cmd.env below
+        // can never disagree. Injecting the literal `GLOBAL_SCOPE` value makes a pane's
+        // sidecar resolve the SAME `<memory_root>/global` store the app and standalone
+        // MCP fall back to. (`workspace_key` remains for its per-pane callers/tests; it
+        // no longer feeds the memory key.)
+        let mem_key = agent_teams_memory::GLOBAL_SCOPE.to_string();
 
         // Per-pane MCP config path for claude (set by the inject block below; None
         // for cursor/bash or if inject fails → mcp_args degrades to no flag, AC-6).
@@ -1035,10 +1039,10 @@ impl Supervisor {
                 // Enablement slice (C2/C7/4c): the sidecar reads these from its OWN
                 // process env, which the harness sets from the injected mcp.json
                 // `env` block (the PROVEN channel — STATE_DIR rides it). pane_id =
-                // provenance (Actor::Pane); repo_key = the team-shared memory store;
+                // provenance (Actor::Pane); repo_key = the GLOBAL memory store;
                 // task_scope = the pane's own-task transition scope.
                 pane_id: spec.id.clone(),
-                repo_key: ws_key.clone(),
+                repo_key: mem_key.clone(),
                 task_scope: spec.id.clone(),
             };
             // Merge the SOURCE repo's per-repo `env` (Bedrock etc.) into a CLAUDE pane's
@@ -1123,7 +1127,7 @@ impl Supervisor {
                 sidecar_bin,
                 state_root,
                 &spec.id,
-                &ws_key,
+                &mem_key,
             ) {
                 eprintln!(
                     "[agent-teams] inject_commandcode_mcp failed (commandcode pane will have no MCP): {e}"
@@ -1148,7 +1152,7 @@ impl Supervisor {
                 sidecar_bin,
                 state_root,
                 &spec.id,
-                &ws_key,
+                &mem_key,
             ) {
                 Ok(_) => cline_home = Some(home),
                 Err(e) => eprintln!(
@@ -1287,11 +1291,11 @@ impl Supervisor {
         // arg. Without it every agent write attributes to the "unknown" sentinel, hollowing
         // the audit floor. It is an advisory HINT (a pane could re-export it), not auth.
         cmd.env("AGENT_TEAMS_PANE_ID", &spec.id);
-        // Enablement slice (C7 / 4c): the team-shared memory repo-key + the per-pane
+        // Enablement slice (C7 / 4c): the GLOBAL memory scope-key + the per-pane
         // task scope. Belt-and-suspenders alongside the injected mcp.json `env` block
         // (the sidecar's authoritative channel) — set here too so an inheriting child
-        // sees them and the two never diverge (ws_key is computed once above).
-        cmd.env("AGENT_TEAMS_MEMORY_REPO_KEY", &ws_key);
+        // sees them and the two never diverge (mem_key is computed once above).
+        cmd.env("AGENT_TEAMS_MEMORY_REPO_KEY", &mem_key);
         cmd.env("AGENT_TEAMS_TASK_SCOPE", &spec.id);
         // a real terminal type so the harness TUIs (claude/cursor) paint
         cmd.env("TERM", "xterm-256color");
