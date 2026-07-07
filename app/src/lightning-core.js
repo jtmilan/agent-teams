@@ -119,6 +119,68 @@ export function jagOffsets1D(generations, out, opts = {}) {
   return count;
 }
 
+// ── Strike lifecycle: cinematic fade envelope ────────────────────────────────
+// Intensity of a thunder strike at normalized lifetime k (0 = birth, 1 =
+// retirement): full blaze (exactly 1) through the hold window, then a CUBIC
+// EASE-OUT fade — (1-u)³ over the hold→end span — hitting exactly 0 at `end`
+// with zero slope, so the light dies softly instead of popping off. k past
+// `end` clamps to 0. Two passes over the same bolt use two envelopes: the CORE
+// with an early `end`, its GLOW with end = 1 — the glow outlives the core by
+// (endGlow − endCore) · duration (the lingering afterlight).
+export function strikeEnvelope(k, hold, end) {
+  if (k <= hold) return 1;
+  if (k >= end) return 0;
+  const u = 1 - (k - hold) / (end - hold);
+  return u * u * u;
+}
+
+// ── Strike overshoot: camera-flash pops ──────────────────────────────────────
+// Multiplicative intensity factor (≥ 1) that gives the strike light a brief
+// overshoot flash at each event time (birth, re-strikes): at k = e the factor
+// jumps to exactly 1 + boost and eases back to exactly 1 by k = e + span on a
+// cubic (1-u)³ — a camera-flash pop, not a step. Overlapping windows take the
+// STRONGEST pop (max, never sum — flashes don't stack); k outside every
+// window returns exactly 1. `events` is a caller-hoisted array (ascending not
+// required); zero allocation — safe on the per-frame path.
+export function strikeOvershoot(k, events, span, boost) {
+  let best = 0;
+  for (let i = 0; i < events.length; i++) {
+    const u = (k - events[i]) / span;
+    if (u >= 0 && u < 1) {
+      const inv = 1 - u;
+      const p = inv * inv * inv;
+      if (p > best) best = p;
+    }
+  }
+  return 1 + boost * best;
+}
+
+// ── Branch (fork) parameter rolling ──────────────────────────────────────────
+// Roll one fork of a strike into out[base..base+2] as [tStation, angle, lenFrac]:
+//   tStation — parametric station on the parent bolt the fork buds from,
+//              uniform in [tMin, tMax] (interior only — forks never bud off the
+//              endpoints, which sit under the node discs)
+//   angle    — radians off the parent CHORD direction; magnitude uniform in
+//              [angMin, angMax], sign a fair coin
+//   lenFrac  — fork reach as a fraction of the PARENT span, uniform in
+//              [lenMin, lenMax]
+// Consumes exactly FOUR rng draws (t, sign, magnitude, reach) so deterministic
+// streams stay aligned across calls. Out-param write (jagOffsets1D style) —
+// zero allocation. Returns out.
+export function rollBranch(rng, out, base = 0, opts = {}) {
+  const tMin = opts.tMin == null ? 0.25 : opts.tMin;
+  const tMax = opts.tMax == null ? 0.75 : opts.tMax;
+  const angMin = opts.angMin == null ? 0.35 : opts.angMin;
+  const angMax = opts.angMax == null ? 0.95 : opts.angMax;
+  const lenMin = opts.lenMin == null ? 0.25 : opts.lenMin;
+  const lenMax = opts.lenMax == null ? 0.45 : opts.lenMax;
+  out[base] = tMin + rng() * (tMax - tMin);
+  const sign = rng() < 0.5 ? -1 : 1;
+  out[base + 1] = sign * (angMin + rng() * (angMax - angMin));
+  out[base + 2] = lenMin + rng() * (lenMax - lenMin);
+  return out;
+}
+
 // ── Category palette — the SINGLE source of truth shared by the renderer (orb +
 // edge colors) and the edit UI (dropdown). Pure data + pure functions, so it
 // stays in this DOM-free module and vitest can exercise the resolver. Colors are
@@ -196,6 +258,38 @@ export function categoryColor(node) {
 // color buffer and the node aColor attribute both want linear 0..1 triplets).
 export function hexToRgb01(hex) {
   return [((hex >> 16) & 0xff) / 255, ((hex >> 8) & 0xff) / 255, (hex & 0xff) / 255];
+}
+
+// ── Electric palette — the FIXED color ramp of a thunder strike ──────────────
+// Lightning reads as electricity regardless of the edge's category hue. Ramp
+// position t is the strike's intensity: 1 = white-hot flash, down through
+// blue-white body and deep electric blue, to the violet fringe of the
+// afterglow at 0. Stops are [t, hex], ascending; tuned against the renderer's
+// near-black field (CLEAR_COLOR 0x08080f).
+export const ELECTRIC_STOPS = [
+  [0.0, 0x8b5cf6], // violet fringe — the afterglow's last light
+  [0.45, 0x7aa2ff], // deep electric blue
+  [0.75, 0x9db8ff], // blue-white body
+  [1.0, 0xffffff], // white-hot core
+];
+const ELECTRIC_RGB = ELECTRIC_STOPS.map(([t, hex]) => [t, ...hexToRgb01(hex)]);
+
+// Sample the ramp at t (clamped to [0,1]) into out[base..base+2] — an
+// out-param write so the render loop can sample every frame with zero
+// allocation. Exact stop colors at exact stop positions; linear lerp between.
+// Returns out.
+export function electricColor(t, out, base = 0) {
+  const tc = t < 0 ? 0 : t > 1 ? 1 : t;
+  let i = 1;
+  while (i < ELECTRIC_RGB.length - 1 && tc > ELECTRIC_RGB[i][0]) i++;
+  const lo = ELECTRIC_RGB[i - 1];
+  const hi = ELECTRIC_RGB[i];
+  const span = hi[0] - lo[0];
+  const u = span === 0 ? 0 : (tc - lo[0]) / span;
+  out[base] = lo[1] + (hi[1] - lo[1]) * u;
+  out[base + 1] = lo[2] + (hi[2] - lo[2]) * u;
+  out[base + 2] = lo[3] + (hi[3] - lo[3]) * u;
+  return out;
 }
 
 // Pack polylines into a preallocated Float32Array as consecutive line-segment
