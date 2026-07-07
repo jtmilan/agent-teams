@@ -1587,6 +1587,22 @@ pub struct McpConfig {
     /// File-only for now (Dev enables it in mcp-config.json); not LLM-settable.
     #[serde(default)]
     pub memory_autoconsult: bool,
+    /// POST-RUN KNOWLEDGE HARVEST gate (deterministic lesson extraction): when `true`,
+    /// a completed fan-in synthesis (Bridge `bridge_synthesize`, the MCP dir-mode
+    /// `socket_synthesize`, the delegate-live verdict path, the sidecar-local
+    /// `synthesize_panes_local`) extracts explicitly-marked `LESSON:` lines from the
+    /// run's worker reports and writes them into the memory store as notes
+    /// (`core/memory::harvest_lessons` + `write_harvested_notes`: max 3/run,
+    /// length-guarded, exact-title dedup) — the WRITE side of the flywheel whose READ
+    /// side is `memory_autoconsult`. Its OWN axis, ORTHOGONAL to `allow_mutations`
+    /// AND to `memory_autoconsult` ON PURPOSE: it WRITES notes (not read-only like
+    /// the prime) but never mutates panes/PTY/agent state, and arming recall must not
+    /// silently arm store-writes (garbage-in feeds every future dispatch). DEFAULT
+    /// `false` ⇒ zero writes and byte-identical synthesis output/acks. Read FRESH per
+    /// run so flipping it never needs a restart; harvest never fails or blocks a
+    /// synthesis. File-only for now; not LLM-settable.
+    #[serde(default)]
+    pub memory_harvest: bool,
     /// UNKNOWN-KEY PRESERVATION (Settings RMW safety): every key this build does not
     /// model — a NEWER build's gate, or an unrelated tool's sibling setting kept in the
     /// same file (e.g. `insforge_dashboard`, read as raw JSON elsewhere) — is captured
@@ -1632,6 +1648,7 @@ impl Default for McpConfig {
             daemon_spawn: false,
             send_input_enabled: false,
             memory_autoconsult: false,
+            memory_harvest: false,
             extra: serde_json::Map::new(),
         }
     }
@@ -3180,6 +3197,37 @@ mod tests {
         // Malformed ⇒ STILL locked down (never fail open).
         fs::write(&p, "{ not json").unwrap();
         assert!(!read_mcp_config(s.path()).send_input_enabled);
+    }
+
+    #[test]
+    fn memory_harvest_defaults_off_is_its_own_axis_and_reads_fresh() {
+        // The post-run knowledge-harvest gate — its OWN axis, orthogonal to BOTH
+        // allow_mutations (it writes notes, never panes) and memory_autoconsult
+        // (arming recall must not silently arm store-writes).
+        assert!(!McpConfig::default().memory_harvest, "default OFF");
+        let s = Scratch::new("memory-harvest-gate");
+        let p = mcp_config_path(s.path()).unwrap();
+        // Absent file ⇒ OFF; missing field ⇒ serde default OFF.
+        assert!(!read_mcp_config(s.path()).memory_harvest);
+        fs::write(&p, r#"{"allow_mutations":true}"#).unwrap();
+        assert!(
+            !read_mcp_config(s.path()).memory_harvest,
+            "the broad mutation gate does NOT arm harvest"
+        );
+        // Recall armed ≠ harvest armed (read side and write side are separate opt-ins).
+        fs::write(&p, r#"{"memory_autoconsult":true}"#).unwrap();
+        let cfg = read_mcp_config(s.path());
+        assert!(
+            cfg.memory_autoconsult && !cfg.memory_harvest,
+            "autoconsult is a separate axis"
+        );
+        // And vice-versa: harvest ON arms neither recall nor mutations.
+        fs::write(&p, r#"{"memory_harvest":true}"#).unwrap();
+        let cfg = read_mcp_config(s.path());
+        assert!(cfg.memory_harvest && !cfg.memory_autoconsult && !cfg.allow_mutations);
+        // Malformed ⇒ STILL locked down (never fail open).
+        fs::write(&p, "{ not json").unwrap();
+        assert!(!read_mcp_config(s.path()).memory_harvest);
     }
 
     #[test]

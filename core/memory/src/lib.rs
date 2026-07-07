@@ -582,6 +582,179 @@ pub fn recall_block(notes: &[Note], task: &str, limit: usize) -> Option<String> 
     Some(out)
 }
 
+// ───────────── Post-run knowledge harvest (deterministic LESSON: extraction) ────
+//
+// The WRITE side of the knowledge flywheel: dispatch-time recall (`recall_block`,
+// gate `memory_autoconsult`) reads the store; the post-run harvest writes it from
+// each synthesized run's worker reports — run → learn → inject → better run. The
+// garbage-in flywheel is THE failure mode (the store feeds every future dispatch),
+// so extraction is DETERMINISTIC, not LLM: ONLY a line a worker explicitly marked
+// `LESSON:` becomes a candidate. Harvest quality is therefore a PROMPT problem
+// (the report protocol can ask workers for `LESSON:` lines) instead of a
+// parsing-heuristics problem — prose paragraphs are NEVER harvested, nothing is
+// summarized. Self-reports can launder failure into success (the
+// bridge-synthesis-failure-modes lesson); a strict marker + tight length window +
+// a small per-run cap keeps a launder-y report from flooding the store.
+//
+// Marker grammar (case-sensitive, per line):
+//   optional leading whitespace, optional ONE bullet marker (`-` or `*`) with
+//   optional whitespace after it, then the literal `LESSON:`. The candidate text
+//   is everything after the marker, trimmed. So `LESSON: x`, `  LESSON:x`,
+//   `- LESSON: x`, and `* LESSON: x` all match; `lesson: x` (case), `see LESSON:`
+//   (mid-line), and `-- LESSON:` (double bullet) do not.
+//
+// Split of responsibilities: [`harvest_lessons`] is PURE (marker parse + length
+// guards + batch title-dedup + the per-run cap — unit-tested without disk).
+// [`write_harvested_notes`] owns the store-side exact-title DEDUP (needs
+// `list_notes`) + the note shape (category/tags/provenance/origin) and NEVER
+// fails a run: a `create_note` error (e.g. the [`MAX_NOTES_PER_DIR`] cap) skips
+// that candidate and continues. The capability GATE (`memory_harvest`, default
+// OFF) lives in the CALLERS (app / sidecar) — this crate stays hermetic and
+// never reads config or env.
+
+/// The line marker a worker report uses to flag a durable lesson. Case-sensitive.
+pub const HARVEST_MARKER: &str = "LESSON:";
+/// Max notes one run may harvest — the first this-many valid candidates win;
+/// later ones are dropped (a single run must not flood the store).
+pub const HARVEST_MAX_PER_RUN: usize = 3;
+/// Minimum candidate length in CHARS after trimming — shorter is noise.
+pub const HARVEST_MIN_CHARS: usize = 20;
+/// Maximum candidate length in CHARS after trimming — longer is a dump, not a lesson.
+pub const HARVEST_MAX_CHARS: usize = 500;
+/// Char budget for a harvested note's title (word-boundary truncated).
+pub const HARVEST_TITLE_MAX_CHARS: usize = 80;
+/// Category stamped on every harvested note.
+pub const HARVEST_CATEGORY: &str = "lesson";
+/// Tag stamped on every harvested note.
+pub const HARVEST_TAG: &str = "harvest";
+
+/// One extracted lesson, pre-write: the source pane, the derived title (dedup
+/// key), and the full lesson text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LessonCandidate {
+    /// The pane id whose report carried the lesson (becomes [`Note::origin`]).
+    pub pane_id: String,
+    /// First ≤[`HARVEST_TITLE_MAX_CHARS`] chars of the lesson, word-boundary
+    /// truncated ([`lesson_title`]) — the exact-match dedup key.
+    pub title: String,
+    /// The full trimmed lesson text (one marked line).
+    pub lesson: String,
+}
+
+/// Parse ONE report line against the marker grammar (see the module comment).
+/// Returns the trimmed candidate text, or `None` when the line is not a marked
+/// lesson. Pure; no length guard here (the caller applies it).
+fn lesson_of_line(line: &str) -> Option<&str> {
+    let s = line.trim_start();
+    // Optional ONE bullet marker (`-` or `*`), optional whitespace after it.
+    let s = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('*'))
+        .map(str::trim_start)
+        .unwrap_or(s);
+    s.strip_prefix(HARVEST_MARKER).map(str::trim)
+}
+
+/// Title of a lesson: the whole text when it fits [`HARVEST_TITLE_MAX_CHARS`];
+/// otherwise the first ≤cap chars cut back to the last word boundary (whitespace)
+/// inside the budget — a lesson whose first "word" alone overflows the cap is
+/// hard-cut at the cap (chars, never bytes — multibyte-safe). No ellipsis: the
+/// title is a deterministic exact-match dedup key, not display prose.
+pub fn lesson_title(lesson: &str) -> String {
+    let total = lesson.chars().count();
+    if total <= HARVEST_TITLE_MAX_CHARS {
+        return lesson.to_string();
+    }
+    let head: String = lesson.chars().take(HARVEST_TITLE_MAX_CHARS).collect();
+    match head.rfind(char::is_whitespace) {
+        Some(cut) if cut > 0 => head[..cut].trim_end().to_string(),
+        _ => head,
+    }
+}
+
+/// DETERMINISTIC post-run lesson extraction over a run's worker reports
+/// (`(pane_id, report_text)` in dispatch order). Per line: marker grammar →
+/// candidate text; guard [`HARVEST_MIN_CHARS`]`..=`[`HARVEST_MAX_CHARS`] (chars,
+/// trimmed); derive the title. A candidate whose title repeats an EARLIER
+/// candidate's title in the same batch is skipped (first wins — two panes
+/// reporting the identical lesson must not burn two cap slots). The first
+/// [`HARVEST_MAX_PER_RUN`] survivors are returned; later ones are dropped.
+/// Store-side dedup (against existing note titles) is deliberately CALLER-side —
+/// see [`write_harvested_notes`] — so this stays pure and disk-free.
+pub fn harvest_lessons(reports: &[(String, String)]) -> Vec<LessonCandidate> {
+    let mut out: Vec<LessonCandidate> = Vec::new();
+    for (pane_id, text) in reports {
+        for line in text.lines() {
+            if out.len() >= HARVEST_MAX_PER_RUN {
+                return out;
+            }
+            let Some(lesson) = lesson_of_line(line) else {
+                continue;
+            };
+            let n = lesson.chars().count();
+            if !(HARVEST_MIN_CHARS..=HARVEST_MAX_CHARS).contains(&n) {
+                continue;
+            }
+            let title = lesson_title(lesson);
+            if out.iter().any(|c| c.title == title) {
+                continue;
+            }
+            out.push(LessonCandidate {
+                pane_id: pane_id.clone(),
+                title,
+                lesson: lesson.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// Write harvested candidates into the store as notes: category
+/// [`HARVEST_CATEGORY`], tags = `[`[`HARVEST_TAG`]`]`, `origin` = the pane id,
+/// body = the lesson + one provenance line (`harvested from run
+/// <run-id>/<pane-id>, YYYY-MM-DD`). DEDUP: a candidate whose title EXACTLY
+/// matches an existing note title (or one already written by this call) is
+/// skipped — no near-dup heuristics, deterministic, and the mechanism that makes
+/// a re-synthesis of the same run idempotent (second pass writes 0). NEVER fails
+/// the run: a `create_note` error (store cap / io) skips that candidate and
+/// continues. Returns the number of notes actually written. Gate-checking is the
+/// CALLER's job — with `memory_harvest` OFF this is simply never called.
+pub fn write_harvested_notes(dir: &Path, candidates: &[LessonCandidate], run_id: &str) -> usize {
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut seen: HashSet<String> = list_notes(dir).into_iter().map(|n| n.title).collect();
+    let mut written = 0usize;
+    for c in candidates.iter().take(HARVEST_MAX_PER_RUN) {
+        if seen.contains(&c.title) {
+            continue;
+        }
+        let body = format!(
+            "{}\n\nharvested from run {}/{}, {}",
+            c.lesson,
+            run_id,
+            c.pane_id,
+            date_ymd(now_ms())
+        );
+        if create_note(
+            dir,
+            c.title.clone(),
+            body,
+            vec![HARVEST_TAG.to_string()],
+            Vec::new(),
+            Some(HARVEST_CATEGORY.to_string()),
+            Some(c.pane_id.clone()),
+        )
+        .is_ok()
+        {
+            seen.insert(c.title.clone());
+            written += 1;
+        }
+        // Err (cap / io) → skip + continue: harvest must never fail a synthesis.
+    }
+    written
+}
+
 /// DERIVED backlinks: notes whose `links` contain `target_id`. Never stored on the
 /// target (no write-amplification, no second source of truth).
 pub fn backlinks(notes: &[Note], target_id: &str) -> Vec<Note> {
@@ -1986,5 +2159,193 @@ mod tests {
             recall_block(&[], "tauri", 5).is_none(),
             "empty store → no block"
         );
+    }
+
+    // ────────────── Post-run knowledge harvest (LESSON: extraction) ──────────────
+
+    /// `(pane, text)` report helper.
+    fn rep(pane: &str, text: &str) -> (String, String) {
+        (pane.to_string(), text.to_string())
+    }
+
+    #[test]
+    fn harvest_happy_path_marker_variants() {
+        // Every documented marker variant lands; prose never does. One report,
+        // three shapes: bare, bullet-with-space, star-bullet, and no-space-after-colon.
+        let text = "# Report\n\
+                    Some prose about what happened in this run.\n\
+                    LESSON: the fold must base on the fork-point, not merge-base main\n\
+                    - LESSON: rtk mangles git SHAs — use /usr/bin/git for ancestry checks\n\
+                    * LESSON:worktree cwd traps edit MAIN, use git -C with absolute paths\n";
+        let got = harvest_lessons(&[rep("ws1-p0", text)]);
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            got[0].lesson,
+            "the fold must base on the fork-point, not merge-base main"
+        );
+        assert_eq!(
+            got[1].lesson,
+            "rtk mangles git SHAs — use /usr/bin/git for ancestry checks"
+        );
+        assert_eq!(
+            got[2].lesson,
+            "worktree cwd traps edit MAIN, use git -C with absolute paths"
+        );
+        assert!(got.iter().all(|c| c.pane_id == "ws1-p0"));
+        // Short lessons title verbatim (≤80 chars).
+        assert_eq!(got[0].title, got[0].lesson);
+    }
+
+    #[test]
+    fn harvest_ignores_non_marker_lines() {
+        // Case-sensitivity, mid-line markers, double bullets, heading-prefixed, and
+        // plain prose are all rejected — extraction is the marker grammar, nothing else.
+        let text = "lesson: lowercase marker must not match at all\n\
+                    Lesson: capitalized-but-not-uppercase must not match\n\
+                    we learned a LESSON: mid-line marker must not match\n\
+                    -- LESSON: double bullet must not match the grammar\n\
+                    ## LESSON: heading-prefixed marker must not match\n\
+                    A prose paragraph that is definitely long enough to pass the length guard.\n";
+        assert!(harvest_lessons(&[rep("p", text)]).is_empty());
+    }
+
+    #[test]
+    fn harvest_empty_inputs() {
+        assert!(harvest_lessons(&[]).is_empty());
+        assert!(harvest_lessons(&[rep("p", "")]).is_empty());
+        assert!(harvest_lessons(&[rep("p", "just prose, no markers anywhere here")]).is_empty());
+    }
+
+    #[test]
+    fn harvest_length_guards() {
+        let too_short = "LESSON: nineteen chars!"; // 15 chars after marker+trim
+        let at_min = format!("LESSON: {}", "a".repeat(HARVEST_MIN_CHARS));
+        let at_max = format!("LESSON: {}", "b".repeat(HARVEST_MAX_CHARS));
+        let too_long = format!("LESSON: {}", "c".repeat(HARVEST_MAX_CHARS + 1));
+        let text = format!("{too_short}\n{at_min}\n{at_max}\n{too_long}\n");
+        let got = harvest_lessons(&[rep("p", &text)]);
+        assert_eq!(got.len(), 2, "only the in-bounds candidates survive");
+        assert_eq!(got[0].lesson.chars().count(), HARVEST_MIN_CHARS);
+        assert_eq!(got[1].lesson.chars().count(), HARVEST_MAX_CHARS);
+    }
+
+    #[test]
+    fn harvest_caps_at_max_per_run_across_reports() {
+        // Five valid candidates across two reports → the FIRST three (report order,
+        // line order) win; the rest are dropped.
+        let a = "LESSON: candidate one is long enough to pass the guard\n\
+                 LESSON: candidate two is long enough to pass the guard\n";
+        let b = "LESSON: candidate three is long enough to pass the guard\n\
+                 LESSON: candidate four is long enough to pass the guard\n\
+                 LESSON: candidate five is long enough to pass the guard\n";
+        let got = harvest_lessons(&[rep("p0", a), rep("p1", b)]);
+        assert_eq!(got.len(), HARVEST_MAX_PER_RUN);
+        assert!(got[0].lesson.contains("one"));
+        assert!(got[1].lesson.contains("two"));
+        assert!(got[2].lesson.contains("three"));
+        assert_eq!(got[2].pane_id, "p1");
+    }
+
+    #[test]
+    fn harvest_batch_dedup_same_title_first_wins() {
+        // Two panes reporting the IDENTICAL lesson: one candidate, not two — the
+        // duplicate must not burn a cap slot.
+        let same = "LESSON: never share the main checkout with a sibling session\n";
+        let extra = "LESSON: a distinct second lesson still gets its own slot\n";
+        let got = harvest_lessons(&[rep("p0", same), rep("p1", &format!("{same}{extra}"))]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].pane_id, "p0", "first occurrence wins");
+        assert!(got[1].lesson.contains("distinct second"));
+    }
+
+    #[test]
+    fn lesson_title_word_boundary_truncate() {
+        // ≤80 chars → verbatim.
+        let short = "short lesson title";
+        assert_eq!(lesson_title(short), short);
+        // Over the cap → cut back to the last whitespace inside the 80-char budget,
+        // never mid-word, no ellipsis.
+        let long = format!("{} tail-word-past-the-cap", "word ".repeat(16)); // 80 chars of "word " + tail
+        let t = lesson_title(&long);
+        assert!(t.chars().count() <= HARVEST_TITLE_MAX_CHARS);
+        assert!(t.ends_with("word"), "cut lands on a word boundary: {t:?}");
+        // One giant unbroken token → hard cut at the cap (chars, multibyte-safe).
+        let giant = "é".repeat(HARVEST_TITLE_MAX_CHARS + 20);
+        let t = lesson_title(&giant);
+        assert_eq!(t.chars().count(), HARVEST_TITLE_MAX_CHARS);
+    }
+
+    #[test]
+    fn write_harvested_notes_shape_provenance_and_dedup() {
+        let s = Scratch::new("harvest-write");
+        let (_sr, dir) = dir_for(&s);
+        let text = "LESSON: the store dir must be a sibling of state_root to survive wipes\n";
+        let cands = harvest_lessons(&[rep("ws9-p2", text)]);
+        assert_eq!(cands.len(), 1);
+        let n = write_harvested_notes(&dir, &cands, "run-2026-07-06");
+        assert_eq!(n, 1);
+        let notes = list_notes(&dir);
+        assert_eq!(notes.len(), 1);
+        let note = &notes[0];
+        assert_eq!(
+            note.title,
+            "the store dir must be a sibling of state_root to survive wipes"
+        );
+        assert_eq!(note.category.as_deref(), Some(HARVEST_CATEGORY));
+        assert_eq!(note.tags, vec![HARVEST_TAG.to_string()]);
+        assert_eq!(note.origin.as_deref(), Some("ws9-p2"));
+        // Body = the lesson + the provenance line (run/pane + write date).
+        assert!(note.body.starts_with(&note.title));
+        let today = date_ymd(note.created_at);
+        assert!(
+            note.body.contains(&format!(
+                "harvested from run run-2026-07-06/ws9-p2, {today}"
+            )),
+            "provenance line present: {:?}",
+            note.body
+        );
+        // Re-harvesting the SAME run is idempotent: exact-title dedup writes 0.
+        assert_eq!(write_harvested_notes(&dir, &cands, "run-2026-07-06"), 0);
+        assert_eq!(list_notes(&dir).len(), 1);
+    }
+
+    #[test]
+    fn write_harvested_notes_skips_existing_title_continues_with_rest() {
+        let s = Scratch::new("harvest-dedup");
+        let (_sr, dir) = dir_for(&s);
+        // Pre-existing note whose title equals the first candidate's title.
+        create_note(
+            &dir,
+            "never dispatch over an active fleet without checking worktrees".into(),
+            "hand-written".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let text = "LESSON: never dispatch over an active fleet without checking worktrees\n\
+                    LESSON: a second, genuinely new lesson lands despite the dup ahead of it\n";
+        let cands = harvest_lessons(&[rep("p0", text)]);
+        assert_eq!(cands.len(), 2);
+        let n = write_harvested_notes(&dir, &cands, "r1");
+        assert_eq!(n, 1, "dup skipped, new one written");
+        let notes = list_notes(&dir);
+        assert_eq!(notes.len(), 2);
+        // The pre-existing note is untouched (still the hand-written body).
+        let pre = notes
+            .iter()
+            .find(|x| x.body == "hand-written")
+            .expect("pre-existing note intact");
+        assert!(pre.category.is_none());
+    }
+
+    #[test]
+    fn write_harvested_notes_empty_is_zero_and_touches_nothing() {
+        let s = Scratch::new("harvest-empty");
+        let (_sr, dir) = dir_for(&s);
+        assert_eq!(write_harvested_notes(&dir, &[], "r0"), 0);
+        // No dir is even created for an empty batch.
+        assert!(!dir.exists());
     }
 }

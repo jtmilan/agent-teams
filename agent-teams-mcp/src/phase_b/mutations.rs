@@ -630,15 +630,36 @@ pub fn synthesize_panes_local(
     let write_path = synth_dir.join("final.md");
     std::fs::write(&write_path, &doc).map_err(|e| format!("write final.md: {e}"))?;
 
+    // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0 ⇒ the ack below
+    // stays byte-identical): final.md is written, so extract the explicitly-marked
+    // `LESSON:` lines from the resolved pane outputs. Compiled only when the store crate
+    // is linked (`memory-notes` — the shipped coordinator sidecar carries BOTH features);
+    // a phase-b-only build has no store to write and harvests nothing. Never fails the op.
+    #[cfg(feature = "memory-notes")]
+    let harvested: usize = {
+        let reports: Vec<(String, String)> = results
+            .iter()
+            .filter_map(|r| r.content.as_ref().map(|c| (r.id.clone(), c.clone())))
+            .collect();
+        crate::memory::harvest_reports(state_dir, &run_id, &reports)
+    };
+    #[cfg(not(feature = "memory-notes"))]
+    let harvested: usize = 0;
+
     let found = panes.iter().filter(|p| p.source != "none").count();
+    let mut detail = format!(
+        "consolidated {found}/{} pane output(s) → {} (sidecar-local, CLAIMED — \
+         assembled from on-disk reports/transcripts, not verified)",
+        panes.len(),
+        write_path.to_string_lossy(),
+    );
+    // Surface the harvest honestly on the EXISTING ack detail — only when N>0.
+    if harvested > 0 {
+        detail.push_str(&format!(" — harvested {harvested} lesson(s)"));
+    }
     Ok(RouterAck {
         ok: true,
-        detail: format!(
-            "consolidated {found}/{} pane output(s) → {} (sidecar-local, CLAIMED — \
-             assembled from on-disk reports/transcripts, not verified)",
-            panes.len(),
-            write_path.to_string_lossy(),
-        ),
+        detail,
         data: Some(SocketData::PaneSynthesis {
             report_path: write_path.to_string_lossy().into_owned(),
             run_id,
@@ -1141,6 +1162,93 @@ mod tests {
         assert_eq!(panes[1].id, miss);
         assert_eq!(panes[1].source, "none");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Gate OFF (the default — no mcp-config.json at all): the sidecar-local fan-in
+    /// writes ZERO notes, creates no store dir, and its ack detail is byte-free of any
+    /// harvest mention — synthesis output unchanged.
+    #[test]
+    #[cfg(feature = "memory-notes")]
+    fn synthesize_panes_local_gate_off_harvests_nothing() {
+        let root = unique_root("harvest-off");
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let hit = "wsHARVOFFx0-p0";
+        let run = root.join("agent-teams-orchestrate").join("run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join(format!("{hit}.md")),
+            "# Report\nLESSON: this marked lesson must NOT be stored while the gate is off\n",
+        )
+        .unwrap();
+
+        let ack = synthesize_panes_local(&state, &[hit.into()], "goal").unwrap();
+        assert!(ack.ok);
+        assert!(
+            !ack.detail.contains("harvested"),
+            "gate off ⇒ ack detail byte-identical (no harvest mention): {}",
+            ack.detail
+        );
+        // The store was never touched: the memory sibling of the state dir is absent.
+        assert!(
+            !root.join("state-memory").exists(),
+            "gate off ⇒ zero writes, no store dir"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Gate ON: the marked lesson lands as a note (category/tags/provenance/origin),
+    /// and the ack detail honestly reports the count.
+    #[test]
+    #[cfg(feature = "memory-notes")]
+    fn synthesize_panes_local_gate_on_harvests_marked_lessons() {
+        let root = unique_root("harvest-on");
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        // Arm the gate (mcp-config.json is a SIBLING of the state dir).
+        std::fs::write(
+            agent_teams_core::mcp_config_path(&state).unwrap(),
+            r#"{"memory_harvest":true}"#,
+        )
+        .unwrap();
+        let hit = "wsHARVONx0-p0";
+        let run = root.join("agent-teams-orchestrate").join("run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join(format!("{hit}.md")),
+            "# Report\n- LESSON: gate-on harvest stores this marked line as a note\nprose line\n",
+        )
+        .unwrap();
+
+        let ack = synthesize_panes_local(&state, &[hit.into()], "goal").unwrap();
+        assert!(ack.ok);
+        assert!(
+            ack.detail.contains("harvested 1 lesson(s)"),
+            "gate on + marker ⇒ honest ack: {}",
+            ack.detail
+        );
+        // The note landed in the SAME dir the memory tools resolve (env/cwd-keyed).
+        let dir = crate::memory::notes_dir(&state).unwrap();
+        let notes = agent_teams_memory::list_notes(&dir);
+        assert_eq!(notes.len(), 1);
+        let n = &notes[0];
+        assert_eq!(n.title, "gate-on harvest stores this marked line as a note");
+        assert_eq!(
+            n.category.as_deref(),
+            Some(agent_teams_memory::HARVEST_CATEGORY)
+        );
+        assert_eq!(n.tags, vec![agent_teams_memory::HARVEST_TAG.to_string()]);
+        assert_eq!(n.origin.as_deref(), Some(hit));
+        assert!(
+            n.body.contains(&format!("/{hit}, ")) && n.body.contains("harvested from run synth-"),
+            "provenance line carries run + pane: {:?}",
+            n.body
+        );
+        // Idempotent: re-synthesizing the same reports writes 0 new notes (title dedup).
+        let ack2 = synthesize_panes_local(&state, &[hit.into()], "goal").unwrap();
+        assert!(!ack2.detail.contains("harvested"), "dedup ⇒ 0 ⇒ no mention");
+        assert_eq!(agent_teams_memory::list_notes(&dir).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

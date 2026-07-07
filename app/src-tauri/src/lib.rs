@@ -5149,14 +5149,18 @@ async fn bridge_synthesize(
     #[cfg(feature = "delegate-live")]
     let (pane_ids_for_record, label_for_record, goal_for_record) =
         (pane_ids.clone(), run_label.clone(), goal.clone());
+    // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ inert): the harvest
+    // runs INSIDE the blocking closure (it has `docs` in hand), so clone the state_root out
+    // here (Send-safe, same pattern as the gate reads above).
+    let state_root_for_harvest = state.state_root.clone();
     // ONE spawn_blocking wrapping the WHOLE sync core (P1 §1.5 step 4 — collapse the prior THREE
     // spawn_blocking into one). Inside: gather machine git-truth per pane, do the synthesis-time
     // RE-FOLD (the late-commit-race fix — MUST stay, §1.6b), build `RepoTarget.refreshed_fold`, and
     // call `synthesize_core` (which owns test → verdict → critique → prompt → synth → escalate →
     // route → write). The core is sync; this adapter handles Send-safety + maps to Result. Returns
     // (write_path, verdict, usage) so the post-await tail can write the history record.
-    let (write_path, verdict, usage) = tauri::async_runtime::spawn_blocking(
-        move || -> Result<(PathBuf, BridgeVerdict, ClaudeUsage), String> {
+    let (write_path, verdict, usage, harvested) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(PathBuf, BridgeVerdict, ClaudeUsage, usize), String> {
         // Live progress: emit a phase + % at each synthesis milestone. The fan-in is the one long,
         // opaque step (Opus over every report) — without this the UI sat on a static "Building PRD…"
         // with no sign of life. EMIT-ONLY: never reads back, never affects the verdict.
@@ -5249,12 +5253,23 @@ async fn bridge_synthesize(
             },
             &dirp_for_core,
         )?;
+        // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0 ⇒ inert):
+        // final.md is written (synthesize_core owns the write), so extract the marked
+        // LESSON: lines from the pane reports now. Never fails/blocks the run.
+        let harvested = memory_harvest_reports(&state_root_for_harvest, &run_label, &docs);
         emit("Writing the PRD", 98);
-        Ok((out.write_path, out.verdict, out.usage))
+        Ok((out.write_path, out.verdict, out.usage, harvested))
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = app.emit("bridge-synth-progress", serde_json::json!({ "phase": "PRD ready", "pct": 100 }));
+    // Surface the harvest honestly on the EXISTING progress surface — appended ONLY when
+    // N>0 (gate on + lessons written); otherwise the phase stays byte-identical "PRD ready".
+    let ready_phase = if harvested > 0 {
+        format!("PRD ready — harvested {harvested} lesson(s)")
+    } else {
+        "PRD ready".to_string()
+    };
+    let _ = app.emit("bridge-synth-progress", serde_json::json!({ "phase": ready_phase, "pct": 100 }));
     // Non-live build: the verdict/usage tuple members are otherwise unused (history is live-only).
     #[cfg(not(feature = "delegate-live"))]
     let _ = (&verdict, &usage);
@@ -6768,7 +6783,11 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "run".into());
-    let ok_msg = if escalated > 0 {
+    // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0): final.md is
+    // written, so extract the marked LESSON: lines from the pane reports. Never fails
+    // the op; with the gate off the ack below stays byte-identical.
+    let harvested = memory_harvest_reports(&st.state_root, &run_id, &docs);
+    let mut ok_msg = if escalated > 0 {
         format!(
             "synthesized {} report(s) → final.md (+{escalated} conflict(s) re-adjudicated by an independent Opus 4.8 adversary)",
             docs.len()
@@ -6776,6 +6795,10 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
     } else {
         format!("synthesized {} report(s) → final.md", docs.len())
     };
+    // Surface the harvest honestly on the EXISTING ack detail — only when N>0.
+    if harvested > 0 {
+        ok_msg.push_str(&format!(" — harvested {harvested} lesson(s)"));
+    }
     SocketResponse::ok(ok_msg).with_data(SocketData::Synthesis {
         report_path: write_path.to_string_lossy().to_string(),
         run_id,
@@ -12007,6 +12030,20 @@ fn delegate_synthesize(
         &run_synthesis_one_pass,
         dirp,
     )?;
+    // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0 ⇒ inert): the
+    // verdict doc is written (synthesize_core owns the write), so extract the marked
+    // LESSON: lines from the worker reports. Console is this headless path's existing
+    // status surface — only a non-zero harvest logs; never fails/blocks the run.
+    {
+        let run_id = dirp
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "run".into());
+        let harvested = memory_harvest_reports(&state.state_root, &run_id, &docs);
+        if harvested > 0 {
+            eprintln!("[delegate] run {run_id}: harvested {harvested} lesson(s) into the memory store");
+        }
+    }
     // Project CoreOutcome → DelegateResult, preserving every current field byte-for-byte. The
     // report-only advisory arm yields verdict=Pass + emit_conflict_manifest=false → wire "advisory".
     let (wire, label) = if !out.emit_conflict_manifest {
@@ -14260,6 +14297,39 @@ fn memory_prime_task(state: tauri::State<AppState>, task: String) -> String {
     memory_prime(state.state_root.as_path(), &task)
 }
 
+// ───────────── Post-run knowledge harvest (gate `memory_harvest`) ──────────────
+//
+// The WRITE side of the knowledge flywheel (the read side is `memory_prime` above):
+// when a fan-in synthesis completes, extract the explicitly-marked `LESSON:` lines
+// from the run's pane reports (DETERMINISTIC — `core/memory::harvest_lessons`; never
+// LLM, never prose, max 3/run, length-guarded, exact-title dedup) and store them as
+// notes the NEXT dispatch's recall-prime can inject: run → learn → inject → better
+// run. Same dir resolution as the prime/graph (`memory_notes_dir`), so a harvested
+// lesson is immediately visible to `memory_prime` and the graph view.
+
+/// Harvest a completed run's pane reports into the note store. Gate `memory_harvest`
+/// (default OFF, read FRESH per run) ⇒ OFF returns 0 and writes NOTHING — every
+/// caller's output/ack stays byte-identical. Returns the number of notes written.
+/// NEVER fails or blocks a synthesis: any resolution/write error degrades to
+/// fewer/zero notes (core/memory skips a failed `create_note` and continues).
+fn memory_harvest_reports(
+    state_root: &std::path::Path,
+    run_id: &str,
+    reports: &[(String, String)],
+) -> usize {
+    if !read_mcp_config(state_root).memory_harvest {
+        return 0;
+    }
+    let Ok(dir) = memory_notes_dir(state_root) else {
+        return 0;
+    };
+    let candidates = agent_teams_memory::harvest_lessons(reports);
+    if candidates.is_empty() {
+        return 0;
+    }
+    agent_teams_memory::write_harvested_notes(&dir, &candidates, run_id)
+}
+
 /// Create a note from the in-app graph editor. `tags`/`links` default to empty.
 /// Returns the stored note (server-minted id + timestamps). Errors (cap breach / io)
 /// surface as a `String` for the frontend, matching the crate's command style.
@@ -14637,6 +14707,126 @@ mod memory_prime_tests {
             off,
             delegate_wrap_task("fix the fold base mismatch", "/repo/bridge/fw-1", "fw-1-w0", false),
             "gate OFF must leave the wrapped worker prompt byte-identical"
+        );
+    }
+}
+
+#[cfg(test)]
+mod memory_harvest_tests {
+    // Post-run knowledge-harvest gate behavior at the app boundary. The extraction
+    // grammar/caps/guards are covered by core/memory's `harvest_lessons` tests; here
+    // we lock the SAFETY-critical wrapper: default-OFF → ZERO writes + store
+    // untouched, ON → notes appear with category/tags/provenance/origin, and a
+    // re-harvest of the same run is idempotent (exact-title dedup). Mirrors the
+    // memory_prime_tests Scratch (std-only, no tempfile).
+    use super::*;
+    use agent_teams_core::mcp_config_path;
+    use agent_teams_memory::{list_notes, HARVEST_CATEGORY, HARVEST_TAG};
+    use std::path::{Path, PathBuf};
+
+    struct Scratch {
+        root: PathBuf,
+        state: PathBuf,
+    }
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("at-harvest-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let state = root.join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            Scratch { root, state }
+        }
+        fn state_root(&self) -> &Path {
+            &self.state
+        }
+        fn set_gate(&self, on: bool) {
+            let cfg = McpConfig { memory_harvest: on, ..Default::default() };
+            let path = mcp_config_path(self.state_root()).unwrap();
+            std::fs::write(path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn reports() -> Vec<(String, String)> {
+        vec![(
+            "ws1-p0".to_string(),
+            "# Report\n\
+             did the work.\n\
+             LESSON: panes commit AFTER writing reports — re-fold at synthesis time\n\
+             - LESSON: a dead pane's missing report must be adjudicated, never dropped\n\
+             ## BOUNDARIES\n"
+                .to_string(),
+        )]
+    }
+
+    #[test]
+    fn gate_off_default_zero_writes_store_untouched() {
+        let s = Scratch::new("off");
+        // No mcp-config.json at all → read_mcp_config yields the safe default (OFF).
+        assert_eq!(
+            memory_harvest_reports(s.state_root(), "run-x", &reports()),
+            0,
+            "gate default OFF must write nothing"
+        );
+        // The store was never touched — not even the memory sibling dir exists.
+        assert!(
+            !s.root.join("state-memory").exists(),
+            "OFF ⇒ byte-for-byte zero behavior change on disk"
+        );
+        // An explicit false behaves identically.
+        s.set_gate(false);
+        assert_eq!(memory_harvest_reports(s.state_root(), "run-x", &reports()), 0);
+        assert!(!s.root.join("state-memory").exists());
+    }
+
+    #[test]
+    fn gate_on_notes_appear_with_category_tags_provenance() {
+        let s = Scratch::new("on");
+        s.set_gate(true);
+        let n = memory_harvest_reports(s.state_root(), "bridge-run-7", &reports());
+        assert_eq!(n, 2, "both marked lessons land");
+        let dir = memory_notes_dir(s.state_root()).unwrap();
+        let notes = list_notes(&dir);
+        assert_eq!(notes.len(), 2);
+        for note in &notes {
+            assert_eq!(note.category.as_deref(), Some(HARVEST_CATEGORY));
+            assert_eq!(note.tags, vec![HARVEST_TAG.to_string()]);
+            assert_eq!(note.origin.as_deref(), Some("ws1-p0"), "origin = the pane id");
+            assert!(
+                note.body.contains("harvested from run bridge-run-7/ws1-p0, "),
+                "provenance line present: {:?}",
+                note.body
+            );
+        }
+        assert!(notes.iter().any(|x| x.title.contains("re-fold at synthesis time")));
+        // Re-harvesting the SAME run (e.g. a manual synthesis retry, or the same run
+        // dir consolidated by a second surface) is idempotent: exact-title dedup ⇒ 0.
+        assert_eq!(
+            memory_harvest_reports(s.state_root(), "bridge-run-7", &reports()),
+            0,
+            "second pass over the same reports writes nothing"
+        );
+        assert_eq!(list_notes(&dir).len(), 2);
+    }
+
+    #[test]
+    fn gate_on_unmarked_reports_write_nothing() {
+        let s = Scratch::new("prose");
+        s.set_gate(true);
+        let prose = vec![(
+            "ws1-p1".to_string(),
+            "# Report\nA long prose paragraph with insight but no marker — never harvested.\n"
+                .to_string(),
+        )];
+        assert_eq!(memory_harvest_reports(s.state_root(), "r", &prose), 0);
+        assert!(
+            !s.root.join("state-memory").exists(),
+            "no candidates ⇒ store never touched even with the gate on"
         );
     }
 }
