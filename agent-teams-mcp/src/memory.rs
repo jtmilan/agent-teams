@@ -148,12 +148,15 @@ pub(crate) fn notes_dir(state_dir: &Path) -> Option<PathBuf> {
 /// {pane_ids}`): gate `memory_harvest` (mcp-config.json, default OFF, read FRESH per
 /// run) ⇒ OFF returns 0 and writes NOTHING. ON ⇒ deterministic `LESSON:` extraction
 /// (`core/memory::harvest_lessons` — max 3/run, length-guarded) + store writes with
-/// exact-title dedup (`write_harvested_notes`). Returns notes written. NEVER fails
-/// the synthesis: any resolution/write error degrades to fewer/zero notes.
+/// exact-title dedup (`write_harvested_notes`). New notes land LINKED (same-run
+/// sibling mesh + goal-relevance lineage over the pre-existing store — `goal` empty
+/// ⇒ mesh-only). Returns notes written. NEVER fails the synthesis: any
+/// resolution/write error degrades to fewer/zero notes.
 pub(crate) fn harvest_reports(
     state_dir: &Path,
     run_id: &str,
     reports: &[(String, String)],
+    goal: &str,
 ) -> usize {
     if !agent_teams_core::read_mcp_config(state_dir).memory_harvest {
         return 0;
@@ -165,7 +168,7 @@ pub(crate) fn harvest_reports(
     if candidates.is_empty() {
         return 0;
     }
-    write_harvested_notes(&dir, &candidates, run_id)
+    write_harvested_notes(&dir, &candidates, run_id, goal)
 }
 
 impl TeamServer {

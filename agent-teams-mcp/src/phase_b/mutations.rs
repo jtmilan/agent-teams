@@ -632,8 +632,9 @@ pub fn synthesize_panes_local(
 
     // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0 ⇒ the ack below
     // stays byte-identical): final.md is written, so extract the explicitly-marked
-    // `LESSON:` lines from the resolved pane outputs. Compiled only when the store crate
-    // is linked (`memory-notes` — the shipped coordinator sidecar carries BOTH features);
+    // `LESSON:` lines from the resolved pane outputs. The caller's `goal` arg drives the
+    // lineage links (empty ⇒ sibling mesh only). Compiled only when the store crate is
+    // linked (`memory-notes` — the shipped coordinator sidecar carries BOTH features);
     // a phase-b-only build has no store to write and harvests nothing. Never fails the op.
     #[cfg(feature = "memory-notes")]
     let harvested: usize = {
@@ -641,7 +642,7 @@ pub fn synthesize_panes_local(
             .iter()
             .filter_map(|r| r.content.as_ref().map(|c| (r.id.clone(), c.clone())))
             .collect();
-        crate::memory::harvest_reports(state_dir, &run_id, &reports)
+        crate::memory::harvest_reports(state_dir, &run_id, &reports, goal)
     };
     #[cfg(not(feature = "memory-notes"))]
     let harvested: usize = 0;
@@ -1217,38 +1218,53 @@ mod tests {
         std::fs::create_dir_all(&run).unwrap();
         std::fs::write(
             run.join(format!("{hit}.md")),
-            "# Report\n- LESSON: gate-on harvest stores this marked line as a note\nprose line\n",
+            "# Report\n\
+             - LESSON: gate-on harvest stores this marked line as a note\n\
+             - LESSON: a second marked lesson meshes with its run sibling\n\
+             prose line\n",
         )
         .unwrap();
 
         let ack = synthesize_panes_local(&state, &[hit.into()], "goal").unwrap();
         assert!(ack.ok);
         assert!(
-            ack.detail.contains("harvested 1 lesson(s)"),
-            "gate on + marker ⇒ honest ack: {}",
+            ack.detail.contains("harvested 2 lesson(s)"),
+            "gate on + markers ⇒ honest ack: {}",
             ack.detail
         );
-        // The note landed in the SAME dir the memory tools resolve (env/cwd-keyed).
+        // The notes landed in the SAME dir the memory tools resolve (env/cwd-keyed).
         let dir = crate::memory::notes_dir(&state).unwrap();
         let notes = agent_teams_memory::list_notes(&dir);
-        assert_eq!(notes.len(), 1);
-        let n = &notes[0];
-        assert_eq!(n.title, "gate-on harvest stores this marked line as a note");
-        assert_eq!(
-            n.category.as_deref(),
-            Some(agent_teams_memory::HARVEST_CATEGORY)
-        );
-        assert_eq!(n.tags, vec![agent_teams_memory::HARVEST_TAG.to_string()]);
-        assert_eq!(n.origin.as_deref(), Some(hit));
-        assert!(
-            n.body.contains(&format!("/{hit}, ")) && n.body.contains("harvested from run synth-"),
-            "provenance line carries run + pane: {:?}",
-            n.body
-        );
+        assert_eq!(notes.len(), 2);
+        for n in &notes {
+            assert_eq!(
+                n.category.as_deref(),
+                Some(agent_teams_memory::HARVEST_CATEGORY)
+            );
+            assert_eq!(n.tags, vec![agent_teams_memory::HARVEST_TAG.to_string()]);
+            assert_eq!(n.origin.as_deref(), Some(hit));
+            assert!(
+                n.body.contains(&format!("/{hit}, "))
+                    && n.body.contains("harvested from run synth-"),
+                "provenance line carries run + pane: {:?}",
+                n.body
+            );
+            // LINKED, not orphaned: the same-run sibling mesh (2 notes → each links
+            // the other; the empty pre-run store yields no lineage hits here).
+            let sibling = notes.iter().find(|o| o.id != n.id).unwrap();
+            assert_eq!(
+                n.links,
+                vec![sibling.id.clone()],
+                "same-run sibling mesh, no self-link"
+            );
+        }
+        assert!(notes
+            .iter()
+            .any(|n| n.title == "gate-on harvest stores this marked line as a note"));
         // Idempotent: re-synthesizing the same reports writes 0 new notes (title dedup).
         let ack2 = synthesize_panes_local(&state, &[hit.into()], "goal").unwrap();
         assert!(!ack2.detail.contains("harvested"), "dedup ⇒ 0 ⇒ no mention");
-        assert_eq!(agent_teams_memory::list_notes(&dir).len(), 1);
+        assert_eq!(agent_teams_memory::list_notes(&dir).len(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

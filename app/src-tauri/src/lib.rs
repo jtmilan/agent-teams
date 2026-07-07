@@ -5279,8 +5279,10 @@ async fn bridge_synthesize(
         )?;
         // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0 ⇒ inert):
         // final.md is written (synthesize_core owns the write), so extract the marked
-        // LESSON: lines from the pane reports now. Never fails/blocks the run.
-        let harvested = memory_harvest_reports(&state_root_for_harvest, &run_label, &docs);
+        // LESSON: lines from the pane reports now. The run GOAL drives the lineage
+        // links (this surface always has it). Never fails/blocks the run.
+        let harvested =
+            memory_harvest_reports(&state_root_for_harvest, &run_label, &docs, &goal_for_core);
         emit("Writing the PRD", 98);
         Ok((out.write_path, out.verdict, out.usage, harvested))
     })
@@ -6752,6 +6754,10 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
             "no agent reports written yet in the run dir — let the panes finish writing their <id>.md",
         );
     }
+    // Keep the RAW caller goal for the harvest lineage below — the neutral placeholder
+    // substituted next is synthesis framing, not a real goal (its tokens would produce
+    // junk relevance links); an empty raw goal correctly skips lineage (mesh-only).
+    let raw_goal = goal;
     let goal = if goal.trim().is_empty() {
         "(no goal supplied — consolidate the team's reports into one coherent document)"
     } else {
@@ -6811,9 +6817,10 @@ fn socket_synthesize(app: &tauri::AppHandle, dir: &str, goal: &str) -> SocketRes
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "run".into());
     // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0): final.md is
-    // written, so extract the marked LESSON: lines from the pane reports. Never fails
+    // written, so extract the marked LESSON: lines from the pane reports. Lineage links
+    // use the RAW caller goal (empty ⇒ mesh-only, never the placeholder). Never fails
     // the op; with the gate off the ack below stays byte-identical.
-    let harvested = memory_harvest_reports(&st.state_root, &run_id, &docs);
+    let harvested = memory_harvest_reports(&st.state_root, &run_id, &docs, raw_goal);
     let mut ok_msg = if escalated > 0 {
         format!(
             "synthesized {} report(s) → final.md (+{escalated} conflict(s) re-adjudicated by an independent Opus 4.8 adversary)",
@@ -12121,14 +12128,15 @@ fn delegate_synthesize(
     )?;
     // Post-run knowledge harvest (gate `memory_harvest`, default OFF ⇒ 0 ⇒ inert): the
     // verdict doc is written (synthesize_core owns the write), so extract the marked
-    // LESSON: lines from the worker reports. Console is this headless path's existing
-    // status surface — only a non-zero harvest logs; never fails/blocks the run.
+    // LESSON: lines from the worker reports. The delegate GOAL drives the lineage links
+    // (this surface always has it). Console is this headless path's existing status
+    // surface — only a non-zero harvest logs; never fails/blocks the run.
     {
         let run_id = dirp
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "run".into());
-        let harvested = memory_harvest_reports(&state.state_root, &run_id, &docs);
+        let harvested = memory_harvest_reports(&state.state_root, &run_id, &docs, goal);
         if harvested > 0 {
             eprintln!("[delegate] run {run_id}: harvested {harvested} lesson(s) into the memory store");
         }
@@ -14398,16 +14406,24 @@ fn memory_prime_task(state: tauri::State<AppState>, task: String) -> String {
 // notes the NEXT dispatch's recall-prime can inject: run → learn → inject → better
 // run. Same dir resolution as the prime/graph (`memory_notes_dir`), so a harvested
 // lesson is immediately visible to `memory_prime` and the graph view.
+//
+// LINKING: harvested notes land CONNECTED, not as graph orphans — same-run sibling
+// mesh + goal-relevance lineage (the top pre-existing notes `search_notes` ranks for
+// the run's GOAL — the SAME ranking the prime uses, so the lineage edge tracks what
+// recall injected into the run). All deterministic, all inside the gated path; see
+// `core/memory::write_harvested_notes`.
 
 /// Harvest a completed run's pane reports into the note store. Gate `memory_harvest`
 /// (default OFF, read FRESH per run) ⇒ OFF returns 0 and writes NOTHING — every
 /// caller's output/ack stays byte-identical. Returns the number of notes written.
 /// NEVER fails or blocks a synthesis: any resolution/write error degrades to
 /// fewer/zero notes (core/memory skips a failed `create_note` and continues).
+/// `goal` drives the lineage links (empty ⇒ sibling mesh only).
 fn memory_harvest_reports(
     state_root: &std::path::Path,
     run_id: &str,
     reports: &[(String, String)],
+    goal: &str,
 ) -> usize {
     if !read_mcp_config(state_root).memory_harvest {
         return 0;
@@ -14419,7 +14435,7 @@ fn memory_harvest_reports(
     if candidates.is_empty() {
         return 0;
     }
-    agent_teams_memory::write_harvested_notes(&dir, &candidates, run_id)
+    agent_teams_memory::write_harvested_notes(&dir, &candidates, run_id, goal)
 }
 
 /// Create a note from the in-app graph editor. `tags`/`links` default to empty.
@@ -14861,7 +14877,7 @@ mod memory_harvest_tests {
         let s = Scratch::new("off");
         // No mcp-config.json at all → read_mcp_config yields the safe default (OFF).
         assert_eq!(
-            memory_harvest_reports(s.state_root(), "run-x", &reports()),
+            memory_harvest_reports(s.state_root(), "run-x", &reports(), "some goal"),
             0,
             "gate default OFF must write nothing"
         );
@@ -14872,7 +14888,10 @@ mod memory_harvest_tests {
         );
         // An explicit false behaves identically.
         s.set_gate(false);
-        assert_eq!(memory_harvest_reports(s.state_root(), "run-x", &reports()), 0);
+        assert_eq!(
+            memory_harvest_reports(s.state_root(), "run-x", &reports(), "some goal"),
+            0
+        );
         assert!(!s.root.join("state-memory").exists());
     }
 
@@ -14880,13 +14899,29 @@ mod memory_harvest_tests {
     fn gate_on_notes_appear_with_category_tags_provenance() {
         let s = Scratch::new("on");
         s.set_gate(true);
-        let n = memory_harvest_reports(s.state_root(), "bridge-run-7", &reports());
-        assert_eq!(n, 2, "both marked lessons land");
+        // Seed a pre-existing note the goal below WILL recall — the lineage target.
         let dir = memory_notes_dir(s.state_root()).unwrap();
+        let primed = agent_teams_memory::create_note(
+            &dir,
+            "two-wave dispatch pitfalls".into(),
+            "the two-wave bridge dispatch must hold a verify pane".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let goal = "fix the two-wave bridge dispatch";
+        let n = memory_harvest_reports(s.state_root(), "bridge-run-7", &reports(), goal);
+        assert_eq!(n, 2, "both marked lessons land");
         let notes = list_notes(&dir);
-        assert_eq!(notes.len(), 2);
-        for note in &notes {
-            assert_eq!(note.category.as_deref(), Some(HARVEST_CATEGORY));
+        assert_eq!(notes.len(), 3);
+        let new_notes: Vec<_> = notes
+            .iter()
+            .filter(|x| x.category.as_deref() == Some(HARVEST_CATEGORY))
+            .collect();
+        assert_eq!(new_notes.len(), 2);
+        for note in &new_notes {
             assert_eq!(note.tags, vec![HARVEST_TAG.to_string()]);
             assert_eq!(note.origin.as_deref(), Some("ws1-p0"), "origin = the pane id");
             assert!(
@@ -14894,16 +14929,30 @@ mod memory_harvest_tests {
                 "provenance line present: {:?}",
                 note.body
             );
+            // LINKED, not orphaned: goal-relevance lineage to the primed note + the
+            // same-run sibling mesh — and never a self-link.
+            assert!(
+                note.links.contains(&primed.id),
+                "lineage link to the goal-relevant prior note: {:?}",
+                note.links
+            );
+            let sibling = new_notes.iter().find(|o| o.id != note.id).unwrap();
+            assert!(
+                note.links.contains(&sibling.id),
+                "same-run sibling mesh: {:?}",
+                note.links
+            );
+            assert!(!note.links.contains(&note.id), "no self-link");
         }
         assert!(notes.iter().any(|x| x.title.contains("re-fold at synthesis time")));
         // Re-harvesting the SAME run (e.g. a manual synthesis retry, or the same run
         // dir consolidated by a second surface) is idempotent: exact-title dedup ⇒ 0.
         assert_eq!(
-            memory_harvest_reports(s.state_root(), "bridge-run-7", &reports()),
+            memory_harvest_reports(s.state_root(), "bridge-run-7", &reports(), goal),
             0,
             "second pass over the same reports writes nothing"
         );
-        assert_eq!(list_notes(&dir).len(), 2);
+        assert_eq!(list_notes(&dir).len(), 3);
     }
 
     #[test]
@@ -14915,7 +14964,7 @@ mod memory_harvest_tests {
             "# Report\nA long prose paragraph with insight but no marker — never harvested.\n"
                 .to_string(),
         )];
-        assert_eq!(memory_harvest_reports(s.state_root(), "r", &prose), 0);
+        assert_eq!(memory_harvest_reports(s.state_root(), "r", &prose, "goal"), 0);
         assert!(
             !s.root.join("state-memory").exists(),
             "no candidates ⇒ store never touched even with the gate on"
