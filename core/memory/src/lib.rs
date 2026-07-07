@@ -103,6 +103,21 @@ pub struct Note {
     /// `None`, and `build_graph` passes it through as [`GraphNode::category`].
     #[serde(default)]
     pub category: Option<String>,
+    /// STRUCTURED PROVENANCE (run-outcome capture, see [`build_run_capture`]): the
+    /// `DelegateRunRecord.run_id` a note was captured from, so the store is queryable
+    /// by run and a re-completion of the same run dedups. `None` on every note NOT
+    /// produced by the capture path. ADDITIVE + omit-when-`None`
+    /// (`#[serde(default, skip_serializing_if)]`) — legacy JSON without this key
+    /// deserializes to `None`, and a note that never carried it serializes
+    /// byte-identically to before. Preserved verbatim across [`update_note`] (like
+    /// [`Note::origin`] — the patch never touches it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// STRUCTURED PROVENANCE (run-outcome capture): the workspace a captured run was
+    /// fired from, so the global store can be sliced by workspace. Same additive /
+    /// omit-when-`None` / update-preserved contract as [`Note::run_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 /// A partial update for [`update_note`]. `None` fields are left unchanged.
@@ -269,9 +284,17 @@ pub fn memory_root(state_root: &Path) -> Option<PathBuf> {
         .map(|p| p.join(format!("{name}-memory")))
 }
 
-/// A stable repo-key from a repo path (FNV-1a of the canonicalized path). The
-/// sidecar uses this to give each project its own notes subdir; tests pass a key
-/// directly to [`repo_dir`].
+/// The single GLOBAL memory scope key. With NO `AGENT_TEAMS_MEMORY_REPO_KEY`
+/// override set, every resolver (the app, a spawned pane's sidecar, the standalone
+/// MCP server) falls back to THIS key, so the whole personal Second Brain lives in
+/// ONE `<memory_root>/global` store instead of fragmenting per-cwd via
+/// [`repo_key_for`]. An explicit env override still wins (highest priority).
+/// `repo_key_for` stays available for callers that still want a per-repo partition.
+pub const GLOBAL_SCOPE: &str = "global";
+
+/// A stable repo-key from a repo path (FNV-1a of the canonicalized path). Retained
+/// for callers that still want a per-repo notes subdir; the default resolvers now
+/// fall back to [`GLOBAL_SCOPE`] instead. Tests pass a key directly to [`repo_dir`].
 pub fn repo_key_for(repo_path: &Path) -> String {
     let canon = repo_path
         .canonicalize()
@@ -372,6 +395,10 @@ pub fn create_note(
         // "uncategorized" sentinel (an Option can't distinguish "clear" from
         // "leave unchanged" on the update path, so the empty string carries it).
         category: category.filter(|c| !c.trim().is_empty()),
+        // Structured run-provenance is set ONLY by the capture path
+        // ([`build_run_capture`]); an ordinary create/graph-editor note carries none.
+        run_id: None,
+        workspace_id: None,
     };
     write_note_atomic(dir, &note)?;
     Ok(note)
@@ -478,23 +505,43 @@ pub fn delete_note(dir: &Path, id: &str) -> io::Result<bool> {
     }
 }
 
+/// Common English function words dropped from EVERY tokenization so a note whose
+/// only overlap with a query is an incidental stopword (e.g. "the"/"of"/"to")
+/// cannot score as relevance. Deliberately CONSERVATIVE — function words only, NO
+/// domain words ("path", "code", "test", "review", "performance", …) — so it
+/// tightens search/suggest/recall uniformly without hiding real hits. A plain
+/// `&[&str]` checked with `.contains` (no `once`/lazy-static — the set is tiny and
+/// the crate is zero-dep).
+const STOPWORDS: &[&str] = &[
+    "the", "a", "an", "and", "or", "but", "of", "to", "in", "on", "for", "with", "without", "at",
+    "by", "from", "as", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that",
+    "these", "those", "into", "than", "then", "so", "if", "no", "not", "up", "out", "off", "over",
+    "under", "per", "via", "do", "does", "did", "has", "have", "had", "will", "would", "can",
+    "could", "should", "may", "might", "i", "you", "we", "they", "he", "she", "them", "your",
+    "our",
+];
+
 /// Tokenize for search/suggest: split on non-alphanumerics, lowercase, drop
-/// 1-char tokens. Zero-dep, deterministic.
+/// 1-char tokens AND [`STOPWORDS`] (checked post-lowercase). Zero-dep, deterministic.
 fn tokenize(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2)
         .map(|t| t.to_lowercase())
+        .filter(|t| !STOPWORDS.contains(&t.as_str()))
         .collect()
 }
 
-/// Case-insensitive token search over title + body + tags; ranked by match count,
-/// capped by `limit`. Zero-dep (no index, no embeddings).
-pub fn search_notes(notes: &[Note], query: &str, limit: usize) -> Vec<Note> {
+/// Shared token-overlap scorer for [`search_notes`] and [`relevant_notes`]: for
+/// each note, the count of DISTINCT query tokens present in its title+body+tags,
+/// keeping only notes with a non-zero score. Returned UNSORTED — each caller sorts
+/// (and, for the auto paths, applies the relevance floor) itself. Factored out so
+/// the loose (`score>0`) and floored paths can never drift their tokenize/scoring.
+fn scored_matches<'a>(notes: &'a [Note], query: &str) -> Vec<(u32, &'a Note)> {
     let q: HashSet<String> = tokenize(query).into_iter().collect();
     if q.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(u32, &Note)> = notes
+    notes
         .iter()
         .filter_map(|n| {
             let hay: HashSet<String> =
@@ -504,7 +551,13 @@ pub fn search_notes(notes: &[Note], query: &str, limit: usize) -> Vec<Note> {
             let score = q.iter().filter(|t| hay.contains(*t)).count() as u32;
             (score > 0).then_some((score, n))
         })
-        .collect();
+        .collect()
+}
+
+/// Sort scored matches (highest score, then oldest `created_at` as a stable
+/// tiebreak) and clone out the top `limit`. Shared tail of [`search_notes`] and
+/// [`relevant_notes`] so their ordering can never drift.
+fn rank_and_take(mut scored: Vec<(u32, &Note)>, limit: usize) -> Vec<Note> {
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.created_at.cmp(&b.1.created_at))
@@ -514,6 +567,39 @@ pub fn search_notes(notes: &[Note], query: &str, limit: usize) -> Vec<Note> {
         .take(limit)
         .map(|(_, n)| n.clone())
         .collect()
+}
+
+/// Case-insensitive token search over title + body + tags; ranked by match count,
+/// capped by `limit`. Zero-dep (no index, no embeddings). LOOSE by design: any
+/// non-zero token overlap (`score>0`) is a hit — this is the public API the
+/// `search_memories` MCP tool exposes, where the caller wants breadth. The AUTOMATIC
+/// paths (recall-prime, lineage linking) use the floored [`relevant_notes`] instead.
+pub fn search_notes(notes: &[Note], query: &str, limit: usize) -> Vec<Note> {
+    rank_and_take(scored_matches(notes, query), limit)
+}
+
+/// Floored relevance for the AUTOMATIC paths ([`recall_block`] auto-recall +
+/// [`harvest_relevant_ids`] lineage linking). Same tokenize + score as
+/// [`search_notes`] (via [`scored_matches`]), same ranking (via [`rank_and_take`]),
+/// but a note must share at least `min(2, N)` DISTINCT query tokens — where `N` is
+/// the count of distinct MEANINGFUL (post-stopword) query tokens. So a multi-word
+/// goal demands ≥2 shared tokens (a lone incidental overlap — e.g. only "path" in
+/// common — is NOT treated as relevance), while a 1-token query still returns
+/// single-token matches (the adaptive floor never exceeds the query's own token
+/// count, so short queries are not over-pruned). Empty / all-stopword query ⇒ empty.
+/// This is the fix for the loose auto-linking bug: run captures link, and recall
+/// surfaces, only genuinely related notes — while `search_memories` stays loose.
+fn relevant_notes(notes: &[Note], query: &str, limit: usize) -> Vec<Note> {
+    let distinct = tokenize(query).into_iter().collect::<HashSet<_>>().len();
+    if distinct == 0 {
+        return Vec::new();
+    }
+    let floor = distinct.min(2) as u32;
+    let scored: Vec<(u32, &Note)> = scored_matches(notes, query)
+        .into_iter()
+        .filter(|(score, _)| *score >= floor)
+        .collect();
+    rank_and_take(scored, limit)
 }
 
 /// PROVENANCE line under the recall header (system-prompt `memory_system` +
@@ -550,14 +636,15 @@ fn date_ymd(unix_ms: u64) -> String {
 /// instead of waiting for the agent to call a search tool. Returns `None` when the
 /// query is empty OR nothing matches (caller then sends the task unchanged — no
 /// empty header, no behavior change). Pure (notes in): the caller resolves the dir
-/// via [`memory_root`]/[`repo_dir`] + [`list_notes`]. Ranking is [`search_notes`]
-/// (token overlap); each bullet is `title [YYYY-MM-DD] — snippet (id: …)` — the
+/// via [`memory_root`]/[`repo_dir`] + [`list_notes`]. Ranking is [`relevant_notes`]
+/// (token overlap with the auto-path relevance floor, so an incidental single-token
+/// overlap does NOT surface); each bullet is `title [YYYY-MM-DD] — snippet (id: …)` — the
 /// date is the note's `updated_at` (staleness at a glance, see [`RECALL_PROVENANCE`])
 /// and the snippet reuses the same char-capped, multibyte-safe [`snippet_of`] the
 /// graph hover-card uses, so with a small `limit` the whole block stays a couple KB
 /// at most. The trailing `---` fences the recall from the real task.
 pub fn recall_block(notes: &[Note], task: &str, limit: usize) -> Option<String> {
-    let hits = search_notes(notes, task, limit);
+    let hits = relevant_notes(notes, task, limit);
     if hits.is_empty() {
         return None;
     }
@@ -619,9 +706,9 @@ pub fn recall_block(notes: &[Note], task: &str, limit: usize) -> Option<String> 
 //      other note of the same call (one activity, one run; the 3/run cap keeps
 //      this ≤2 links per note). Pure plan: [`harvest_link_plan`].
 //   2. GOAL-RELEVANCE LINEAGE — each new note links to the top pre-existing
-//      notes [`search_notes`] ranks for the run's GOAL ([`harvest_relevant_ids`],
-//      capped at [`HARVEST_LINK_RELEVANT_MAX`]). `search_notes` is the SAME
-//      ranking the recall-prime uses, so the hits deterministically approximate
+//      notes [`relevant_notes`] ranks for the run's GOAL ([`harvest_relevant_ids`],
+//      capped at [`HARVEST_LINK_RELEVANT_MAX`]). `relevant_notes` is the SAME
+//      (floored) ranking the recall-prime uses, so the hits deterministically approximate
 //      "what recall injected into this run" — the learning-chain edge
 //      lesson-that-primed-the-run → lesson-the-run-produced. Outbound-only:
 //      nothing is ever written on the old notes; the reverse direction stays
@@ -650,7 +737,7 @@ pub const HARVEST_CATEGORY: &str = "lesson";
 /// Tag stamped on every harvested note.
 pub const HARVEST_TAG: &str = "harvest";
 /// Max pre-existing notes each NEW lesson links to as goal-relevance lineage
-/// (the [`search_notes`] top-N over the pre-run store — mirrors the recall-prime's
+/// (the [`relevant_notes`] top-N over the pre-run store — mirrors the recall-prime's
 /// own limit, so the lineage edges track what the prime would have injected).
 pub const HARVEST_LINK_RELEVANT_MAX: usize = 5;
 
@@ -687,11 +774,19 @@ fn lesson_of_line(line: &str) -> Option<&str> {
 /// hard-cut at the cap (chars, never bytes — multibyte-safe). No ellipsis: the
 /// title is a deterministic exact-match dedup key, not display prose.
 pub fn lesson_title(lesson: &str) -> String {
-    let total = lesson.chars().count();
-    if total <= HARVEST_TITLE_MAX_CHARS {
-        return lesson.to_string();
+    truncate_title_chars(lesson, HARVEST_TITLE_MAX_CHARS)
+}
+
+/// Word-boundary title truncation shared by [`lesson_title`] and
+/// [`build_run_capture`]: the whole `text` when it fits `max` CHARS; otherwise the
+/// first ≤`max` chars cut back to the last whitespace inside the budget (a first
+/// "word" that alone overflows is hard-cut at `max`). Chars, never bytes
+/// (multibyte-safe). No ellipsis — the result is a deterministic dedup/label key.
+fn truncate_title_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
     }
-    let head: String = lesson.chars().take(HARVEST_TITLE_MAX_CHARS).collect();
+    let head: String = text.chars().take(max).collect();
     match head.rfind(char::is_whitespace) {
         Some(cut) if cut > 0 => head[..cut].trim_end().to_string(),
         _ => head,
@@ -736,16 +831,18 @@ pub fn harvest_lessons(reports: &[(String, String)]) -> Vec<LessonCandidate> {
 }
 
 /// GOAL-RELEVANCE LINEAGE ids: the pre-existing notes the run's goal would recall,
-/// in [`search_notes`] ranking order, capped at [`HARVEST_LINK_RELEVANT_MAX`].
-/// This is the SAME ranking function the recall-prime uses, so re-running it over
-/// the PRE-RUN store deterministically approximates "what recall injected into
-/// this run" — no cross-layer plumbing of primed-note ids. Pure (notes in);
+/// in [`relevant_notes`] ranking order, capped at [`HARVEST_LINK_RELEVANT_MAX`].
+/// This is the SAME floored ranking function the recall-prime uses, so re-running
+/// it over the PRE-RUN store deterministically approximates "what recall injected
+/// into this run" — and the auto-path relevance floor means a capture links only to
+/// notes sharing ≥2 meaningful tokens with the goal (an incidental single-token
+/// overlap no longer seeds a noisy lineage edge). Pure (notes in);
 /// blank/whitespace goal ⇒ empty (no lineage links, mesh-only harvest).
 pub fn harvest_relevant_ids(existing: &[Note], goal: &str) -> Vec<String> {
     if goal.trim().is_empty() {
         return Vec::new();
     }
-    search_notes(existing, goal, HARVEST_LINK_RELEVANT_MAX)
+    relevant_notes(existing, goal, HARVEST_LINK_RELEVANT_MAX)
         .into_iter()
         .map(|n| n.id)
         .collect()
@@ -854,6 +951,323 @@ pub fn write_harvested_notes(
         }
     }
     written_ids.len()
+}
+
+// ───────────── Run-outcome capture (deterministic, no-LLM run notes) ────────────
+//
+// The SECOND write-side lane of the flywheel (alongside the LESSON: harvest above):
+// when a delegate/synthesize run COMPLETES, one structured note is captured from the
+// run's STRUCTURED fields (verdict / workspace / harness / held-reason / PR — never a
+// transcript, never an LLM summary) so ADE learns run outcomes across workspaces. The
+// recall side (`recall_block`, gate `memory_autoconsult`) then feeds these captures
+// into future dispatches. Design brief:
+// .claude/context/2026-07-07-ade-continuous-learning-flywheel.md.
+//
+// Split (mirrors the harvest split): [`build_run_capture`] is the deterministic note
+// CONTENT (title/body/tags/category + the structured run_id/workspace_id fields, all
+// scrubbed) — unit-tested; [`write_run_capture`] owns the run_id DEDUP (idempotent
+// re-completion), the goal-relevance LINEAGE link (reuses [`harvest_relevant_ids`] —
+// the SAME floored [`relevant_notes`] ranking recall uses, so a capture links to what
+// primed the run), the write caps, and the atomic write. The `memory_capture` GATE (default OFF)
+// lives in the CALLER (app) — this crate stays hermetic. SECRET-SCAN
+// ([`scrub_secrets`]) runs at the persist boundary: a goal / held-reason / PR line
+// can carry a token, and a durable note is exactly where a leaked secret hurts.
+
+/// Category stamped on every run-capture note.
+pub const RUN_CAPTURE_CATEGORY: &str = "run";
+/// Tag stamped on every run-capture note (the harness name is added as a 2nd tag).
+pub const RUN_CAPTURE_TAG: &str = "run";
+/// Char budget for a run-capture note's title (word-boundary truncated).
+pub const RUN_CAPTURE_TITLE_MAX_CHARS: usize = 80;
+/// The placeholder a scrubbed secret is replaced with (see [`scrub_secrets`]).
+pub const REDACTED: &str = "«redacted»";
+
+/// The STRUCTURED inputs one completed run contributes to a capture note. Mapped
+/// from the app's `DelegateRunRecord`. `held_reason`/`pr_url`/`extra` are `None`
+/// when absent (a Pass has no held reason; a run may open no PR). All strings are
+/// pre-scrub — [`build_run_capture`] scrubs the rendered title + body.
+#[derive(Debug, Clone)]
+pub struct RunCaptureFields {
+    pub run_id: String,
+    pub workspace_id: String,
+    pub goal: String,
+    pub verdict: String,
+    pub harness: String,
+    pub held_reason: Option<String>,
+    pub pr_url: Option<String>,
+    /// Optional extra deterministic line(s) appended verbatim (also scrubbed).
+    pub extra: Option<String>,
+}
+
+/// Byte-cap a body on a CHAR boundary (multibyte-safe), reusing [`MAX_BODY_BYTES`]
+/// as the length guard. Run captures are tiny, so this is a defensive backstop only.
+fn truncate_body_bytes(body: &str) -> String {
+    if body.len() <= MAX_BODY_BYTES {
+        return body.to_string();
+    }
+    let mut end = MAX_BODY_BYTES;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body[..end].to_string()
+}
+
+/// Conservatively redact obvious secret shapes before text is persisted to a durable
+/// note (defense-in-depth at the persist boundary). Zero-dep (no regex): a hand-rolled
+/// scan replaces each match with [`REDACTED`]. Covered shapes: OpenAI `sk-…` keys,
+/// GitHub `ghp_…` tokens, AWS `AKIA…` access-key ids, `Bearer <token>` values, and
+/// whole PEM `-----BEGIN … PRIVATE KEY-----` blocks. DELIBERATELY conservative:
+/// ordinary words, emails, and short prose like `Bearer of bad news` are left intact
+/// (the token after `Bearer` is redacted only when long + token-shaped), so the scrub
+/// never mangles a normal goal.
+pub fn scrub_secrets(input: &str) -> String {
+    redact_token_shapes(&redact_pem_blocks(input))
+}
+
+/// Redact whole `-----BEGIN … PRIVATE KEY-----` … `-----END … KEY-----` blocks
+/// (the multi-line base64 body between them included) to a single [`REDACTED`]. A
+/// `BEGIN` with no closing `END-----` redacts to end-of-input (conservative). A
+/// non-PRIVATE-KEY `-----BEGIN …` marker (e.g. a certificate) is left untouched.
+fn redact_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let Some(bpos) = rest.find("-----BEGIN") else {
+            out.push_str(rest);
+            break;
+        };
+        let after = &rest[bpos..];
+        // The END marker line closes with a trailing run of dashes; find "-----END"
+        // then the next "-----" after it to span the whole footer.
+        let block_end = after.find("-----END").and_then(|epos| {
+            let tail = &after[epos + "-----END".len()..];
+            tail.find("-----")
+                .map(|cpos| epos + "-----END".len() + cpos + "-----".len())
+        });
+        match block_end {
+            Some(end) if after[..end].contains("PRIVATE KEY") => {
+                out.push_str(&rest[..bpos]);
+                out.push_str(REDACTED);
+                rest = &after[end..];
+            }
+            _ => {
+                // Not a redactable private-key block: keep the BEGIN marker, continue.
+                let keep_to = bpos + "-----BEGIN".len();
+                out.push_str(&rest[..keep_to]);
+                rest = &rest[keep_to..];
+            }
+        }
+    }
+    out
+}
+
+/// True for the characters an opaque bearer token / JWT is built from.
+fn is_bearer_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/' | '=')
+}
+
+/// Match a fixed `prefix` followed by a run of ≥`min_run` ASCII-alphanumeric chars.
+/// Returns the total matched length (prefix + run), or `None`.
+fn match_prefixed(cs: &[char], prefix: &[char], min_run: usize) -> Option<usize> {
+    if cs.len() < prefix.len() || cs[..prefix.len()] != *prefix {
+        return None;
+    }
+    let run = cs[prefix.len()..]
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .count();
+    (run >= min_run).then_some(prefix.len() + run)
+}
+
+/// AWS access-key id: `AKIA` + EXACTLY 16 `[A-Z0-9]`, with a non-alnum boundary after
+/// (so a longer alnum run is NOT a partial match). Returns 20 on a hit.
+fn match_akia(cs: &[char]) -> Option<usize> {
+    const P: [char; 4] = ['A', 'K', 'I', 'A'];
+    if cs.len() < 20 || cs[..4] != P {
+        return None;
+    }
+    let body_ok = cs[4..20]
+        .iter()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let bounded = cs
+        .get(20)
+        .map(|c| !c.is_ascii_alphanumeric())
+        .unwrap_or(true);
+    (body_ok && bounded).then_some(20)
+}
+
+/// Try to match a known secret token shape at the START of `cs`. Returns the matched
+/// length, or `None`.
+fn match_secret(cs: &[char]) -> Option<usize> {
+    match_prefixed(cs, &['s', 'k', '-'], 16) // OpenAI key
+        .or_else(|| match_prefixed(cs, &['g', 'h', 'p', '_'], 20)) // GitHub PAT
+        .or_else(|| match_akia(cs)) // AWS access-key id
+}
+
+/// Match `Bearer <token>` at the START of `cs`. Returns `(prefix_len, total_len)`
+/// where `prefix_len` covers `Bearer` + the whitespace (kept verbatim) and the token
+/// run (redacted) is `total_len - prefix_len`. Only fires when the token is ≥16
+/// token-shaped chars, so ordinary `Bearer of bad news` prose is never redacted.
+fn match_bearer(cs: &[char]) -> Option<(usize, usize)> {
+    const B: [char; 6] = ['B', 'e', 'a', 'r', 'e', 'r'];
+    if cs.len() < 7 || cs[..6] != B {
+        return None;
+    }
+    let ws = cs[6..].iter().take_while(|c| c.is_whitespace()).count();
+    if ws == 0 {
+        return None;
+    }
+    let start = 6 + ws;
+    let run = cs[start..]
+        .iter()
+        .take_while(|c| is_bearer_token_char(**c))
+        .count();
+    (run >= 16).then_some((start, start + run))
+}
+
+/// Char-scan `s`, replacing secret-shaped tokens with [`REDACTED`]. A match may only
+/// start at a boundary (input start, or after a non-alphanumeric char) so a shape
+/// embedded mid-word (e.g. `risk-…` for `sk-`) never false-matches.
+fn redact_token_shapes(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < n {
+        let boundary = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        if boundary {
+            if let Some(len) = match_secret(&chars[i..]) {
+                out.push_str(REDACTED);
+                i += len;
+                continue;
+            }
+            if let Some((prefix, total)) = match_bearer(&chars[i..]) {
+                out.extend(chars[i..i + prefix].iter());
+                out.push_str(REDACTED);
+                i += total;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Build the deterministic note payload for one completed run (NO LLM, NO IO). The
+/// title is the run's GOAL (word-boundary truncated to
+/// [`RUN_CAPTURE_TITLE_MAX_CHARS`], or `run <run_id>` when the goal is blank); the
+/// body is a fixed `verdict=… · workspace=… · harness=…` head line (present facts
+/// only), then optional `held: …` / `PR: …` / extra lines, then a
+/// `captured from run <id>, <YYYY-MM-DD>` provenance line. Title AND body run through
+/// [`scrub_secrets`] and the body is length-guarded to [`MAX_BODY_BYTES`]. The new
+/// structured [`Note::run_id`] / [`Note::workspace_id`] fields carry the run identity
+/// (empty ⇒ `None`); `category` = [`RUN_CAPTURE_CATEGORY`], `tags` =
+/// `[`[`RUN_CAPTURE_TAG`]`, <harness>]` (harness omitted when blank). `links` are LEFT
+/// EMPTY — [`write_run_capture`] fills the goal-relevance lineage. The id + timestamps
+/// are minted here; every CONTENT field is deterministic (unit-tested).
+pub fn build_run_capture(fields: &RunCaptureFields) -> Note {
+    let title_src = if fields.goal.trim().is_empty() {
+        format!("run {}", fields.run_id.trim())
+    } else {
+        truncate_title_chars(fields.goal.trim(), RUN_CAPTURE_TITLE_MAX_CHARS)
+    };
+    let title = scrub_secrets(&title_src);
+
+    // Head line: only the present facts, joined by " · ".
+    let mut head: Vec<String> = Vec::new();
+    if !fields.verdict.trim().is_empty() {
+        head.push(format!("verdict={}", fields.verdict.trim()));
+    }
+    if !fields.workspace_id.trim().is_empty() {
+        head.push(format!("workspace={}", fields.workspace_id.trim()));
+    }
+    if !fields.harness.trim().is_empty() {
+        head.push(format!("harness={}", fields.harness.trim()));
+    }
+    let mut body = head.join(" · ");
+    let push_line = |body: &mut String, line: String| {
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(&line);
+    };
+    if let Some(held) = trimmed_nonempty(&fields.held_reason) {
+        push_line(&mut body, format!("held: {held}"));
+    }
+    if let Some(pr) = trimmed_nonempty(&fields.pr_url) {
+        push_line(&mut body, format!("PR: {pr}"));
+    }
+    if let Some(extra) = trimmed_nonempty(&fields.extra) {
+        push_line(&mut body, extra.to_string());
+    }
+    push_line(
+        &mut body,
+        format!(
+            "captured from run {}, {}",
+            fields.run_id.trim(),
+            date_ymd(now_ms())
+        ),
+    );
+    let body = truncate_body_bytes(&scrub_secrets(&body));
+
+    let mut tags = vec![RUN_CAPTURE_TAG.to_string()];
+    if !fields.harness.trim().is_empty() {
+        tags.push(fields.harness.trim().to_string());
+    }
+
+    let now = now_ms();
+    Note {
+        id: mint_id(),
+        title,
+        body,
+        tags,
+        links: Vec::new(),
+        created_at: now,
+        updated_at: now,
+        origin: None,
+        last_writer: None,
+        category: Some(RUN_CAPTURE_CATEGORY.to_string()),
+        run_id: (!fields.run_id.trim().is_empty()).then(|| fields.run_id.clone()),
+        workspace_id: (!fields.workspace_id.trim().is_empty()).then(|| fields.workspace_id.clone()),
+    }
+}
+
+/// `Some(trimmed)` when an `Option<String>` holds non-whitespace text; else `None`.
+fn trimmed_nonempty(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Persist a run capture as ONE note, idempotently. DEDUP by `run_id`: when `existing`
+/// already holds a note whose structured `run_id` equals this run's, nothing is
+/// written and `None` is returned (a re-completion of the same run is a no-op). Else
+/// the [`build_run_capture`] note is linked to the goal-relevance LINEAGE
+/// ([`harvest_relevant_ids`] — the SAME top-N floored [`relevant_notes`] ranking the
+/// recall-prime uses, so a capture links to the notes the run was primed with) and atomically
+/// written; `Some(note)` on success. NEVER fails: a cap breach / IO error degrades to
+/// `None` (the caller treats this as best-effort — a capture must never fail a run).
+/// Gate-checking (`memory_capture`) is the CALLER's job — with the gate OFF this is
+/// simply never called.
+pub fn write_run_capture(dir: &Path, fields: &RunCaptureFields, existing: &[Note]) -> Option<Note> {
+    // Idempotent re-completion: a note already carries this run_id ⇒ skip.
+    if !fields.run_id.trim().is_empty()
+        && existing
+            .iter()
+            .any(|n| n.run_id.as_deref() == Some(fields.run_id.as_str()))
+    {
+        return None;
+    }
+    let mut note = build_run_capture(fields);
+    // GOAL-RELEVANCE LINEAGE: outbound-only, mirrors the harvest lineage edge. Empty
+    // goal ⇒ no links (the capture lands as a leaf — captures never mesh each other).
+    note.links = harvest_relevant_ids(existing, &fields.goal);
+    // Same write caps + per-dir count cap as create_note; on ANY breach write nothing.
+    if validate_write(&note.title, &note.body, &note.tags, &note.links).is_err()
+        || count_notes(dir) >= MAX_NOTES_PER_DIR
+    {
+        return None;
+    }
+    write_note_atomic(dir, &note).ok().map(|()| note)
 }
 
 /// DERIVED backlinks: notes whose `links` contain `target_id`. Never stored on the
@@ -2083,6 +2497,26 @@ mod tests {
         assert_eq!(repo_dir(&p, &k1).file_name().unwrap().to_string_lossy(), k1);
     }
 
+    #[test]
+    fn global_scope_resolves_notes_dir_under_root() {
+        // The no-env fallback key is GLOBAL_SCOPE ("global"), so every resolver (app /
+        // pane sidecar / standalone MCP) with no `AGENT_TEAMS_MEMORY_REPO_KEY` set lands
+        // the notes dir at `<root>/global` — ONE shared Second Brain, not per-cwd.
+        assert_eq!(GLOBAL_SCOPE, "global");
+        let root = PathBuf::from("/tmp/at-mem-global-root");
+        let dir = repo_dir(&root, GLOBAL_SCOPE);
+        assert_eq!(dir, root.join("global"));
+        assert!(
+            dir.ends_with("global"),
+            "no-env fallback dir must end in /global: {dir:?}"
+        );
+        // The env escape hatch: an explicit override key flows straight through repo_dir
+        // (resolvers pass `AGENT_TEAMS_MEMORY_REPO_KEY`'s value as the key). A safe key is
+        // used verbatim, so `env set → env value` holds.
+        let override_dir = repo_dir(&root, "team_override_key");
+        assert_eq!(override_dir, root.join("team_override_key"));
+    }
+
     // ── 3. Deterministic xorshift fuzz pinning the EXACT `valid_note_id` oracle.
     //       std-only (no rand dep): the corpus mixes the sanctioned alphabet with
     //       traversal bytes, and an INDEPENDENT reference predicate must agree on
@@ -2259,6 +2693,147 @@ mod tests {
         assert!(
             recall_block(&[], "tauri", 5).is_none(),
             "empty store → no block"
+        );
+    }
+
+    // ── Stopword filter + auto-path relevance floor (the loose auto-linking fix) ──
+
+    #[test]
+    fn tokenize_drops_stopwords_and_short_tokens_keeps_domain_words() {
+        // Function words + 1-char tokens are removed; domain words survive (the
+        // stopword set is deliberately conservative — no "path"/"performance"/…).
+        let toks = super::tokenize("The hot path is a performance issue, so optimize it");
+        for kept in ["hot", "path", "performance", "issue", "optimize"] {
+            assert!(
+                toks.iter().any(|t| t == kept),
+                "domain word {kept} kept: {toks:?}"
+            );
+        }
+        for dropped in ["the", "is", "so", "it", "a"] {
+            assert!(
+                !toks.iter().any(|t| t == dropped),
+                "stopword/short token {dropped} dropped: {toks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relevant_notes_floors_incidental_single_token_but_search_stays_loose() {
+        // Regression for the run-capture bug: the goal "…optimize the hot path"
+        // shared ONLY the token "path" with an unrelated note ("never fabricate a
+        // path") and that lone incidental overlap got auto-linked + auto-recalled.
+        // The FLOORED auto path (relevant_notes / harvest_relevant_ids) must reject a
+        // single-token overlap; the LOOSE search_memories path (search_notes) must
+        // still return it.
+        let s = Scratch::new("relevance-floor");
+        let (_sr, dir) = dir_for(&s);
+        // Only overlap with the goal is the single token "path".
+        let incidental = create_note(
+            &dir,
+            "jeffry".into(),
+            "never fabricate a path".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        // Shares several meaningful tokens with the goal (hot, path, performance, optimize).
+        let related = create_note(
+            &dir,
+            "hot path perf".into(),
+            "optimize the hot path for performance".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let notes = list_notes(&dir);
+        let goal = "Review the codebase for performance issues and optimize the hot path";
+
+        // LOOSE (public search_notes = search_memories MCP): BOTH are returned.
+        let loose: Vec<String> = search_notes(&notes, goal, 10)
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert!(
+            loose.contains(&incidental.id),
+            "loose search returns even the single-token match (stays loose): {loose:?}"
+        );
+        assert!(
+            loose.contains(&related.id),
+            "loose search returns the multi-token match: {loose:?}"
+        );
+
+        // FLOORED (auto recall): the incidental single-token overlap is DROPPED,
+        // the genuinely-related multi-token match survives.
+        let floored: Vec<String> = relevant_notes(&notes, goal, 10)
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert!(
+            !floored.contains(&incidental.id),
+            "floor drops the incidental single-token overlap: {floored:?}"
+        );
+        assert!(
+            floored.contains(&related.id),
+            "floor keeps the genuinely-related multi-token match: {floored:?}"
+        );
+
+        // The LINKING path (write_run_capture / write_harvested_notes via
+        // harvest_relevant_ids) is floored too: no lineage edge on a lone-token hit.
+        let lineage = harvest_relevant_ids(&notes, goal);
+        assert!(
+            !lineage.contains(&incidental.id),
+            "capture must not link on a lone-token overlap: {lineage:?}"
+        );
+        assert!(
+            lineage.contains(&related.id),
+            "capture links the genuinely-related note: {lineage:?}"
+        );
+    }
+
+    #[test]
+    fn relevant_notes_adaptive_floor_keeps_single_token_query_match() {
+        // A 1-token query has distinct==1, so floor = min(2, 1) = 1: a single-token
+        // match is STILL relevant (the adaptive floor never over-prunes short
+        // queries). An all-stopword query resolves to zero meaningful tokens → empty.
+        let s = Scratch::new("relevance-floor-short");
+        let (_sr, dir) = dir_for(&s);
+        let hit = create_note(
+            &dir,
+            "tauri".into(),
+            "the app wraps a webview".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        create_note(
+            &dir,
+            "unrelated".into(),
+            "cats and dogs".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let notes = list_notes(&dir);
+        let hits: Vec<String> = relevant_notes(&notes, "tauri", 5)
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(
+            hits,
+            vec![hit.id],
+            "1-token query still returns its single-token match"
+        );
+        assert!(
+            relevant_notes(&notes, "the and of to", 5).is_empty(),
+            "all-stopword query has zero meaningful tokens → empty"
         );
     }
 
@@ -2509,7 +3084,7 @@ mod tests {
         let hits = harvest_relevant_ids(&notes, "verify the flywheel loop");
         assert_eq!(hits.len(), HARVEST_LINK_RELEVANT_MAX);
         assert!(hits.iter().all(|id| notes.iter().any(|n| &n.id == id)));
-        // Non-matching goal → empty (search_notes finds nothing).
+        // Non-matching goal → empty (relevant_notes finds nothing).
         assert!(harvest_relevant_ids(&notes, "zzz qqq unrelated").is_empty());
     }
 
@@ -2644,5 +3219,162 @@ mod tests {
         }
         // The pre-existing note gained nothing.
         assert!(get_note(&dir, &pre.id).unwrap().links.is_empty());
+    }
+
+    // ─────────────────── Run-outcome capture (deterministic) ────────────────────
+
+    fn run_fields(run_id: &str, goal: &str) -> RunCaptureFields {
+        RunCaptureFields {
+            run_id: run_id.to_string(),
+            workspace_id: "ws-alpha".to_string(),
+            goal: goal.to_string(),
+            verdict: "pass".to_string(),
+            harness: "claude".to_string(),
+            held_reason: None,
+            pr_url: None,
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_redacts_known_shapes() {
+        // OpenAI / GitHub / AWS token shapes are redacted…
+        let sk = format!("key {} rest", "sk-".to_string() + &"a1B2c3D4".repeat(3));
+        assert!(scrub_secrets(&sk).contains(REDACTED));
+        assert!(!scrub_secrets(&sk).contains("a1B2c3D4a1B2"));
+        let ghp = format!("token ghp_{} end", "A1b2C3d4E5".repeat(3));
+        assert!(scrub_secrets(&ghp).contains(REDACTED));
+        let aws = "id AKIAIOSFODNN7EXAMPLE here";
+        let out = scrub_secrets(aws);
+        assert!(out.contains(REDACTED) && !out.contains("AKIAIOSFODNN7EXAMPLE"));
+        // Bearer <long token> → the token (only) is redacted; "Bearer" stays.
+        let bearer = "Authorization: Bearer abcdef0123456789ABCDEF trailing";
+        let bout = scrub_secrets(bearer);
+        assert!(bout.contains("Bearer ") && bout.contains(REDACTED));
+        assert!(!bout.contains("abcdef0123456789ABCDEF"));
+        // PEM private-key block → whole block collapses to one placeholder.
+        let pem = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAK\nabcd/efgh+\n-----END RSA PRIVATE KEY-----\nafter";
+        let pout = scrub_secrets(pem);
+        assert!(pout.contains(REDACTED) && !pout.contains("MIIBOgIBAAJBAK"));
+        assert!(pout.contains("before") && pout.contains("after"));
+    }
+
+    #[test]
+    fn scrub_secrets_leaves_ordinary_text_untouched() {
+        // Emails, ordinary words, short Bearer prose, and a too-short sk- are NOT touched.
+        for ok in [
+            "email me at jeff@gmail.com about the flywheel",
+            "the risk-management task passed verify",
+            "Bearer of bad news: the run held",
+            "sk-short and akiafoo are not keys",
+            "verdict=pass · workspace=ws-alpha · harness=claude",
+        ] {
+            assert_eq!(scrub_secrets(ok), ok, "must not redact: {ok:?}");
+        }
+    }
+
+    #[test]
+    fn note_deserializes_without_run_provenance_fields() {
+        // ADDITIVE: legacy JSON (no run_id/workspace_id) still deserializes → None,
+        // and a note without them serializes WITHOUT the keys (skip_serializing_if).
+        let legacy = r#"{"id":"mem_1","title":"t","body":"b","created_at":1,"updated_at":1}"#;
+        let n: Note = serde_json::from_str(legacy).unwrap();
+        assert!(n.run_id.is_none() && n.workspace_id.is_none());
+        let json = serde_json::to_string(&n).unwrap();
+        assert!(!json.contains("run_id") && !json.contains("workspace_id"));
+    }
+
+    #[test]
+    fn build_run_capture_content_is_deterministic() {
+        let mut f = run_fields("delegate-123", "Ship the memory-capture flywheel");
+        f.held_reason = Some("hold (Tests)".to_string());
+        f.pr_url = Some("https://example.com/pr/9".to_string());
+        let note = build_run_capture(&f);
+        assert_eq!(note.title, "Ship the memory-capture flywheel");
+        assert_eq!(note.category.as_deref(), Some(RUN_CAPTURE_CATEGORY));
+        assert_eq!(note.tags, vec!["run".to_string(), "claude".to_string()]);
+        assert_eq!(note.run_id.as_deref(), Some("delegate-123"));
+        assert_eq!(note.workspace_id.as_deref(), Some("ws-alpha"));
+        assert!(note.links.is_empty(), "build leaves lineage to the writer");
+        assert!(note
+            .body
+            .contains("verdict=pass · workspace=ws-alpha · harness=claude"));
+        assert!(note.body.contains("held: hold (Tests)"));
+        assert!(note.body.contains("PR: https://example.com/pr/9"));
+        assert!(note.body.contains("captured from run delegate-123,"));
+    }
+
+    #[test]
+    fn build_run_capture_blank_goal_and_harness_degrade() {
+        let mut f = run_fields("delegate-9", "   ");
+        f.harness = String::new();
+        let note = build_run_capture(&f);
+        assert_eq!(note.title, "run delegate-9", "blank goal ⇒ run-id title");
+        assert_eq!(
+            note.tags,
+            vec!["run".to_string()],
+            "no harness ⇒ single tag"
+        );
+    }
+
+    #[test]
+    fn write_run_capture_writes_once_dedups_and_links_lineage() {
+        let s = Scratch::new("run-capture");
+        let (_sr, dir) = dir_for(&s);
+        // A prior note the run's GOAL will recall (shares tokens), and one it won't.
+        let primed = create_note(
+            &dir,
+            "flywheel capture design".into(),
+            "the memory capture flywheel writes run notes".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        create_note(
+            &dir,
+            "Lunch".into(),
+            "tacos".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+
+        let f = run_fields("delegate-777", "run the memory capture flywheel");
+        let existing = list_notes(&dir);
+        let note = write_run_capture(&dir, &f, &existing).expect("first capture writes");
+        assert_eq!(note.run_id.as_deref(), Some("delegate-777"));
+        // LINEAGE: links the primed note (goal-relevant), never the unrelated one.
+        assert!(note.links.contains(&primed.id), "lineage: {:?}", note.links);
+        assert!(list_notes(&dir).iter().any(|n| n.id == note.id));
+        // The relationship is visible from the old note via DERIVED backlinks.
+        assert!(backlinks(&list_notes(&dir), &primed.id)
+            .iter()
+            .any(|b| b.id == note.id));
+
+        // Idempotent re-completion of the SAME run writes nothing.
+        let before = list_notes(&dir).len();
+        assert!(
+            write_run_capture(&dir, &f, &list_notes(&dir)).is_none(),
+            "dedup"
+        );
+        assert_eq!(list_notes(&dir).len(), before, "no second note");
+    }
+
+    #[test]
+    fn write_run_capture_scrubs_secret_in_goal() {
+        let s = Scratch::new("run-capture-scrub");
+        let (_sr, dir) = dir_for(&s);
+        let mut f = run_fields(
+            "delegate-1",
+            "wire up ghp_ABCDEFabcdef0123456789 into the tool",
+        );
+        f.pr_url = None;
+        let note = write_run_capture(&dir, &f, &[]).expect("writes");
+        assert!(note.title.contains(REDACTED));
+        assert!(!note.title.contains("ghp_ABCDEFabcdef0123456789"));
     }
 }

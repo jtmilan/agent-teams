@@ -18,6 +18,10 @@ agent-teams-ringbuf = { path = "../ringbuf" }
 # 17-01: typed agent-role personas — injected as a system prompt at spawn
 # (claude --append-system-prompt; cursor .cursor/rules/agent-role.mdc).
 roles = { path = "../roles" }
+# GLOBAL_SCOPE: the single memory scope-key injected as AGENT_TEAMS_MEMORY_REPO_KEY
+# so a spawned pane's sidecar resolves the SAME `<memory_root>/global` store the app
+# and standalone MCP fall back to (drift-free — the literal constant, not a copy).
+agent-teams-memory = { path = "../memory" }
 # preseed_claude_trust: read-modify-write ~/.claude.json (set per-project trust keys so
 # a fresh worktree's claude pane doesn't block on the first-launch trust dialog). Needs a
 # real JSON parse to preserve the operator's existing config losslessly.

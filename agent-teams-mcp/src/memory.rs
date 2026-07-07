@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use agent_teams_memory::{
     backlinks, build_graph, create_note, delete_note, get_note, harvest_lessons, list_notes,
-    memory_root, repo_dir, repo_key_for, search_notes, suggest, update_note, valid_note_id,
-    write_harvested_notes, MemoryGraph, Note, NotePatch, Suggestion,
+    memory_root, repo_dir, search_notes, suggest, update_note, valid_note_id,
+    write_harvested_notes, MemoryGraph, Note, NotePatch, Suggestion, GLOBAL_SCOPE,
 };
 
 use crate::TeamServer;
@@ -129,18 +129,17 @@ fn reject_bad_id() -> ErrorData {
     ErrorData::invalid_params("invalid note id".to_string(), None)
 }
 
-/// Resolve the per-repo notes dir for a state dir (free-fn form shared by the tool
-/// methods below and the phase-b post-run harvest hook, which holds no server):
-/// `<state_root>/../<name>-memory/<repo-key>`; repo-key =
-/// `$AGENT_TEAMS_MEMORY_REPO_KEY` (explicit override) else the FNV-1a of the launch
-/// cwd (so each project gets its own notes subdir). `None` when the state dir has
-/// no parent.
+/// Resolve the notes dir for a state dir (free-fn form shared by the tool methods
+/// below and the phase-b post-run harvest hook, which holds no server):
+/// `<state_root>/../<name>-memory/<scope-key>`; scope-key =
+/// `$AGENT_TEAMS_MEMORY_REPO_KEY` (explicit override, highest priority) else
+/// [`GLOBAL_SCOPE`] (`global`) — so with no override every workspace shares ONE
+/// store instead of fragmenting per launch cwd. `None` when the state dir has no
+/// parent.
 pub(crate) fn notes_dir(state_dir: &Path) -> Option<PathBuf> {
     let root = memory_root(state_dir)?;
-    let key = std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        repo_key_for(&cwd)
-    });
+    let key =
+        std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").unwrap_or_else(|_| GLOBAL_SCOPE.to_string());
     Some(repo_dir(&root, &key))
 }
 
@@ -593,6 +592,35 @@ mod tests {
             .0
             .memories;
         assert!(listed.is_empty(), "no partial/oversize note was written");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn notes_dir_falls_back_to_global_scope() {
+        // With no `AGENT_TEAMS_MEMORY_REPO_KEY`, the sidecar resolves its notes dir to
+        // `<memory_root>/global` (GLOBAL_SCOPE) so a pane shares the app's ONE store
+        // rather than fragmenting per launch cwd. Unique state_dir keeps memory_root
+        // test-private; we READ (never SET) ambient env, per this module's discipline —
+        // so the assertion tracks the resolver's own decision and stays correct even if
+        // a dev/CI shell has exported an override.
+        let (_srv, root) = server_with_unique_state();
+        let state_dir = root.join("state");
+        let dir = notes_dir(&state_dir).expect("state_dir has a parent → Some(dir)");
+
+        // env set → env value; else → GLOBAL_SCOPE ("global").
+        let expected_key = std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY")
+            .unwrap_or_else(|_| GLOBAL_SCOPE.to_string());
+        assert_eq!(
+            dir,
+            memory_root(&state_dir).unwrap().join(&expected_key),
+            "notes_dir = <memory_root>/<override-or-global>"
+        );
+        if std::env::var("AGENT_TEAMS_MEMORY_REPO_KEY").is_err() {
+            assert!(
+                dir.ends_with("global"),
+                "no-env fallback must resolve to /global: {dir:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
