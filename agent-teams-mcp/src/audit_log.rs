@@ -146,7 +146,10 @@ pub fn resolve(state_dir: &Path, limit: Option<u32>, kind: Option<&str>) -> Audi
                     rows.push((
                         ts,
                         seq,
-                        AuditEntry { ledger: tag.to_string(), row },
+                        AuditEntry {
+                            ledger: tag.to_string(),
+                            row,
+                        },
                     ));
                     seq += 1;
                 }
@@ -169,7 +172,11 @@ pub fn resolve(state_dir: &Path, limit: Option<u32>, kind: Option<&str>) -> Audi
     AuditLogResult {
         entries: rows.into_iter().map(|(_, _, e)| e).collect(),
         skipped,
-        note: if notes.is_empty() { None } else { Some(notes.join("; ")) },
+        note: if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("; "))
+        },
     }
 }
 
@@ -220,7 +227,11 @@ mod tests {
 
         let r = resolve(&state, None, None);
         assert_eq!(r.skipped, 0);
-        assert!(r.note.is_none(), "both ledgers present → no note: {:?}", r.note);
+        assert!(
+            r.note.is_none(),
+            "both ledgers present → no note: {:?}",
+            r.note
+        );
         let ts: Vec<u64> = r.entries.iter().map(ts_of).collect();
         assert_eq!(ts, vec![300, 200, 100], "merged newest-first");
         assert_eq!(r.entries[0].ledger, "mutations");
@@ -329,17 +340,27 @@ mod tests {
         assert!(r.entries.is_empty());
         assert_eq!(r.skipped, 0);
         let note = r.note.expect("missing ledgers must be explained");
-        assert!(note.contains("mutations"), "names the mutations ledger: {note}");
+        assert!(
+            note.contains("mutations"),
+            "names the mutations ledger: {note}"
+        );
         assert!(note.contains("reads"), "names the reads ledger: {note}");
 
         // one present, one absent → its rows + a note for the absent one only
-        fs::write(root.join(READS_LEDGER), "{\"ts\":5,\"op\":\"read_output\"}\n").unwrap();
+        fs::write(
+            root.join(READS_LEDGER),
+            "{\"ts\":5,\"op\":\"read_output\"}\n",
+        )
+        .unwrap();
         let r = resolve(&state, None, None);
         assert_eq!(r.entries.len(), 1);
         assert_eq!(r.entries[0].ledger, "reads");
         let note = r.note.expect("the absent mutations ledger is still noted");
         assert!(note.contains("mutations"));
-        assert!(!note.contains("no reads ledger"), "present ledger not noted: {note}");
+        assert!(
+            !note.contains("no reads ledger"),
+            "present ledger not noted: {note}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

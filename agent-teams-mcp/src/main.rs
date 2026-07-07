@@ -306,7 +306,11 @@ impl TeamServer {
         &self,
         Parameters(args): Parameters<audit_log::AuditLogArgs>,
     ) -> Result<Json<audit_log::AuditLogResult>, ErrorData> {
-        Ok(Json(audit_log::resolve(&self.state_dir, args.limit, args.kind.as_deref())))
+        Ok(Json(audit_log::resolve(
+            &self.state_dir,
+            args.limit,
+            args.kind.as_deref(),
+        )))
     }
 }
 
@@ -870,7 +874,6 @@ impl TeamServer {
             }
         }
     }
-
 }
 
 #[tool_handler(router = self.tool_router)]

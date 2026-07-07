@@ -390,7 +390,11 @@ use crate::gitutil::harness_path;
 fn resolve_synth_cwd(repo: Option<&Path>) -> PathBuf {
     repo.filter(|p| p.is_dir() && p.parent().is_some())
         .map(|p| p.to_path_buf())
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_dir()))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|h| h.is_dir())
+        })
         .unwrap_or_else(std::env::temp_dir)
 }
 

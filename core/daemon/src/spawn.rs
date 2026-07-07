@@ -907,10 +907,7 @@ impl SpawnExec for RealSpawnExec {
             // just minted, but a racing reap could have removed it), else the wire
             // repo, else HOME. Never an inherited `/` (the daemon is launchd-spawned
             // with cwd `/`, and a `/` cwd slugs the claude transcript dir to bare `-`).
-            worktree: supervisor::resolve_spawn_cwd(
-                Some(&wt.cwd),
-                Some(Path::new(&spec.repo)),
-            ),
+            worktree: supervisor::resolve_spawn_cwd(Some(&wt.cwd), Some(Path::new(&spec.repo))),
             session_id: spec.session_id.clone(),
             resume: spec.resume,
             role,
