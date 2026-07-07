@@ -516,6 +516,72 @@ pub fn search_notes(notes: &[Note], query: &str, limit: usize) -> Vec<Note> {
         .collect()
 }
 
+/// PROVENANCE line under the recall header (system-prompt `memory_system` +
+/// `knowledge_cutoff` patterns fused, per docs/ADE-PROMPT-GOVERNANCE.md P5+P6):
+/// says where the notes come from AND orders the agent to re-verify any
+/// present-state claim against HEAD — recalled knowledge is point-in-time, and
+/// acting on stale recall has a proven cost (round-5 ground-truthing found 4
+/// stale ledger items). One const so tests/consumers can't drift from the text.
+pub const RECALL_PROVENANCE: &str = "_Recalled from the local memory store; each \
+note reflects when it was written. Verify any claim about the CURRENT state of \
+the repo/app against HEAD before acting on it._\n";
+
+/// `unix_ms` → `YYYY-MM-DD` (UTC), std-only (the crate is deliberately zero-dep —
+/// no chrono/time). Howard Hinnant's civil-from-days algorithm; exact for the
+/// whole u64-ms range we mint (`now_ms`). Used to stamp each recalled note with
+/// its write date so the reader can judge staleness at a glance.
+fn date_ymd(unix_ms: u64) -> String {
+    let days = (unix_ms / 86_400_000) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// DETERMINISTIC MEMORY PRIME: format the top-`limit` notes matching `task` as a
+/// compact markdown preamble to PREPEND to a pane's task text before the agent
+/// sees it — the "auto-consult" that makes the store actually feed the agents,
+/// instead of waiting for the agent to call a search tool. Returns `None` when the
+/// query is empty OR nothing matches (caller then sends the task unchanged — no
+/// empty header, no behavior change). Pure (notes in): the caller resolves the dir
+/// via [`memory_root`]/[`repo_dir`] + [`list_notes`]. Ranking is [`search_notes`]
+/// (token overlap); each bullet is `title [YYYY-MM-DD] — snippet (id: …)` — the
+/// date is the note's `updated_at` (staleness at a glance, see [`RECALL_PROVENANCE`])
+/// and the snippet reuses the same char-capped, multibyte-safe [`snippet_of`] the
+/// graph hover-card uses, so with a small `limit` the whole block stays a couple KB
+/// at most. The trailing `---` fences the recall from the real task.
+pub fn recall_block(notes: &[Note], task: &str, limit: usize) -> Option<String> {
+    let hits = search_notes(notes, task, limit);
+    if hits.is_empty() {
+        return None;
+    }
+    let mut out = String::from("## Relevant memory (auto-recall)\n");
+    out.push_str(RECALL_PROVENANCE);
+    for n in &hits {
+        out.push_str("- ");
+        out.push_str(n.title.trim());
+        out.push_str(" [");
+        out.push_str(&date_ymd(n.updated_at));
+        out.push(']');
+        let snippet = snippet_of(&n.body);
+        if !snippet.is_empty() {
+            out.push_str(" — ");
+            out.push_str(&snippet);
+        }
+        out.push_str(" (id: ");
+        out.push_str(&n.id);
+        out.push_str(")\n");
+    }
+    out.push_str("---\n");
+    Some(out)
+}
+
 /// DERIVED backlinks: notes whose `links` contain `target_id`. Never stored on the
 /// target (no write-amplification, no second source of truth).
 pub fn backlinks(notes: &[Note], target_id: &str) -> Vec<Note> {
@@ -1833,5 +1899,92 @@ mod tests {
         assert_eq!(count_notes(&dir), 2);
         // And list_notes agrees (same skip discipline → no phantom notes surfaced).
         assert_eq!(list_notes(&dir).len(), 2);
+    }
+
+    #[test]
+    fn recall_block_matches_ranks_and_fences() {
+        let s = Scratch::new("recall");
+        let (_sr, dir) = dir_for(&s);
+        create_note(
+            &dir,
+            "Tauri state wipe".into(),
+            "The app wipes state_root every launch.".into(),
+            vec!["arch".into()],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        create_note(
+            &dir,
+            "Unrelated note".into(),
+            "Cats and dogs.".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let notes = list_notes(&dir);
+        let block = recall_block(&notes, "state_root wipe on launch", 5).expect("has hits");
+        assert!(block.starts_with("## Relevant memory (auto-recall)\n"));
+        assert!(
+            block.contains(RECALL_PROVENANCE),
+            "provenance + verify-against-HEAD line must ride every recall block"
+        );
+        assert!(block.contains("Tauri state wipe"));
+        // Each bullet carries the note's write date (staleness at a glance): the
+        // just-created note must be stamped with today's UTC date.
+        let today = date_ymd(notes.iter().map(|n| n.updated_at).max().unwrap());
+        assert!(
+            block.contains(&format!("Tauri state wipe [{today}]")),
+            "bullet must carry [YYYY-MM-DD] from updated_at; got: {block:?}"
+        );
+        assert!(
+            !block.contains("Unrelated"),
+            "non-matching note must not leak in"
+        );
+        assert!(block.contains("(id: mem_"));
+        assert!(
+            block.trim_end().ends_with("---"),
+            "block must fence the recall from the task"
+        );
+    }
+
+    #[test]
+    fn date_ymd_known_vectors() {
+        // Epoch, epoch+1day, 1e12 ms (= 2001-09-09T01:46:40Z), leap day, and an
+        // end-of-year boundary — pins the std-only civil-date math.
+        assert_eq!(super::date_ymd(0), "1970-01-01");
+        assert_eq!(super::date_ymd(86_400_000), "1970-01-02");
+        assert_eq!(super::date_ymd(1_000_000_000_000), "2001-09-09");
+        assert_eq!(super::date_ymd(1_582_934_400_000), "2020-02-29");
+        assert_eq!(super::date_ymd(1_767_139_199_000), "2025-12-30");
+    }
+
+    #[test]
+    fn recall_block_none_on_no_match_or_empty() {
+        let s = Scratch::new("recall-none");
+        let (_sr, dir) = dir_for(&s);
+        create_note(
+            &dir,
+            "Tauri".into(),
+            "Rust core.".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let notes = list_notes(&dir);
+        assert!(recall_block(&notes, "zzz nonexistent qqq", 5).is_none());
+        assert!(
+            recall_block(&notes, "", 5).is_none(),
+            "empty query → no block"
+        );
+        assert!(
+            recall_block(&[], "tauri", 5).is_none(),
+            "empty store → no block"
+        );
     }
 }

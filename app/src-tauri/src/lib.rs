@@ -16,7 +16,6 @@ use agent_teams_core::{
     op_requires_mutations, op_timeout, read_mcp_config, read_mcp_config_checked, read_output_cap,
     response_code, socket_path, validate_spawn_id,
     DispatchEntry, PaneSpec, PaneVerdictWire, SocketData, SocketRequest, SocketResponse, SpawnSpec,
-    EXTERNAL_SPAWN_MAX_PANES,
 };
 // 06-02 Phase-B HTTP transport (DRAFT — security review). The loopback TCP path has
 // NO peer euid (macOS gives no clean TCP peer-cred), so the Bearer token + Host/Origin
@@ -13631,6 +13630,8 @@ pub fn run() {
             memory_update_note,
             memory_delete_note,
             memory_get_note,
+            // Memory auto-consult: deterministic prime for GUI dispatch (gated, default off).
+            memory_prime_task,
             // Phase 14-T2: Tier B true-kanban — operator-owned Task CRUD over core/task.
             create_task_kanban,
             list_tasks_kanban,
@@ -14179,6 +14180,45 @@ fn memory_notes_dir(state_root: &std::path::Path) -> Result<PathBuf, String> {
     Ok(repo_dir(&root, &key))
 }
 
+// ───────────── Memory auto-consult: deterministic prime ────────────────────────
+//
+// When the `memory_autoconsult` gate is ON, the task text a pane is about to
+// receive (dispatch / orchestrate / delegate) is prefixed with the top notes the
+// store holds for that task — so the memory actually FEEDS the agent instead of
+// waiting for it to call a search tool. READ-ONLY: it only injects recalled text
+// into an outbound prompt; it never mutates state or another pane (its own axis,
+// not `allow_mutations`). Reuses the SAME dir resolution + ranking as the graph /
+// MCP, so a note visible in the graph is the note that gets primed.
+
+/// Top-N notes the prime injects — small so the recall block stays a couple KB
+/// (see [`agent_teams_memory::recall_block`]).
+const MEMORY_PRIME_LIMIT: usize = 5;
+
+/// Deterministic memory PRIME for a task: OFF (default) → `""` (callers send the
+/// task byte-identical to today); ON → the `recall_block` preamble to PREPEND to
+/// the task, or `""` when the store is empty / nothing matches. Read FRESH per
+/// call (`read_mcp_config`) so flipping the gate never needs a restart. Never
+/// fails: any resolution error degrades to `""`.
+fn memory_prime(state_root: &std::path::Path, task: &str) -> String {
+    if !read_mcp_config(state_root).memory_autoconsult {
+        return String::new();
+    }
+    let Ok(dir) = memory_notes_dir(state_root) else {
+        return String::new();
+    };
+    let notes = agent_teams_memory::list_notes(&dir);
+    agent_teams_memory::recall_block(&notes, task, MEMORY_PRIME_LIMIT).unwrap_or_default()
+}
+
+/// Frontend hook for the prime: the GUI dispatch (`doDispatchBridge` / verify wave
+/// in main.js) calls this with the RAW task text and prepends the returned block to
+/// the built prompt before `send_input`. `""` when the gate is off / no hits (JS
+/// then prepends nothing). Mirrors [`memory_prime`].
+#[tauri::command]
+fn memory_prime_task(state: tauri::State<AppState>, task: String) -> String {
+    memory_prime(state.state_root.as_path(), &task)
+}
+
 /// Create a note from the in-app graph editor. `tags`/`links` default to empty.
 /// Returns the stored note (server-minted id + timestamps). Errors (cap breach / io)
 /// surface as a `String` for the frontend, matching the crate's command style.
@@ -14389,6 +14429,83 @@ fn delete_task_kanban(state: tauri::State<AppState>, id: String) -> Result<(), S
     let tasks = read_tasks(&path);
     let remaining: Vec<_> = tasks.into_iter().filter(|t| t.id != id).collect();
     write_tasks(&path, &remaining).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod memory_prime_tests {
+    // Deterministic memory-prime gate behavior. The formatting/ranking is covered by
+    // core/memory's `recall_block` tests; here we lock the SAFETY-critical wrapper:
+    // default-OFF → no injection, ON → the block appears, ON-but-no-match → still
+    // nothing (no empty header, no behavior change). std-only Scratch (no tempfile).
+    use super::*;
+    use agent_teams_core::mcp_config_path;
+    use agent_teams_memory::create_note;
+    use std::path::{Path, PathBuf};
+
+    struct Scratch {
+        root: PathBuf,
+        state: PathBuf,
+    }
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("at-prime-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let state = root.join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            Scratch { root, state }
+        }
+        fn state_root(&self) -> &Path {
+            &self.state
+        }
+        fn set_gate(&self, on: bool) {
+            let cfg = McpConfig { memory_autoconsult: on, ..Default::default() };
+            let path = mcp_config_path(self.state_root()).unwrap();
+            std::fs::write(path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        }
+        fn add_note(&self, title: &str, body: &str) {
+            let dir = memory_notes_dir(self.state_root()).unwrap();
+            create_note(&dir, title.into(), body.into(), vec![], vec![], None, None).unwrap();
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn gate_off_default_returns_empty() {
+        let s = Scratch::new("off");
+        // No config file at all → read_mcp_config yields the safe default (gate OFF).
+        s.add_note("Tauri state wipe", "The app wipes state_root every launch.");
+        assert_eq!(
+            memory_prime(s.state_root(), "state_root wipe on launch"),
+            "",
+            "gate default OFF must inject nothing"
+        );
+    }
+
+    #[test]
+    fn gate_on_with_match_injects_block() {
+        let s = Scratch::new("on");
+        s.set_gate(true);
+        s.add_note("Tauri state wipe", "The app wipes state_root every launch.");
+        let out = memory_prime(s.state_root(), "state_root wipe on launch");
+        assert!(out.starts_with("## Relevant memory (auto-recall)\n"), "got: {out:?}");
+        assert!(out.contains("Tauri state wipe"));
+    }
+
+    #[test]
+    fn gate_on_no_match_returns_empty() {
+        let s = Scratch::new("nomatch");
+        s.set_gate(true);
+        s.add_note("Unrelated", "Cats and dogs.");
+        assert_eq!(
+            memory_prime(s.state_root(), "zzz qqq nonexistent"),
+            "",
+            "no matching note → no block even when armed"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -17492,6 +17609,9 @@ mod synth_timeout_tests {
 #[cfg(test)]
 mod socket_seam_tests {
     use super::*;
+    // Test-only in this crate (the runtime cap check lives in core): imported HERE so
+    // the non-test build carries no unused import (app clippy is a -D warnings gate).
+    use agent_teams_core::EXTERNAL_SPAWN_MAX_PANES;
 
     #[test]
     fn normalize_appends_single_trailing_carriage_return() {

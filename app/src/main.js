@@ -4737,6 +4737,20 @@ async function sendTaskSubmit(id, text) {
   await invoke("send_input", { id, data: "\r" });
 }
 
+// Deterministic memory PRIME (backend gate `memory_autoconsult`, default OFF): ask
+// the store for the top notes matching THIS task and return a "## Relevant memory"
+// block to PREPEND to the built prompt, so the agent gets recalled context before
+// acting. "" when the gate is off / store empty / no hits / any error → dispatch is
+// byte-identical to today. Search on the RAW task text (not the wrapped prompt) so
+// the boilerplate report-protocol never pollutes the ranking.
+async function primeTask(task) {
+  try {
+    if (!task) return "";
+    const block = await invoke("memory_prime_task", { task });
+    return block || "";
+  } catch (_) { return ""; }
+}
+
 // Per-pane status chip ("sent" → "working…" → "writing…" → "✓ report" / "✗ dead") so the
 // modal answers "is it doing anything?" at a glance.
 function setPaneState(id, text, cls) {
@@ -6575,8 +6589,8 @@ async function doDispatchBridge() {
   // skipped from fan-in, not silently swallowed by a fire-and-forget invoke.
   // sendTaskSubmit = paste then a separate deferred Enter (long pastes can sit
   // unsubmitted in the TUI input when the trailing \n rides inside the paste).
-  const sent = await Promise.all(liveTargets.map((d) =>
-    sendTaskSubmit(d.id, buildTask(d))
+  const sent = await Promise.all(liveTargets.map(async (d) =>
+    sendTaskSubmit(d.id, (await primeTask(d.task)) + buildTask(d))
       .then(() => ({ id: d.id, ok: true, dead: false }))
       // ANY send failure = the pane did NOT get its task. A dead-pane reject additionally
       // marks the corpse; a non-dead error (IPC hiccup etc.) is still a FAILURE — the old
@@ -6737,8 +6751,8 @@ async function assembleAndDispatchVerify() {
       + ' "## BOUNDARIES": the files you touched. An empty section is its heading plus "none".';
     return task;
   };
-  const sent = await Promise.all(liveVerify.map((d) =>
-    sendTaskSubmit(d.id, buildVerifyTask(d)) // paste + deferred Enter (same no-submit fix as wave 1)
+  const sent = await Promise.all(liveVerify.map(async (d) =>
+    sendTaskSubmit(d.id, (await primeTask(d.task)) + buildVerifyTask(d)) // paste + deferred Enter (same no-submit fix as wave 1)
       .then(() => ({ id: d.id, ok: true }))
       .catch((e) => ({ id: d.id, ok: !DEAD_RE.test(String(e)) }))));
   const verifyIds = [];
