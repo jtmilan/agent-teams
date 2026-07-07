@@ -3,7 +3,7 @@
 // These cover the math + edge-kind handling only; the rendered SVG overlay is
 // GUI-verified by the operator. Pure → vitest runs them in Node with no DOM.
 import { describe, it, expect } from "vitest";
-import { layoutGraph, isEmptyGraph, EDGE_LINK, EDGE_SUGGESTED } from "./graph-core.js";
+import { layoutGraph, isEmptyGraph, assignShortLabels, EDGE_LINK, EDGE_SUGGESTED } from "./graph-core.js";
 
 const G = (nodes, edges) => ({ nodes, edges });
 
@@ -131,5 +131,59 @@ describe("layoutGraph — edge resolution & kind", () => {
   it("tolerates a missing/garbage edges array", () => {
     expect(() => layoutGraph({ nodes, edges: null })).not.toThrow();
     expect(layoutGraph({ nodes, edges: undefined }).edges).toEqual([]);
+  });
+});
+
+// One-word display labels (operator directive: single word, never duplicated in a
+// view; data titles stay full — the short form is display-only).
+describe("assignShortLabels", () => {
+  const recs = (...titles) => titles.map((t, i) => ({ id: "n" + i, title: t }));
+
+  it("derives the first meaningful word, lowercased and punctuation-free", () => {
+    const out = assignShortLabels(recs("Voice dictation path", "`count_unique` tests"));
+    expect(out[0].label).toBe("voice");
+    expect(out[1].label).toBe("count_unique".slice(0, 14));
+  });
+
+  it("skips stopwords", () => {
+    const out = assignShortLabels(recs("The wrapped git status trap"));
+    expect(out[0].label).toBe("wrapped");
+  });
+
+  it("never duplicates: later nodes walk to their next free word", () => {
+    const out = assignShortLabels(recs(
+      "Agent Teams",
+      "Agent Teams Pane Communication",
+      "Agent Teams Pane Interaction",
+    ));
+    expect(out[0].label).toBe("agent");
+    expect(out[1].label).toBe("teams");
+    expect(out[2].label).toBe("pane");
+    expect(new Set(out.map((r) => r.label)).size).toBe(3);
+  });
+
+  it("identical titles get numeric suffixes, still unique", () => {
+    const out = assignShortLabels(recs("deploy", "deploy", "deploy"));
+    expect(out.map((r) => r.label)).toEqual(["deploy", "deploy2", "deploy3"]);
+  });
+
+  it("empty/missing title falls back to the id, garbage to 'note'", () => {
+    const out = assignShortLabels([{ id: "mem_42", title: null }, { id: "x", title: "!!!" }]);
+    expect(out[0].label).toBe("mem_42".slice(0, 14));
+    expect(out[1].label).toBe("note");
+  });
+
+  it("layoutGraph stamps labels on every laid node", () => {
+    const out = layoutGraph({
+      nodes: [
+        { id: "a", title: "Voice dictation path", degree: 2 },
+        { id: "b", title: "Voice memo", degree: 1 },
+      ],
+      edges: [],
+    });
+    const labels = out.nodes.map((n) => n.label);
+    expect(labels).toContain("voice");
+    expect(new Set(labels).size).toBe(2);
+    for (const l of labels) expect(l).toMatch(/^[a-z0-9_]+$/);
   });
 });

@@ -1580,7 +1580,9 @@ export function createLightningGraph({ container, layout, width, height, onHover
     for (const nd of nodes) {
       const el = document.createElement("div");
       el.className = "lightning-label";
-      el.textContent = nd.title; // textContent only — never innerHTML
+      // One-word display label (graph-core assignShortLabels); the hover card
+      // still shows the full title. textContent only — never innerHTML.
+      el.textContent = nd.label || nd.title;
       el.style.left = nd.x + "px";
       el.style.top = nd.y + "px";
       labelLayer.appendChild(el);

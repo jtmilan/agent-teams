@@ -3098,7 +3098,7 @@ function renderGraphSvg(body, laid, width, height) {
     label.setAttribute("class", "graph-node-label");
     label.setAttribute("x", String(r + 4));
     label.setAttribute("y", "4");
-    label.textContent = nd.title; // textContent only — never innerHTML
+    label.textContent = nd.label || nd.title; // one-word display label; textContent only — never innerHTML
     grp.appendChild(label);
 
     // Native tooltip with the full title (helps when labels overlap on a busy ring).
