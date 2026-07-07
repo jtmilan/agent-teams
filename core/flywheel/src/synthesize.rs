@@ -992,12 +992,21 @@ const CRITIQUE_MIN_LOC: usize = 20;
 
 /// Adjudication model + effort for the critique pass — Opus 4.8 @ xhigh (the mandated adjudicator).
 /// Resolved to the repo's Bedrock id by `run_claude_capture`. (Lifted from agent-teams lib.rs.)
+/// SSOT: the role→model matrix's `Adjudicator` row (`roles::model_for`, governance P7); the
+/// `match` makes a dropped pin a COMPILE error, mirroring the app-crate consts.
 #[allow(dead_code)]
 const SYNTH_DEADLINE_SECS: u64 = 240;
 #[allow(dead_code)]
-const SYNTH_ADJUDICATOR_MODEL: &str = "claude-opus-4-8";
+const SYNTH_ADJUDICATOR_MODEL: &str = match roles::model_for(roles::ModelRole::Adjudicator, true) {
+    roles::ModelChoice::Pin(m) => m,
+    roles::ModelChoice::Default => panic!("the fan-in adjudicator is a pinned matrix row"),
+};
 #[allow(dead_code)]
-const SYNTH_ADJUDICATOR_EFFORT: &str = "xhigh";
+const SYNTH_ADJUDICATOR_EFFORT: &str = match roles::effort_for(roles::ModelRole::Adjudicator, true)
+{
+    Some(e) => e,
+    None => panic!("the fan-in adjudicator pins an effort tier"),
+};
 
 /// Parse a critic's JSON findings array → typed `Finding`s. Per-element tolerant (drops elements
 /// with an unknown severity / empty claim), fence/array tolerant, never panics. (Lifted verbatim.)

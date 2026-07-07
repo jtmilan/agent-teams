@@ -626,6 +626,263 @@ pub fn orchestrate_sections(run_dir: &str, id: &str) -> String {
     )
 }
 
+// ───────────────────── Role→model matrix (ADE governance P7) ─────────────────────
+//
+// ONE place that answers "which model/effort should this role run" (docs/ADE-PROMPT-GOVERNANCE.md
+// P7, slice 4). Model choices used to be pinned at call sites (`ORCH_MODEL` in TWO crates,
+// `SYNTH_ADJUDICATOR_MODEL`, `SYNTH_MODEL`) — changing a tier meant hunting string literals.
+// The matrix RECORDS today's reality (inert-by-construction: every cell is exactly what the
+// call sites shipped before it existed); call sites read it instead of owning literals.
+//
+// SCOPE — what the matrix is NOT:
+//   - It is the DEFAULT, never an override of the operator: every surface where the USER picks
+//     a model (per-pane picker, delegate model field, `ade --models` pins, MCP spawn spec)
+//     threads that choice verbatim; those paths map to [`ModelChoice::Default`] cells and the
+//     user's value rides through untouched.
+//   - It is CODE (versioned, unit-tested, overridable only by editing it) — no config file,
+//     no Settings UI, no runtime plumbing.
+//   - The review-FIX worker's model is chosen by the deterministic §3.7 diff-size sizer
+//     (`SizeTier::model_effort` in the app crate: Trivial→haiku/low, Standard→sonnet/medium,
+//     Hard→opus/xhigh) — a DIFF-SIZE-keyed choice a role×harness matrix cannot express;
+//     its cell is `Default` and the site keeps the sizer (recorded, not forced).
+//
+// HARNESS AXIS: every pin that exists today rides a HEADLESS CLAUDE invocation
+// (`run_claude_capture` / the claude coordinator worker) — no other harness has a pinned
+// model anywhere. So the harness axis collapses to `harness_is_claude` (the same axis
+// [`role_args`] already uses; no third `Harness` enum — two exist already and their
+// exhaustiveness gates are expensive). Non-claude cells are ALL `Default`: cursor/codex/
+// opencode/commandcode/cline take the user's model or their account default, bash has none.
+
+/// Which model a dispatch-machinery role runs: the harness's account default (or the
+/// operator's explicit pick — user choice always WINS over this matrix), or a
+/// code-versioned pin. Pins are 1P aliases; the headless paths resolve them against a
+/// Bedrock repo via `resolve_headless_model` AT the call site (cwd-dependent — not
+/// expressible in a pure matrix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelChoice {
+    /// The harness decides — today's behavior for every path without an explicit pin.
+    Default,
+    /// A code-versioned pin (the WHY lives on the matrix arm that returns it).
+    Pin(&'static str),
+}
+
+impl ModelChoice {
+    /// The pinned id, or `None` for [`ModelChoice::Default`] — the shape the call sites
+    /// thread into `run_claude_capture(…, model: Option<&str>, …)`. `const` so a site can
+    /// keep a compile-time `const MODEL: &str` (a dropped pin becomes a COMPILE error
+    /// there, on top of the matrix tests).
+    pub const fn pin(self) -> Option<&'static str> {
+        match self {
+            ModelChoice::Pin(m) => Some(m),
+            ModelChoice::Default => None,
+        }
+    }
+}
+
+/// The dispatch-machinery roles that consult the matrix. These are MACHINERY roles (who is
+/// being spawned/called by the pipeline), not [`AgentRole`] personas: a persona says how a
+/// pane behaves; a `ModelRole` says which model tier the machinery runs a call at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelRole {
+    /// The Bridge/flywheel orchestrate SPLIT — one fast headless call that maps goal text +
+    /// pane focus onto per-pane tasks.
+    SplitPlanner,
+    /// The Team Planner (`plan_team`) — role/wave assignment for a whole team.
+    TeamPlanner,
+    /// The fan-in synthesizer doubling as the conflict ADJUDICATOR (bridge + MCP socket
+    /// fan-ins, the adversary/decide escalation passes, critique + review).
+    Adjudicator,
+    /// The delegate-live flywheel fan-in (the run's PRD synthesizer).
+    DelegateSynthesizer,
+    /// A dispatched code-wave/delegate worker (any harness) — the user's model choice
+    /// (per-pane picker / delegate field / `--models` pin) rides through verbatim.
+    Worker,
+    /// A verify-wave pane — same user-choice contract as [`ModelRole::Worker`].
+    Verifier,
+    /// The delegate-live conflict-merge coordinator worker — inherits the RUN's model
+    /// (the user's delegate choice), never a matrix pin.
+    MergeCoordinator,
+    /// The delegate-live review-FIX worker — model comes from the deterministic §3.7
+    /// diff-size sizer at the site (see the module header), NOT from this matrix.
+    FixWorker,
+}
+
+impl ModelRole {
+    /// All machinery roles, for exhaustive tests/enumeration.
+    pub fn all() -> [ModelRole; 8] {
+        [
+            ModelRole::SplitPlanner,
+            ModelRole::TeamPlanner,
+            ModelRole::Adjudicator,
+            ModelRole::DelegateSynthesizer,
+            ModelRole::Worker,
+            ModelRole::Verifier,
+            ModelRole::MergeCoordinator,
+            ModelRole::FixWorker,
+        ]
+    }
+}
+
+/// The role→model matrix. PURE + `const` (a call site may bind a cell to a `const`, making
+/// a dropped pin a compile error there). Encodes ONLY the pins that existed before the
+/// matrix did — the landing is inert by construction.
+pub const fn model_for(role: ModelRole, harness_is_claude: bool) -> ModelChoice {
+    if !harness_is_claude {
+        // No non-claude pin exists anywhere today (and the pinned machinery calls are
+        // hardwired to the claude CLI): the harness default / user choice decides.
+        return ModelChoice::Default;
+    }
+    match role {
+        // WHY haiku (do NOT regress): the split ran on the account-default model (Opus) and
+        // TIMED OUT in live use — it reads the goal doc and generates slowly (~35s median,
+        // 95s p-max observed; haiku ~12s median), and a timed-out split dispatches NOTHING
+        // (the whole orchestrate fails). The split needs goal-text + pane-focus only, not
+        // deep reasoning. Tools stay ON at the call site (disabling them makes the weak
+        // model fixate on the doc and emit no JSON) — that half of the lesson lives with
+        // the caller, the model half lives here.
+        ModelRole::SplitPlanner => ModelChoice::Pin("claude-haiku-4-5"),
+        // WHY opus: planning/adjudication is the mandated highest-reasoning tier (standing
+        // convention, selected via SWE-bench Verified 88.6% / LiveCodeBench; operator
+        // intent 06-19 "PRD phase = Opus xhigh"). The fan-in is OUTPUT-bound and doubles
+        // as the conflict adjudicator — a weak model degrades the run's authoritative
+        // deliverable. DelegateSynthesizer is a SEPARATE row on purpose: it was
+        // cost-tuned haiku before 06-19 and may diverge again — divergence must be a
+        // one-arm matrix edit, not a new call-site literal.
+        ModelRole::TeamPlanner | ModelRole::Adjudicator | ModelRole::DelegateSynthesizer => {
+            ModelChoice::Pin("claude-opus-4-8")
+        }
+        // User choice / harness default / site-owned sizer — see the ModelRole docs.
+        ModelRole::Worker
+        | ModelRole::Verifier
+        | ModelRole::MergeCoordinator
+        | ModelRole::FixWorker => ModelChoice::Default,
+    }
+}
+
+/// The role→effort companion (the `--effort` half of "which model/effort"): `Some` only
+/// where a call site pinned an effort before the matrix existed. `xhigh` (not `max`) is
+/// deliberate: it is the ceiling that stays safely under the per-pass kill timeouts where
+/// `max` would risk overrunning them. The SplitPlanner pins NO effort (latency path);
+/// FixWorker effort is sizer-owned at the site (same story as its model).
+pub const fn effort_for(role: ModelRole, harness_is_claude: bool) -> Option<&'static str> {
+    if !harness_is_claude {
+        return None;
+    }
+    match role {
+        ModelRole::TeamPlanner | ModelRole::Adjudicator | ModelRole::DelegateSynthesizer => {
+            Some("xhigh")
+        }
+        ModelRole::SplitPlanner
+        | ModelRole::Worker
+        | ModelRole::Verifier
+        | ModelRole::MergeCoordinator
+        | ModelRole::FixWorker => None,
+    }
+}
+
+#[cfg(test)]
+mod model_matrix_tests {
+    use super::*;
+
+    #[test]
+    fn split_planner_haiku_pin_never_regresses() {
+        // THE TIMEOUT LESSON: the orchestrate split ran on the account-default model (Opus)
+        // and TIMED OUT live (~35s median / 95s p-max vs ~12s on haiku) — a timed-out split
+        // dispatches NOTHING and the whole orchestrate fails. If this assertion is failing,
+        // someone dropped or retargeted the split-planner pin: do NOT ship that without
+        // re-verifying split latency on the new target; "account default" is known-broken.
+        assert_eq!(
+            model_for(ModelRole::SplitPlanner, true),
+            ModelChoice::Pin("claude-haiku-4-5"),
+            "orchestrate split MUST stay pinned to a fast model — the account-default \
+             (Opus) split TIMED OUT in live use and a timed-out split dispatches nothing"
+        );
+        // The latency pin carries NO effort flag (effort spends wall-clock thinking).
+        assert_eq!(effort_for(ModelRole::SplitPlanner, true), None);
+    }
+
+    #[test]
+    fn every_cell_matches_the_pre_matrix_call_sites() {
+        // The full matrix, cell by cell — the inert-landing proof. Each expected value is
+        // spelled literally (never derived from the fns under test); a change to ANY cell
+        // is a deliberate, reviewed retiering.
+        use ModelChoice::{Default, Pin};
+        for role in ModelRole::all() {
+            let (want_model, want_effort) = match role {
+                ModelRole::SplitPlanner => (Pin("claude-haiku-4-5"), None),
+                ModelRole::TeamPlanner => (Pin("claude-opus-4-8"), Some("xhigh")),
+                ModelRole::Adjudicator => (Pin("claude-opus-4-8"), Some("xhigh")),
+                ModelRole::DelegateSynthesizer => (Pin("claude-opus-4-8"), Some("xhigh")),
+                ModelRole::Worker => (Default, None),
+                ModelRole::Verifier => (Default, None),
+                ModelRole::MergeCoordinator => (Default, None),
+                ModelRole::FixWorker => (Default, None),
+            };
+            assert_eq!(
+                model_for(role, true),
+                want_model,
+                "{role:?} claude model cell"
+            );
+            assert_eq!(
+                effort_for(role, true),
+                want_effort,
+                "{role:?} claude effort cell"
+            );
+        }
+    }
+
+    #[test]
+    fn non_claude_cells_are_all_default() {
+        // No non-claude pin exists today: cursor/codex/opencode/commandcode/cline run the
+        // user's pick or their account default; bash has no model at all.
+        for role in ModelRole::all() {
+            assert_eq!(
+                model_for(role, false),
+                ModelChoice::Default,
+                "{role:?} non-claude model cell must be Default"
+            );
+            assert_eq!(
+                effort_for(role, false),
+                None,
+                "{role:?} non-claude effort cell must be None"
+            );
+        }
+    }
+
+    #[test]
+    fn pin_projects_to_the_option_shape_the_call_sites_thread() {
+        // `.pin()` is what feeds `run_claude_capture(…, model: Option<&str>, …)`.
+        assert_eq!(
+            model_for(ModelRole::SplitPlanner, true).pin(),
+            Some("claude-haiku-4-5")
+        );
+        assert_eq!(model_for(ModelRole::Worker, true).pin(), None);
+        assert_eq!(ModelChoice::Default.pin(), None);
+        assert_eq!(ModelChoice::Pin("x").pin(), Some("x"));
+    }
+
+    #[test]
+    fn user_choice_roles_never_carry_a_pin() {
+        // The operator-facing contract: everywhere a USER picks a model (worker/verifier
+        // panes, the delegate run's merge coordinator) the matrix must stay out of the way
+        // — a Pin on these rows would silently override the operator.
+        for role in [
+            ModelRole::Worker,
+            ModelRole::Verifier,
+            ModelRole::MergeCoordinator,
+            ModelRole::FixWorker,
+        ] {
+            for is_claude in [true, false] {
+                assert_eq!(
+                    model_for(role, is_claude),
+                    ModelChoice::Default,
+                    "{role:?} must never pin — user choice / site-owned sizer wins"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod gate_tests {
     use super::*;

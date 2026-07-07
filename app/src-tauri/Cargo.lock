@@ -1399,6 +1399,7 @@ name = "flywheel"
 version = "0.1.0"
 dependencies = [
  "harness",
+ "roles",
  "serde",
  "serde_json",
 ]

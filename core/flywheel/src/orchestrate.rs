@@ -372,8 +372,16 @@ fn parse_dispatch(
 
 // ===================== constants =====================
 
-/// Fast model for the orchestrate split (split needs goal-text + pane-focus only).
-const ORCH_MODEL: &str = "claude-haiku-4-5";
+/// Fast model for the orchestrate split (split needs goal-text + pane-focus only). SSOT: the
+/// role→model matrix (`roles::model_for`, governance P7) — the haiku-timeout story lives on
+/// the matrix cell; the `match` makes a dropped pin a COMPILE error here, never a silent
+/// fall-back to the known-broken account default.
+const ORCH_MODEL: &str = match roles::model_for(roles::ModelRole::SplitPlanner, true) {
+    roles::ModelChoice::Pin(m) => m,
+    roles::ModelChoice::Default => panic!(
+        "the orchestrate split-planner must stay pinned — the account-default (Opus) split timed out live"
+    ),
+};
 /// Kill-timeout margin (generous ceiling for the slow-but-healthy Bedrock haiku path).
 const ORCH_DEADLINE_SECS: u64 = 300;
 /// Synthesis attempts within the single deadline budget (a lone transient hiccup retries).

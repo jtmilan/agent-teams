@@ -2830,7 +2830,16 @@ fn parse_dispatch(
 /// Fast model for the orchestrate split: the split needs goal-text + pane-focus only,
 /// not deep doc reading. Measured median ~12s (vs ~35s, p-max 95s on the default model);
 /// tools stay ON (disabling them makes the weak model fixate on the doc → no JSON).
-const ORCH_MODEL: &str = "claude-haiku-4-5";
+/// SSOT: the role→model matrix (`roles::model_for`, governance P7) — the haiku-timeout
+/// story lives on the matrix cell. The `match` is a COMPILE-TIME guard: if the matrix
+/// ever stops pinning the split-planner, this const fails to build rather than silently
+/// falling back to the known-broken account default.
+const ORCH_MODEL: &str = match roles::model_for(roles::ModelRole::SplitPlanner, true) {
+    roles::ModelChoice::Pin(m) => m,
+    roles::ModelChoice::Default => panic!(
+        "the orchestrate split-planner must stay pinned — the account-default (Opus) split timed out live"
+    ),
+};
 /// Kill-timeout margin (D43). With the 1P ORCH_MODEL the observed max is ~18s and 120s was pure
 /// safety — but on a BEDROCK repo the synthesizer maps to the repo's Bedrock haiku id
 /// ([`resolve_headless_model`]), which generates ~10× slower wall-time, and the prompt forces the
@@ -3064,6 +3073,19 @@ fn enforce_tests_first(panes: &[PaneCtx], mut assigns: Vec<PlanAssignment>) -> V
     assigns
 }
 
+/// Team Planner model/effort — the role→model matrix's `TeamPlanner` row (governance P7):
+/// Opus 4.8 @ xhigh, the mandated planning/adjudication tier. Same values the adjudicator
+/// runs at TODAY, but a separate matrix row so a future retier of one is not a silent
+/// retier of the other. Compile-time guards like `ORCH_MODEL`.
+const PLAN_MODEL: &str = match roles::model_for(roles::ModelRole::TeamPlanner, true) {
+    roles::ModelChoice::Pin(m) => m,
+    roles::ModelChoice::Default => panic!("the Team Planner is a pinned matrix row"),
+};
+const PLAN_EFFORT: &str = match roles::effort_for(roles::ModelRole::TeamPlanner, true) {
+    Some(e) => e,
+    None => panic!("the Team Planner pins an effort tier"),
+};
+
 /// Run the Team Planner: build the prompt → Opus 4.8 @ xhigh (the mandated planning/adjudication
 /// model) → parse → enforce tests-first. ONE call inside `PLAN_DEADLINE_SECS`.
 fn plan_team(
@@ -3077,13 +3099,7 @@ fn plan_team(
     let known: std::collections::HashSet<String> = panes.iter().map(|p| p.id.clone()).collect();
     let prompt = build_plan_prompt(goal, panes);
     let deadline = std::time::Duration::from_secs(PLAN_DEADLINE_SECS);
-    let raw = run_claude_capture(
-        &prompt,
-        deadline,
-        Some(SYNTH_ADJUDICATOR_MODEL),
-        repo,
-        Some(SYNTH_ADJUDICATOR_EFFORT),
-    )?;
+    let raw = run_claude_capture(&prompt, deadline, Some(PLAN_MODEL), repo, Some(PLAN_EFFORT))?;
     let assigns = parse_plan(&raw, &known)?;
     Ok(enforce_tests_first(panes, assigns))
 }
@@ -5035,16 +5051,24 @@ const SYNTH_DEADLINE_SECS: u64 = 240;
 /// adjudicate → self-adversary → final-pick each cross-pane conflict), so it is pinned to the
 /// mandated highest-reasoning model — Claude Opus 4.8 — rather than the account default, per the
 /// standing convention (selected via SWE-bench Verified 88.6% / LiveCodeBench). The user-facing
-/// fan-ins (bridge + MCP socket) use it; delegate keeps its own cost-tuned model.
-const SYNTH_ADJUDICATOR_MODEL: &str = "claude-opus-4-8";
+/// fan-ins (bridge + MCP socket) use it. SSOT: the role→model matrix's `Adjudicator` row
+/// (`roles::model_for`, governance P7); the `match` is the same compile-time guard as `ORCH_MODEL`.
+const SYNTH_ADJUDICATOR_MODEL: &str = match roles::model_for(roles::ModelRole::Adjudicator, true) {
+    roles::ModelChoice::Pin(m) => m,
+    roles::ModelChoice::Default => panic!("the fan-in adjudicator is a pinned matrix row"),
+};
 
 /// The fan-in/adjudicator also runs at EXTRA-HIGH reasoning effort. The user-facing intent
 /// "ultracode" maps here: the `claude` CLI exposes `--effort low|medium|high|xhigh|max` with NO
 /// `ultracode` value, and `xhigh` is the ceiling that stays safely under the per-pass kill timeout
 /// (`SYNTH_DEADLINE_SECS`) where `max` would risk overrunning it. Threaded ONLY to the Opus
 /// adjudicator calls (bridge + MCP fan-in + the two escalation passes); the latency-pinned Haiku
-/// paths (orchestrate split, delegate fan-in) pass `None`.
-const SYNTH_ADJUDICATOR_EFFORT: &str = "xhigh";
+/// split passes `None`. SSOT: the matrix's effort companion (`roles::effort_for`).
+const SYNTH_ADJUDICATOR_EFFORT: &str = match roles::effort_for(roles::ModelRole::Adjudicator, true)
+{
+    Some(e) => e,
+    None => panic!("the fan-in adjudicator pins an effort tier"),
+};
 
 /// Fan-in: read each pane's `<dir>/<pane>.md`, synthesize them (headless claude, same
 /// invocation discipline as `orchestrate`) into one final document, write `<dir>/final.md`,
@@ -11946,9 +11970,22 @@ struct DelegateResult {
 /// model — Claude Opus 4.8 at `--effort xhigh` (threaded in `run_synthesis_one_pass`) — matching the
 /// GUI Bridge fan-in. The once-per-run synthesis cost is higher than the prior haiku pin, but the
 /// flywheel's PRD is the run's authoritative deliverable; the orchestrate SPLIT stays on haiku for
-/// latency. Was `claude-haiku-4-5`.
+/// latency. Was `claude-haiku-4-5`. SSOT: the role→model matrix's `DelegateSynthesizer` row —
+/// deliberately its OWN row (it was cost-tuned differently before 06-19 and may diverge again).
 #[cfg(feature = "delegate-live")]
-const SYNTH_MODEL: &str = "claude-opus-4-8";
+const SYNTH_MODEL: &str = match roles::model_for(roles::ModelRole::DelegateSynthesizer, true) {
+    roles::ModelChoice::Pin(m) => m,
+    roles::ModelChoice::Default => panic!("the delegate fan-in synthesizer is a pinned matrix row"),
+};
+
+/// The delegate fan-in's effort tier — the `DelegateSynthesizer` row's effort companion
+/// (same `xhigh` as the adjudicator TODAY, but read from its own row for the same
+/// divergence-is-a-matrix-edit reason as `SYNTH_MODEL`).
+#[cfg(feature = "delegate-live")]
+const SYNTH_EFFORT: &str = match roles::effort_for(roles::ModelRole::DelegateSynthesizer, true) {
+    Some(e) => e,
+    None => panic!("the delegate fan-in synthesizer pins an effort tier"),
+};
 
 
 /// Run the headless synthesizer ONCE on `prompt` and extract the `.result` document from its JSON
@@ -11962,7 +11999,7 @@ fn run_synthesis_one_pass(prompt: &str) -> Result<(String, ClaudeUsage), String>
         std::time::Duration::from_secs(SYNTH_DEADLINE_SECS),
         Some(SYNTH_MODEL),
         None,
-        Some(SYNTH_ADJUDICATOR_EFFORT), // 06-19: flywheel fan-in is now Opus@xhigh (operator intent)
+        Some(SYNTH_EFFORT), // 06-19: flywheel fan-in is Opus@xhigh (its own matrix row)
     )?;
     let v: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("bad envelope: {e}"))?;
