@@ -8,8 +8,14 @@
 // breathing, sparse spawn-and-travel particles along the straight chords, and a
 // relaxation physics layout (repulsion r120 / springs rest200 / damping .92)
 // that settles to a calm equilibrium — the scene's "life" is pulse + waves +
-// particles, not positional drift. Only REAL links draw: the memory engine's
-// heuristic "suggested" edges are dropped entirely (no line, no spring).
+// particles, not positional drift. Hard links carry everything (flow, halo,
+// thunder); the memory engine's heuristic "suggested" edges draw as a FAINT,
+// thin, static overlay (suggSys — clearly tentative, no flow, never struck)
+// and contribute springs, exactly the original design. The whole cloud yaws
+// slowly about the view center ("planetary" presentation): the 2D sim gains a
+// stable per-node z (category shells + jitter), a pivot Group spins on the
+// GPU, and labels/hover consume the yaw-projected x (lightning-core yawX) so
+// DOM chips + hit-tests track the rotation exactly.
 //
 // Carrier is Three.js (vendored fat-line bundle), NOT canvas 2D — same visuals
 // via the SPEC §H mapping (gradients/shadowBlur → sprite shaders + soft
@@ -47,13 +53,18 @@
 // anchor (world × view); onHover(null) when the pointer leaves every node's hit
 // circle (or the canvas). Never fired per frame, never debounced.
 import * as THREE from "/vendor/three-lightning.mjs";
-import { categoryColor, electricColor, hexToRgb01, jagOffsets1D, rollBranch, strikeEnvelope, strikeOvershoot } from "./lightning-core.js";
+import { categoryColor, electricColor, hexToRgb01, jagOffsets1D, nodeZOffset, rollBranch, strikeEnvelope, strikeOvershoot, yawDepth, yawX } from "./lightning-core.js";
 import { createForceSim, stepForceSim, pinNode, releaseNode, settleForceSim } from "./force-core.js";
 
 // ---- reference constants (SPEC.md §A–§F; verbatim unless marked) -------------
 const PIXEL_RATIO_CAP = 2; // ours: retina is plenty; >2 just burns fill rate
 const CLEAR_COLOR = 0x08080f; // the reference field color
-const CAMERA_Z = 10;
+// Camera sits FAR back with a deep frustum: the planetary yaw swings world z
+// by ±(cloud radius + Z depth band) — hundreds of px — and the near/far planes
+// must never clip the turning cloud. Orthographic → the distance itself has
+// zero visual effect (no perspective), only the clip range matters.
+const CAMERA_Z = 2000;
+const CAMERA_FAR = 4000; // visible world z ∈ (CAMERA_Z−FAR, CAMERA_Z−0.1] = (−2000, 1999.9]
 
 // Connections: straight lines that carry FLOWING ELECTRIC CURRENT — a bright
 // Gaussian "packet" rides each wire from the FROM node to the TO node, looping,
@@ -145,10 +156,35 @@ const BRANCH_ROLL = Object.freeze({ tMin: 0.25, tMax: 0.75, angMin: 0.35, angMax
 const BOLT_ALPHA_BASE = 0.25;
 const BOLT_ALPHA_AMP = 0.1;
 const BOLT_ALPHA_SPEED = 3; // rad/s
-// Suggested edges are OURS (no reference sibling): same algorithm, half breath.
+// Suggested edges are OURS (no reference sibling): the deterministic suggest()
+// heuristic (shared tags + shared link targets + token overlap) drawn as a
+// FAINT, thin, breathing overlay — clearly tentative next to the hard links.
+// Fat lines can't dash, so faint + thin + static (no flow wave, never a
+// thunder target) is the differentiator. Slow half-breath via the tick.
 const SUGGESTED_OPACITY_BASE = 0.12;
 const SUGGESTED_OPACITY_AMP = 0.05;
 const SUGGESTED_WIDTH_PX = 1;
+
+// PLANETARY ROTATION — the whole memory cloud yaws slowly about the vertical
+// axis through the view center, "like planetary stuff in 3d" (operator). The
+// force sim stays strictly 2D; depth comes from a STABLE per-node z-offset
+// (category shells + jitter — see nodeZOffset in lightning-core.js) and the
+// yaw is a scene-graph Group rotation: buffers stay sim-space, the GPU turns
+// them (zero per-frame CPU beyond one rotation.y write + the label/hover
+// projection the node loop already pays for). Grid + atmosphere stay FIXED
+// as background. Rotation PAUSES while a node is being dragged (the pointer→
+// sim inverse stays stable) and under reduced motion (a small fixed tilt
+// keeps the 3D readable without any animation).
+const ROTATE_ON = true; // master switch for the ambient yaw
+const ROTATE_SECS_PER_REV = 75; // one full revolution — slow + ambient (taste ≈ 60–90)
+const REDUCED_MOTION_YAW = 0.35; // rad — the static tilt of the no-animation frame
+const Z_SPREAD = 220; // category shells span this world-px depth band. NOTE: the
+// directive suggested ~2.5 units, which under a PERSPECTIVE camera would read —
+// this renderer is ORTHOGRAPHIC (z shows ONLY via rotation parallax + depth
+// cues), so a visible cloud thickness needs world-px scale. Deviation noted.
+const Z_JITTER = 90; // per-node scatter inside its shell (never a coplanar sheet)
+const NODE_DEPTH_SIZE = 0.15; // sprite size swells/shrinks ±15% across near/far
+const NODE_DEPTH_DIM = 0.35; // far-side orbs dim to 65% (near side stays full)
 
 // FLOWING CURRENT — the base lines' own electricity. NOT a discrete travelling
 // dot (that read as a bead on the wire — operator "has a dot, want smooth"):
@@ -466,6 +502,7 @@ const NODE_VERT = `
   attribute vec3 aColor;
   attribute float aSel;
   attribute float aHot;
+  attribute float aDepth;
   uniform float uTime;
   uniform float uSize;
   uniform float uZoom;
@@ -474,6 +511,7 @@ const NODE_VERT = `
   varying float vSel;
   varying float vRing;
   varying float vHot;
+  varying float vDepth;
   void main() {
     float pulse = sin(uTime * 2.0 + aPhase) * 0.3 + 0.7;
     // Zoomed far out the pulse is sub-pixel shimmer — damp its amplitude.
@@ -483,9 +521,12 @@ const NODE_VERT = `
     vColor = aColor;
     vSel = aSel;
     vHot = aHot;
+    vDepth = aDepth;
     vRing = (radius + 3.0) / (radius * ${NODE_SPRITE_SCALE.toFixed(1)}); // r+3 ring in rr units
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = radius * 2.0 * ${NODE_SPRITE_SCALE.toFixed(1)} * uSize * uZoom;
+    // Planetary depth cue: near orbs swell slightly, far orbs shrink (aDepth
+    // is the CPU-normalized yaw depth, −1 far … +1 near — subtle, not a zoom).
+    gl_PointSize = radius * 2.0 * ${NODE_SPRITE_SCALE.toFixed(1)} * uSize * uZoom * (1.0 + aDepth * ${NODE_DEPTH_SIZE.toFixed(2)});
     gl_Position = projectionMatrix * mv;
   }
 `;
@@ -495,6 +536,7 @@ const NODE_FRAG = `
   varying float vSel;
   varying float vRing;
   varying float vHot;
+  varying float vDepth;
   void main() {
     vec2 pc = gl_PointCoord;
     float rr = length(pc - vec2(0.5)) * 2.0;    // 0 center → 1 sprite edge (= 2.5r)
@@ -539,7 +581,10 @@ const NODE_FRAG = `
     // Hover-dim: alpha tracks vDim fully; color keeps a hint of hue so dimmed
     // orbs fade gracefully instead of muddying to gray on the near-black field.
     float colDim = mix(vDim, 1.0, ${NODE_DIM_HUE_KEEP.toFixed(2)});
-    gl_FragColor = vec4(col * colDim, alpha * vDim);
+    // Planetary depth cue: FAR-side orbs (vDepth < 0) dim gently — the near
+    // side stays exactly as approved. Subtle: planetary, not a carousel.
+    float depthDim = 1.0 - max(0.0, -vDepth) * ${NODE_DEPTH_DIM.toFixed(2)};
+    gl_FragColor = vec4(col * colDim * depthDim, alpha * vDim * depthDim);
   }
 `;
 
@@ -608,11 +653,14 @@ function hash01(x) {
 // `segments` is the BEAD dial: every fat-line instance draws round caps at
 // both ends, so consecutive collinear instances overlap caps at each shared
 // joint — double coverage that NO blending mode hides (additive doubles it;
-// alpha-over still composites 1-(1-a)² > a). linkSys therefore passes 1 —
+// alpha-over still composites 1-(1-a)² > a). BOTH systems therefore pass 1 —
 // one A→B instance per edge, zero interior joints, zero beads (the wire-end
-// caps land under the opaque node orbs). suggSys keeps the legacy slab
-// (dormant — suggested edges are dropped at the callsite).
-function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, track, edgeColors, blending, segments) {
+// caps land under the opaque node orbs).
+//
+// `zArr` (optional Float32Array by node index): the planetary depth — each
+// endpoint takes its node's stable z-offset (lerped along multi-segment
+// chords) so wires stay ATTACHED to their orbs while the pivot group yaws.
+function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, track, edgeColors, blending, segments, zArr) {
   const count = aIdx.length;
   const floatsPerEdge = segments * 6;
   const positions = new Float32Array(count * floatsPerEdge);
@@ -659,10 +707,10 @@ function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, tr
     //    instDim attribute the flow patch reads — never black-out colors — so
     //    alpha-over is safe (and with segments=1 there are no joints to bead
     //    under ANY blending).
-    //  · suggSys → ADDITIVE: it still dims by scaling vertex colors toward
-    //    black (fillEdgeColors), and black is invisible ONLY under additive —
-    //    under alpha-over it paints dark ropes (the phantom-rope bug). Dormant
-    //    today (suggested edges are dropped) but the contract must hold in code.
+    //  · suggSys → ADDITIVE: it dims by scaling vertex colors toward black
+    //    (fillEdgeColors — hover isolation on the LIVE suggested overlay), and
+    //    black is invisible ONLY under additive — under alpha-over it paints
+    //    dark ropes (the phantom-rope bug).
     blending,
     depthWrite: false,
     depthTest: false,
@@ -677,8 +725,8 @@ function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, tr
   mesh.visible = count > 0;
 
   // Per-frame rebuild from LIVE endpoints: `segments` collinear pairs along
-  // the straight chord (segments=1 → exactly the A→B chord). Zero per-frame
-  // allocation.
+  // the straight chord (segments=1 → exactly the A→B chord), z lerped between
+  // the endpoints' planetary depths. Zero per-frame allocation.
   const step = () => {
     if (count === 0) return;
     for (let i = 0; i < count; i++) {
@@ -686,18 +734,22 @@ function buildArcSystem(aIdx, bIdx, nodesRef, widthPx, opacity, viewW, viewH, tr
       const B = nodesRef[bIdx[i]];
       const live = slots[i];
       if (!A || !B) { live.fill(0); continue; }
+      const zA = zArr ? zArr[aIdx[i]] : 0;
+      const zB = zArr ? zArr[bIdx[i]] : 0;
       const dx = B.x - A.x;
       const dy = B.y - A.y;
       let w = 0;
       let px = A.x;
       let py = A.y;
+      let pz = zA;
       for (let j = 1; j <= segments; j++) {
         const tj = j / segments;
         const sx = A.x + dx * tj;
         const sy = A.y + dy * tj;
-        live[w++] = px; live[w++] = py; live[w++] = 0;
-        live[w++] = sx; live[w++] = sy; live[w++] = 0;
-        px = sx; py = sy;
+        const sz = zA + (zB - zA) * tj;
+        live[w++] = px; live[w++] = py; live[w++] = pz;
+        live[w++] = sx; live[w++] = sy; live[w++] = sz;
+        px = sx; py = sy; pz = sz;
       }
     }
     instanceBuffer.needsUpdate = true;
@@ -776,7 +828,7 @@ export function createLightningGraph({ container, layout, width, height, onHover
 
     // Ortho camera mapped so world coords == layout pixel coords, y-down: top=0,
     // bottom=height keeps y growing downward exactly like the SVG view.
-    const camera = new THREE.OrthographicCamera(0, viewW, 0, viewH, 0.1, 1000);
+    const camera = new THREE.OrthographicCamera(0, viewW, 0, viewH, 0.1, CAMERA_FAR);
     camera.position.z = CAMERA_Z;
 
     const scene = new THREE.Scene();
@@ -830,6 +882,29 @@ export function createLightningGraph({ container, layout, width, height, onHover
     atmoMesh.renderOrder = -2; // under the grid (-1)
     scene.add(atmoMesh);
 
+    // ---- planetary rotation rig ----------------------------------------------
+    // The WHOLE memory cloud (nodes, every line system, sel overlay, strikes,
+    // particles) rides one pivot: rotPivot sits at the view center and yaws;
+    // rotInner recenters the children's absolute sim coordinates onto that
+    // pivot. Buffers stay sim-space — the GPU applies the turn (fat-line
+    // widths are computed in screen space AFTER modelView, and the flow
+    // shader's vT is parametric along the instance, so both are rotation-
+    // independent). Grid + atmosphere stay OUTSIDE as fixed background.
+    // rotTheta advances in tick (PAUSED while a node is dragged, so the
+    // pointer→sim inverse is stable); rotCos/rotSin are the per-frame
+    // projection pair syncNodesAndLabels feeds to yawX/yawDepth for labels,
+    // hit-tests, anchors, and the aDepth cue.
+    const rotPivot = new THREE.Group();
+    rotPivot.position.set(viewW / 2, viewH / 2, 0);
+    const rotInner = new THREE.Group();
+    rotInner.position.set(-viewW / 2, -viewH / 2, 0);
+    rotPivot.add(rotInner);
+    scene.add(rotPivot);
+    const rotCx = viewW / 2; // the yaw axis (world x of the pivot)
+    let rotTheta = 0;
+    let rotCos = 1;
+    let rotSin = 0;
+
     // Per-node category color (hex) — orbs AND each bolt's tint (FROM node).
     const nodeColors = nodes.map((n) => categoryColor(n));
 
@@ -842,12 +917,16 @@ export function createLightningGraph({ container, layout, width, height, onHover
       }
       return -1;
     };
-    // ONLY real links draw (operator request): the memory engine also emits
-    // heuristic "suggested" edges (shared-tag similarity, kind:"suggested") —
-    // those looked like connections between notes that are NOT linked. They are
-    // dropped entirely: no line, no spring, no adjacency.
+    // Hard links vs the suggest() heuristic (operator re-enabled 2026-07-07):
+    // suggested edges now DRAW — as the faint thin suggSys overlay, clearly
+    // tentative next to the solid flowing links — and contribute springs +
+    // hover adjacency, exactly the original design. They never carry flow and
+    // are never thunder targets (strikes sample linkSys only). The `suggested`
+    // flag arrives on the laid edges from graph-core's layoutGraph (kind
+    // "suggested" from the memory_graph payload) — the renderer just stopped
+    // hiding it.
     const linkEdges = allEdges.filter((e) => !e.suggested);
-    const suggEdges = [];
+    const suggEdges = allEdges.filter((e) => e.suggested);
     const resolveIdx = (edges) => {
       const a = new Int32Array(edges.length);
       const b = new Int32Array(edges.length);
@@ -876,8 +955,16 @@ export function createLightningGraph({ container, layout, width, height, onHover
     const groups = nodes.map((n) => catIndex.get(((n.category || "").trim().toLowerCase()) || "~none"));
     const sim = createForceSim(nodes, simA, simB, { width: viewW, height: viewH, seedPositions, groups });
 
-    const linkSys = buildArcSystem(linkA, linkB, nodes, LINK_WIDTH_PX, BOLT_ALPHA_BASE, viewW, viewH, track, edgeSourceColors(linkA), THREE.NormalBlending, 1);
-    const suggSys = buildArcSystem(suggA, suggB, nodes, SUGGESTED_WIDTH_PX, SUGGESTED_OPACITY_BASE, viewW, viewH, track, edgeSourceColors(suggA), THREE.AdditiveBlending, BOLT_SEGMENTS);
+    // Stable per-node planetary depth: category shells + jitter (pure math in
+    // lightning-core). Written ONCE — the sim never touches z; every line
+    // writer and the node buffer read it so the cloud turns as one rigid body.
+    const zOff = new Float32Array(nodes.length);
+    for (let i = 0; i < nodes.length; i++) {
+      zOff[i] = nodeZOffset(groups[i], catKeys.length, hash01(i * 3.77 + 9.1), Z_SPREAD, Z_JITTER);
+    }
+
+    const linkSys = buildArcSystem(linkA, linkB, nodes, LINK_WIDTH_PX, BOLT_ALPHA_BASE, viewW, viewH, track, edgeSourceColors(linkA), THREE.NormalBlending, 1, zOff);
+    const suggSys = buildArcSystem(suggA, suggB, nodes, SUGGESTED_WIDTH_PX, SUGGESTED_OPACITY_BASE, viewW, viewH, track, edgeSourceColors(suggA), THREE.AdditiveBlending, 1, zOff);
 
     // ---- GPU flowing current + hover dim on the base wires --------------------
     // Shared uniform OBJECTS wired into both patched materials: flowTime.value
@@ -1219,18 +1306,25 @@ export function createLightningGraph({ container, layout, width, height, onHover
         const ny = ux;
         const S = Math.min(len * STRIKE_JAG_RATIO, STRIKE_JAG_MAX_PX);
         const offBase = st.slot * BOLT_STATIONS; // direct indexing — no per-frame subarray views
+        // Planetary depth: the bolt's stations lerp z between its endpoints'
+        // shells (jag offsets stay in the sim plane), so strikes cling to
+        // their wire while the cloud yaws.
+        const zA = zOff[linkA[st.edge]];
+        const zB = zOff[linkB[st.edge]];
         let w = base;
         let px = A.x;
         let py = A.y;
+        let pz = zA;
         for (let j = 1; j <= BOLT_SEGMENTS; j++) {
           const tj = j / BOLT_SEGMENTS;
           const o = strikeOff[offBase + j] * S;
           const sx = A.x + dx * tj + nx * o;
           const sy = A.y + dy * tj + ny * o;
-          strikePositions[w] = px; strikePositions[w + 1] = py; strikePositions[w + 2] = 0;
-          strikePositions[w + 3] = sx; strikePositions[w + 4] = sy; strikePositions[w + 5] = 0;
+          const sz = zA + (zB - zA) * tj;
+          strikePositions[w] = px; strikePositions[w + 1] = py; strikePositions[w + 2] = pz;
+          strikePositions[w + 3] = sx; strikePositions[w + 4] = sy; strikePositions[w + 5] = sz;
           w += 6;
-          px = sx; py = sy;
+          px = sx; py = sy; pz = sz;
         }
         // ELECTRIC colors — the fixed ramp, uniform along the bolt (uniform
         // per-station brightness = the bolt reads as ONE arc, never beads):
@@ -1275,6 +1369,7 @@ export function createLightningGraph({ container, layout, width, height, onHover
           const o0 = strikeOff[offBase + js] * S;
           const bx0 = A.x + dx * (js / BOLT_SEGMENTS) + nx * o0;
           const by0 = A.y + dy * (js / BOLT_SEGMENTS) + ny * o0;
+          const bz0 = zA + (zB - zA) * (js / BOLT_SEGMENTS); // fork lives flat at its bud's depth
           const ca = Math.cos(bang);
           const sa = Math.sin(bang);
           const bux = ux * ca - uy * sa; // chord direction rotated by the fork angle
@@ -1293,8 +1388,8 @@ export function createLightningGraph({ container, layout, width, height, onHover
             const bo = branchOff[boffBase + j] * Sb;
             const sx = bx0 + bdx * tj + bnx * bo;
             const sy = by0 + bdy * tj + bny * bo;
-            branchPositions[bw] = bpx; branchPositions[bw + 1] = bpy; branchPositions[bw + 2] = 0;
-            branchPositions[bw + 3] = sx; branchPositions[bw + 4] = sy; branchPositions[bw + 5] = 0;
+            branchPositions[bw] = bpx; branchPositions[bw + 1] = bpy; branchPositions[bw + 2] = bz0;
+            branchPositions[bw + 3] = sx; branchPositions[bw + 4] = sy; branchPositions[bw + 5] = bz0;
             bw += 6;
             bpx = sx; bpy = sy;
           }
@@ -1397,27 +1492,30 @@ export function createLightningGraph({ container, layout, width, height, onHover
       partAlphaAttr.needsUpdate = true;
     };
 
+    // Every content mesh rides the planetary pivot (rotInner) — the grid +
+    // atmosphere stay scene-level fixed background. renderOrder is global in
+    // three (independent of parenting), so the stack order is unchanged.
     suggSys.mesh.renderOrder = 0;
     haloMesh.renderOrder = 1;
     linkSys.mesh.renderOrder = 2;
     selMesh.renderOrder = 3;
     partMesh.renderOrder = 4;
-    scene.add(suggSys.mesh);
-    scene.add(haloMesh);
-    scene.add(linkSys.mesh);
-    scene.add(selMesh);
+    rotInner.add(suggSys.mesh);
+    rotInner.add(haloMesh);
+    rotInner.add(linkSys.mesh);
+    rotInner.add(selMesh);
     // Strike stack (max/additive → order-independent color; kept explicit for
     // clarity): widest violet aura at the bottom, hot glow over it, forks,
     // then the white-hot core on top.
     strikeAuraMesh.renderOrder = 3.25;
-    scene.add(strikeAuraMesh);
+    rotInner.add(strikeAuraMesh);
     strikeGlowMesh.renderOrder = 3.3;
-    scene.add(strikeGlowMesh);
+    rotInner.add(strikeGlowMesh);
     branchMesh.renderOrder = 3.4;
-    scene.add(branchMesh);
+    rotInner.add(branchMesh);
     strikeMesh.renderOrder = 3.5; // above the selected bolts, under particles
-    scene.add(strikeMesh);
-    scene.add(partMesh);
+    rotInner.add(strikeMesh);
+    rotInner.add(partMesh);
 
     // Nodes: ONE THREE.Points — layered gradient orbs per the reference (halo,
     // offset-center body, selection ring), per-vertex color/phase/dim/selection.
@@ -1428,11 +1526,12 @@ export function createLightningGraph({ container, layout, width, height, onHover
     const nodeColorAttrArr = new Float32Array(nodeCount * 3);
     const nodeSel = new Float32Array(nodeCount); // 0/1 selection flag
     const nodeHot = new Float32Array(nodeCount); // 0/1 hovered flag (hotter core + bigger bloom)
+    const nodeDepth = new Float32Array(nodeCount); // −1 far … +1 near (yaw depth cue, per frame)
     for (let i = 0; i < nodeCount; i++) {
       const nd = nodes[i];
       nodePos[i * 3] = nd.x;
       nodePos[i * 3 + 1] = nd.y;
-      nodePos[i * 3 + 2] = 0;
+      nodePos[i * 3 + 2] = zOff[i]; // planetary depth — static; the sim owns only x/y
       nodePhase[i] = hash01(i * 12.9898 + 4.1414) * Math.PI * 2;
       const [r, g, b] = hexToRgb01(nodeColors[i]);
       nodeColorAttrArr[i * 3] = r;
@@ -1451,6 +1550,8 @@ export function createLightningGraph({ container, layout, width, height, onHover
     nodeGeometry.setAttribute("aSel", nodeSelAttr);
     const nodeHotAttr = new THREE.BufferAttribute(nodeHot, 1);
     nodeGeometry.setAttribute("aHot", nodeHotAttr);
+    const nodeDepthAttr = new THREE.BufferAttribute(nodeDepth, 1);
+    nodeGeometry.setAttribute("aDepth", nodeDepthAttr);
     const nodeMaterial = new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: 0 }, // SECONDS
@@ -1469,7 +1570,7 @@ export function createLightningGraph({ container, layout, width, height, onHover
     nodePoints.frustumCulled = false;
     nodePoints.renderOrder = 5;
     nodePoints.visible = nodeCount > 0;
-    scene.add(nodePoints);
+    rotInner.add(nodePoints); // orbs ride the planetary pivot with the lines
 
     // Labels: DOM, not WebGL — chips styled in styles.css (.lightning-label);
     // per-node left/top stay inline because they're data, not style.
@@ -1490,15 +1591,29 @@ export function createLightningGraph({ container, layout, width, height, onHover
     container.appendChild(labelLayer); // … labels above it
 
     // Per-frame position sync: the sim mutated node.x/y — mirror into the GPU
-    // point buffer and the DOM label layer. Tens of nodes → cheap on both paths.
+    // point buffer (sim-space; the pivot group rotates it) and project through
+    // the CURRENT yaw for everything DOM/CPU-side: label chips, the projX
+    // array hit-testing + hover anchors read, and the aDepth cue (yaw depth
+    // normalized to −1..1 by the cloud radius). yawX/yawDepth are the same
+    // pure functions the tests pin — CPU projection and GPU rotation can
+    // never disagree. Tens of nodes → cheap; zero allocation.
+    const projX = new Float32Array(nodeCount); // yaw-projected world-x per node
+    for (let i = 0; i < nodeCount; i++) projX[i] = nodes[i].x; // θ=0 identity — valid before the first frame
+    const depthInv = 1 / (Math.max(viewW, viewH) * 0.5 + (Z_SPREAD + Z_JITTER) * 0.5);
     const syncNodesAndLabels = () => {
       for (let i = 0; i < nodeCount; i++) {
-        nodePos[i * 3] = nodes[i].x;
+        const x = nodes[i].x;
+        const px = yawX(x, rotCx, zOff[i], rotCos, rotSin);
+        projX[i] = px;
+        const d = yawDepth(x, rotCx, zOff[i], rotCos, rotSin) * depthInv;
+        nodeDepth[i] = d < -1 ? -1 : d > 1 ? 1 : d;
+        nodePos[i * 3] = x;
         nodePos[i * 3 + 1] = nodes[i].y;
-        labelEls[i].style.left = nodes[i].x + "px";
-        labelEls[i].style.top = nodes[i].y + "px";
+        labelEls[i].style.left = px + "px";
+        labelEls[i].style.top = nodes[i].y + "px"; // yaw never moves y
       }
       nodePosAttr.needsUpdate = true;
+      nodeDepthAttr.needsUpdate = true;
     };
 
     // ---- view (zoom + pan) ---------------------------------------------------
@@ -1604,9 +1719,9 @@ export function createLightningGraph({ container, layout, width, height, onHover
       if (typeof onHover === "function") {
         try {
           if (idx < 0) onHover(null);
-          // Anchor in SCREEN px (world × view) — the hover card positions itself
-          // in #graph-body pixels and must land beside the orb at any zoom/pan.
-          else onHover(nodes[idx], { x: nodes[idx].x * zoom + panX, y: nodes[idx].y * zoom + panY });
+          // Anchor in SCREEN px (yaw-projected world × view) — the hover card
+          // must land beside the orb at any zoom/pan AND any rotation angle.
+          else onHover(nodes[idx], { x: projX[idx] * zoom + panX, y: nodes[idx].y * zoom + panY });
         } catch (_) {} // a broken callback must never take down the render loop
       }
     };
@@ -1621,15 +1736,17 @@ export function createLightningGraph({ container, layout, width, height, onHover
       return [(sx - panX) / zoom, (sy - panY) / zoom];
     };
 
-    // Hit-test in WORLD space: reference uses a fixed 30px circle; we add a
-    // zoom-corrected pad so the finger target stays sane zoomed out. Nearest wins.
+    // Hit-test in WORLD space against the YAW-PROJECTED node positions (projX
+    // — what the eye actually sees under rotation; y is yaw-invariant):
+    // reference uses a fixed 30px circle; we add a zoom-corrected pad so the
+    // finger target stays sane zoomed out. Nearest wins.
     const nodeAtClient = (ev) => {
       const [wx, wy] = toWorld(ev);
       const hitR = Math.max(30, NODE_R_BASE + NODE_R_SEL_BONUS + NODE_PULSE_PX) + HOVER_HIT_PAD_PX / zoom;
       let best = -1;
       let bestD = Infinity;
       for (let i = 0; i < nodeCount; i++) {
-        const d = Math.hypot(nodes[i].x - wx, nodes[i].y - wy);
+        const d = Math.hypot(projX[i] - wx, nodes[i].y - wy);
         if (d <= hitR && d < bestD) {
           bestD = d;
           best = i;
@@ -1676,7 +1793,14 @@ export function createLightningGraph({ container, layout, width, height, onHover
         }
         if (dragMoved) {
           const [wx, wy] = toWorld(ev);
-          pinNode(sim, dragIdx, wx, wy);
+          // Yaw-INVERSE the pointer's world-x into sim space at the node's own
+          // depth (rotation PAUSES during a drag, so θ is stable). Near edge-on
+          // (|cosθ| small) the x equation is ill-conditioned — hold the node's
+          // current sim-x and track y only; y is yaw-invariant, always exact.
+          const sx = Math.abs(rotCos) < 0.15
+            ? nodes[dragIdx].x
+            : rotCx + (wx - rotCx - zOff[dragIdx] * rotSin) / rotCos;
+          pinNode(sim, dragIdx, sx, wy);
         }
         return; // hover state stays parked on the dragged node
       }
@@ -1767,8 +1891,8 @@ export function createLightningGraph({ container, layout, width, height, onHover
           selColors.fill(0, w, w + 6);
           continue;
         }
-        selPositions[w] = A.x; selPositions[w + 1] = A.y; selPositions[w + 2] = 0;
-        selPositions[w + 3] = B.x; selPositions[w + 4] = B.y; selPositions[w + 5] = 0;
+        selPositions[w] = A.x; selPositions[w + 1] = A.y; selPositions[w + 2] = zOff[linkA[e]];
+        selPositions[w + 3] = B.x; selPositions[w + 4] = B.y; selPositions[w + 5] = zOff[linkB[e]];
         const bc = linkSys.baseColorSlots[e];
         selColors[w] = bc[0]; selColors[w + 1] = bc[1]; selColors[w + 2] = bc[2];
         selColors[w + 3] = bc[0]; selColors[w + 4] = bc[1]; selColors[w + 5] = bc[2];
@@ -1785,12 +1909,15 @@ export function createLightningGraph({ container, layout, width, height, onHover
       }
     };
     // Double-click on EMPTY canvas → "plant a thought here" (create flow).
-    // WORLD coords — that's the sim/persistence space the integration works in.
+    // SIM coords — that's the persistence space the integration works in, so
+    // the pointer's world-x is yaw-inverted at the z=0 plane (new thoughts are
+    // born on the cloud's mid-plane; same edge-on guard as node drag).
     const onDblClick = (ev) => {
       if (nodeAtClient(ev) >= 0) return;
       if (typeof onCreateAt !== "function") return;
       const [wx, wy] = toWorld(ev);
-      try { onCreateAt({ x: wx, y: wy }); } catch (_) {}
+      const sx = Math.abs(rotCos) < 0.15 ? wx : rotCx + (wx - rotCx) / rotCos;
+      try { onCreateAt({ x: sx, y: wy }); } catch (_) {}
     };
     canvas.addEventListener("pointerdown", onPointerDown);
     canvas.addEventListener("pointermove", onPointerMove);
@@ -1808,6 +1935,17 @@ export function createLightningGraph({ container, layout, width, height, onHover
       const dt = lastT < 0 ? 50 / 3 : t - lastT;
       lastT = t;
       const ts = t / 1000; // seconds — the reference's time unit
+      // Planetary yaw: accumulate (not derive from ts) so pausing during a
+      // node drag resumes seamlessly. One rotation write + one cos/sin pair
+      // per frame — the GPU turns the buffers; syncNodesAndLabels projects
+      // the DOM/CPU side with the same pair.
+      if (ROTATE_ON && dragIdx < 0) {
+        rotTheta += (dt / 1000) * (Math.PI * 2 / ROTATE_SECS_PER_REV);
+        if (rotTheta > Math.PI * 2) rotTheta -= Math.PI * 2;
+        rotCos = Math.cos(rotTheta);
+        rotSin = Math.sin(rotTheta);
+        rotPivot.rotation.y = rotTheta;
+      }
       stepForceSim(sim, t, dt);
       syncNodesAndLabels();
 
@@ -1837,6 +1975,16 @@ export function createLightningGraph({ container, layout, width, height, onHover
 
     let disposed = false;
     if (reducedMotion) {
+      // NO rotation — but a small FIXED yaw tilt so the depth still reads in
+      // the static frame (gated on ROTATE_ON: switching rotation off means a
+      // flat classic view everywhere). Set BEFORE the sync so labels/hover/
+      // aDepth project through the same angle the GPU renders.
+      if (ROTATE_ON) {
+        rotTheta = REDUCED_MOTION_YAW;
+        rotCos = Math.cos(rotTheta);
+        rotSin = Math.sin(rotTheta);
+        rotPivot.rotation.y = rotTheta;
+      }
       settleForceSim(sim, 240);
       syncNodesAndLabels();
       linkSys.step();

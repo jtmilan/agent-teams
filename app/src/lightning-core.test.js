@@ -19,6 +19,9 @@ import {
   electricColor,
   ELECTRIC_STOPS,
   rollBranch,
+  yawX,
+  yawDepth,
+  nodeZOffset,
 } from "./lightning-core.js";
 
 // Cycling deterministic rng stub: walks `values` forever. Values must be [0,1).
@@ -282,6 +285,62 @@ describe("strikeEnvelope (cinematic cubic ease-out strike fade)", () => {
   it("supports ends past 1 (the aura outliving the normalized core lifetime)", () => {
     expect(strikeEnvelope(1.05, 0.1, 1.15)).toBeGreaterThan(0);
     expect(strikeEnvelope(1.15, 0.1, 1.15)).toBe(0);
+  });
+});
+
+describe("yawX / yawDepth (planetary yaw projection under ortho)", () => {
+  it("zero yaw is the identity: x projects to x, depth = the node's own z", () => {
+    expect(yawX(340, 400, 120, 1, 0)).toBe(340);
+    expect(yawDepth(340, 400, 120, 1, 0)).toBe(120);
+  });
+
+  it("quarter turn swaps the axes: z becomes lateral offset, −dx becomes depth", () => {
+    expect(yawX(340, 400, 120, 0, 1)).toBe(400 + 120); // cx + z
+    expect(yawDepth(340, 400, 120, 0, 1)).toBe(60); // −(340−400)
+  });
+
+  it("is a rigid rotation: dx² + z² is preserved for any yaw", () => {
+    const x = 512, cx = 400, z = -75;
+    const r2 = (x - cx) ** 2 + z ** 2;
+    for (const th of [0.3, 1.2, 2.5, 4.0]) {
+      const c = Math.cos(th);
+      const s = Math.sin(th);
+      const px = yawX(x, cx, z, c, s) - cx;
+      const pd = yawDepth(x, cx, z, c, s);
+      expect(px * px + pd * pd).toBeCloseTo(r2, 9);
+    }
+  });
+
+  it("the pivot axis is fixed: a node at (cx, z=0) never moves", () => {
+    for (const th of [0, 0.7, 2.1]) {
+      const c = Math.cos(th);
+      const s = Math.sin(th);
+      expect(yawX(400, 400, 0, c, s)).toBe(400);
+      expect(yawDepth(400, 400, 0, c, s)).toBeCloseTo(0, 12); // −0·sin → negative zero; toBe would trip on Object.is
+    }
+  });
+});
+
+describe("nodeZOffset (category shells + per-node jitter)", () => {
+  it("a single category centers the shell — depth is jitter-only", () => {
+    expect(nodeZOffset(0, 1, 0.5, 220, 90)).toBe(0);
+    expect(nodeZOffset(0, 1, 1, 220, 90)).toBeCloseTo(45, 12); // +jitterAmp/2
+    expect(nodeZOffset(0, 0, 0, 220, 90)).toBeCloseTo(-45, 12); // −jitterAmp/2
+  });
+
+  it("shells span ±spread/2 symmetrically across the category range", () => {
+    expect(nodeZOffset(0, 3, 0.5, 200, 0)).toBeCloseTo(-100, 12);
+    expect(nodeZOffset(1, 3, 0.5, 200, 0)).toBeCloseTo(0, 12);
+    expect(nodeZOffset(2, 3, 0.5, 200, 0)).toBeCloseTo(100, 12);
+  });
+
+  it("total depth is bounded by ±(spread + jitterAmp)/2", () => {
+    const bound = (220 + 90) / 2;
+    for (const g of [0, 1, 2, 3]) {
+      for (const j of [0, 0.5, 0.999]) {
+        expect(Math.abs(nodeZOffset(g, 4, j, 220, 90))).toBeLessThanOrEqual(bound);
+      }
+    }
   });
 });
 

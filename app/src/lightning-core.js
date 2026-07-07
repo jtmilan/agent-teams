@@ -155,6 +155,34 @@ export function strikeOvershoot(k, events, span, boost) {
   return 1 + boost * best;
 }
 
+// ── Planetary yaw: projection + depth (ORTHOGRAPHIC camera) ──────────────────
+// The Second Brain cloud rotates slowly about the VERTICAL axis through the
+// view center (x = cx). The force sim stays 2D; each node carries a stable
+// z-offset. Under the renderer's orthographic camera a yaw θ affects ONLY the
+// projected x and the depth — y never moves:
+//   projected x:  cx + dx·cosθ + z·sinθ        (yawX)
+//   depth:        −dx·sinθ + z·cosθ            (yawDepth; + = toward camera)
+// These two are the SINGLE source of truth for everything CPU-side that must
+// agree with the GPU's group rotation: DOM label chips, hover hit-testing,
+// hover-card anchors, and the depth-cue attribute. Pure scalars — zero
+// allocation on the per-frame path.
+export function yawX(x, cx, z, cos, sin) {
+  return cx + (x - cx) * cos + z * sin;
+}
+export function yawDepth(x, cx, z, cos, sin) {
+  return -(x - cx) * sin + z * cos;
+}
+
+// Stable per-node z-offset: category SHELLS (each category group sits at its
+// own depth band — the "orbital shells" of the planetary read; x/y clustering
+// already groups them laterally) plus a per-node jitter inside the shell so a
+// category never reads as a coplanar sheet. groupCount ≤ 1 centers the shell.
+// jitter01 is a stable [0,1) hash — same input, same depth, forever.
+export function nodeZOffset(group, groupCount, jitter01, spread, jitterAmp) {
+  const shell = groupCount > 1 ? group / (groupCount - 1) - 0.5 : 0;
+  return shell * spread + (jitter01 - 0.5) * jitterAmp;
+}
+
 // ── Branch (fork) parameter rolling ──────────────────────────────────────────
 // Roll one fork of a strike into out[base..base+2] as [tStation, angle, lenFrac]:
 //   tStation — parametric station on the parent bolt the fork buds from,
