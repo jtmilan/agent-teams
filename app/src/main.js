@@ -28,6 +28,7 @@ import { trustedAddDecision, renderTrustedReposList } from "./settings-core.js";
 import { stateBlindBadge } from "./state-blind-core.js";
 import { dgRunTs, dgRelTime, dgDurationMs, dgFmtDur, dgVerdictUx, dgReviewData, dgIngestLine } from "./delegation-log-core.js";
 import { TILE_GAP, MIN_V, MIN_H, layoutRects, collectSplits, seamOf } from "./layout-geometry.js";
+import { externalSpawnCap, expandExternalPanes } from "./external-spawn-core.js";
 
 function tauriInvoke() {
   const t = window.__TAURI__;
@@ -8500,15 +8501,16 @@ function resolveExternalTarget(target) {
   return byTag.length === 1 ? byTag[0] : null;
 }
 
-// Max panes an EXTERNAL caller may grow a single workspace to (via add_pane) + the
-// per-create clamp. The brain is the binary (prompt-injection class); cap unbounded growth
-// that the in-app human path doesn't need to fear. Keep in sync with core EXTERNAL_SPAWN_MAX_PANES.
-const EXTERNAL_SPAWN_MAX_PANES_FE = 8;
-const EXTERNAL_WS_PANE_CEILING = 8;
+// External-caller pane clamp (per-create expansion + the add_pane ceiling). The cap now
+// arrives CONFIG-RESOLVED on the event payload (`p.cap`, additive — Rust resolves the
+// operator's external_spawn_max_panes; fallback 8 for older backends, hard FE ceiling 16,
+// enforced in external-spawn-core.js). Still enforced FE-side because the brain is a
+// prompt-injection-class caller; cap unbounded growth the in-app human path doesn't fear.
 
 if (tauriEvent && tauriEvent.listen) {
   tauriEvent.listen("external-spawn", async (e) => {
     const p = (e && e.payload) || {};
+    const cap = externalSpawnCap(p);
     try {
       if (p.op === "create_workspace") {
         const repo = String(p.repo || "").trim();
@@ -8518,15 +8520,7 @@ if (tauriEvent && tauriEvent.listen) {
         const groups = (Array.isArray(p.panes) && p.panes.length)
           ? p.panes
           : [{ harness: p.harness || "claude", role: p.role, model: p.model, count: p.count || 1 }];
-        const harnesses = [], roles = [], models = [];
-        for (const g of groups) {
-          const n = Math.max(1, Number(g.count) || 1);
-          for (let i = 0; i < n && harnesses.length < EXTERNAL_SPAWN_MAX_PANES_FE; i++) {
-            harnesses.push(g.harness || "claude");
-            roles.push(g.role || "none");
-            models.push(g.model || undefined);
-          }
-        }
+        const { harnesses, roles, models, requested, truncated } = expandExternalPanes(groups, cap);
         const count = harnesses.length;
         if (count === 0) return;
         const planLines = groups.map((g) => {
@@ -8536,7 +8530,8 @@ if (tauriEvent && tauriEvent.listen) {
         const ok = p.no_confirm ? true : await externalSpawnConfirm(
           "GlikaAgents wants to OPEN a new workspace",
           "• repo: " + repo + "\n• panes:\n" + planLines +
-          "\n\nThis spawns " + count + " live agent session(s)."
+          "\n\nThis spawns " + count + " live agent session(s)." +
+          (truncated ? "\n⚠ Requested " + requested + " panes; clamped to this install's cap (" + cap + ")." : "")
         );
         if (!ok) { try { showToast("External spawn declined"); } catch (_) {} return; }
         const name = (p.tag ? p.tag + " · " : "") + (repo.split("/").filter(Boolean).pop() || "workspace");
@@ -8554,8 +8549,9 @@ if (tauriEvent && tauriEvent.listen) {
           if (!wsId) { try { showToast("External add-pane: no active workspace (name a target)"); } catch (_) {} return; }
         }
         const ws = workspaces[wsId];
-        if (ws && Array.isArray(ws.paneIds) && ws.paneIds.length >= EXTERNAL_WS_PANE_CEILING) {
-          try { showToast("External add-pane: workspace already at pane ceiling (" + EXTERNAL_WS_PANE_CEILING + ")"); } catch (_) {} return;
+        if (ws && Array.isArray(ws.paneIds) && ws.paneIds.length >= cap) {
+          console.warn("[external-spawn] add_pane refused: " + wsId + " at pane ceiling (" + cap + ")");
+          try { showToast("External add-pane: workspace already at pane ceiling (" + cap + ")"); } catch (_) {} return;
         }
         const harness = p.harness || (ws && ws.harness) || "claude";
         const wsName = (ws && ws.name) || wsId;
