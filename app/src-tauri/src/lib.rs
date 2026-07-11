@@ -6328,6 +6328,102 @@ fn normalize_external_spawn(
     Ok((groups, total))
 }
 
+/// Resolve an external `add_pane` target to a live workspace prefix — the Rust mirror of
+/// the frontend's `resolveExternalTarget` (main.js): an exact ws-prefix match against the
+/// live pane ids wins (ids are unique; target "ws9x1" matches ids starting "ws9x1-p"),
+/// else the create-time `tag` stamped on registry entries — DECLINING when the tag is
+/// ambiguous (≥2 live workspaces share it) rather than silently picking one. `None` ⇒
+/// unresolved: the caller falls through to the frontend's own check (pending/unknown
+/// workspaces). Pure → unit-testable without an `AppHandle`.
+fn resolve_external_ws(
+    target: &str,
+    live_ids: &[String],
+    reg: Option<&LiveRegistry>,
+) -> Option<String> {
+    let prefix = format!("{target}-p");
+    if live_ids.iter().any(|id| id.starts_with(&prefix)) {
+        return Some(target.to_string());
+    }
+    // Registry entries are per-PANE ("wsNNNNNxK-pN" — see live_registry_update at spawn);
+    // the ws prefix is everything before the trailing "-p<idx>".
+    let mut prefixes: Vec<&str> = Vec::new();
+    for w in reg?.workspaces.iter().filter(|w| w.tag.as_deref() == Some(target)) {
+        let Some((ws, idx)) = w.id.rsplit_once("-p") else { continue };
+        if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if !prefixes.contains(&ws) {
+            prefixes.push(ws);
+        }
+    }
+    match prefixes.as_slice() {
+        [one] => Some((*one).to_string()),
+        _ => None,
+    }
+}
+
+/// Server-side `add_pane` pane ceiling: refuse growing a workspace past the install's
+/// effective external-spawn cap (the same `external_spawn_cap` the per-create sum uses),
+/// naming count + cap + the knob so the refusal is actionable. Pure → unit-tested.
+fn add_pane_ceiling_check(
+    live_count: u32,
+    cap: u32,
+    ws: &str,
+) -> Result<(), (&'static str, String)> {
+    if live_count >= cap {
+        return Err((
+            response_code::BAD_REQUEST,
+            format!(
+                "external add_pane: workspace {ws} is already at the pane ceiling \
+                 ({live_count}/{cap}) — close a pane or raise external_spawn_max_panes \
+                 in mcp-config.json (max 16)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The `external-spawn` event payload for a create_workspace op. `cap` is ADDITIVE — the
+/// frontend's clamp reads it so both ends enforce the SAME config-resolved value (an old
+/// backend omits it → the FE falls back to its default 8). Pure → unit-tested.
+fn external_create_payload(
+    repo: &str,
+    groups: &[ExternalPaneGroup],
+    total: u32,
+    tag: &Option<String>,
+    no_confirm: bool,
+    cap: u32,
+) -> serde_json::Value {
+    let panes_json: Vec<serde_json::Value> = groups
+        .iter()
+        .map(|g| serde_json::json!({
+            "harness": g.harness, "role": g.role, "model": g.model, "count": g.count,
+        }))
+        .collect();
+    serde_json::json!({
+        "op": "create_workspace", "repo": repo,
+        "panes": panes_json, "total": total, "tag": tag,
+        "no_confirm": no_confirm, "cap": cap,
+    })
+}
+
+/// The `external-spawn` event payload for an add_pane op. Same additive `cap` contract
+/// as [`external_create_payload`]. Pure → unit-tested.
+fn external_add_pane_payload(
+    harness: &Option<String>,
+    role: &Option<String>,
+    model: &Option<String>,
+    target_workspace: &Option<String>,
+    no_confirm: bool,
+    cap: u32,
+) -> serde_json::Value {
+    serde_json::json!({
+        "op": "add_pane", "harness": harness, "role": role, "model": model,
+        "target_workspace": target_workspace,
+        "no_confirm": no_confirm, "cap": cap,
+    })
+}
+
 /// Pure admit decision (unit-tested) for the external-orchestrator path: ALL three must
 /// hold — operator opted in, the op is in the visible-pane subset, AND the caller's pid
 /// ancestry resolved to the authorized external binary. Default-OFF: any false ⇒ refuse.
@@ -7235,8 +7331,9 @@ fn handle_socket_request(
             // opens a mixed-harness/mixed-role team in ONE workspace (all-or-nothing — never
             // partial-spawn). The cap is the install's effective external_spawn_cap (operator-
             // configurable in mcp-config.json). Trusted-repo is enforced below (needs AppState).
+            let cap = external_spawn_cap(&cfg);
             let (groups, total) = match normalize_external_spawn(
-                panes, harness, count, role, model, external_spawn_cap(&cfg),
+                panes, harness, count, role, model, cap,
             ) {
                 Ok(v) => v,
                 Err((code, detail)) => return SocketResponse::err(code, detail),
@@ -7248,17 +7345,8 @@ fn handle_socket_request(
                     "external spawn: repo is not in the trusted-repos allowlist (trust it in Agent Teams first)",
                 );
             }
-            let panes_json: Vec<serde_json::Value> = groups
-                .iter()
-                .map(|g| serde_json::json!({
-                    "harness": g.harness, "role": g.role, "model": g.model, "count": g.count,
-                }))
-                .collect();
-            let payload = serde_json::json!({
-                "op": "create_workspace", "repo": repo,
-                "panes": panes_json, "total": total, "tag": tag.clone(),
-                "no_confirm": cfg.external_spawn_no_confirm,
-            });
+            let payload =
+                external_create_payload(&repo, &groups, total, &tag, cfg.external_spawn_no_confirm, cap);
             let _ = app.emit("external-spawn", payload);
             SocketResponse::ok("spawn requested — confirm in Agent Teams, then re-list workspaces to see it")
                 .with_data(SocketData::SpawnRequested { op: "create_workspace".into(), tag })
@@ -7280,13 +7368,34 @@ fn handle_socket_request(
                     );
                 }
             }
-            let payload = serde_json::json!({
-                "op": "add_pane", "harness": harness, "role": role, "model": model,
-                "target_workspace": target_workspace,
-                "no_confirm": cfg.external_spawn_no_confirm,
+            // Server-side pane-ceiling pre-check: refuse ONLY when the target resolves to a
+            // live workspace already at the cap (a truthful refusal beats an ack the FE then
+            // drops). Unresolved (pending/unknown ws, no registry) FALLS THROUGH — the FE
+            // keeps its own cap check, so nothing slips past.
+            let cap = external_spawn_cap(&cfg);
+            let st = app.state::<AppState>();
+            let live_ids: Vec<String> = st.sups.with_map(|m| {
+                m.iter().filter(|(_, s)| !s.is_worker).map(|(id, _)| id.clone()).collect()
             });
+            let reg = read_registry(&st.state_root);
+            let resolved: Option<String> = match target_workspace.as_deref() {
+                Some(t) => resolve_external_ws(t, &live_ids, reg.as_ref()),
+                None => reg.as_ref().and_then(|r| r.active.clone()),
+            };
+            if let Some(ws) = resolved.as_deref() {
+                let n = live_ids.iter().filter(|id| id.starts_with(&format!("{ws}-p"))).count() as u32;
+                if let Err((code, detail)) = add_pane_ceiling_check(n, cap, ws) {
+                    return SocketResponse::err(code, detail);
+                }
+            }
+            let payload = external_add_pane_payload(
+                &harness, &role, &model, &target_workspace, cfg.external_spawn_no_confirm, cap,
+            );
             let _ = app.emit("external-spawn", payload);
-            SocketResponse::ok("pane spawn requested — confirm in Agent Teams, then re-list workspaces to see it")
+            SocketResponse::ok(format!(
+                "pane spawn requested — the app may still decline at its pane ceiling (cap {cap}) \
+                 or at the human confirm; re-list workspaces to verify"
+            ))
                 .with_data(SocketData::SpawnRequested { op: "add_pane".into(), tag: None })
         }
 
@@ -18513,6 +18622,97 @@ mod socket_seam_tests {
         // so the operator knows which knob to turn.
         let e = normalize_external_spawn(vec![pspec("claude", None, 3)], "".into(), 0, None, None, 2);
         assert!(matches!(e, Err((_, d)) if d.contains("1..=2") && d.contains("external_spawn_max_panes")));
+    }
+
+    #[test]
+    fn external_spawn_payloads_carry_the_effective_cap() {
+        // The FE clamp reads `cap` off the event payload (additive — an old backend omits
+        // it and the FE falls back to 8), so BOTH spawn-op payloads must carry the
+        // config-resolved value, not a hardcoded default.
+        let groups = vec![ExternalPaneGroup {
+            harness: "claude".into(),
+            role: Some("builder".into()),
+            model: None,
+            count: 2,
+        }];
+        let p = external_create_payload("/repo", &groups, 2, &Some("t1".into()), false, 12);
+        assert_eq!(p["op"], "create_workspace");
+        assert_eq!(p["cap"], 12);
+        assert_eq!(p["total"], 2);
+        assert_eq!(p["tag"], "t1");
+        assert_eq!(p["panes"][0]["harness"], "claude");
+        assert_eq!(p["panes"][0]["count"], 2);
+        let p = external_add_pane_payload(
+            &Some("claude".into()), &None, &None, &Some("ws9x1".into()), true, 16,
+        );
+        assert_eq!(p["op"], "add_pane");
+        assert_eq!(p["cap"], 16);
+        assert_eq!(p["target_workspace"], "ws9x1");
+        assert_eq!(p["no_confirm"], true);
+    }
+
+    fn lw(id: &str, tag: Option<&str>) -> LiveWorkspace {
+        LiveWorkspace {
+            id: id.into(),
+            pid: None,
+            harness: None,
+            repo: None,
+            role: None,
+            tag: tag.map(String::from),
+            session_id: None,
+            spawned_at: None,
+        }
+    }
+    fn lreg(entries: Vec<LiveWorkspace>) -> LiveRegistry {
+        LiveRegistry {
+            schema: LIVE_REGISTRY_SCHEMA,
+            app_pid: None,
+            updated_at: None,
+            active: None,
+            workspaces: entries,
+        }
+    }
+
+    #[test]
+    fn resolve_external_ws_prefix_match_wins_over_tag() {
+        let live = vec!["ws44255x3-p0".to_string(), "ws44255x3-p1".to_string()];
+        // A live ws-prefix target resolves WITHOUT consulting the registry…
+        assert_eq!(resolve_external_ws("ws44255x3", &live, None).as_deref(), Some("ws44255x3"));
+        // …and beats a registry tag of the same name pointing elsewhere.
+        let reg = lreg(vec![lw("ws9x1-p0", Some("ws44255x3"))]);
+        assert_eq!(
+            resolve_external_ws("ws44255x3", &live, Some(&reg)).as_deref(),
+            Some("ws44255x3")
+        );
+        // A prefix that matches no live id is NOT a match ("ws4" ≠ "ws44255x3").
+        assert_eq!(resolve_external_ws("ws4", &live, None), None);
+    }
+
+    #[test]
+    fn resolve_external_ws_unique_tag_resolves_ambiguous_declines() {
+        let reg = lreg(vec![
+            lw("ws1x1-p0", Some("alpha")),
+            lw("ws1x1-p1", Some("alpha")), // same ws twice → still ONE distinct prefix
+            lw("ws2x1-p0", Some("beta")),
+            lw("ws3x1-p0", Some("beta")), // beta spans TWO workspaces → ambiguous
+        ]);
+        assert_eq!(resolve_external_ws("alpha", &[], Some(&reg)).as_deref(), Some("ws1x1"));
+        // Ambiguous tag DECLINES (mirrors the FE resolveExternalTarget) — never picks one.
+        assert_eq!(resolve_external_ws("beta", &[], Some(&reg)), None);
+        // Unknown target / no registry → None (the FE keeps its own check).
+        assert_eq!(resolve_external_ws("gamma", &[], Some(&reg)), None);
+        assert_eq!(resolve_external_ws("alpha", &[], None), None);
+    }
+
+    #[test]
+    fn add_pane_ceiling_check_refuses_at_and_above_the_cap() {
+        assert!(add_pane_ceiling_check(7, 8, "ws1x1").is_ok());
+        assert!(add_pane_ceiling_check(0, 1, "ws1x1").is_ok());
+        // AT the cap refuses (adding one more would exceed it), naming count + cap + knob.
+        let e = add_pane_ceiling_check(8, 8, "ws1x1").unwrap_err();
+        assert_eq!(e.0, response_code::BAD_REQUEST);
+        assert!(e.1.contains("(8/8)") && e.1.contains("external_spawn_max_panes"), "{}", e.1);
+        assert!(add_pane_ceiling_check(16, 16, "ws1x1").is_err());
     }
 
     #[test]
