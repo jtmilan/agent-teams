@@ -7,8 +7,8 @@ import {
 } from "./skin-core.js";
 
 describe("allowlist", () => {
-  it("SKINS contains the default plus the five opt-in skins", () => {
-    expect(SKINS).toEqual(["nothing", "aurora", "atelier", "phosphor", "precision", "liquid-glass"]);
+  it("SKINS contains the default plus the six opt-in skins", () => {
+    expect(SKINS).toEqual(["nothing", "aurora", "atelier", "phosphor", "precision", "liquid-glass", "polyforge"]);
     expect(SKIN_KEY).toBe("at_skin");
   });
   it("isValidSkin / normalizeSkin fall back to \"nothing\" on unknown names", () => {
@@ -18,6 +18,14 @@ describe("allowlist", () => {
     expect(normalizeSkin("neon")).toBe("nothing");
     expect(normalizeSkin("")).toBe("nothing");
     expect(normalizeSkin(undefined)).toBe("nothing");
+  });
+  it("polyforge is a valid opt-in skin across the whole decision surface", () => {
+    expect(isValidSkin("polyforge")).toBe(true);
+    expect(normalizeSkin("polyforge")).toBe("polyforge");
+    expect(resolveBootSkin("?skin=polyforge", null)).toBe("polyforge");
+    expect(resolveBootSkin("", "polyforge")).toBe("polyforge");
+    expect(skinAttrFor("polyforge")).toBe("polyforge");
+    expect(skinStorageOp("polyforge")).toEqual({ action: "set", value: "polyforge" });
   });
 });
 

@@ -8,7 +8,7 @@
 // deep-linked skin applies before first paint. That script runs pre-module, so it
 // CANNOT import this file — when SKINS changes, update the index.html copy by hand
 // (it intentionally omits "nothing", which is expressed as NO data-skin attribute).
-export const SKINS = ["nothing", "aurora", "atelier", "phosphor", "precision", "liquid-glass"];
+export const SKINS = ["nothing", "aurora", "atelier", "phosphor", "precision", "liquid-glass", "polyforge"];
 export const SKIN_KEY = "at_skin";
 
 export function isValidSkin(name) { return SKINS.includes(name); }
