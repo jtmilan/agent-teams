@@ -15,7 +15,7 @@
     <script>
       (function () {
         try {
-          var allow = ["aurora", "atelier", "phosphor", "precision", "liquid-glass"];
+          var allow = ["aurora", "atelier", "phosphor", "precision", "liquid-glass", "polyforge"];
           var q = new URLSearchParams(location.search).get("skin");
           var s = q || localStorage.getItem("at_skin") || "";
           if (allow.indexOf(s) !== -1) document.documentElement.dataset.skin = s;

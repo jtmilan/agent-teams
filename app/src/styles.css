@@ -4928,3 +4928,57 @@ html[data-skin="liquid-glass"] #bridge-btn.active .icon,
 html[data-skin="liquid-glass"] .view-seg.active .icon {
   color: var(--bg);
 }
+
+/* ---- POLYFORGE — dark terminal-grid (PolyForge plan §2). Near-black cool
+   surfaces, violet→cyan brand, 1px-border depth, dotted violet canvas +
+   #080A0F terminal. Inter ui/display / JetBrains Mono mono. Token names sourced
+   from PolyForge plan §2/§3/§4; a few app-only tokens (--elevated/--line-strong/
+   --hairline-hi/--disabled) derived within the same hue to keep an ascending
+   surface/line ramp (plan's popover/input sit below panel/border so are not used
+   verbatim there). ---- */
+html[data-skin="polyforge"] {
+  --bg:#0f1115; --panel:#13151b; --elevated:#1a1d23; --overlay:#1d1f26;
+  --line:#23262f; --line-strong:#2e323e; --hairline-hi:#292d38;
+  --fg:#f3f5f7; --fg-secondary:#818898; --muted:#818898; --disabled:#606876;
+  --display:#ffffff;
+
+  --accent:#7c3bed; --accent-hover:#9560f0; --accent-strong:#6220d5; --on-accent:#ffffff;
+  --accent-subtle:rgba(124,59,237,0.15);
+
+  --brand-1:#7c3bed; --brand-2:#06b6d4; --brand-3:#9560f0;
+  --grad-brand:linear-gradient(135deg,var(--brand-1) 0%,var(--brand-2) 100%);
+  --grad-brand-tri:linear-gradient(120deg,var(--brand-1) 0%,var(--brand-3) 50%,var(--brand-2) 100%);
+  --grad-brand-soft:linear-gradient(135deg,color-mix(in srgb,var(--brand-1) 18%,transparent),color-mix(in srgb,var(--brand-2) 16%,transparent));
+  --on-brand:#ffffff;
+  --glow-accent:0 0 0 1px color-mix(in srgb,var(--accent) 30%,transparent),0 0 20px -2px color-mix(in srgb,var(--accent) 40%,transparent),inset 0 1px 0 rgba(255,255,255,.08);
+
+  --need:#f59e0b; --need-strong:#fbbf24; --on-attention:#1a1205;
+  --success:#10b981; --danger:#dc2828; --warning:#f59e0b; --info:#06b6d4;
+
+  --bg-hover:rgba(124,59,237,.08); --selected:rgba(124,59,237,.12);
+  --attention-bg:color-mix(in srgb,#f59e0b 10%,#0f1115); --attention-bg-hover:color-mix(in srgb,#f59e0b 15%,#0f1115);
+
+  --scrim:rgba(8,10,15,.74);
+  --focus:var(--accent);
+  --shadow-modal:0 24px 64px -16px rgba(0,0,0,.72),0 2px 8px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.05);
+  --shadow-toast:0 8px 24px -10px rgba(0,0,0,.6),0 1px 4px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.05);
+
+  --font-ui:"Inter",-apple-system,system-ui,sans-serif;
+  --font-mono:"JetBrains Mono","SF Mono",Menlo,Monaco,monospace;
+  --font-display:"Inter",-apple-system,system-ui,sans-serif;
+  --fw-regular:400; --fw-medium:500; --fw-semibold:600;
+}
+/* polyforge flourish: violet dotted-grid app canvas (plan §2 body radial dot field)
+   + darker #080A0F terminal with a faint violet grid (plan .terminal-bg / .bg-grid).
+   #terminal scoping follows the precision precedent above (§309). */
+html[data-skin="polyforge"] body {
+  background-image: radial-gradient(circle at 1px 1px, color-mix(in srgb,var(--accent) 8%,transparent) 1px, transparent 0);
+  background-size: 32px 32px;
+}
+html[data-skin="polyforge"] #terminal {
+  background-color:#080a0f;
+  background-image:
+    linear-gradient(color-mix(in srgb,var(--accent) 5%,transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in srgb,var(--accent) 5%,transparent) 1px, transparent 1px);
+  background-size: 24px 24px, 24px 24px;
+}
