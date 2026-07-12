@@ -7727,6 +7727,7 @@ function buildSettings() {
     ["phosphor", "Phosphor"],
     ["precision", "Precision"],
     ["liquid-glass", "Liquid Glass"],
+    ["polyforge", "PolyForge"],
   ];
   const active = currentSkin();
   for (const [name, display] of SKIN_TILES) {
