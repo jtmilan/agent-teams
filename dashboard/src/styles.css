@@ -1,16 +1,48 @@
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap");
+
+/* ============================================================
+   PolyForge design language (plan §2/§4/§5). Token names mirror
+   the agent-teams skin CONTRACT; dashboard-local names alias onto
+   them so every existing selector inherits the new palette.
+   ============================================================ */
 :root {
-  --bg: #0b0f1a;
-  --panel: #121829;
-  --panel-2: #0e1422;
-  --border: #1e2740;
-  --text: #e6ebf5;
-  --muted: #8a96b3;
-  --blue: #4f7cff;
-  --blue-dim: #2a3a6e;
-  --violet: #7c5cff;
-  --emerald: #2ecc8f;
-  --red: #ff5c72;
-  --amber: #f0a93a; /* verdict HELD — a real amber (history view, not brand chrome) */
+  /* Canonical PolyForge tokens (CONTRACT vocabulary) */
+  --bg: hsl(222 18% 7%); /* background — near-black w/ blue tint */
+  --panel: hsl(222 16% 9%); /* card surface */
+  --elevated: hsl(222 16% 8%); /* popover */
+  --overlay: hsl(222 14% 13%); /* secondary / hover */
+  --fg: hsl(210 20% 96%); /* foreground */
+  --fg-secondary: hsl(220 10% 55%); /* muted-foreground */
+  --accent: hsl(262 83% 58%); /* primary violet #7C3AED */
+  --accent-hover: hsl(262 83% 66%);
+  --accent-subtle: hsl(262 83% 58% / 0.14);
+  --on-accent: #ffffff;
+  --info: hsl(189 94% 43%); /* cyan accent #06B6D4 — live/running */
+  --success: hsl(160 84% 39%); /* emerald #10B981 */
+  --danger: hsl(0 72% 51%); /* destructive red */
+  --warning: hsl(38 92% 50%); /* amber #F59E0B */
+  --line: hsl(225 15% 16%); /* border */
+  --line-strong: hsl(225 15% 22%); /* input / strong border */
+  --glow-accent: 0 0 0 1px hsl(262 83% 58% / 0.3), 0 0 20px hsl(262 83% 58% / 0.15);
+
+  /* Typography — Inter UI, JetBrains Mono for code/terminal/labels */
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* Radius — PolyForge 6px base (sharp, terminal-grid) */
+  --radius: 6px;
+
+  /* Dashboard-local aliases → canonical tokens (existing selectors use these) */
+  --panel-2: var(--elevated);
+  --border: var(--line);
+  --text: var(--fg);
+  --muted: var(--fg-secondary);
+  --blue: var(--accent); /* brand primary is violet in PolyForge */
+  --blue-dim: var(--accent-subtle);
+  --violet: var(--accent);
+  --emerald: var(--success);
+  --red: var(--danger);
+  --amber: var(--warning);
 }
 
 * {
@@ -19,9 +51,12 @@
 
 body {
   margin: 0;
-  background: var(--bg);
+  background-color: var(--bg);
+  /* PolyForge dotted-grid texture (plan §2) */
+  background-image: radial-gradient(circle at 1px 1px, hsl(262 83% 58% / 0.06) 1px, transparent 0);
+  background-size: 32px 32px;
   color: var(--text);
-  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font: 14px/1.5 var(--font-ui);
 }
 
 .app {
@@ -41,7 +76,14 @@ header {
 h1 {
   margin: 0;
   font-size: 24px;
+  font-weight: 700;
   letter-spacing: -0.02em;
+  /* PolyForge gradient wordmark (violet → cyan); solid fallback first */
+  color: var(--fg);
+  background: linear-gradient(135deg, #7c3aed 0%, #06b6d4 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
 }
 
 .sub {
@@ -72,7 +114,7 @@ h2 {
 .stat {
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius);
   padding: 10px 16px;
   display: flex;
   flex-direction: column;
@@ -81,6 +123,7 @@ h2 {
 }
 
 .stat-value {
+  font-family: var(--font-mono);
   font-size: 18px;
   font-weight: 600;
   color: var(--blue);
@@ -133,21 +176,23 @@ h2 {
   text-align: left;
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius);
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 4px;
   cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
 
 .loop-item:hover:not(:disabled) {
-  border-color: var(--blue);
+  border-color: var(--accent);
 }
 
 .loop-item.selected {
-  border-color: var(--blue);
-  background: var(--blue-dim);
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  box-shadow: var(--glow-accent);
 }
 
 .loop-item-head {
@@ -179,7 +224,7 @@ h2 {
 .panel {
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius);
   padding: 18px;
 }
 
@@ -188,7 +233,8 @@ h2 {
 }
 
 .panel.live {
-  border-color: var(--emerald);
+  border-color: var(--info);
+  box-shadow: 0 0 0 1px hsl(189 94% 43% / 0.3), 0 0 20px hsl(189 94% 43% / 0.12);
 }
 
 .panel-head {
@@ -219,6 +265,7 @@ h2 {
 }
 
 .elapsed {
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
@@ -226,20 +273,20 @@ h2 {
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: var(--emerald);
-  box-shadow: 0 0 0 0 rgba(46, 204, 143, 0.6);
+  background: var(--info); /* PolyForge: running/live = cyan (plan §4) */
+  box-shadow: 0 0 0 0 rgba(6, 182, 212, 0.6);
   animation: pulse 1.6s infinite;
 }
 
 @keyframes pulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(46, 204, 143, 0.6);
+    box-shadow: 0 0 0 0 rgba(6, 182, 212, 0.6);
   }
   70% {
-    box-shadow: 0 0 0 8px rgba(46, 204, 143, 0);
+    box-shadow: 0 0 0 8px rgba(6, 182, 212, 0);
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(46, 204, 143, 0);
+    box-shadow: 0 0 0 0 rgba(6, 182, 212, 0);
   }
 }
 
@@ -262,10 +309,11 @@ h2 {
 }
 
 .chip {
-  background: var(--blue-dim);
-  color: #b9c8ff;
-  border-radius: 6px;
+  background: var(--accent-subtle);
+  color: hsl(263 90% 82%);
+  border-radius: var(--radius);
   padding: 3px 8px;
+  font-family: var(--font-mono);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
@@ -284,10 +332,11 @@ h2 {
 .phase-tag {
   display: inline-block;
   padding: 2px 8px;
-  border-radius: 6px;
+  border-radius: var(--radius);
   background: var(--panel-2);
   border: 1px solid var(--border);
   color: var(--violet);
+  font-family: var(--font-mono);
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -307,7 +356,7 @@ h2 {
   border-collapse: collapse;
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius);
   overflow: hidden;
 }
 
@@ -346,10 +395,11 @@ h2 {
 .reasoning {
   margin: 8px 0 0;
   padding: 10px 12px;
-  background: var(--bg);
+  background: var(--elevated);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius);
   color: var(--muted);
+  font-family: var(--font-mono);
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
@@ -357,6 +407,7 @@ h2 {
 
 .nowrap {
   white-space: nowrap;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
@@ -387,8 +438,8 @@ a {
 }
 
 .pill.live {
-  background: rgba(79, 124, 255, 0.18);
-  color: #b9c8ff;
+  background: rgba(6, 182, 212, 0.16);
+  color: hsl(189 94% 70%);
 }
 
 .pill.verdict {
@@ -414,7 +465,7 @@ a {
 
 .banner {
   padding: 10px 14px;
-  border-radius: 8px;
+  border-radius: var(--radius);
   margin: 12px 0;
   font-size: 13px;
 }
