@@ -16,6 +16,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "hmac",
+ "libc",
  "schemars",
  "serde",
  "serde_json",
@@ -837,6 +838,7 @@ dependencies = [
  "agent-teams-memory",
  "agent-teams-ringbuf",
  "harness",
+ "libc",
  "portable-pty",
  "roles",
  "serde_json",
