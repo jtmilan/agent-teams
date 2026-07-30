@@ -52,7 +52,22 @@ DEST_NAME="$APP_NAME"
 if [[ "$TESTING" == "1" ]]; then
   DEST_NAME="Agent Teams Dev"
   DEV_BUNDLE_ID="com.jeffrymilan.agentteams.dev"
-  DEV_STATE_DIR="$HOME/Library/Application Support/agent-teams-dev"
+  # The ONE canonical dev state dir (coordinator-gate-fix) — the same nested path
+  # scripts/dev-isolated.sh defaults to and the app's debug-build flavor selects.
+  # NESTED under agent-teams-dev/ so the fixed-name siblings of the state dir (MCP
+  # socket, live registry, HTTP port/token) land in agent-teams-dev/, NOT in
+  # Application Support/ where they would collide with production's.
+  DEV_STATE_DIR="$HOME/Library/Application Support/agent-teams-dev/state"
+  # Fork guard: a shell AGENT_TEAMS_STATE_DIR WINS over the LSEnvironment bake on a
+  # terminal launch (the app checks the env first), so a stray export would silently
+  # point the Dev app at another install's state. Refuse rather than half-isolate.
+  if [[ -n "${AGENT_TEAMS_STATE_DIR:-}" ]]; then
+    echo "ERROR: AGENT_TEAMS_STATE_DIR is set ('$AGENT_TEAMS_STATE_DIR')." >&2
+    echo "       A --testing install bakes its OWN isolated state dir ($DEV_STATE_DIR);" >&2
+    echo "       the shell value would override the bake on terminal launches. Unset it" >&2
+    echo "       and re-run." >&2
+    exit 1
+  fi
 fi
 DEST="/Applications/$DEST_NAME.app"
 
