@@ -50,7 +50,9 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
-use agent_teams_core::{compute_queue_identified, list_workspaces, read_registry, QueueRow};
+use agent_teams_core::{
+    compute_queue_identified, list_workspaces, read_registry, unified_liveness, QueueRow,
+};
 
 /// PHASE B — the LIVE mutation tool surface (Unix-socket dial + wire protocol).
 /// Compiled only under `--features phase-b-mutations` and WIRED: the separate
@@ -1013,13 +1015,14 @@ impl ServerHandler for TeamServer {
 ///   which may include stale workspaces; rows carry only the id-derived
 ///   `workspace` (role/tag omitted — the serde-additive contract).
 ///
-/// Known Phase-A approximation: a *crashed* app leaves a stale registry, so this
-/// can momentarily trust a dead set; event-gating means only ids that still have
-/// `events.jsonl` rows ever surface. Precise app-liveness lands in Phase B (over
-/// the socket). **Sidecar-side only** — the app writes the registry; we read it.
+/// Known Phase-A approximation, CLOSED by the coordinator-gate-fix: a *crashed* app
+/// used to leave a stale registry this fn would trust; `unified_liveness` now probes
+/// the registry's `app_pid` and reads a dead owner as EMPTY (`stale_registry`), so a
+/// crashed app's live set can no longer mask the daemon-owned panes that survived it.
+/// **Sidecar-side only** — the app writes the registry; we read it.
 fn identified_queue(state_dir: &Path) -> Vec<QueueRow> {
-    let registry = read_registry(state_dir);
-    compute_queue_identified(state_dir, registry.as_ref())
+    let view = unified_liveness(read_registry(state_dir));
+    compute_queue_identified(state_dir, view.registry.as_ref())
 }
 
 /// `$AGENT_TEAMS_STATE_DIR`, else `~/Library/Application Support/agent-teams`
